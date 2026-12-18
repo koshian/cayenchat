@@ -494,6 +494,14 @@ package is made on FreeBSD 15.1 from the files of the 14 one, with 15.1's
 dependency versions; nothing is compiled there. There is no `.tar.xz` any more.
 The checks below cover installing, loading and argument parsing only, and no
 real FreeBSD machine has confirmed either release, so do not claim more.
+WinGet: `scripts/winget/` generates the `Koshian.CayenChat` manifests (portable
+ZIP per architecture, `cayenchat` alias, `Microsoft.VCRedist.2015+.<arch>`
+dependency) for a final release; a maintainer submits them to winget-pkgs by hand
+(no automatic pull request, no credentials). The beta and test builds are never
+listed. The Windows packages are not self-contained: they need the VC++ runtime
+(README). Check local manifests on Windows before submitting. Confirm publication
+with `winget show --id Koshian.CayenChat --exact --source winget` before announcing
+availability. See `scripts/winget/README.md` for test coverage and open checks.
 FreeBSD 14.4 is currently the oldest supported 14.x release. Keep using the
 oldest supported 14.x release as it changes, and move the build baseline to 15
 only after FreeBSD 14 support ends (2028-11-30).
@@ -609,6 +617,58 @@ The workflow never moves, deletes or recreates a tag and never overwrites a
 release. Version tags must never be retargeted; consider a repository ruleset
 that blocks updating and deleting `v*` tags, and GitHub's immutable releases
 setting.
+
+#### Packaging and releasing Cayenslate
+
+Cayenslate (D126, D130) is packaged by `cayenslate-package.yml`, with its own
+release (`cayenslate-release.yml`) and Test Build (`cayenslate-test-build.yml`)
+beside CayenChat's; `package.yml`, `release.yml` and `beta-release.yml` build
+and publish CayenChat alone. Targets: Linux x86_64 `.deb`, Windows x86_64 and
+ARM64 `.zip`, macOS ARM64 `.zip`. Each package holds `cayenslate` (the
+command), `cayenslate-gui` (the window) and `cayenslated` (the daemon), built
+with `cayenslated/llama` and no dynamic backend modules.
+
+To release: set the `version` of `cayenslate` and `cayenslate-gui` (the same
+number; `scripts/release/product-version.sh cayenslate` prints it) and merge;
+rehearse with `gh workflow run cayenslate-release.yml -f ref=<branch or SHA>`
+(it checks the version and builds the four packages, publishes nothing); then
+`git tag -a cayenslate-v0.1.0 -m "Cayenslate 0.1.0"` and
+`git push origin cayenslate-v0.1.0`. The checks of the tag, the artifact names
+(`cayenslate-<version>-linux-x86_64.deb`, `-macos-arm64.zip`,
+`-windows-arm64.zip`, `-windows-x86_64.zip`, `SHA256SUMS`) and the release are
+those of "Versioned releases", with `cayenslate-v*` for `v*`, and it is never
+the "latest" release. `scripts/test-release.sh` covers the artifact and
+version checks of both products and that each workflow lists only its own tag
+pattern.
+
+A Test Build is `gh workflow run cayenslate-test-build.yml -f ref=<SHA> -f
+platform=<platform> [-f isolated=true]`; its files are
+`cayenslate-test-<short SHA>-<platform>[-isolated].<deb|zip>` (the Debian
+package `cayenslate-test` conflicts with `cayenslate`; the macOS app is
+`Cayenslate Test.app`). Before the Cayenslate-only workflow is registered on
+the default branch, use the already registered Test Build workflow from this
+PR branch: `gh workflow run test-build.yml --ref <branch> -f ref=<SHA> -f
+platform=all -f product=both`. It builds both products from the same commit.
+To rehearse the Cayenslate release before merge, use the registered Release
+workflow from this PR branch: `gh workflow run release.yml --ref <branch> -f
+ref=<SHA> -f product=cayenslate`. It builds release-profile artifacts and
+publishes nothing. A missing or mismatched Cayenslate crate version fails the
+check before any package job starts. The selected workflow ref supplies its
+local reusable workflow definitions; `ref` selects the source commit to build.
+
+The Linux job installs the `.deb` on its runner with CayenChat's
+`cayenslate` link in place, runs `cayenslate --help`, checks the libraries and
+removes it again (the link comes back); the Windows jobs check that the window
+has the GUI subsystem and run the unpacked zip from a path with a space; the
+macOS job signs (ad hoc), verifies and runs the command of the unzipped app.
+`assets/linux/cayenslate/debian/{postinst,postrm}` were also run against a
+copy of `/usr/bin` for the cases: CayenChat's link, none, somebody's file.
+
+Not verified by anyone yet (needs the workflows run on all four platforms,
+and, for the last item, a person): the four packages built and installed
+beside the same commit's CayenChat packages; update over an older Cayenslate;
+removal of each product with the other left working; and the
+copy-twice and Keychain checks listed in #1588.
 
 #### Changes that need a person's confirmation
 
@@ -1761,6 +1821,25 @@ with 1 (2 for a wrong command line, an unknown model included).
   Japanese; `--from auto` detects it). The release build is a GUI program, so
   run it from a console or redirect its output.
 
+#### Cayenslate without CayenChat (#1586, D126)
+
+`cargo build -p cayenslate -p cayenslate-gui -p cayenslated [--features llama]`
+makes the command `cayenslate`, the window `cayenslate-gui` and the daemon
+`cayenslated`; the first two look for the daemon (and `cayenslate` for the
+window) in the folder of their own executable. `cayenslate` is the command of
+the section above as an executable of its own: the same options, input and
+output, but with Cayenslate's settings (`Cayenslate/settings.json`; see D126)
+and, for `--panel`, Cayenslate's window, which it starts when it is not running.
+`cayenslate-gui [--settings]` opens the translation window; Ctrl+, (Cmd+, on
+macOS) opens the settings, where the models are downloaded after the license
+question and an external server is set up. Its buttons and fields are tab stops:
+Tab and Shift+Tab move through them in the order drawn, Enter or Space presses
+a button. The model directory and the daemon
+are CayenChat's, so a model downloaded by either is used by both. To check
+that the dependency tree has no chat code:
+`cargo tree -p cayenslate -p cayenslate-gui | grep -E "irc-core|cayenchat-app|cayenchat-upload|cayenchat-media|cayenchat-ui "`
+prints nothing.
+
 #### Copy twice (macOS and Windows)
 
 Settings > Experimental > "Translate when copying twice" (shown once there is a model; off by default;
@@ -1799,9 +1878,14 @@ reduced-motion setting turn them off. Tests: `cargo test -p cayenchat-ui
 translate` (the pure part is `translate_effect`).
 
 The tests (`cargo test -p cayenchat-translate ipc`, and in `cayenchat-ui` one
-filter at a time: `cargo test -p cayenchat-ui cli`, `... translate`,
-`... copy_helper`) run the socket and the command against a
-fake translator; the real model is the one above.
+filter at a time: `cargo test -p cayenchat-ui cli`, `... translate`; the copy helper's are
+`cargo test -p cayenchat-translate-ui copy_helper`) run the socket and shared command against a fake
+translator. The command logic is in `cayenchat-translate-cli`; its host adapter
+in CayenChat reads settings and the external server's API key, supplies its
+help text, and performs panel IPC. Other hosts can supply their own help and
+panel behavior through the same interface. The shared crate's dependency tree
+has only `cayenchat-model` and `cayenchat-translate`, so the command logic does
+not link IRC credentials or chat features. The real model is the one above.
 
 The translation daemon (D125) is `cayenslated`:
 

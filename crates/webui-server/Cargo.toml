@@ -16,3 +16,6 @@ hyper-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+cayenchat-app = { workspace = true, features = ["test-support"] }

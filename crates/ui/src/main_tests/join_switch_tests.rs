@@ -89,6 +89,8 @@ fn a_refused_join_keeps_the_view(cx: &mut TestAppContext) {
                     banned: false,
                 },
                 server_time: None,
+                replayed: false,
+                members: Vec::new(),
             },
         )],
     );
@@ -117,11 +119,7 @@ fn a_join_of_a_channel_already_joined_selects_it_at_once(cx: &mut TestAppContext
     assert_eq!(selected_name(&chat, cx).as_deref(), Some("#a"));
     typed(&chat, cx, NetworkId(1), "/join #B");
     assert_eq!(selected_name(&chat, cx).as_deref(), Some("#b"));
-    assert!(chat.update(cx, |chat, _| {
-        crate::session::app_session(&chat.state, NetworkId(1))
-            .join_switch
-            .is_none()
-    }));
+    assert!(chat.update(cx, |chat, _| chat.state.join_switch(NetworkId(1)).is_none()));
 }
 
 #[gpui::test]
@@ -145,15 +143,13 @@ fn several_channels_end_on_the_last_one_joined(cx: &mut TestAppContext) {
                     banned: false,
                 },
                 server_time: None,
+                replayed: false,
+                members: Vec::new(),
             },
         )],
     );
     assert_eq!(selected_name(&chat, cx).as_deref(), Some("#y"));
-    assert!(chat.update(cx, |chat, _| {
-        crate::session::app_session(&chat.state, NetworkId(1))
-            .join_switch
-            .is_none()
-    }));
+    assert!(chat.update(cx, |chat, _| chat.state.join_switch(NetworkId(1)).is_none()));
 }
 
 #[gpui::test]
@@ -211,9 +207,14 @@ fn the_same_channel_name_on_another_network_is_not_confused(cx: &mut TestAppCont
 }
 
 fn replayed(channel: &str) -> Vec<Event> {
-    vec![Event::Channel(
-        cayenchat_irc_core::ChannelEvent::JoinedReplayed {
+    vec![Event::Roster(
+        cayenchat_irc_core::RosterEvent::ChannelActivity {
             channel: channel.into(),
+            actor: "me".into(),
+            kind: ChannelActivityKind::Joined { mask: None },
+            server_time: None,
+            replayed: true,
+            members: Vec::new(),
         },
     )]
 }
@@ -228,6 +229,8 @@ fn refused(channel: &str) -> Event {
             banned: false,
         },
         server_time: None,
+        replayed: false,
+        members: Vec::new(),
     })
 }
 

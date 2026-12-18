@@ -23,7 +23,8 @@ The exact crate boundaries may evolve as implementation experience accumulates.
 ### License boundary (D042)
 
 The GPUI-free crates (`model`, `irc-core`, `storage`, `media`, `upload`, `translate`,
-`cayenslated`, `app`) are MPL-2.0; `ui` and `ui-common` are GPL-3.0-only. Each
+`translate-cli`, `cayenslate`, `cayenslated`, `app`) are MPL-2.0; `ui`, `ui-common`, `translate-ui`, `cayenslate-gui` and
+`webui` are GPL-3.0-only. Each
 crate states its own
 `license` in `Cargo.toml` and core crates carry a `LICENSE` notice in their
 directory. A core crate must not depend on `ui` or on GPL-only code, and
@@ -35,7 +36,8 @@ MPL-2.0 as well.
 Every `.rs` file under `crates/` (including `tests/` and `benches/`) starts
 with an SPDX identifier on line 1, before any `//!` module doc:
 `// SPDX-License-Identifier: MPL-2.0` in the core crates and
-`GPL-3.0-only` in `ui` and `ui-common`. `crates/ui-common/src/input/text_input.rs`,
+`GPL-3.0-only` in `ui`, `ui-common`, `translate-ui`, `cayenslate-gui` and `webui`.
+`crates/ui-common/src/input/text_input.rs`,
 adapted from GPUI, keeps its Apache-2.0 provenance and license notice. `vendor/` keeps its upstream
 licenses and gets no identifier. `ui-common` contains reusable GPUI components
 and must not depend on chat, IRC, upload, storage, or credential code.
@@ -50,10 +52,23 @@ crates gets the identifier of its new crate.
 `model` owns the protocol-independent values that describe networks,
 conversations, members and retained messages. `app::AppState` coordinates the
 live state built from those values, including connection status, groups,
-history and bounded logs. It also currently stores desktop selection and
-unread state; these are frontend interaction state, not shared display values.
-The desktop starts it with `AppState::with_networks` from configured profiles
-and applies IRC events through `app::events::Event` and `AppState::apply`.
+history and bounded logs. Frontend interaction state (selection, unread and
+highlight marks, notified lines to visit, the channel a typed join waits to
+select) is not a shared display value. `AppState` keeps it in one
+`app::views::ViewState` per `ViewId`; the desktop window is `ViewId::PRIMARY`,
+and `AppState::open_view` adds the view of a second subscriber. A command goes
+in through `dispatch_in(view, …)` and an event marks or visits in every view,
+but a join selects only in the view that asked for it, and `Command::SendText`
+resolves the destination from the requesting view and names it by
+`ConversationId` in `Effect::SendMessage`. Pending sends, connection state and
+logs stay shared, so a confirmation or failure reaches the same line once.
+Saving, desktop notifications and sending stay with the host, which applies an
+event once whatever the number of views.
+The desktop IRC adapter (`ui::irc_events::ConversationIds`) assigns IDs across
+networks, including the offline channels passed to `AppState::with_networks_and_ids`.
+It resolves each event once and delivers an `events::RoutedEvent` to
+`AppState::apply`. The same event can reach subscribers in different states.
+Only test fixtures offer the older name-based setup helpers.
 Desktop and WebUI use the same `model` values and `app::ConnectionStatus` for
 initial display and subsequent updates, while each frontend owns its own
 selection and unread interaction state. A WebUI must not construct a second
@@ -73,44 +88,48 @@ and window/runtime integration) stay in the host layer.
 ### Local read-only WebUI HTTP service (#1570)
 
 `webui-server` is the GPUI-free transport boundary. It is disabled by default
-and, when enabled, binds only to IPv4 loopback. `GET /api/snapshot` returns an
-explicit projection of display data from `AppState`; it never serializes
-`AppState`, configuration, credentials, paths, account metadata or protocol
-types. A network's public name comes from its configured display name; when no
-display name is set, the projection uses the generic label `Network`, never the
-connection host. The projection is capped at 128 networks, 512 conversations, 2,000
-messages, 2,048 members and 1,024 UTF-8 bytes per display string, and the JSON
-response is capped at 8 MiB. The response uses `Cache-Control: no-store` and
-does not grant CORS access.
+and, when enabled, binds only to IPv4 loopback. `GET /api/snapshot` returns the
+current values a subscriber of the [common stream](chat-stream.md) (D128)
+receives on subscription: the host opens a short subscription on `AppState`,
+takes its sync (the first conversations carry members and lines) and closes it,
+and the JSON is written from that sync by a `stream::Replica` on a background
+executor. There is no snapshot model of the server's own, and the stream's
+bounds and its rule that a conversation is sent only with its network apply.
+The stream names a network by its connection host, so the host replaces the name
+with the profile's display name, or `Network` when none is set. Configuration,
+credentials, paths, account metadata and protocol types are not part of the
+stream. The JSON response is capped at 8 MiB, uses `Cache-Control: no-store` and
+does not grant CORS access. Writing methods are refused at the HTTP entry; the
+stream itself is not read-only.
 
-Every request must have exactly one `Host` matching the loopback endpoint, or
-an explicitly configured reverse-proxy origin. When `Origin` is present, it
-must match the same endpoint/origin as `Host`; for absolute-form request targets,
-the target URI, `Host`, and `Origin` must all resolve to one allowed scheme,
-host, and effective port. Arbitrary values, duplicate headers, malformed
-authorities (including user information), absolute-form targets with a different
-origin, and mismatched pairs are refused. Hostnames are compared without case
-sensitivity, and an omitted default port is equivalent to its explicit HTTP or
-HTTPS port. The proxy setting accepts exact
-`http://` or `https://` origins. It does not make the service listen on a non-loopback
-address or provide authentication. Enabling the service warns that other
-processes on the same computer can read the conversation snapshot. The settings
-page reflects the listener's applied address or startup/runtime failure. Header
-reads are limited to five seconds and every connection ends within thirty
-seconds, freeing its bounded connection slot even when a peer stalls.
+`Host`, an `Origin` if present, the absolute-form request target and the
+configured reverse-proxy origins are all read by one parser (`Origin`: scheme,
+lower-cased host, effective port) and compared as values. All of the request's
+values must equal one allowed origin: the loopback endpoint or a proxy origin.
+An omitted default port equals the explicit one. Only `host`, `host:port`,
+`[ipv6]` and `[ipv6]:port` have a value; user information, signs, empty or
+non-digit ports and text after a bracketed host are refused, in the settings
+and in requests alike. Duplicate headers are refused. The proxy setting accepts
+exact `http://` or `https://` origins. It does not make the service listen on a
+non-loopback address or provide authentication. Enabling the service warns that
+other processes on the same computer can read the conversation snapshot. One
+host path (`ui::webui::WebuiService`) starts, replaces and stops the listener
+for the settings and reports its applied address or startup/runtime failure to
+the settings page. Header reads are limited to five seconds and every
+connection ends within thirty seconds, freeing its bounded connection slot even
+when a peer stalls.
 
-Implementation follows the issue plan: (1) #1597 refines the smallest
-protocol-independent display values as needed and applies them in the desktop
-renderer; (2) #1598 uses those same values and display logic in WebUI. Both
-stages check concrete call sites for initial display and live updates. The
-desktop stage checks the existing `AppState::with_networks` startup and
-`Event`/`AppState::apply` path with focused model/app/UI checks. The WebUI stage
-checks its browser entry and renderer against the current wasm constraints and
-verifies initial and updated display from the same values. A projection is
-not a prerequisite for sharing these types; if the transport needs one, its
-allowlist, bounds, and omission of host/protocol data are specified and
-verified at that transport boundary. Serving, Host/Origin validation and
-authentication are separate work outside #1597 and #1598. The desktop UI
+The desktop and browser work in #1597 and #1598 established the shared
+presentation types. The [chat stream contract](chat-stream.md) (D128)
+defines the next step for #1239. Both frontends consume the same current
+values and changes. The backend adapter assigns conversation IDs. The
+host supplies initial values on subscription and handles resynchronization
+on that same stream. The existing backend events and `AppState::apply`
+describe the current implementation. D128 specifies the migration target.
+
+Verify the transport allowlist, bounds and exclusion of host and protocol
+data at the boundary. Serving, Host/Origin validation and authentication
+remain separate from the presentation model. The desktop UI
 dependency graph enables the multithreaded web feature through GPUI Kit, which
 requires an unavailable stable-wasm atomic-wait feature. The minimal WebUI
 uses a separate, single-threaded browser entry without the Kit dependency; see
@@ -134,18 +153,24 @@ conversation keys. RFC 1459 applies
 until the server advertises one (the UI's IRC adapter configures each network
 with it, `NetworkConfig::name_rule`), and again on each new connection. The
 worker sends `Event::NameRule` when the mapping changes;
-`AppState::set_name_rule` re-keys the network's channel index (behind `AppState::channel_id`, a hash lookup
-rather than a scan of every conversation) and its private conversations (from
-the peer's name), and drops its avatar keys. The worker decides "is this
-nickname ours" in one place (`Worker::is_own_nick`, or the `CaseMapping`
-passed to the free functions that cannot reach it), and the UI asks
+the IRC adapter rebuilds its channel and peer indexes from the original
+spellings on that network. `AppState::set_name_rule` updates the comparison
+rule for display and drops obsolete avatar keys. If a mapping change makes two
+existing channel rows share an index key, a PART or own KICK resolves among
+currently joined rows matching the current `NameRule`: an exact spelling wins;
+without one, the row is cleared only when there is a single matching joined
+row. This keeps an exact but unjoined row from shadowing the row a JOIN
+actually activated. The worker
+decides "is this nickname ours" in one place (`Worker::is_own_nick`, or the
+`CaseMapping` passed to the free functions that cannot reach it), and the UI asks
 `AppState::name_rule` (`is_own_nickname`, avatar, member-selection and log
 keys). In `irc-core` the worker alone owns the value and passes it as an
 argument on each call to CTCP and history (channel names only); only the
 modules that key stored state by it (presence index, accounts, channel modes,
 regain, charsets, peer avatars, metadata) keep a copy, and the worker re-keys
 them through `rekey` when it changes. Presence re-keys channels and nicknames
-(two nicknames the new mapping folds alike keep one presence entry); accounts,
+(two nicknames the new mapping folds alike keep one presence entry, while
+joined channels keep a membership per own JOIN spelling); accounts,
 peer avatars and metadata drop what they keyed, which is empty in practice
 because the server announces the mapping before anyone is seen, so a mapping
 announced late forgets avatars already learned for the network. WHOIS's joined
@@ -155,7 +180,23 @@ anything and are never merged then (only an identical name is the same
 conversation); `set_name_rule` decides which one the index reaches. Channels
 the mapping keeps apart stay separate conversations with their own logs,
 rosters and send target; where names fold alike, the first conversation keeps
-the index entry. The saved tree order and rank are still ASCII-folded (earlier
+the folded index entry. Channel activity uses that folded index for the screen
+line, and its file-log effect keeps the channel spelling received from the
+server. When our own PART clears a joined row, `parted_channel` chooses the
+joined conversation (an exact announced spelling wins; otherwise only a
+unique folded match is used). The app receives the departure and its activity
+as one event, so the activity is appended to that row before other server
+events can interleave.
+When a late mapping folds already joined channels together, `irc-core` keeps
+their rosters and presence memberships separate by the spelling used for each
+own JOIN (it does not merge them). An own PART or KICK removes only that
+membership, so the remaining row keeps receiving member changes and NAMES.
+Roster events use the matching JOIN-owned spelling; if a received spelling has
+no exact joined match, it is applied only when the folded match is unique.
+NAMES updates an existing membership and never creates another joined spelling.
+Which conversation the app clears and which one a selection is tidied for is
+the adapter's decision (conversation IDs), not `irc-core`'s.
+The saved tree order and rank are still ASCII-folded (earlier
 behaviour, unchanged). `irc-core`'s `text::same_nickname`, `nickname_key` and `mention_ranges`
 take a `NameRule` (or a `CaseMapping`, which converts into one).
 
@@ -362,6 +403,11 @@ Protocols with native media must not route through it.
 
 ### translate
 
+The [translation service design](translation-service.md) (D131) describes the
+planned move of engine settings to `cayenslated` and of the standalone panel
+and clipboard shortcuts to Cayenslate alone. The sections below describe the
+current implementation during that transition.
+
 `openai::OpenAiBackend` sends requests to an OpenAI-compatible chat-completions
 server without GPUI. Its caller supplies the server root (or `/v1` root), model
 ID and optional bearer key; the existing local `Translator` remains the default
@@ -404,22 +450,64 @@ the `llama` feature (`cayenslated`'s feature of that name); without it
 `Error::Unavailable`, as the daemon then answers. Requests name source
 and target (each `Option<Language>`; `None` is the model's own omission:
 detect, and Japanese/English switching, D100) among the 53 languages of the
-model card, and carry a `CancelToken`. The `ui` crate keeps what is shown
-(`translation.rs`: per message state; `translation_settings.rs`: the
-Experimental tab rows; `translate_pair.rs`: the original/translation fields
-and language lists that "translate and send" and the translation window share;
-`translate_dialog.rs`; `translate_panel.rs`: View > Translation Panel, #1171;
-`translate_effect.rs`: the mask and frames of its update effects, #1188, D104).
+model card, and carry a `CancelToken`. The GPL-3.0-only `translate-ui` crate
+owns bounded received-message translation state, the original/translation
+pair, the translation panel's input fields, state, controls and rendering, and
+the translate-and-send dialog's input fields, pair initialization, language
+controls, focus movement and content rendering (`translate-ui::panel` and
+`translate-ui::dialog`). Their constructors create the `ui-common::TextInput`
+fields directly; the panel focuses its original field when first rendered. The
+dialog host keeps its overlay, draft restoration,
+send/cancel actions and platform button ordering.
+The panel's `PanelHost` API supplies the translator, animation setting,
+server/model availability, localized text, theme colors and app-specific
+window frame. Window creation and management, draft restoration and chat
+sending stay in the host. Its dependencies
+are `model`, `translate`, `ui-common` and GPUI; it has no IRC, chat-specific
+UI, upload or credential dependency. CayenChat's `ui` keeps settings
+persistence, credential access, IRC message lookup, settings-window
+integration and host actions; `translation_settings.rs` supplies its model
+rows, editable server fields, localized labels, themed model-button renderer
+and operation callbacks to the reusable `translate-ui::settings` views. A host may provide
+its own text inputs and key controls while using the same shared server
+settings section. Shared settings presentation state and views must not depend
+on `storage`, IRC, chat UI, upload or credentials. A host supplies settings
+snapshots and handles model file operations, persistence and API-key access.
+`translate-cli` contains only argument parsing, bounded standard input/output,
+and terminal-safe output. It depends on `model` and `translate`; each host
+supplies language defaults, translation, help text and panel behavior, as well
+as settings and credentials. In particular it does not depend on `storage`,
+IRC, chat UI or upload.
 The `ipc` module is the local door for other programs of the same user (#1179,
 D102): a Unix socket or Windows named pipe reachable by the owner only, one
 request and one answer per connection, a `Handler` trait that the `ui` crate
 implements (`translate_ipc.rs`, which hands each command to the chat window
-and answers from the same `Translator`). `cli.rs` is `cayenchat translate` /
-`cayenslate`, which starts no GUI: it translates through the daemon or the
-external server itself and uses that door for `--panel`; `cli_link.rs` makes the
-macOS `cayenslate` link. `copy_helper.rs` (with `copy_helper/macos.rs` and
-`copy_helper/windows.rs`) is `cayenchat copy-helper`, the clipboard watcher the
-app starts as a child process (#1179, D102): the clipboard of each system is a
+and answers from the same `Translator`). `translate-cli` is the shared
+`cayenchat translate` / `cayenslate` command library. CayenChat's `cli.rs`
+adapter supplies its help, settings, credential lookup, translator and panel
+IPC operation; the library starts no GUI and depends on neither chat UI nor
+storage. It translates through the daemon or external server and delegates
+`--panel` to the host; `cli_link.rs` makes the
+macOS `cayenslate` link.
+
+Cayenslate, the product that translates without CayenChat (#1586, D126), is
+two crates on the same boundary: `cayenslate` (MPL-2.0; its settings file, the
+translator they choose through the shared daemon or an external server, the
+`panel` call that starts the window, and the executable `cayenslate`, the
+command line over `translate-cli`, not a link to an app) and `cayenslate-gui`
+(GPL-3.0-only; the `translate-ui::panel` window through a `PanelHost`, the
+settings window and the `panel` socket). Their dependency tree has `model`,
+`translate`, `translate-cli`/`translate-ui`, `ui-common`, `storage` (paths and
+the credential store) and GPUI; it has no `irc-core`, `app`, `upload`, `media`
+or `ui`. They share the daemon's destination and the model directory with
+CayenChat and have a settings file and a `panel` socket of their own.
+
+`copy_helper.rs` of `translate-ui` (with `copy_helper/macos.rs` and
+`copy_helper/windows.rs`) is `copy-helper`, the clipboard watcher that CayenChat
+(`cayenchat copy-helper`) and Cayenslate (`cayenslate-gui copy-helper`) each
+start as a child process (#1179, D102, D129): it hands the text to the door of
+the product that started it only, and one helper of the user watches at a time
+(a lock file). The clipboard of each system is a
 `Source`, and no content is read before a double copy. That decision is
 `DoubleCopy` on macOS (two changes of the clipboard's count within 500 ms) and
 `DoubleCtrlC` (`copy_helper/ctrl_c.rs`, #1271) on Windows (two changes with
@@ -427,7 +515,7 @@ Ctrl and C down, C let go between them), neither of which calls the system. With
 
 ### app
 
-Application state and orchestration: selected conversation, unread state, commands, event routing, network lifecycle, and services.
+Application state and orchestration: conversations, per-view selection and unread state, commands, event routing, network lifecycle, and services.
 
 Must not contain rendering code.
 
@@ -449,7 +537,7 @@ storage formats) (#1503). A backend's adapter translates on the way in:
   `CASEMAPPING`). `app` chooses no protocol's default.
 
 What a backend reports changes that state through one entry,
-`AppState::apply(network, events::Event, &EventContext) -> Vec<events::Effect>`
+`AppState::apply(network, events::RoutedEvent, &EventContext) -> Vec<events::Effect>`
 (#1504). It runs nothing itself:
 
 - The adapter (`ui`'s `irc_events.rs` for IRC) translates each protocol
@@ -524,6 +612,35 @@ order until both reading and JSON parsing succeed; missing keys fall back only
 to that product's bundled catalogs. The reverse lookup uses the same catalogs.
 crate depends on `model` only for protocol-independent Japanese phrase
 selection and has no dependency on `app`, `storage`, IRC, or upload.
+
+#### IME key handling (#1430, #1635)
+
+For ordinary editing, follow the platform's text navigation and selection
+bindings. During composition, let the platform input system interpret keys
+according to the user's IME settings. For example, Mozc's MS-IME and ATOK
+keymaps swap the roles of Left/Right and Shift+Left/Right for moving between
+segments and changing their length. Preserve the modifiers and never swap
+these actions in the application.
+
+A key consumed by the input method must not also move the editor selection,
+trigger a shortcut or send a message. Handle keys the input system passes
+back through normal dispatch. Render the preedit text and highlight the target
+segment reported by the input system. When there is no target segment, show
+the reported caret position when available. Do not infer the segment or
+caret from the key pressed.
+
+On X11, XIM supplies both feedback ranges and a caret in `PreeditDraw`. Keep
+the feedback range when it identifies a target; otherwise pass a nonnegative
+caret within the preedit's character count as a collapsed selection through
+the existing UTF-16 input-handler path. An XIM provider may report a synthetic
+caret: IBus 1.5.32's XIM bridge reports the preedit length rather than its
+internal caret, so consuming that value does not fix caret movement for that
+provider. Do not infer movement from key events or apply a second editor move.
+
+When checking a conversion regression, compare the same input sequence in
+another editor using the same IME and keymap. Check both segment movement
+and resizing, then confirm that accepting the conversion commits the text
+once and leaves it in the draft.
 
 ### ui
 
@@ -614,7 +731,7 @@ goes through its gate; a change that cannot should say why.
 | Translations of messages (model output, experimental) | `model::display::strip_formatting` then `shown_line(text, Some(1000))` where the row is drawn (`translation.rs`); the input is the message text with formatting removed, tokenized without special tokens (`translate::prompt`) | Done (#1162) |
 | Translation typed into the "translate and send" dialog | Reduced to one plain line (`strip_formatting`) when put in the field; refused when it starts with `/`; sent through `send_text`, the draft's own gate (`translate_dialog.rs`, D099) | Done (#1167) |
 | Translation in the translation window (several lines, experimental) | Each line of the model's answer through `display::shown_line` (`translate_pair.rs`); the original is the user's own text, tokenized without special tokens (`translate::prompt`); nothing reaches IRC from it | Done (#1171, D100) |
-| Text from other programs over the translation socket / `cayenslate` standard input (experimental) | Over 2000 bytes, not UTF-8 or empty is refused before the model sees it (`translate::ipc`); only the owner can connect (0700 directory and 0600 socket, or a pipe limited to the user's SID); nothing else is sent to the model; the translation goes to the terminal through `display::terminal_text` (controls, formatting codes and bidi controls removed, not cut), to the window through `translate_pair::shown_lines` | Done (#1179, D102) |
+| Text from other programs over the translation socket / `cayenslate` standard input (experimental) | Over 2000 bytes, not UTF-8 or empty is refused before the model sees it (`translate::ipc`); only the owner can connect (0700 directory and 0600 socket, or a pipe limited to the user's SID); nothing else is sent to the model; the translation goes to the terminal through `display::terminal_text` (controls, formatting codes and bidi controls removed, not cut), to the window through `translate_pair::shown_lines`; stderr diagnostics use the same terminal gate and replace remaining line breaks with spaces so argument text cannot add lines | Done (#1179, #1663; D102) |
 | External translation server (address from the settings file, its answers) | The address through `translate::openai::check_server_url` in `OpenAiBackend` itself (`https`, `http` only to this computer, no user name, query or fragment): anything else sends nothing; the settings window and the chat window use the same check only to say why. The API key goes only to the address stored with it in the credential store (`translation::key_for`). Answers are checked and bounded in `OpenAiBackend::translate` and drawn through the same gates as the local model's (D116, D117) | Done (#1390) |
 | Clipboard | Copies use the retained text and `sender_prefix`; the connection diagnostics are server log lines and copy as such. Windows paste reads only `GlobalSize` bytes, requires an in-range UTF-16 NUL and an even, nonzero length, and caps text and metadata at 16 MiB | Done (#683) |
 
@@ -726,6 +843,17 @@ window drops it if that selection is no longer current, then routes it through
 `app::Command::SendText`. Local and slash commands keep their existing handling
 in the window. Target selection remains an `app::Command` handled by the parent
 state. The input entity has no IRC or network dependency.
+`DraftInput` creates and subscribes to all draft editors through the same
+path at startup and when conversations are added. It also binds input from
+the log, member list and channel tree to the draft shown when the handler
+was registered (D040). The window chooses the panes and the selection.
+On X11, GPUI captures a weak input target for an editor at key press (D114).
+`PaneInput` checks that the same draft still belongs to the conversation.
+`TextInput` can use the original selection for a delayed edit while its
+content revision matches. Subsequent edits follow the live marked range or
+caret. A field that lost focus accepts late commits and ignores late
+preedit draws. XIM retains the target and protocol state without copying
+the draft.
 The two logs are views with their own state (#1507, `ui` `log_view.rs`):
 `ChannelLog` keeps the scroll positions, the text selection, the URL hover, the
 jump emphasis and the row caches, `CombinedLog` its list and rows. A change of
@@ -992,9 +1120,10 @@ argument changes nothing); only the letters in `PREFIX` carry roles (at most
 highest role and whether that role is above voice (the member list's first
 group), each apart, so no character of a nickname is ever read as a role.
 The worker's `PresenceIndex` (`irc-core/src/presence.rs`, #71) answers which
-channels contained a user, fed from the table's changes and its
-NAMES snapshots. It indexes users by nickname and channel
-both ways, both under the network's `CaseMapping`. A `UserId` (a `u64` never reused in a
+joined memberships contain a user, fed from the table's changes and its
+NAMES snapshots. It indexes users by nickname under the network's
+`CaseMapping`, and keeps channel membership keyed by the own-JOIN spelling so
+a late mapping change does not combine distinct joins. A `UserId` (a `u64` never reused in a
 connection, never kept across connections) survives re-applied snapshots and NICK
 (the NICK line moves the id); QUIT or leaving the last shared channel ends it, so a
 returning nickname is a new presence. Only presence is held: accounts, metadata and
@@ -1187,8 +1316,8 @@ The core emits a member snapshot after NAMES completion and a small delta event
 for each incoming JOIN, PART, KICK, QUIT, NICK and channel MODE change.
 Application state sorts each snapshot with operators first and case-insensitive
 nickname order within each group, and puts each delta at its place in that
-order (`AppState::member_joined`, `member_left`, `member_renamed`,
-`member_role`). The member list selects members like a file list: click chooses one,
+order (`AppState::member_joined_for`, `member_left_for`, `member_renamed_for`,
+`member_role_for`). The member list selects members like a file list: click chooses one,
 Cmd/Ctrl-click adds or removes one, Shift-click chooses the range from the
 member clicked last. The choice is kept by nickname for one channel (it
 follows roster updates and starts empty in another channel), and a
@@ -1263,8 +1392,7 @@ pair the key with another mode such as `-l+k`; the prompt covers the
 background so clicks do not reach the message input);
 Change my nickname… (the Nick prompt); and, on a message row whose sender is
 a valid nickname other than ours, Open private conversation with <sender>
-(`private_conversation` with `Missing::Create`, then select; nothing is
-sent). Activity rows and blank space offer no sender entry. Escape (handled
+(the adapter resolves or creates the ID and selects it without sending). Activity rows and blank space offer no sender entry. Escape (handled
 at the window, whichever pane has focus) or a click
 outside closes it, and it is closed by any other menu, a prompt or a change of
 selection.
@@ -1472,7 +1600,9 @@ selected one, and only on a registered server: a channel not joined is joined
 at once (with its saved key), a joined one opens the "Leave #channel?" question
 (`part_dialog`), and a private conversation, an unregistered server, a JOIN
 still unanswered, a PART still unanswered (up to 10 s) or the question already
-open does nothing. The question names the server and channel, starts with
+open does nothing. A PART response clears its wait immediately, including our
+own PART response, so the row can be double-clicked to rejoin at once. The
+question names the server and channel, starts with
 focus on Cancel, and has a reason field that starts empty and shows the
 connection's part message (or "No reason") as its placeholder. Cancel, Escape
 or closing sends nothing. Leaving calls `Connection::part_channel(channel,
@@ -1839,6 +1969,17 @@ that already recognized history, follows them:
   live. Concurrent batches are independent, and untagged live lines between
   history lines stay live. Messages are classified one at a time as they
   arrive; nothing is buffered until a batch ends.
+- A line in a history batch describes the past, so it does not drive the
+  lifecycle of what we know about users now: account tracking, metadata
+  avatars and lookups, and peer avatars skip it (our past PART or KICK, or
+  someone's past NICK, QUIT or PART, must not forget or move the current
+  account or picture). Live lines update them as before. The same holds
+  for the roster the other trackers read (who is in which channel): a
+  history line does not change it, and a replayed own JOIN does not start
+  account lookups, so deadlines and later live departures see the same
+  membership as the direct updates. A past rename of ours does not change
+  our current nickname. A past NICK or QUIT still shows as channel activity
+  (in the channels that list the user now), without changing the roster.
 - References are compared exactly (they are case-sensitive). irc-proto
   1.1.0 upper-cases every batch type (`BatchSubCommand::CUSTOM`, and
   `NETSPLIT`/`NETJOIN` are matched case-insensitively), so the raw type is
@@ -2250,8 +2391,9 @@ only WHOIS and private message (no invite or op, no group menu), and our own row
 has no menu. Identity: `ConversationKind::Private { peer_key }`, where the
 key is the adapter's folded peer name (IRC: RFC 1459 case-mapped nickname,
 the same key avatars use) and is only compared within one network, so the
-same nickname on two servers is two conversations. `channel_id` never
-matches a private conversation, and `private_id` never a channel.
+same nickname on two servers is two conversations. The adapter keeps
+separate indexes for channels and peers. A send command returns the selected
+ID. Only the adapter knows its current wire destination.
 
 IRC routing (the adapter):
 
@@ -2275,9 +2417,9 @@ IRC routing (the adapter):
   `OwnPrivateMessage`, redacted the same way, and goes to that conversation too;
   after our nickname changed, such old lines stay in the server log.
 - `/me` and `/msg :text` in a private conversation target the peer.
-- NICK of another user renames a conversation with them and adds an
-  activity line, unless a conversation with the new name exists (then
-  nothing is merged; the line still goes to the old one). A later user of
+- NICK of another user renames the conversation and adds an activity line.
+  On a collision the renamed peer keeps its ID and takes the new route.
+  The displaced ID retains its own history and has no send destination. A later user of
   the old nickname starts a new conversation. QUIT adds an activity line
   to the quitter's conversation, so a reused nickname's messages are
   visibly after a boundary. Only users sharing a channel are seen to
@@ -2492,10 +2634,19 @@ of queued LATEST requests; one per channel. Every accepted request ends in
 exactly one `OlderChannelHistory` (`More`, `Beginning`, `Failed`); PART,
 KICK or losing the capability ends queued ones as failures.
 
-Insertion (`insert_older_history`): the answer is matched by its request
-number, so a page for a left channel, a closed or replaced conversation, or
-an ended session is ignored (the UI also drops events of an old connection
-generation). Lines already near the top of the log (a repeated page,
+Insertion (`insert_older_history`): the app records each in-flight request's
+network and conversation when it starts. Its lines and end are routed by that
+request record, so a later `CASEMAPPING` change cannot send them to a different
+conversation with the same folded name. On PART/KICK, `AppState::parted_channel`
+chooses the joined conversation once: an exact announced spelling wins; if
+there is no exact spelling, a unique joined conversation matching the current
+`NameRule` is used. An ambiguous match is left untouched. The same conversation
+ID clears its joined state and older-history state, including the in-flight
+request route. A response already in flight is ignored, so it cannot add lines
+or request another page after leaving. A late page for a left channel, a closed
+or replaced conversation, or an ended session is ignored (the UI also drops
+events of an old connection generation). Lines
+already near the top of the log (a repeated page,
 recent history, playback) are skipped with a temporary duplicate filter
 seeded from the oldest 256 lines, and lines received recently with the
 conversation's own filter (checked, not recorded, so paging does not push
@@ -3236,7 +3387,8 @@ use. Limits are in D023 and `performance.md`.
 
 `ui::settings_theme` caches light/dark native OS theme variants and their
 `native-theme-gpui` mappings (D019). Settings renderers use its palette and
-button helpers; the palette's `surface` is the native surface color flattened
+button helpers, including model-row buttons rendered by the callback passed to
+`translate-ui::settings`; the palette's `surface` is the native surface color flattened
 over the window background, since dialogs and lists float on it and a preset's
 may be translucent (Windows 11, #1241). Switches, checkboxes, sliders and rules are
 `native-theme-gpui`'s widgets (`switch_field`, `checkbox`, `separator`,
@@ -3446,17 +3598,18 @@ hotkeys). Rows a build or an OS does not have are not built, so no search shows
 them.
 
 In Japanese a row is also found by its English wording ("アバター" and
-"avatar" give the same rows). `settings_kit::EnglishSearch::english` puts the
-English counterparts of the shown name and description into the row's keywords;
+"avatar" give the same rows). `settings_kit::EnglishSearch::english` adds the
+English counterparts of the supplied text to the row's keywords. For custom
+`element_item` rows, it also keeps the supplied displayed text as keywords;
 `localization::english_of` finds them from the bundled `ja.json` and `en.json`
 (Japanese text to English text of the same key). Settings search shares one
 bundled Japanese localizer across row and page/group keyword generation, so the
 catalogs and reverse lookup are built once. No second list of names exists.
-English mode adds nothing. Texts that are not a
-bundled Japanese catalog text have no counterpart: a formatted text (the font
-size row, which holds a font name) and a catalog edited on disk. Rows drawn by
-`element_item` (no name of their own) are not searchable by what they show,
-as in the Kit; they are found by their page's and group's names.
+Texts that are not a bundled Japanese catalog text have no counterpart: a
+formatted text (the font size row, which holds a font name) and a catalog edited
+on disk. English mode adds no English counterpart keywords. `element_item` rows
+(with no name of their own) are searchable by the explicit keywords their host
+supplies; otherwise they are found by their page's and group's names.
 
 Accepted limits of using the Kit as it is: the placeholder ("Search..."), the
 empty-result text and the keyboard handling are the Kit's English texts and
@@ -3466,10 +3619,15 @@ scroll to the row or expand anything; the Kit shows the matching rows in place.
 ## Conversation logs (D044)
 
 `storage::chatlog` knows nothing of IRC: it takes `Record`s (network, scope,
-folded conversation, kind, nick, text without formatting) and appends them to
-the day's file on a thread of its own. `app`'s `AppState::apply` decides what
-is logged and returns it as effects, only for live lines (channel and private
-messages, channel activity, topic changes, a peer's quit or nick change, our
+conversation path name, kind, nick, text without formatting) and appends them
+to the day's file on a thread of its own. `app`'s `AppState::apply` decides what
+is logged and returns it as effects, carrying a resolved `ConversationId` for
+channel records. The UI's IRC adapter uses that ID to get the joined channel
+name it already resolved, including the last joined name after a PART; the
+writer does not look up the server's event spelling again. Channel path names
+lowercase ASCII uppercase letters only, preserving symbols, while private
+names keep their CASEMAPPING fold. `AppState::apply` logs only live lines
+(channel and private messages, channel activity, topic changes, a peer's quit or nick change, our
 own quit, and our own sends after `OutgoingAccepted`, held until
 `OutgoingConfirmed` when the connection echoes); a received line that only the
 server log keeps is not logged. `ui::conversation_log` turns them into records

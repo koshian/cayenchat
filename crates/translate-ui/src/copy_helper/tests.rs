@@ -426,3 +426,45 @@ fn the_helper_refuses_a_key_it_cannot_use() {
         2
     );
 }
+
+#[test]
+fn the_helper_needs_its_door_and_its_lock() {
+    let args = |list: &[&str]| {
+        list.iter()
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(super::main(&args(&[EXIT_WITH_STDIN])), 2);
+    assert_eq!(super::main(&args(&[EXIT_WITH_STDIN, DOOR, "a.sock"])), 2);
+    assert_eq!(super::main(&args(&[EXIT_WITH_STDIN, LOCK])), 2);
+}
+
+/// One helper of the user watches at a time, so one double copy never opens
+/// a window in each product; the next one takes over when the holder ends.
+#[test]
+fn only_one_helper_holds_the_watch_and_the_next_takes_over() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("shared").join("copy-helper.lock");
+    let poll = Duration::from_millis(10);
+    let holder = take_the_watch(&path, poll).expect("the first helper watches");
+
+    let waiting = {
+        let path = path.clone();
+        std::thread::spawn(move || take_the_watch(&path, poll).is_ok())
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!waiting.is_finished(), "a second helper must wait");
+
+    drop(holder);
+    assert!(waiting.join().unwrap(), "the second helper takes over");
+}
+
+/// A lock that cannot be opened is no watch: the helper must not watch
+/// beside another one that it cannot see.
+#[test]
+fn a_lock_that_cannot_be_opened_gives_no_watch() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("copy-helper.lock");
+    std::fs::create_dir(&path).unwrap();
+    assert!(take_the_watch(&path, Duration::from_millis(10)).is_err());
+}

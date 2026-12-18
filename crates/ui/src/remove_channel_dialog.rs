@@ -24,7 +24,8 @@ const BOX_WIDTH: Pixels = px(360.);
 pub(crate) struct RemoveChannelPrompt {
     network: NetworkId,
     conversation: ConversationId,
-    pub(crate) channel: String,
+    /// The name the row shows and PART uses (the joined spelling).
+    shown: String,
     server: String,
     profile_id: String,
     /// The channel is in the server's auto-join list: the checkbox is shown.
@@ -64,6 +65,7 @@ impl ChatWindow {
             return;
         };
         let (network, channel) = (conversation.network, conversation.name.clone());
+        let shown = self.channel_tree_name(network, menu.conversation, &channel);
         let Some(profile_id) = self
             .sessions
             .get(&network)
@@ -85,17 +87,23 @@ impl ChatWindow {
             .as_ref()
             .filter(|settings| settings.profile(&profile_id).is_some())
             .unwrap_or(&self.saved);
-        let mapping = self.state.name_rule(network);
-        let listed = settings
-            .profile(&profile_id)
-            .is_some_and(|profile| auto_join_listed(profile, &channel, mapping));
+        // Entries are this conversation's by the Adapter's match of the
+        // configured name, not by comparing them with the registered name.
+        let id = menu.conversation;
+        let listed = settings.profile(&profile_id).is_some_and(|profile| {
+            auto_join_listed(profile, |name| {
+                self.conversation_ids
+                    .configured_match(&self.state, network, name)
+                    == Some(id)
+            })
+        });
         self.server_menu = None;
         self.close_member_menu(cx);
         self.log_menu = None;
         self.remove_channel_prompt = Some(RemoveChannelPrompt {
             network,
             conversation: menu.conversation,
-            channel,
+            shown,
             server,
             profile_id,
             listed,
@@ -136,7 +144,7 @@ impl ChatWindow {
         let Some(prompt) = self.remove_channel_prompt.as_ref() else {
             return;
         };
-        let (network, id, channel) = (prompt.network, prompt.conversation, prompt.channel.clone());
+        let (network, id, shown) = (prompt.network, prompt.conversation, prompt.shown.clone());
         let (profile_id, drop_auto_join) = (
             prompt.profile_id.clone(),
             prompt.listed && prompt.drop_auto_join,
@@ -153,17 +161,17 @@ impl ChatWindow {
         let mapping = self.state.name_rule(network);
         let parting = self.sessions.get_mut(&network).is_some_and(|session| {
             part_dialog::expire_pending(&mut session.pending_parts);
-            session.pending_parts.contains_key(&mapping.fold(&channel))
+            session.pending_parts.contains_key(&mapping.fold(&shown))
         });
         let mut result = Ok(());
         if self.state.is_active_channel(id)
             && !parting
             && self.registered_connection(network).is_ok()
         {
-            result = self.send_part(network, &channel, None);
+            result = self.send_part_for(network, id, None);
         }
         if result.is_ok() && drop_auto_join {
-            result = self.remove_auto_join_channel(&profile_id, &channel, mapping, window, cx);
+            result = self.remove_auto_join_channel(&profile_id, network, id, window, cx);
         }
         if let Err(error) = result {
             if let Some(prompt) = self.remove_channel_prompt.as_mut() {
@@ -212,7 +220,7 @@ impl ChatWindow {
         let prompt = self.remove_channel_prompt.as_ref()?;
         let title = self
             .i18n
-            .remove_channel_dialog_title(&neutralize_bidi(&prompt.channel));
+            .remove_channel_dialog_title(&neutralize_bidi(&prompt.shown));
         let server = self
             .i18n
             .part_dialog_server(&neutralize_bidi(&prompt.server));

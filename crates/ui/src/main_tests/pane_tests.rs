@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{ChatWindow, LogPosition, LogSelection, Selection, Worker};
+use crate::draft_input::PaneInput;
 use crate::localization::Key;
 use cayenchat_model::NetworkId;
 use cayenchat_storage::Settings;
-use gpui::EntityInputHandler as _;
+use gpui::{EntityInputHandler as _, InputHandler as _};
 use gpui::{Focusable, TestAppContext};
 
 #[gpui::test]
@@ -104,16 +105,16 @@ fn rosters_around_a_case_mapping_change_update_both_conversations(cx: &mut TestA
     };
     let events = || {
         vec![
-            names("#foo{1}", "before"),
+            names("#foo[1]", "before"),
             Event::Connection(cayenchat_irc_core::ConnectionEvent::NameRule(
                 CaseMapping::Rfc1459.rule(),
             )),
             names("#foo{1}", "after"),
         ]
     };
-    // As ASCII the two names are different conversations, so the first
-    // roster must not be dropped in favour of the last. Applying the
-    // events one batch at a time is the reference.
+    // The first roster is for the exact square spelling before folding, and
+    // the second is for the curly channel after the server changes folding.
+    // Applying the events one batch at a time is the reference.
     let (separate, cx) = cx.add_window_view(|window, cx| {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
@@ -358,6 +359,7 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
         let menu = crate::member_list::MemberMenu {
             position: row(1),
             network: NetworkId(1),
+            conversation: chat.state.channel_id(NetworkId(1), "#a").unwrap(),
             nickname: "alice".into(),
             channel: "#a".into(),
             private: false,
@@ -993,8 +995,10 @@ fn composing_in_the_log_goes_to_the_draft(cx: &mut TestAppContext) {
     });
     chat.update_in(cx, |chat, window, cx| {
         window.focus(&chat.log_focus, cx);
-        chat.replace_and_mark_text_in_range(None, "にほ", None, window, cx);
-        chat.replace_text_in_range(None, "日本", window, cx);
+        let mut pane =
+            PaneInput::new(&chat.draft_input, &chat.log_focus, Default::default(), cx).unwrap();
+        pane.replace_and_mark_text_in_range(None, "にほ", None, window, cx);
+        pane.replace_text_in_range(None, "日本", window, cx);
     });
     let (text, focused) = chat.update_in(cx, |chat, window, cx| {
         let input = chat.draft_for(chat.state.selection(), cx);
@@ -1005,6 +1009,98 @@ fn composing_in_the_log_goes_to_the_draft(cx: &mut TestAppContext) {
     });
     assert_eq!(text, "日本");
     assert!(focused);
+}
+
+#[gpui::test]
+fn delayed_pane_input_stays_with_its_draft_without_taking_focus(cx: &mut TestAppContext) {
+    crate::support::install_test_globals(cx);
+    let settings = crate::settings_with_channels("#a,#b");
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    chat.update_in(cx, |chat, window, cx| {
+        window.focus(&chat.log_focus, cx);
+        let original = chat.draft_for(chat.state.selection(), cx);
+        let mut pane =
+            PaneInput::new(&chat.draft_input, &chat.log_focus, Default::default(), cx).unwrap();
+
+        // The same log pane now shows another conversation.
+        let channel = chat
+            .state
+            .conversations()
+            .iter()
+            .find(|c| Selection::Channel(c.id) != chat.state.selection())
+            .unwrap()
+            .id;
+        chat.state
+            .dispatch(cayenchat_app::Command::SelectChannel(channel));
+        let selection = chat.state.selection();
+        chat.draft_input
+            .update(cx, |draft, cx| draft.select(selection, cx));
+        let current = chat.draft_for(selection, cx);
+        assert_ne!(original, current);
+        pane.replace_text_in_range(None, "元", window, cx);
+        assert_eq!(original.read(cx).text(), "元");
+        assert_eq!(current.read(cx).text(), "");
+        assert!(chat.log_focus.is_focused(window));
+
+        let mut pane =
+            PaneInput::new(&chat.draft_input, &chat.log_focus, Default::default(), cx).unwrap();
+        window.focus(&chat.tree_focus, cx);
+        pane.replace_text_in_range(None, "次", window, cx);
+        assert_eq!(current.read(cx).text(), "次");
+        assert!(chat.tree_focus.is_focused(window));
+    });
+}
+
+#[gpui::test]
+fn a_delayed_input_target_cannot_edit_a_replaced_draft(cx: &mut TestAppContext) {
+    crate::support::install_test_globals(cx);
+    let settings = crate::settings_with_channels("#a,#b");
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    let (target, old, new) = chat.update_in(cx, |chat, window, cx| {
+        window.focus(&chat.log_focus, cx);
+        let drafts = &chat.draft_input;
+        let selection = chat.state.selection();
+        let old = chat.draft_for(selection, cx);
+        let mut pane = PaneInput::new(drafts, &chat.log_focus, Default::default(), cx).unwrap();
+        let target = pane.input_target(window, cx).unwrap();
+        drafts.update(cx, |draft, cx| {
+            draft.forget(selection);
+            draft.ensure_inputs([selection], "", cx);
+        });
+        (target, old, chat.draft_for(selection, cx))
+    });
+    target.apply(gpui::InputEdit::Commit("遅延".into()));
+    old.read_with(cx, |input, _| assert_eq!(input.text(), ""));
+    new.read_with(cx, |input, _| assert_eq!(input.text(), ""));
+}
+
+#[gpui::test]
+fn pane_input_ignores_a_forgotten_draft_and_its_replacement(cx: &mut TestAppContext) {
+    crate::support::install_test_globals(cx);
+    let settings = crate::settings_with_channels("#a");
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    chat.update_in(cx, |chat, window, cx| {
+        let selection = Selection::Channel(chat.state.conversations()[0].id);
+        let drafts = &chat.draft_input;
+        drafts.update(cx, |draft, cx| draft.select(selection, cx));
+        // Keep the old editor alive as a cached frame might.
+        let old = chat.draft_for(selection, cx);
+        let mut pane = PaneInput::new(drafts, &chat.log_focus, Default::default(), cx).unwrap();
+        drafts.update(cx, |draft, cx| {
+            draft.forget(selection);
+            draft.ensure_inputs([selection], "", cx);
+        });
+        assert!(pane.selected_text_range(false, window, cx).is_none());
+        pane.replace_text_in_range(None, "遅延", window, cx);
+        assert_eq!(old.read(cx).text(), "");
+        assert_eq!(chat.draft_for(selection, cx).read(cx).text(), "");
+    });
 }
 
 #[gpui::test]
@@ -1019,21 +1115,24 @@ fn the_log_input_handler_mirrors_a_non_empty_draft(cx: &mut TestAppContext) {
         input.update(cx, |input, cx| input.set_text("abc", cx));
         window.focus(&chat.log_focus, cx);
         // The cursor and composition are the draft's, not an empty log's.
-        let selection = chat.selected_text_range(false, window, cx).unwrap();
+        let mut pane =
+            PaneInput::new(&chat.draft_input, &chat.log_focus, Default::default(), cx).unwrap();
+        let selection = pane.selected_text_range(false, window, cx).unwrap();
         assert_eq!(selection.range, 3..3);
-        assert_eq!(chat.marked_text_range(window, cx), None);
-        chat.replace_and_mark_text_in_range(None, "にほ", None, window, cx);
-        assert_eq!(chat.marked_text_range(window, cx), Some(3..5));
+        assert_eq!(pane.marked_text_range(window, cx), None);
+        assert!(chat.log_focus.is_focused(window));
+        pane.replace_and_mark_text_in_range(None, "にほ", None, window, cx);
+        assert_eq!(pane.marked_text_range(window, cx), Some(3..5));
         let mut actual = None;
         assert_eq!(
-            chat.text_for_range(0..5, &mut actual, window, cx)
+            pane.text_for_range(0..5, &mut actual, window, cx)
                 .as_deref(),
             Some("abcにほ")
         );
-        chat.unmark_text(window, cx);
-        assert_eq!(chat.marked_text_range(window, cx), None);
+        pane.unmark_text(window, cx);
+        assert_eq!(pane.marked_text_range(window, cx), None);
         // An explicit UTF-16 range replaces inside the draft.
-        chat.replace_text_in_range(Some(0..1), "X", window, cx);
+        pane.replace_text_in_range(Some(0..1), "X", window, cx);
         let text = input.read(cx).text().to_owned();
         assert_eq!(text, "Xbcにほ");
     });
@@ -1071,7 +1170,8 @@ fn the_list_panes_forward_typing_and_candidate_position(cx: &mut TestAppContext)
         let input = chat.draft_for(chat.state.selection(), cx);
         let own = input.read(cx).last_bounds().expect("the draft was painted");
         let stray = gpui::Bounds::new(gpui::point(px(900.), px(5.)), gpui::size(px(10.), px(10.)));
-        let forwarded = chat.bounds_for_range(0..0, stray, window, cx).unwrap();
+        let mut pane = PaneInput::new(&chat.draft_input, &chat.tree_focus, stray, cx).unwrap();
+        let forwarded = pane.bounds_for_range(0..0, window, cx).unwrap();
         let direct = input
             .update(cx, |input, cx| {
                 input.bounds_for_range(0..0, own, window, cx)
@@ -2601,6 +2701,7 @@ fn sent_messages_are_confirmed_in_place_and_unconfirmed_ones_are_marked(cx: &mut
     let accepted = |local_id, text: &str| {
         Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
             local_id,
+            conversation: None,
             channel: "#a".into(),
             text: text.into(),
             notice: false,
@@ -2962,6 +3063,7 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
                 pm("carol", "old", false, true),
                 Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: None,
+                    conversation: None,
                     channel: "BOB".into(),
                     text: "hi bob".into(),
                     notice: false,
@@ -3120,7 +3222,6 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
             position: gpui::point(gpui::px(0.), gpui::px(0.)),
             network: one,
             conversation: new_bob,
-            channel: "bob".into(),
             joined: true,
             private: true,
             grouped: false,
@@ -3883,6 +3984,7 @@ fn safe_channel_events_keep_messages_and_members_in_the_channel(cx: &mut TestApp
                 }),
                 Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: None,
+                    conversation: None,
                     channel: channel.into(),
                     text: "reply".into(),
                     notice: false,
@@ -3890,6 +3992,7 @@ fn safe_channel_events_keep_messages_and_members_in_the_channel(cx: &mut TestApp
                 }),
                 Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: None,
+                    conversation: None,
                     channel: channel.into(),
                     text: "notice".into(),
                     notice: true,
@@ -4668,6 +4771,7 @@ fn actions_are_kept_as_their_own_text_on_every_path(cx: &mut TestAppContext) {
                 }),
                 Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: Some(1),
+                    conversation: None,
                     channel: "#a".into(),
                     text: "* dances".into(),
                     notice: false,
@@ -5190,4 +5294,34 @@ fn quit_request_from_the_platform_flushes_deferred_work(cx: &mut TestAppContext)
     });
     assert!(!cx.simulate_platform_quit_request());
     assert!(ran.get(), "deferred work runs without another update");
+}
+
+/// A channel added to the auto-join list of a server already shown gets its
+/// row, and the ID it was given, before any JOIN: the JOIN keeps that ID.
+#[gpui::test]
+fn a_reloaded_auto_join_name_keeps_its_id_through_the_join(cx: &mut TestAppContext) {
+    crate::support::install_test_globals(cx);
+    let settings = crate::settings_with_channels("#a");
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    let network = NetworkId(1);
+    chat.update(cx, |chat, cx| {
+        let mut next = settings.clone();
+        next.servers[0].channels = "#a,#late".into();
+        chat.apply_servers(next.clone(), cx);
+        let late = chat.state.channel_id(network, "#late").expect("a row");
+        // The same list again adds nothing.
+        chat.apply_servers(next, cx);
+        assert_eq!(chat.state.channel_id(network, "#late"), Some(late));
+        chat.handle_event(
+            network,
+            cayenchat_irc_core::Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
+                channel: "#late".into(),
+            }),
+            cx,
+        );
+        assert_eq!(chat.state.channel_id(network, "#late"), Some(late));
+        assert!(chat.state.is_active_channel(late));
+    });
 }

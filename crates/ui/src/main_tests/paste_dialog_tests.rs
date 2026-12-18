@@ -132,6 +132,46 @@ fn too_many_lines_cannot_be_sent(cx: &mut TestAppContext) {
     });
 }
 
+/// A paste keeps the conversation ID it was opened in. If that ID becomes
+/// history-only while the dialog is open, confirming must not resolve the
+/// row's old display name to the renamed peer's current route.
+#[gpui::test]
+fn a_paste_from_a_history_only_dm_is_not_sent_to_its_replacement(cx: &mut TestAppContext) {
+    install_globals(cx, true);
+    let mut settings = crate::settings_with_channels("#a");
+    settings.confirm_multiline_paste = true;
+    let (chat, cx) =
+        cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
+    chat.update_in(cx, |chat, window, cx| {
+        let network = chat.state.networks()[0].id;
+        let old_bob = chat
+            .conversation_ids
+            .peer(&mut chat.state, network, "bob")
+            .unwrap();
+        let carol = chat
+            .conversation_ids
+            .peer(&mut chat.state, network, "carol")
+            .unwrap();
+        chat.ensure_inputs(cx);
+        chat.state
+            .dispatch(cayenchat_app::Command::SelectChannel(old_bob));
+        let input = chat.draft_for(chat.state.selection(), cx);
+        chat.open_paste_prompt(&input, "one\ntwo", window, cx);
+
+        chat.conversation_ids
+            .renamed_peer(&chat.state, network, "carol", "bob");
+        let from = chat.state.name_rule(network).fold("carol");
+        let to = chat.state.name_rule(network).fold("bob");
+        chat.state.rename_private(network, &from, &to, "bob");
+
+        chat.confirm_paste_prompt(window, cx);
+        let prompt = chat.paste_prompt.as_ref().unwrap();
+        assert!(prompt.error().is_some());
+        assert_eq!(chat.conversation_ids.peer_name(network, old_bob), None);
+        assert_eq!(chat.conversation_ids.peer_name(network, carol), Some("bob"));
+    });
+}
+
 /// The question opens on Send. After a press on the checkbox's own box, Space
 /// is the box's row's, drawn natively or as the fallback: it sends nothing.
 #[gpui::test]

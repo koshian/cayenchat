@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
-use cayenchat_model::Message;
+use cayenchat_model::{MemberChange, Message};
 
 use super::*;
 use crate::{NetworkConfig, test_rules};
 
 const NET: NetworkId = NetworkId(1);
+const OTHER_NET: NetworkId = NetworkId(2);
 
+const A: Option<ConversationId> = Some(ConversationId(1));
+const B: Option<ConversationId> = Some(ConversationId(2));
 fn state() -> AppState {
     let mut state = AppState::with_networks(vec![NetworkConfig {
         id: NET,
@@ -29,11 +32,19 @@ fn rules() -> NotificationRules {
 
 /// Applies `event` as a focused or unfocused window with every notification
 /// on would.
-fn apply_in(state: &mut AppState, event: Event, window_active: bool) -> Vec<Effect> {
+fn apply_in(
+    state: &mut AppState,
+    conversation: Option<ConversationId>,
+    event: Event,
+    window_active: bool,
+) -> Vec<Effect> {
     let notifications = rules();
     state.apply(
         NET,
-        event,
+        RoutedEvent {
+            conversation,
+            event,
+        },
         &EventContext {
             notifications: &notifications,
             window_active,
@@ -41,8 +52,8 @@ fn apply_in(state: &mut AppState, event: Event, window_active: bool) -> Vec<Effe
     )
 }
 
-fn apply(state: &mut AppState, event: Event) -> Vec<Effect> {
-    apply_in(state, event, false)
+fn apply(state: &mut AppState, conversation: Option<ConversationId>, event: Event) -> Vec<Effect> {
+    apply_in(state, conversation, event, false)
 }
 
 fn incoming(sender: &str, text: &str) -> Incoming {
@@ -82,6 +93,7 @@ fn server_texts(state: &AppState) -> Vec<String> {
 fn online(state: &mut AppState) {
     apply(
         state,
+        None,
         Event::Online {
             nickname: "me".into(),
             line: "registered".into(),
@@ -93,8 +105,224 @@ fn joined(channel: &str) -> Event {
     Event::Joined {
         channel: channel.into(),
         replayed: false,
-        line: format!("joined {channel}"),
     }
+}
+
+#[test]
+fn part_after_casemapping_change_clears_the_exact_channel_row() {
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: NET,
+        name: "net".into(),
+        channels: vec!["#room[".into(), "#room{".into()],
+        name_rule: test_rules::ASCII,
+    }]);
+    let square = state
+        .conversations()
+        .iter()
+        .find(|conversation| conversation.name == "#room[")
+        .unwrap()
+        .id;
+    let curly = state
+        .conversations()
+        .iter()
+        .find(|conversation| conversation.name == "#room{")
+        .unwrap()
+        .id;
+    state.joined_channel(NET, "#room[");
+    state.joined_channel(NET, "#room{");
+    state.set_members(NET, "#room[", vec![Member::plain("square-member")]);
+    state.set_members(NET, "#room{", vec![Member::plain("curly-member")]);
+    state.set_name_rule(NET, test_rules::BRACKETS);
+
+    let effects = apply(
+        &mut state,
+        Some(curly),
+        Event::Parted {
+            channel: "#room{".into(),
+        },
+    );
+
+    assert_eq!(effects, [Effect::Parted(curly)]);
+    assert!(state.is_active_channel(square));
+    assert!(!state.is_active_channel(curly));
+    assert_eq!(
+        state.conversation(square).unwrap().members[0].nickname,
+        "square-member"
+    );
+    assert!(state.conversation(curly).unwrap().members.is_empty());
+}
+
+#[test]
+fn own_part_activity_stays_with_departed_row_without_cross_event_state() {
+    let mut state = AppState::with_networks(vec![
+        NetworkConfig {
+            id: NET,
+            name: "net".into(),
+            channels: vec!["#room[".into(), "#room{".into()],
+            name_rule: test_rules::ASCII,
+        },
+        NetworkConfig {
+            id: OTHER_NET,
+            name: "other".into(),
+            channels: vec!["#other".into()],
+            name_rule: test_rules::ASCII,
+        },
+    ]);
+    let square = state
+        .conversations()
+        .iter()
+        .find(|conversation| conversation.name == "#room[")
+        .unwrap()
+        .id;
+    let curly = state
+        .conversations()
+        .iter()
+        .find(|conversation| conversation.name == "#room{")
+        .unwrap()
+        .id;
+    state.joined_channel(NET, "#room[");
+    state.joined_channel(NET, "#room{");
+    state.set_name_rule(NET, test_rules::BRACKETS);
+
+    let effects = apply(
+        &mut state,
+        Some(curly),
+        Event::OwnParted {
+            channel: "#room{".into(),
+            actor: "me".into(),
+            reason: None,
+            meta: MessageMeta::live(),
+        },
+    );
+    assert_eq!(effects.len(), 2);
+    assert!(matches!(effects[0], Effect::Parted(id) if id == curly));
+    assert!(matches!(&effects[1], Effect::Log(line) if line.conversation == "#room{"));
+    assert!(state.is_active_channel(square));
+    assert!(!state.is_active_channel(curly));
+    assert_eq!(
+        state.conversation(curly).unwrap().messages[0].text,
+        "me has left"
+    );
+
+    let notifications = rules();
+    state.apply(
+        OTHER_NET,
+        RoutedEvent {
+            conversation: None,
+            event: Event::ServerNotice("other server event".into()),
+        },
+        &EventContext {
+            notifications: &notifications,
+            window_active: false,
+        },
+    );
+
+    let effects = apply(
+        &mut state,
+        Some(square),
+        Event::ChannelActivity {
+            channel: "#room{".into(),
+            actor: "bob".into(),
+            change: ActivityChange::Left { reason: None },
+            members: Vec::new(),
+            meta: MessageMeta::live(),
+        },
+    );
+
+    assert_eq!(
+        state.conversation(square).unwrap().messages[0].text,
+        "bob has left"
+    );
+    assert!(matches!(
+        &effects[..],
+        [Effect::Log(line)] if line.conversation == "#room{"
+    ));
+}
+
+#[test]
+fn activity_uses_the_folded_channel_row_when_exact_row_is_unjoined() {
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: NET,
+        name: "net".into(),
+        channels: vec!["#room[".into(), "#room{".into()],
+        name_rule: test_rules::BRACKETS,
+    }]);
+    let square = state
+        .conversations()
+        .iter()
+        .find(|conversation| conversation.name == "#room[")
+        .unwrap()
+        .id;
+    let curly = state
+        .conversations()
+        .iter()
+        .find(|conversation| conversation.name == "#room{")
+        .unwrap()
+        .id;
+    state.joined_channel(NET, "#room{");
+
+    let effects = apply(
+        &mut state,
+        Some(square),
+        Event::ChannelActivity {
+            channel: "#room{".into(),
+            actor: "bob".into(),
+            change: ActivityChange::Left { reason: None },
+            members: Vec::new(),
+            meta: MessageMeta::live(),
+        },
+    );
+
+    assert_eq!(state.conversation(square).unwrap().messages.len(), 1);
+    assert!(state.conversation(curly).unwrap().messages.is_empty());
+    assert!(matches!(
+        &effects[..],
+        [Effect::Log(line)] if line.conversation == "#room{"
+    ));
+}
+
+#[test]
+fn part_clears_the_only_joined_folded_channel_when_exact_row_is_unjoined() {
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: NET,
+        name: "net".into(),
+        channels: vec!["#room[".into(), "#room{".into()],
+        name_rule: test_rules::BRACKETS,
+    }]);
+    let square = state
+        .conversations()
+        .iter()
+        .find(|conversation| conversation.name == "#room[")
+        .unwrap()
+        .id;
+    let curly = state
+        .conversations()
+        .iter()
+        .find(|conversation| conversation.name == "#room{")
+        .unwrap()
+        .id;
+
+    // With the RFC 1459 rule active, the server confirms JOIN using the
+    // spelling of the still-unjoined row, while the folded index selects #room[.
+    state.joined_channel(NET, "#room{");
+    assert!(state.is_active_channel(square));
+    assert!(!state.is_active_channel(curly));
+    state.set_members(NET, "#room{", vec![Member::plain("square-member")]);
+    state.set_channel_mode_label(NET, "#room{", "+nt");
+
+    let effects = apply(
+        &mut state,
+        Some(square),
+        Event::Parted {
+            channel: "#room{".into(),
+        },
+    );
+
+    assert_eq!(effects, [Effect::Parted(square)]);
+    assert!(!state.is_active_channel(square));
+    let square = state.conversation(square).unwrap();
+    assert!(square.members.is_empty());
+    assert_eq!(square.mode_label, None);
 }
 
 fn said(channel: &str, message: Incoming) -> Event {
@@ -110,6 +338,7 @@ fn signing_in_and_registering_change_the_status_and_server_log() {
     assert!(
         apply(
             &mut state,
+            None,
             Event::SigningIn {
                 name_rule: test_rules::ASCII,
                 line: "connected".into(),
@@ -121,6 +350,7 @@ fn signing_in_and_registering_change_the_status_and_server_log() {
     assert_eq!(state.name_rule(NET), test_rules::ASCII);
     apply(
         &mut state,
+        None,
         Event::Online {
             nickname: "me_".into(),
             line: "registered".into(),
@@ -135,16 +365,17 @@ fn signing_in_and_registering_change_the_status_and_server_log() {
 fn a_channel_message_marks_unread_and_asks_for_a_log_and_notification() {
     let mut state = state();
     online(&mut state);
-    apply(&mut state, joined("#a"));
-    apply(&mut state, joined("#b"));
+    apply(&mut state, A, joined("#a"));
+    apply(&mut state, B, joined("#b"));
     let b = id(&state, "#b");
     let mut message = incoming("bob", "me: hi");
     message.mentioned = true;
-    let effects = apply(&mut state, said("#b", message));
+    let effects = apply(&mut state, B, said("#b", message));
     assert_eq!(
         effects,
         [Effect::Received(Received {
             channel: Some("#b".into()),
+            channel_id: Some(b),
             sender: "bob".into(),
             text: "me: hi".into(),
             kind: Kind::Message,
@@ -167,14 +398,14 @@ fn a_message_in_front_of_the_user_is_not_notified() {
     state.dispatch(Command::SelectChannel(a));
     let mut message = incoming("bob", "me: hi");
     message.mentioned = true;
-    let effects = apply_in(&mut state, said("#a", message.clone()), true);
+    let effects = apply_in(&mut state, A, said("#a", message.clone()), true);
     assert!(
         matches!(&effects[..], [Effect::Received(received)] if received.notify.is_none()),
         "{effects:?}"
     );
     assert!(!state.has_attention());
     // The same selection in a window the user is not in front of.
-    let effects = apply(&mut state, said("#a", message));
+    let effects = apply(&mut state, A, said("#a", message));
     assert!(
         matches!(&effects[..], [Effect::Received(received)] if received.notify.is_some()),
         "{effects:?}"
@@ -194,11 +425,366 @@ fn replayed_and_repeated_messages() {
     };
     // History is neither logged nor notified, and a mention in it does not
     // mark the channel.
-    assert!(apply(&mut state, said("#b", message.clone())).is_empty());
+    assert!(apply(&mut state, B, said("#b", message.clone())).is_empty());
     assert!(!state.is_highlighted(id(&state, "#b")));
     // The same message again is dropped with its effects.
-    assert!(apply(&mut state, said("#b", message)).is_empty());
+    assert!(apply(&mut state, B, said("#b", message)).is_empty());
     assert_eq!(texts(&state, "#b"), ["me: old"]);
+}
+
+#[test]
+fn older_history_stays_with_its_conversation_when_name_rules_change() {
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: NET,
+        name: "net".into(),
+        channels: vec!["#room[".into(), "#room{".into()],
+        name_rule: test_rules::ASCII,
+    }]);
+    online(&mut state);
+    state.joined_channel(NET, "#room[");
+    state.joined_channel(NET, "#room{");
+    state.set_history_paging(NET, true);
+    let second = state.channel_id(NET, "#room{").unwrap();
+    state.append_channel_message_at(
+        NET,
+        "#room{",
+        "bob",
+        "existing",
+        Kind::Message,
+        MessageMeta {
+            native_id: cayenchat_model::NativeMessageId::new("m500"),
+            ..MessageMeta::with_provenance(Provenance::Live)
+        },
+    );
+    let request = state.request_older_history(second).unwrap().request;
+
+    apply(&mut state, None, Event::NameRule(test_rules::BRACKETS));
+    apply(
+        &mut state,
+        Some(second),
+        Event::HistoryLine {
+            name: "#room{".into(),
+            channel: true,
+            request: Some(request),
+            line: Box::new(TimelineLine {
+                sender: "alice".into(),
+                text: "older".into(),
+                notice: false,
+                action: false,
+                attention: false,
+                meta: MessageMeta {
+                    native_id: cayenchat_model::NativeMessageId::new("m100"),
+                    provenance: Provenance::Requested,
+                    ..MessageMeta::default()
+                },
+            }),
+        },
+    );
+    apply(
+        &mut state,
+        Some(second),
+        Event::OlderHistoryEnded {
+            channel: "#room{".into(),
+            request,
+            outcome: OlderHistory::More,
+        },
+    );
+
+    assert_eq!(
+        state.conversation(second).unwrap().messages[0].text,
+        "older"
+    );
+    assert_eq!(state.older_history_in_flight(second), None);
+    let first = state.channel_id(NET, "#room[").unwrap();
+    assert!(state.conversation(first).unwrap().messages.is_empty());
+
+    assert!(state.request_older_history(second).is_some());
+    let delayed_request = state.older_history_in_flight(second).unwrap();
+    let effects = apply(
+        &mut state,
+        Some(second),
+        Event::Parted {
+            channel: "#room{".into(),
+        },
+    );
+    assert_eq!(effects, [Effect::Parted(second)]);
+    assert_eq!(state.older_history_target(NET, delayed_request), None);
+
+    let line_count = state.conversation(second).unwrap().messages.len();
+    apply(
+        &mut state,
+        Some(second),
+        Event::HistoryLine {
+            name: "#room{".into(),
+            channel: true,
+            request: Some(delayed_request),
+            line: Box::new(TimelineLine {
+                sender: "alice".into(),
+                text: "delayed".into(),
+                notice: false,
+                action: false,
+                attention: false,
+                meta: MessageMeta {
+                    native_id: cayenchat_model::NativeMessageId::new("m50"),
+                    provenance: Provenance::Requested,
+                    ..MessageMeta::default()
+                },
+            }),
+        },
+    );
+    apply(
+        &mut state,
+        Some(second),
+        Event::OlderHistoryEnded {
+            channel: "#room{".into(),
+            request: delayed_request,
+            outcome: OlderHistory::More,
+        },
+    );
+    assert_eq!(
+        state.conversation(second).unwrap().messages.len(),
+        line_count
+    );
+    assert_eq!(state.older_history_in_flight(second), None);
+    assert!(state.request_older_history(second).is_none());
+}
+
+#[test]
+fn part_after_older_history_completion_targets_the_named_conversation() {
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: NET,
+        name: "net".into(),
+        channels: vec!["#room[".into(), "#room{".into()],
+        name_rule: test_rules::ASCII,
+    }]);
+    online(&mut state);
+    state.joined_channel(NET, "#room[");
+    state.joined_channel(NET, "#room{");
+    state.set_history_paging(NET, true);
+    let second = state.channel_id(NET, "#room{").unwrap();
+    state.append_channel_message_at(
+        NET,
+        "#room{",
+        "bob",
+        "existing",
+        Kind::Message,
+        MessageMeta {
+            native_id: cayenchat_model::NativeMessageId::new("m500"),
+            ..MessageMeta::with_provenance(Provenance::Live)
+        },
+    );
+    let request = state.request_older_history(second).unwrap().request;
+
+    apply(&mut state, None, Event::NameRule(test_rules::BRACKETS));
+    apply(
+        &mut state,
+        Some(second),
+        Event::HistoryLine {
+            name: "#room{".into(),
+            channel: true,
+            request: Some(request),
+            line: Box::new(TimelineLine {
+                sender: "alice".into(),
+                text: "older".into(),
+                notice: false,
+                action: false,
+                attention: false,
+                meta: MessageMeta {
+                    native_id: cayenchat_model::NativeMessageId::new("m100"),
+                    provenance: Provenance::Requested,
+                    ..MessageMeta::default()
+                },
+            }),
+        },
+    );
+    apply(
+        &mut state,
+        Some(second),
+        Event::OlderHistoryEnded {
+            channel: "#room{".into(),
+            request,
+            outcome: OlderHistory::More,
+        },
+    );
+
+    let effects = apply(
+        &mut state,
+        Some(second),
+        Event::Parted {
+            channel: "#room{".into(),
+        },
+    );
+    assert_eq!(effects, [Effect::Parted(second)]);
+    assert!(!state.is_active_channel(second));
+    assert!(state.is_active_channel(state.channel_id(NET, "#room[").unwrap()));
+    assert!(state.request_older_history(second).is_none());
+}
+
+#[test]
+fn part_with_an_equivalent_spelling_cancels_the_unique_joined_history_request() {
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: NET,
+        name: "net".into(),
+        channels: vec!["#room[".into(), "#room{".into()],
+        name_rule: test_rules::ASCII,
+    }]);
+    online(&mut state);
+    let square = id(&state, "#room[");
+    state.joined_channel(NET, "#room[");
+    state.set_history_paging(NET, true);
+    state.append_channel_message_at(
+        NET,
+        "#room[",
+        "bob",
+        "existing",
+        Kind::Message,
+        MessageMeta {
+            native_id: cayenchat_model::NativeMessageId::new("m500"),
+            ..MessageMeta::with_provenance(Provenance::Live)
+        },
+    );
+    let request = state.request_older_history(square).unwrap().request;
+    apply(&mut state, None, Event::NameRule(test_rules::BRACKETS));
+
+    let effects = apply(
+        &mut state,
+        Some(square),
+        Event::Parted {
+            channel: "#room{".into(),
+        },
+    );
+    assert_eq!(effects, [Effect::Parted(square)]);
+    assert_eq!(state.older_history_target(NET, request), None);
+    assert!(!state.is_active_channel(square));
+
+    apply(
+        &mut state,
+        Some(square),
+        Event::HistoryLine {
+            name: "#room{".into(),
+            channel: true,
+            request: Some(request),
+            line: Box::new(TimelineLine {
+                sender: "alice".into(),
+                text: "delayed".into(),
+                notice: false,
+                action: false,
+                attention: false,
+                meta: MessageMeta {
+                    native_id: cayenchat_model::NativeMessageId::new("m100"),
+                    provenance: Provenance::Requested,
+                    ..MessageMeta::default()
+                },
+            }),
+        },
+    );
+    apply(
+        &mut state,
+        Some(square),
+        Event::OlderHistoryEnded {
+            channel: "#room{".into(),
+            request,
+            outcome: OlderHistory::More,
+        },
+    );
+
+    assert_eq!(texts(&state, "#room["), ["existing"]);
+    assert!(state.request_older_history(square).is_none());
+}
+
+#[test]
+fn part_after_history_completion_with_an_equivalent_spelling_stops_the_next_page() {
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: NET,
+        name: "net".into(),
+        channels: vec!["#room[".into(), "#room{".into()],
+        name_rule: test_rules::ASCII,
+    }]);
+    online(&mut state);
+    let square = id(&state, "#room[");
+    state.joined_channel(NET, "#room[");
+    state.set_history_paging(NET, true);
+    state.append_channel_message_at(
+        NET,
+        "#room[",
+        "bob",
+        "existing",
+        Kind::Message,
+        MessageMeta {
+            native_id: cayenchat_model::NativeMessageId::new("m500"),
+            ..MessageMeta::with_provenance(Provenance::Live)
+        },
+    );
+    let request = state.request_older_history(square).unwrap().request;
+    apply(&mut state, None, Event::NameRule(test_rules::BRACKETS));
+    apply(
+        &mut state,
+        Some(square),
+        Event::HistoryLine {
+            name: "#room[".into(),
+            channel: true,
+            request: Some(request),
+            line: Box::new(TimelineLine {
+                sender: "alice".into(),
+                text: "older".into(),
+                notice: false,
+                action: false,
+                attention: false,
+                meta: MessageMeta {
+                    native_id: cayenchat_model::NativeMessageId::new("m100"),
+                    provenance: Provenance::Requested,
+                    ..MessageMeta::default()
+                },
+            }),
+        },
+    );
+    apply(
+        &mut state,
+        Some(square),
+        Event::OlderHistoryEnded {
+            channel: "#room[".into(),
+            request,
+            outcome: OlderHistory::More,
+        },
+    );
+    assert_eq!(state.older_history_in_flight(square), None);
+
+    let effects = apply(
+        &mut state,
+        Some(square),
+        Event::Parted {
+            channel: "#room{".into(),
+        },
+    );
+    assert_eq!(effects, [Effect::Parted(square)]);
+    assert!(state.request_older_history(square).is_none());
+}
+
+#[test]
+fn replacing_conversations_removes_older_history_routes() {
+    let mut state = state();
+    online(&mut state);
+    state.joined_channel(NET, "#a");
+    state.set_history_paging(NET, true);
+    let id = state.channel_id(NET, "#a").unwrap();
+    state.append_channel_message_at(
+        NET,
+        "#a",
+        "bob",
+        "existing",
+        Kind::Message,
+        MessageMeta {
+            native_id: cayenchat_model::NativeMessageId::new("m500"),
+            ..MessageMeta::with_provenance(Provenance::Live)
+        },
+    );
+    let request = state.request_older_history(id).unwrap().request;
+    assert_eq!(state.older_history_target(NET, request), Some(id));
+
+    state.reset_network(NET, Vec::new());
+
+    assert_eq!(state.older_history_target(NET, request), None);
+    assert_eq!(state.older_history_in_flight(id), None);
 }
 
 #[test]
@@ -206,7 +792,7 @@ fn messages_keep_their_order_of_arrival() {
     let mut state = state();
     online(&mut state);
     for text in ["one", "two", "three"] {
-        apply(&mut state, said("#a", incoming("bob", text)));
+        apply(&mut state, A, said("#a", incoming("bob", text)));
     }
     assert_eq!(texts(&state, "#a"), ["one", "two", "three"]);
 }
@@ -217,12 +803,19 @@ fn a_private_message_opens_a_conversation_but_a_notice_does_not() {
     online(&mut state);
     let mut notice = incoming("Serv", "welcome");
     notice.kind = Kind::Notice;
-    let effects = apply(&mut state, Event::PrivateMessage(notice));
+    let effects = apply(&mut state, None, Event::PrivateMessage(notice));
     assert!(state.private_id(NET, "serv").is_none());
     assert_eq!(server_texts(&state).last().unwrap(), "-Serv- welcome");
     // A line only the server log keeps is not written to a file.
     assert!(effects.is_empty(), "{effects:?}");
-    let effects = apply(&mut state, Event::PrivateMessage(incoming("Bob", "hi")));
+    let bob = state
+        .private_conversation_with_id(NET, "bob", "Bob", ConversationId(3))
+        .unwrap();
+    let effects = apply(
+        &mut state,
+        Some(bob),
+        Event::PrivateMessage(incoming("Bob", "hi")),
+    );
     let bob = state.private_id(NET, "bob").unwrap();
     assert!(state.is_unread(bob));
     assert!(
@@ -233,7 +826,7 @@ fn a_private_message_opens_a_conversation_but_a_notice_does_not() {
     // A notice that joins an existing conversation is logged.
     let mut notice = incoming("Bob", "away");
     notice.kind = Kind::Notice;
-    let effects = apply(&mut state, Event::PrivateMessage(notice));
+    let effects = apply(&mut state, Some(bob), Event::PrivateMessage(notice));
     assert!(
         matches!(&effects[..], [Effect::Received(received)]
             if received.log && received.notify.is_none()),
@@ -246,12 +839,21 @@ fn a_private_message_past_the_conversation_limit_is_not_logged() {
     let mut state = state();
     online(&mut state);
     for index in 0..crate::MAX_PRIVATE_CONVERSATIONS_PER_NETWORK {
+        let name = format!("u{index}");
+        let peer = state
+            .private_conversation_with_id(NET, &name, &name, ConversationId(index as u32 + 3))
+            .unwrap();
         apply(
             &mut state,
+            Some(peer),
             Event::PrivateMessage(incoming(&format!("u{index}"), "hi")),
         );
     }
-    let effects = apply(&mut state, Event::PrivateMessage(incoming("late", "hello")));
+    let effects = apply(
+        &mut state,
+        None,
+        Event::PrivateMessage(incoming("late", "hello")),
+    );
     assert!(state.private_id(NET, "late").is_none());
     assert_eq!(server_texts(&state).last().unwrap(), "<late> hello");
     assert!(
@@ -267,12 +869,13 @@ fn joins_leaves_and_members() {
     online(&mut state);
     state.expect_join(NET, "#A");
     assert!(state.join_expected(NET, "#a"));
-    apply(&mut state, joined("#a"));
+    apply(&mut state, A, joined("#a"));
     assert!(!state.join_expected(NET, "#a"));
     let a = id(&state, "#a");
     assert!(state.is_active_channel(a));
     let effects = apply(
         &mut state,
+        A,
         Event::Members {
             channel: "#a".into(),
             members: vec![Member::plain("me"), Member::plain("bob")],
@@ -284,10 +887,10 @@ fn joins_leaves_and_members() {
     assert!(
         apply(
             &mut state,
-            Event::MemberJoined {
-                channel: "#a".into(),
-                nickname: "eve".into(),
-            },
+            A,
+            list_change(MemberChange::Joined {
+                nickname: "eve".into()
+            }),
         )
         .is_empty()
     );
@@ -300,28 +903,28 @@ fn joins_leaves_and_members() {
     );
     let effects = apply(
         &mut state,
-        Event::MemberRenamed {
-            channel: "#a".into(),
+        A,
+        list_change(MemberChange::Renamed {
             from: "eve".into(),
             to: "eva".into(),
-        },
+        }),
     );
     assert_eq!(effects, [Effect::MembersChanged(a)]);
     let effects = apply(
         &mut state,
-        Event::MemberLeft {
-            channel: "#a".into(),
+        A,
+        list_change(MemberChange::Left {
             nickname: "bob".into(),
-        },
+        }),
     );
     assert_eq!(effects, [Effect::MembersChanged(a)]);
     let members: Vec<_> = state.conversation(a).unwrap().members.clone();
     assert_eq!(members, [Member::plain("eva"), Member::plain("me")]);
     let effects = apply(
         &mut state,
+        A,
         Event::Parted {
             channel: "#a".into(),
-            line: "parted #a".into(),
         },
     );
     assert_eq!(effects, [Effect::Parted(a)]);
@@ -330,7 +933,18 @@ fn joins_leaves_and_members() {
         state.conversation(a).unwrap().members_revision,
         joined_revision + 3
     );
-    assert_eq!(server_texts(&state).last().unwrap(), "parted #a");
+}
+
+/// A change to `#a`'s list that comes with a replayed activity, which logs
+/// nothing, so only the list change shows in the effects.
+fn list_change(change: MemberChange) -> Event {
+    Event::ChannelActivity {
+        channel: "#a".into(),
+        actor: "x".into(),
+        change: ActivityChange::Joined { mask: None },
+        members: vec![change],
+        meta: MessageMeta::with_provenance(Provenance::Replayed),
+    }
 }
 
 #[test]
@@ -347,13 +961,19 @@ fn a_typed_join_selects_its_channel_once() {
     if let Event::Joined { replayed, .. } = &mut replayed {
         *replayed = true;
     }
-    assert!(apply(&mut state, replayed).is_empty());
-    let effects = apply(&mut state, joined("#b"));
+    assert!(apply(&mut state, B, replayed).is_empty());
+    let effects = apply(&mut state, B, joined("#b"));
     let b = id(&state, "#b");
-    assert_eq!(effects, [Effect::JoinSelected(b)]);
+    assert_eq!(
+        effects,
+        [Effect::JoinSelected {
+            view: ViewId::PRIMARY,
+            conversation: b
+        }]
+    );
     assert_eq!(state.selection(), Selection::Channel(b));
-    assert!(state.session(NET).unwrap().join_switch.is_none());
-    assert!(apply(&mut state, joined("#b")).is_empty());
+    assert!(state.join_switch(NET).is_none());
+    assert!(apply(&mut state, B, joined("#b")).is_empty());
 }
 
 #[test]
@@ -369,7 +989,7 @@ fn a_typed_join_does_not_override_a_later_choice() {
     state.set_join_switch(NET, Some(switch));
     // The user looks at the server log meanwhile.
     state.dispatch(Command::SelectServer(NET));
-    assert!(apply(&mut state, joined("#b")).is_empty());
+    assert!(apply(&mut state, B, joined("#b")).is_empty());
     assert_eq!(state.selection(), Selection::Server(NET));
 }
 
@@ -379,22 +999,20 @@ fn channel_activity_is_logged_and_a_refused_join_is_shown() {
     online(&mut state);
     let effects = apply(
         &mut state,
+        A,
         Event::ChannelActivity {
             channel: "#a".into(),
-            text: "bob has joined".into(),
-            level: ActivityLevel::Note,
+            actor: "bob".into(),
+            change: ActivityChange::Joined { mask: None },
+            members: Vec::new(),
             meta: MessageMeta::live(),
-            log: vec![ActivityLog {
-                kind: LogKind::Join,
-                nick: "bob".into(),
-                body: String::new(),
-            }],
         },
     );
     assert_eq!(
         effects,
         [Effect::Log(LogLine {
             private: false,
+            channel_id: Some(id(&state, "#a")),
             conversation: "#a".into(),
             kind: LogKind::Join,
             nick: "bob".into(),
@@ -403,17 +1021,24 @@ fn channel_activity_is_logged_and_a_refused_join_is_shown() {
         })]
     );
     state.expect_join(NET, "#new");
+    let new_channel = state
+        .ensure_channel_with_id(NET, "#new", ConversationId(3))
+        .unwrap();
     apply(
         &mut state,
+        Some(new_channel),
         Event::ChannelActivity {
             channel: "#new".into(),
-            text: "Cannot join".into(),
-            level: ActivityLevel::JoinFailed,
+            actor: "server".into(),
+            change: ActivityChange::JoinFailed {
+                banned: false,
+                reason: "full".into(),
+            },
+            members: Vec::new(),
             meta: MessageMeta::live(),
-            log: Vec::new(),
         },
     );
-    assert_eq!(texts(&state, "#new"), ["Cannot join"]);
+    assert_eq!(texts(&state, "#new"), ["Cannot join: full"]);
     assert!(!state.join_expected(NET, "#new"));
 }
 
@@ -427,8 +1052,8 @@ fn a_topic_change_is_logged_but_the_topic_on_joining_is_not() {
         changed_by: changed_by.map(str::to_owned),
         server_time: None,
     };
-    assert!(apply(&mut state, topic(None)).is_empty());
-    let effects = apply(&mut state, topic(Some("bob")));
+    assert!(apply(&mut state, A, topic(None)).is_empty());
+    let effects = apply(&mut state, A, topic(Some("bob")));
     assert!(
         matches!(&effects[..], [Effect::Log(line)] if line.kind == LogKind::Topic),
         "{effects:?}"
@@ -440,14 +1065,21 @@ fn a_topic_change_is_logged_but_the_topic_on_joining_is_not() {
 fn a_rename_and_quit_reach_the_private_conversation() {
     let mut state = state();
     online(&mut state);
-    apply(&mut state, Event::PrivateMessage(incoming("bob", "hi")));
+    let bob = state
+        .private_conversation_with_id(NET, "bob", "Bob", ConversationId(3))
+        .unwrap();
+    apply(
+        &mut state,
+        Some(bob),
+        Event::PrivateMessage(incoming("bob", "hi")),
+    );
     let bob = state.private_id(NET, "bob").unwrap();
     let effects = apply(
         &mut state,
+        Some(bob),
         Event::UserNickChanged {
             from: "Bob".into(),
             to: "rob".into(),
-            line: "Bob is now known as rob".into(),
         },
     );
     assert!(
@@ -457,22 +1089,23 @@ fn a_rename_and_quit_reach_the_private_conversation() {
     assert_eq!(state.private_id(NET, "rob"), Some(bob));
     let quit = |nickname: &str| Event::UserQuit {
         nickname: nickname.into(),
-        reason: "bye".into(),
-        line: "rob has quit (bye)".into(),
+        reason: Some("bye".into()),
     };
-    assert_eq!(apply(&mut state, quit("rob")).len(), 1);
-    assert!(apply(&mut state, quit("nobody")).is_empty());
+    assert_eq!(apply(&mut state, Some(bob), quit("rob")).len(), 1);
+    assert!(apply(&mut state, None, quit("nobody")).is_empty());
 }
 
 #[test]
 fn an_accepted_message_is_confirmed_once() {
     let mut state = state();
     online(&mut state);
-    apply(&mut state, joined("#a"));
+    apply(&mut state, A, joined("#a"));
     let effects = apply(
         &mut state,
+        A,
         Event::OutgoingAccepted {
             local_id: Some(7),
+            conversation: None,
             target: "#a".into(),
             place: Place::Channel,
             text: "helo".into(),
@@ -485,6 +1118,7 @@ fn an_accepted_message_is_confirmed_once() {
         [Effect::OwnMessage(OwnMessage {
             local_id: Some(7),
             private: false,
+            channel_id: Some(id(&state, "#a")),
             conversation: "#a".into(),
             own_nickname: "me".into(),
             text: "helo".into(),
@@ -498,11 +1132,11 @@ fn an_accepted_message_is_confirmed_once() {
         action: None,
         meta: MessageMeta::live(),
     };
-    apply(&mut state, confirmed());
+    apply(&mut state, None, confirmed());
     assert_eq!(texts(&state, "#a"), ["hello"]);
     assert!(state.session(NET).unwrap().pending_sends.is_empty());
     // A second confirmation changes no line.
-    apply(&mut state, confirmed());
+    apply(&mut state, None, confirmed());
     assert_eq!(texts(&state, "#a"), ["hello"]);
 }
 
@@ -510,11 +1144,13 @@ fn an_accepted_message_is_confirmed_once() {
 fn an_ended_session_fails_unconfirmed_messages_and_disconnecting_marks_the_logs() {
     let mut state = state();
     online(&mut state);
-    apply(&mut state, joined("#a"));
+    apply(&mut state, A, joined("#a"));
     apply(
         &mut state,
+        A,
         Event::OutgoingAccepted {
             local_id: Some(1),
+            conversation: None,
             target: "#a".into(),
             place: Place::Channel,
             text: "lost".into(),
@@ -524,13 +1160,14 @@ fn an_ended_session_fails_unconfirmed_messages_and_disconnecting_marks_the_logs(
     );
     apply(
         &mut state,
+        None,
         Event::UserAccount {
             nickname: "Bob".into(),
             account: Some("bob".into()),
             realname: None,
         },
     );
-    let effects = apply(&mut state, Event::SessionEnded);
+    let effects = apply(&mut state, None, Event::SessionEnded);
     assert_eq!(effects, [Effect::DropOwnMessages]);
     assert!(messages(&state, "#a")[0].delivery_failed);
     assert!(state.session(NET).unwrap().user_accounts.is_empty());
@@ -539,7 +1176,7 @@ fn an_ended_session_fails_unconfirmed_messages_and_disconnecting_marks_the_logs(
         reason: "gone".into(),
         line: "disconnected (gone)".into(),
     };
-    let effects = apply(&mut state, disconnected());
+    let effects = apply(&mut state, None, disconnected());
     assert!(
         matches!(&effects[..], [Effect::Log(line)]
             if line.kind == LogKind::Quit && line.conversation == "#a" && line.body == "gone"),
@@ -551,7 +1188,7 @@ fn an_ended_session_fails_unconfirmed_messages_and_disconnecting_marks_the_logs(
     );
     let lines = texts(&state, "#a").len();
     // A failed retry says so in the server log only.
-    assert!(apply(&mut state, disconnected()).is_empty());
+    assert!(apply(&mut state, None, disconnected()).is_empty());
     assert_eq!(texts(&state, "#a").len(), lines);
     assert_eq!(server_texts(&state).last().unwrap(), "disconnected (gone)");
 }
@@ -560,16 +1197,19 @@ fn an_ended_session_fails_unconfirmed_messages_and_disconnecting_marks_the_logs(
 fn history_goes_to_its_conversation_and_stays_quiet() {
     let mut state = state();
     online(&mut state);
-    apply(&mut state, joined("#a"));
+    apply(&mut state, A, joined("#a"));
+    let carol = state
+        .private_conversation_with_id(NET, "carol", "Carol", ConversationId(3))
+        .unwrap();
     apply(
         &mut state,
+        Some(carol),
         Event::HistoryRequested {
             name: "carol".into(),
             channel: false,
             resumed: false,
         },
     );
-    let carol = state.private_id(NET, "carol").unwrap();
     let line = Event::HistoryLine {
         name: "Carol".into(),
         channel: false,
@@ -583,9 +1223,10 @@ fn history_goes_to_its_conversation_and_stays_quiet() {
             meta: MessageMeta::with_provenance(Provenance::Replayed),
         }),
     };
-    assert!(apply(&mut state, line).is_empty());
+    assert!(apply(&mut state, Some(carol), line).is_empty());
     let effects = apply(
         &mut state,
+        Some(carol),
         Event::HistoryEnded {
             name: "carol".into(),
             channel: false,
@@ -595,4 +1236,42 @@ fn history_goes_to_its_conversation_and_stays_quiet() {
     assert!(effects.is_empty());
     assert_eq!(state.conversation(carol).unwrap().messages.len(), 1);
     assert!(!state.is_unread(carol));
+}
+
+/// A message is logged and notified under the name the server used, not the
+/// name its conversation was registered with: two conversations may share a
+/// registered name and be told apart only by the joined spelling.
+#[test]
+fn a_channel_message_is_logged_under_the_name_the_server_used() {
+    let mut state = state();
+    online(&mut state);
+    apply(&mut state, A, joined("#a"));
+    let effects = apply(&mut state, A, said("#a{", incoming("bob", "hi")));
+    assert!(
+        matches!(&effects[..], [Effect::Received(received)]
+            if received.channel.as_deref() == Some("#a{")),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn a_replayed_activity_is_shown_but_not_logged_again() {
+    let mut state = state();
+    online(&mut state);
+    let activity = |meta| Event::ChannelActivity {
+        channel: "#a".into(),
+        actor: "bob".into(),
+        change: ActivityChange::Joined { mask: None },
+        members: Vec::new(),
+        meta,
+    };
+    let live = apply(&mut state, A, activity(MessageMeta::live()));
+    assert!(matches!(&live[..], [Effect::Log(line)] if line.kind == LogKind::Join));
+    let replayed = apply(
+        &mut state,
+        A,
+        activity(MessageMeta::with_provenance(Provenance::Replayed)),
+    );
+    assert!(replayed.is_empty(), "{replayed:?}");
+    assert_eq!(texts(&state, "#a"), ["bob has joined", "bob has joined"]);
 }

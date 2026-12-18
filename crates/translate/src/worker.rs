@@ -61,6 +61,9 @@ pub(crate) trait Backend {
 /// [`Translator::daemon`]'s end of the daemon.
 struct Remote {
     client: Arc<daemon::Client>,
+    /// Leave the model and the device the request does not name to the
+    /// daemon's settings ([`Translator::daemon_defaults`]).
+    defaults: bool,
     device: Device,
     retry_gpu: bool,
     ran: daemon::Ran,
@@ -68,7 +71,9 @@ struct Remote {
 
 impl Backend for Remote {
     fn translate(&mut self, request: &Request, cancel: &CancelToken) -> Result<String, Error> {
-        let translation = if self.retry_gpu && self.device == Device::Gpu {
+        let translation = if self.defaults {
+            self.client.translate_on_default_device(request, cancel)?
+        } else if self.retry_gpu && self.device == Device::Gpu {
             let mut consumed = false;
             let result = self
                 .client
@@ -269,6 +274,8 @@ pub struct Translator {
     /// An external server ([`Translator::external`]): every request goes to it
     /// whatever model it names, and releasing a model touches none of them.
     external: bool,
+    /// A request without a model is the daemon's to check and answer.
+    service_defaults: bool,
     /// Starts the thread; the system's, except in a test that makes it fail.
     spawn: fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
 }
@@ -357,9 +364,24 @@ impl Translator {
     /// answer said. [`Translator::release`] stops this translator's requests
     /// only; the daemon's model is let go by [`daemon::Client::release`].
     pub fn daemon(client: Arc<daemon::Client>, directory: impl Into<PathBuf>) -> Self {
+        Self::remote(client, directory, false)
+    }
+
+    /// Like [`Translator::daemon`] for a command that has no settings of its
+    /// own for the engine (D131): the model and the device a request does not
+    /// name are the daemon's settings, and which model is installed is for
+    /// the daemon to say. [`Translator::set_device`] has no effect.
+    pub fn daemon_defaults(client: Arc<daemon::Client>, directory: impl Into<PathBuf>) -> Self {
+        let mut translator = Self::remote(client, directory, true);
+        translator.service_defaults = true;
+        translator
+    }
+
+    fn remote(client: Arc<daemon::Client>, directory: impl Into<PathBuf>, defaults: bool) -> Self {
         let loader: Loader = Box::new(move |_, device, _| {
             let remote = Remote {
                 client: client.clone(),
+                defaults,
                 device,
                 retry_gpu: false,
                 ran: None,
@@ -391,6 +413,7 @@ impl Translator {
             loader: Arc::new(Mutex::new(Some((loader, idle)))),
             slot,
             external: false,
+            service_defaults: false,
             spawn: spawn_thread,
         }
     }
@@ -534,7 +557,9 @@ impl Translator {
                 return Err(Error::Unavailable);
             }
             let model = request.model.unwrap_or_default();
-            if !ModelStore::for_model(directory, model).is_installed() {
+            if !(self.service_defaults && request.model.is_none())
+                && !ModelStore::for_model(directory, model).is_installed()
+            {
                 return Err(Error::NoModel);
             }
         }

@@ -229,6 +229,7 @@ the `gui-e2e-linux` job of `.github/workflows/ci.yml`; change both together.
 | Window management for the About layout check | `openbox` |
 | Mouse and keyboard input | `xdotool` |
 | Screen grabs (`xwd`) | `x11-apps` |
+| Window properties (`xprop`) | `x11-utils` |
 | Reading the clipboard | `xclip` |
 | Building Ergo | Go 1.26 or later (see below for older Go) |
 
@@ -236,7 +237,7 @@ Python 3 with its standard library only.
 
 ```sh
 sudo apt-get install libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
-  mesa-vulkan-drivers openbox xvfb xdotool x11-apps xclip
+  mesa-vulkan-drivers openbox xvfb xdotool x11-apps x11-utils xclip
 ```
 
 ### Run

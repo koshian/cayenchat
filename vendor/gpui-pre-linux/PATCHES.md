@@ -96,11 +96,11 @@ and `DISCONNECT` without waiting for replies, and clears `composing` and
 text. Log lines carry no text from the server's message. The tests in
 `xim_handler.rs` check both kinds with a client that records its requests.
 
-## One XIM input context per connection (CayenChat #1357)
+## XIM input contexts and delayed events (CayenChat #1357, #1605, D114)
 
 Upstream creates a new input context on every `FocusIn` and never destroys the
-old one. Now `XimHandler` creates one per connection, when the first window has
-the focus (`ClientWindow` needs a window), and reuses it: `focus_in` sends
+old one. Now `XimHandler` creates the first IC when a window has
+the focus (`ClientWindow` needs a window). `focus_in` sends
 `SET_IC_FOCUS` (after `SET_IC_VALUES` of `FocusWindow` and the spot when the
 window changed or the spot is known), `focus_out` sends `UNSET_IC_FOCUS`, and
 `RESET_IC` before it when a composition is going on. A focus that arrives
@@ -108,10 +108,15 @@ before the `CREATE_IC` reply is applied by `handle_create_ic` if the window
 still has it, with `SET_IC_VALUES` of `FocusWindow` first when the focus moved
 to another window meanwhile. A `CREATE_IC` that could not be sent does not
 wait for a reply: the next `FocusIn` asks again on the same connection. The
-wait never sends a second `CREATE_IC` on the same connection; it ends with the
+wait never sends a second `CREATE_IC` before the first completes. It ends with the
 success reply, or by giving the connection up (CayenChat #1369, below).
-`ClientWindow` stays the first window. Tests in `xim_handler.rs` check the
-request sequences with a recording client.
+Clicking during composition keeps the visible text and replaces the IC.
+Typing in another editor retires the old IC so that its late callbacks can
+still reach that editor. The client keeps up to seven retired ICs. During
+replacement it saves the GPUI destination with each of up to 256 key events.
+On return, only the original focus can run a key binding. Text edits use
+the editor's weak callback even when the focus moved. Tests in
+`xim_handler.rs` check the request sequences with a recording client.
 
 ## Stalled or refused XIM connections are given up (CayenChat #1369, D114)
 
@@ -139,12 +144,12 @@ Tests in `xim_handler.rs`.
 Upstream never connects again once XIM is given up. Now `X11Client` calls
 `reconnect` (`xim_handler.rs`) at startup and on every `FocusIn` while it has
 no XIM client: it connects with `X11rbClient::init` and a new `XimHandler`
-(so one new input context, #1357) unless `XimReconnect` says the wait is not
+(so one initial input context, #1357) unless `XimReconnect` says the wait is not
 over. Each failure (an attempt that fails, or a connection given up in
 `X11Client::handle_xim_error`) doubles the wait, 1 s up to 60 s, and the log
 names it; a created input context resets it. Tests in `xim_handler.rs` check
 the waits, a retry after failures, input after success, and that a new
-connection creates exactly one input context.
+connection creates only one IC across ordinary window focus changes.
 
 A listed server that no longer owns its selection, or whose selection
 conversion fails (`SelectionNotify` with property `None`), is a failed attempt
@@ -178,3 +183,16 @@ be read (deadline, size limit, a closed pipe) gives no item, like an offered
 image that cannot be read, so a failed read never pastes the path in place of
 the file. The synchronous `read` and the primary selection keep reading text
 and images only. Unit tests cover how the list and the text are combined.
+
+## Floating windows with a parent open centered on it on X11 (CayenChat #1634, #1638)
+
+Upstream creates every X11 window at the default position, so a floating
+window with a parent (a dialog) opened wherever the window manager chose.
+`X11WindowState::new` (`linux/x11/window.rs`) now reads the parent's live
+client origin once with `translate_coordinates` (GPUI's cached origin can lag a
+window manager move) and centers the new `WindowKind::Floating` window on the
+parent's size. The window is created at that position without the upstream
+`+ 2` x offset and the `GetGeometry` 0,0 workaround is skipped. `WM_NORMAL_HINTS`
+get `position` as `ProgramSpecified` and `win_gravity` `STATIC`, so the window
+manager keeps the position, relative to the client origin. Without a parent, or
+if the query fails, the default placement applies unchanged.

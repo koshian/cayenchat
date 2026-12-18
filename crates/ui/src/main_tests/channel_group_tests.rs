@@ -23,7 +23,6 @@ fn open_menu(chat: &mut ChatWindow, name: &str, network: u32) -> cayenchat_model
         position: gpui::point(gpui::px(0.), gpui::px(0.)),
         network: cayenchat_model::NetworkId(network),
         conversation: id,
-        channel: name.into(),
         joined: true,
         private: false,
         grouped: false,

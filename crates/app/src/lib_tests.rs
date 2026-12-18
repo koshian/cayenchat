@@ -90,7 +90,7 @@ fn mock() -> AppState {
     }
     state.active_channels = state.conversations.iter().map(|c| c.id).collect();
     state.active_servers = state.networks.iter().map(|n| n.id).collect();
-    state.unread = HashSet::from([ConversationId(2), ConversationId(4)]);
+    state.primary_mut().unread = HashSet::from([ConversationId(2), ConversationId(4)]);
     state
 }
 
@@ -482,12 +482,51 @@ fn channels_are_found_under_irc_case_mapping() {
     assert_eq!(state.channel_id(NetworkId(1), "#foo[1]"), None);
 }
 
+/// After a late mapping folds two joined rows alike, a PART whose spelling
+/// differs from both by case clears neither; with only one joined it is unique.
+#[test]
+fn a_folded_part_clears_only_a_unique_joined_row() {
+    let network = NetworkId(1);
+    let mut state = two_networks();
+    state.set_name_rule(network, ASCII);
+    state.joined_channel(network, "#room[");
+    state.joined_channel(network, "#room{");
+    let square = state
+        .conversations()
+        .iter()
+        .find(|c| c.name == "#room[")
+        .unwrap()
+        .id;
+    let curly = state
+        .conversations()
+        .iter()
+        .find(|c| c.name == "#room{")
+        .unwrap()
+        .id;
+    state.set_name_rule(network, BRACKETS);
+
+    assert_eq!(state.parted_channel(network, "#ROOM{"), None);
+    assert!(state.active_channels.contains(&square));
+    assert!(state.active_channels.contains(&curly));
+
+    // An identical spelling is the exact row.
+    assert_eq!(state.parted_channel(network, "#room{"), Some(curly));
+    assert!(state.active_channels.contains(&square));
+    assert!(!state.active_channels.contains(&curly));
+
+    // Only one is joined now, so the folded match is unique.
+    assert_eq!(state.parted_channel(network, "#ROOM{"), Some(square));
+}
+
 /// A network that states another name rule keeps the channels the first
 /// rule would merge apart, per network.
 #[test]
 fn a_changed_name_rule_keeps_distinct_channels_apart() {
     let mut state = two_networks();
     state.set_name_rule(NetworkId(1), ASCII);
+    let peer = state
+        .private_conversation(NetworkId(1), "bob[", "Bob[", Missing::Create)
+        .unwrap();
     state.joined_channel(NetworkId(1), "#foo[1]");
     state.joined_channel(NetworkId(1), "#foo{1}");
     state.joined_channel(NetworkId(2), "#foo[1]");
@@ -520,6 +559,17 @@ fn a_changed_name_rule_keeps_distinct_channels_apart() {
     assert_eq!((messages(square), messages(curly)), (0, 1));
 
     // A rule that pairs brackets merges those, but not `~` and `^`.
+    state.set_name_rule(NetworkId(1), BRACKETS);
+    assert_eq!(
+        state.private_id(NetworkId(1), &BRACKETS.fold("bob[")),
+        Some(peer)
+    );
+    state.set_name_rule(NetworkId(1), ASCII);
+    assert_eq!(
+        state.private_id(NetworkId(1), &ASCII.fold("bob[")),
+        Some(peer)
+    );
+    assert_eq!(state.private_id(NetworkId(1), "bob{"), None);
     state.set_name_rule(NetworkId(1), BRACKETS);
     assert_eq!(
         state.channel_id(NetworkId(1), "#foo[1]"),
@@ -869,7 +919,7 @@ fn syncing_networks_adds_renames_reorders_and_removes() {
         NetworkConfig {
             id: NetworkId(1),
             name: "renamed.example".into(),
-            channels: vec!["#ignored-for-existing".into()],
+            channels: vec!["#added-to-existing".into()],
             name_rule: TILDE,
         },
     ]);
@@ -890,14 +940,17 @@ fn syncing_networks_adds_renames_reorders_and_removes() {
     assert!(state.status(NetworkId(2)).is_none());
     // The selected server disappeared; the first remaining one is shown.
     assert_eq!(state.selection(), Selection::Server(NetworkId(3)));
-    // A new network shows its configured channels; an existing one keeps
-    // its conversations, in network order.
+    // A new network shows its configured channels; an existing one keeps its
+    // conversations and gains a row for a configured name it had none for.
     let names: Vec<_> = state
         .conversations()
         .iter()
         .map(|c| (c.network.0, c.name.as_str()))
         .collect();
-    assert_eq!(names, [(3, "#new"), (1, "#a"), (1, "#b")]);
+    assert_eq!(
+        names,
+        [(3, "#new"), (1, "#a"), (1, "#b"), (1, "#added-to-existing")]
+    );
     // Messages for the removed network are ignored.
     state.append_channel_message(
         NetworkId(2),
@@ -1614,20 +1667,44 @@ fn renames_follow_the_peer_but_never_merge_conversations() {
     assert_ne!(newcomer, bob);
     // Renaming into an existing conversation leaves both alone.
     assert_eq!(state.rename_private(network, "robert", "bob", "bob"), None);
-    assert_eq!(state.private_id(network, "robert"), Some(bob));
-    assert_eq!(state.private_id(network, "bob"), Some(newcomer));
+    // The live nickname now routes to the renamed peer; the older bob
+    // conversation remains in the tree by its own ID without taking messages.
+    assert_eq!(state.conversation(bob).unwrap().name, "bob");
+    assert!(state.conversation(bob).is_some());
+    assert!(state.conversation(newcomer).is_some());
+    state.set_status(network, ConnectionStatus::Online);
+    state.dispatch(Command::SelectChannel(newcomer));
+    assert!(matches!(
+        state
+            .dispatch(Command::SendText {
+                text: "must not reach the renamed user",
+                notice: false,
+            })
+            .as_slice(),
+        [commands::Effect::SendMessage{conversation,..}] if *conversation==newcomer
+    ));
+    state.dispatch(Command::SelectChannel(bob));
+    assert!(matches!(
+        state
+            .dispatch(Command::SendText {
+                text: "reaches the renamed user",
+                notice: false,
+            })
+            .as_slice(),
+        [commands::Effect::SendMessage{conversation,..}] if *conversation==bob
+    ));
     // Unknown users change nothing; a case-only change keeps the key.
     assert_eq!(state.rename_private(network, "carol", "dave", "dave"), None);
     assert_eq!(
         state.rename_private(network, "bob", "bob", "BOB"),
-        Some(newcomer)
+        Some(bob)
     );
     let texts: Vec<_> = state
         .conversations()
         .iter()
         .map(|c| c.name.as_str())
         .collect();
-    assert_eq!(texts, ["Robert", "BOB"]);
+    assert_eq!(texts, ["BOB", "bob"]);
 }
 
 #[test]
@@ -2628,7 +2705,7 @@ fn a_line_is_noted_once_and_the_list_is_bounded() {
     for n in 0..MAX_ATTENTION + 5 {
         notified(&mut state, "#a", &n.to_string());
     }
-    assert_eq!(state.attention.len(), MAX_ATTENTION);
+    assert_eq!(state.primary_mut().attention.len(), MAX_ATTENTION);
     let (id, sequence) = jump(&mut state).unwrap();
     let text = &state
         .conversation(id)
@@ -2673,7 +2750,7 @@ fn history_cannot_push_an_unvisited_live_line_out_of_the_full_list() {
         state.insert_older_history(id, request.request, lines, false);
         next += OLDER_PAGE_LIMIT as u64;
     }
-    assert_eq!(state.attention.len(), MAX_ATTENTION);
+    assert_eq!(state.primary_mut().attention.len(), MAX_ATTENTION);
 
     // The live line is still there, and still the last one visited in its
     // conversation (history sits before it).
@@ -2701,7 +2778,7 @@ fn history_cannot_push_an_unvisited_live_line_out_of_the_full_list() {
     let mut lines = page(400..404);
     lines[0].attention = true;
     state.insert_older_history(id, request.request, lines, false);
-    assert_eq!(state.attention.len(), MAX_ATTENTION);
+    assert_eq!(state.primary_mut().attention.len(), MAX_ATTENTION);
     let (_, sequence) = jump(&mut state).unwrap();
     let first = state
         .conversation(id)
@@ -2731,7 +2808,7 @@ fn trimmed_lines_and_closed_conversations_leave_the_list() {
     let a = state.channel_id(NetworkId(1), "#a").unwrap();
     assert!(state.conversation(a).unwrap().messages.len() < MAX_RETAINED);
     // "old" went with the trimmed lines; only the line of #b remains.
-    assert_eq!(state.attention.len(), 1);
+    assert_eq!(state.primary_mut().attention.len(), 1);
     state.dispatch(Command::NextNotifiedMessage);
     let b = state.channel_id(NetworkId(1), "#b").unwrap();
     assert_eq!(state.selection(), Selection::Channel(b));
@@ -2767,10 +2844,10 @@ fn resetting_or_removing_a_network_drops_its_notified_lines() {
         let id = state.channel_id(network, name).unwrap();
         state.note_attention(id);
     }
-    assert_eq!(state.attention.len(), 3);
+    assert_eq!(state.primary_mut().attention.len(), 3);
 
     state.reset_network(NetworkId(1), vec!["#a".into()]);
-    assert_eq!(state.attention.len(), 1);
+    assert_eq!(state.primary_mut().attention.len(), 1);
     assert!(jump(&mut state).is_some());
     assert_eq!(state.selection(), Selection::Channel(two));
     assert!(!state.has_attention());
@@ -2963,12 +3040,12 @@ fn diagnostic_lines_join_the_server_log_in_time_order() {
 #[test]
 fn diagnostic_lines_raise_no_unread_highlight_or_notification() {
     let mut state = mock();
-    let unread = state.unread.clone();
-    let highlighted = state.highlighted.clone();
+    let unread = state.primary_mut().unread.clone();
+    let highlighted = state.primary_mut().highlighted.clone();
     state.append_diagnostic_message(NetworkId(1), "← :s PRIVMSG #rust :me: hello".into());
-    assert_eq!(state.unread, unread);
-    assert_eq!(state.highlighted, highlighted);
-    assert!(state.attention.is_empty());
+    assert_eq!(state.primary_mut().unread, unread);
+    assert_eq!(state.primary_mut().highlighted, highlighted);
+    assert!(state.primary_mut().attention.is_empty());
     let line = &state.server_messages(NetworkId(1))[0];
     assert!(line.highlights.as_slice().is_empty());
 }

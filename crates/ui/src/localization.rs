@@ -50,6 +50,10 @@ impl Localizer {
         self.catalog.text(key.as_str())
     }
 
+    pub fn text_named(&self, key: &'static str) -> String {
+        self.catalog.text(key)
+    }
+
     /// Fills the placeholders of a text, checking that callers supply each
     /// field named by this typed key.
     pub fn format(&self, key: Key, values: &[(&str, &str)]) -> String {
@@ -84,6 +88,12 @@ impl Localizer {
 
     pub fn english_of(&self, shown: &str) -> &[String] {
         self.catalog.english_of(shown)
+    }
+}
+
+impl cayenchat_translate_ui::TextCatalog for Localizer {
+    fn text(&self, key: cayenchat_translate_ui::TextKey) -> String {
+        self.text_named(key.0)
     }
 }
 

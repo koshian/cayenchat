@@ -38,7 +38,6 @@ mod color_picker;
 mod compact_urls;
 mod connect_auth;
 mod conversation_log;
-mod copy_helper;
 mod crop_editor;
 mod decorations;
 mod default_avatar;
@@ -81,7 +80,7 @@ mod phrase_wrap;
 mod placement;
 mod previews;
 #[cfg(target_os = "windows")]
-mod process_mta;
+use cayenchat_translate_ui::process_mta;
 mod quit_dialog;
 mod reiwa_group;
 mod remove_channel_dialog;
@@ -109,9 +108,7 @@ mod toolbar;
 mod tooltip;
 mod translate_daemon;
 mod translate_dialog;
-mod translate_effect;
 mod translate_ipc;
-mod translate_pair;
 mod translate_panel;
 mod translation;
 mod translation_settings;
@@ -119,6 +116,7 @@ mod tree_view;
 mod upload_dialog;
 mod wake;
 mod wallpaper_crop;
+mod webui;
 mod whois;
 mod window_layout;
 
@@ -148,9 +146,11 @@ use cayenchat_storage::{
     ServerProfile, Settings, TextKeyTheme, ThemeMode, TranslateSendKey, UnreadLogPosition,
     WallpaperRegion,
 };
+use cayenchat_translate_ui::pair as translate_pair;
 use cayenchat_ui_common::input::select_unit;
 use cayenchat_ui_common::{list_keys, splitter};
 use channel_groups::GroupMenu;
+use draft_input::DraftInput;
 use futures_util::StreamExt;
 use gpui::{prelude::*, *};
 use input::TextInput;
@@ -162,7 +162,6 @@ use notifier::{DesktopNotification, Notifier};
 use os_text::WindowOsText;
 use session::ServerSession;
 use settings_window::{SettingsTab, SettingsWindow, settings_field};
-use std::ops::Range;
 use std::{
     borrow::Cow,
     cell::Cell,
@@ -254,38 +253,6 @@ enum Worker {
     Running,
     /// Its event stream ended.
     Closed,
-}
-
-fn channel_activity_text(actor: &str, kind: ChannelActivityKind) -> String {
-    fn with_detail(actor: &str, action: &str, detail: Option<String>) -> String {
-        match detail.filter(|detail| !detail.is_empty()) {
-            Some(detail) => format!("{actor} {action} ({detail})"),
-            None => format!("{actor} {action}"),
-        }
-    }
-
-    match kind {
-        ChannelActivityKind::Joined { mask } => with_detail(actor, "has joined", mask),
-        ChannelActivityKind::Left { reason } => with_detail(actor, "has left", reason),
-        ChannelActivityKind::Quit { reason } => with_detail(actor, "has quit", reason),
-        ChannelActivityKind::NickChanged { to } => format!("{actor} is now known as {to}"),
-        ChannelActivityKind::ModeChanged { modes, .. } => {
-            format!("{actor} has changed mode: {modes}")
-        }
-        ChannelActivityKind::Kicked {
-            reason, own: true, ..
-        } => with_detail("You were kicked from the channel by", actor, reason),
-        ChannelActivityKind::Kicked { target, reason, .. } => {
-            with_detail(&format!("{target} was kicked by"), actor, reason)
-        }
-        ChannelActivityKind::JoinFailed { banned, reason, .. } => {
-            if banned {
-                format!("Cannot join: you are banned from this channel ({reason})")
-            } else {
-                format!("Cannot join: {reason}")
-            }
-        }
-    }
 }
 
 /// The valid channel names a typed `/join` command lists; none for any other
@@ -1006,91 +973,13 @@ fn i18n_error(language: Language, key: Key) -> String {
     Localizer::new(language).text(key)
 }
 
-fn start_webui_server(
-    settings: &cayenchat_storage::Experimental,
-    snapshot: cayenchat_webui_server::SnapshotStore,
-) -> Result<cayenchat_webui_server::Server, String> {
-    if settings.webui_port == 0 {
-        return Err("HTTP port must be between 1 and 65535".into());
-    }
-    let allowed_origins =
-        cayenchat_webui_server::parse_proxy_origins(&settings.webui_proxy_origins)?;
-    cayenchat_webui_server::Server::bind(settings.webui_port, snapshot, allowed_origins)
-        .map_err(|error| error.to_string())
-}
-
-fn serve_webui_snapshot_requests(
-    mut requests: cayenchat_webui_server::SnapshotRequests,
-    cx: &mut Context<ChatWindow>,
-) -> Task<()> {
-    cx.spawn(async move |chat, cx| {
-        while let Some(reply) = requests.recv().await {
-            let encoding = chat.update(cx, |chat, cx| {
-                let network_labels = chat
-                    .state
-                    .networks()
-                    .iter()
-                    .map(|network| {
-                        let label = chat
-                            .sessions
-                            .get(&network.id)
-                            .and_then(|session| chat.saved.profile(&session.profile_id))
-                            .map(|profile| profile.display_name.trim())
-                            .filter(|name| !name.is_empty())
-                            .unwrap_or("Network")
-                            .to_owned();
-                        (network.id.0, label)
-                    })
-                    .collect::<Vec<_>>();
-                let snapshot = cayenchat_webui_server::Snapshot::from_state_with_labels(
-                    &chat.state,
-                    &network_labels,
-                );
-                cx.background_spawn(async move { snapshot.encode() })
-            });
-            let snapshot = match encoding {
-                Ok(encoding) => match encoding.await {
-                    Ok(snapshot) => Some(snapshot),
-                    Err(error) => {
-                        log::warn!("WebUI snapshot could not be encoded: {error}");
-                        None
-                    }
-                },
-                Err(_) => None,
-            };
-            let _ = reply.send(snapshot.ok_or(()));
-        }
-    })
-}
-
-fn watch_webui_server_failure(
-    failure: cayenchat_webui_server::ServerFailure,
-    generation: u64,
-    cx: &mut Context<ChatWindow>,
-) -> Task<()> {
-    cx.spawn(async move |chat, cx| {
-        if let Ok(error) = failure.await {
-            let _ = chat.update(cx, |chat, cx| {
-                if chat.webui_generation == generation && chat.webui_server.is_some() {
-                    chat.webui_server = None;
-                    chat.webui_snapshot_task = None;
-                    chat.webui_error = Some(error);
-                    cx.notify();
-                }
-            });
-        }
-    })
-}
-
 struct ChatWindow {
     state: AppState,
-    webui_snapshot: cayenchat_webui_server::SnapshotStore,
-    webui_server: Option<cayenchat_webui_server::Server>,
-    webui_config: Option<(bool, u16, String)>,
-    webui_error: Option<String>,
-    webui_snapshot_task: Option<Task<()>>,
-    webui_status_task: Option<Task<()>>,
-    webui_generation: u64,
+    /// Stable IDs assigned at the IRC adapter boundary and shared by every
+    /// consumer of this host's event stream.
+    conversation_ids: irc_events::ConversationIds,
+    /// The local read-only HTTP service (#1570).
+    webui: webui::WebuiService,
     /// The logs, views of their own that keep their scroll positions,
     /// selection and rows.
     channel_log: Entity<ChannelLog>,
@@ -1108,7 +997,7 @@ struct ChatWindow {
     // title) after the event batch.
     join_selected: Option<ConversationId>,
     /// Editing, focus and sent history for each conversation.
-    draft_input: Entity<draft_input::DraftInput>,
+    draft_input: Entity<DraftInput>,
     /// The error of the open member prompt, drawn inside it. Errors anywhere
     /// else go to `notices`, never into the draft row (#528).
     prompt_feedback: Option<String>,
@@ -1201,7 +1090,7 @@ struct ChatWindow {
     translate_ipc: Option<translate_ipc::TranslateIpc>,
     /// The helper that watches for a text copied twice (#1179); running only
     /// while the translation and its own switch are on.
-    copy_helper: Option<copy_helper::Helper>,
+    copy_helper: Option<cayenchat_translate_ui::copy_helper::Helper>,
     /// A multi-line paste waiting for the next frame, which has the window to
     /// ask about it in (the draft inputs are made without one).
     pending_paste: Option<(Entity<TextInput>, String)>,
@@ -1361,7 +1250,6 @@ struct ChannelMenu {
     position: Point<Pixels>,
     network: NetworkId,
     conversation: ConversationId,
-    channel: String,
     joined: bool,
     /// A private conversation offers Close instead of Join and Part.
     private: bool,
@@ -1377,10 +1265,9 @@ struct ChannelMenu {
 struct LogMenu {
     position: Point<Pixels>,
     network: NetworkId,
-    /// The log clicked: a conversation, or a server's own log (then
-    /// `channel` is empty and the channel entries are left out).
+    /// The log clicked: a conversation, or a server's own log (then the
+    /// channel entries are left out).
     source: Selection,
-    channel: String,
     private: bool,
     sender: Option<String>,
     /// The URL under the pointer when the menu was opened, which "Copy URL"
@@ -1452,6 +1339,15 @@ struct MemberPrompt {
     position: Option<Point<Pixels>>,
     network: NetworkId,
     nickname: String,
+    /// For a channel mode or topic prompt, the conversation it was opened
+    /// on. `nickname` is the name that conversation was joined under then;
+    /// the prompt sends only while the Adapter still says so.
+    channel: Option<ConversationId>,
+    /// For a private message opened on the peer of a private conversation,
+    /// that conversation. The message goes only while the Adapter still holds
+    /// `nickname` as its peer: a row left history-only by a rename collision
+    /// must not reach whoever holds the nickname now.
+    peer: Option<ConversationId>,
     kind: MemberPromptKind,
     input: Entity<TextInput>,
     /// Set when opened without a window; render focuses the input.
@@ -1636,9 +1532,10 @@ impl ChatWindow {
     fn selected_channel_look(&self) -> Option<&ChannelLook> {
         let channel = self.state.selected_channel()?;
         let profile = &self.sessions.get(&channel.network)?.profile_id;
-        let mapping = self.state.name_rule(channel.network);
+        // The same entry the settings window of this conversation writes.
+        let (name, mapping) = self.channel_settings_target(channel.network, channel.id)?;
         self.appearance
-            .channel_look(profile, &channel.name, |a, b| mapping.same(a, b))
+            .channel_look(profile, &name, |a, b| mapping.same(a, b))
     }
 
     fn selected_network_id(&self) -> Option<NetworkId> {
@@ -1654,57 +1551,11 @@ impl ChatWindow {
         settings: &cayenchat_storage::Experimental,
         cx: &mut Context<Self>,
     ) {
-        let config = (
-            settings.webui_enabled,
-            settings.webui_port,
-            settings.webui_proxy_origins.clone(),
-        );
-        if self.webui_config.as_ref() == Some(&config) {
-            return;
-        }
-        self.webui_generation = self.webui_generation.wrapping_add(1);
-        let generation = self.webui_generation;
-        self.webui_server = None;
-        self.webui_snapshot_task = None;
-        self.webui_status_task = None;
-        self.webui_config = Some(config);
-        self.webui_error = None;
-        if settings.webui_enabled {
-            let (snapshot, requests) = cayenchat_webui_server::SnapshotStore::requesting();
-            self.webui_snapshot = snapshot.clone();
-            match start_webui_server(settings, snapshot) {
-                Ok(mut server) => {
-                    let failure = server.take_failure_receiver();
-                    self.webui_server = Some(server);
-                    self.webui_snapshot_task = Some(serve_webui_snapshot_requests(requests, cx));
-                    self.webui_status_task =
-                        failure.map(|failure| watch_webui_server_failure(failure, generation, cx));
-                }
-                Err(error) => {
-                    log::warn!("WebUI HTTP service could not start: {error}");
-                    self.webui_error = Some(error);
-                    self.webui_snapshot = cayenchat_webui_server::SnapshotStore::default();
-                }
-            }
-        } else {
-            self.webui_snapshot = cayenchat_webui_server::SnapshotStore::default();
-        }
-        cx.notify();
+        self.webui.apply(settings, cx);
     }
 
     pub(crate) fn webui_status(&self) -> Option<Result<String, String>> {
-        if !self
-            .webui_config
-            .as_ref()
-            .is_some_and(|(enabled, _, _)| *enabled)
-        {
-            return None;
-        }
-        match (&self.webui_server, &self.webui_error) {
-            (Some(server), _) => Some(Ok(format!("http://{}/api/snapshot", server.address()))),
-            (_, Some(error)) => Some(Err(error.clone())),
-            _ => Some(Err("HTTP listener is unavailable".into())),
-        }
+        self.webui.status()
     }
 
     fn with_settings(
@@ -1742,56 +1593,16 @@ impl ChatWindow {
             .into_iter()
             .filter_map(|profile| network_of(&profile))
             .collect();
-        let state = AppState::with_networks(networks);
-        let (webui_snapshot, webui_snapshot_requests) = if saved.experimental.webui_enabled {
-            let (snapshot, requests) = cayenchat_webui_server::SnapshotStore::requesting();
-            (snapshot, Some(requests))
-        } else {
-            (cayenchat_webui_server::SnapshotStore::default(), None)
-        };
-        let webui_config = Some((
-            saved.experimental.webui_enabled,
-            saved.experimental.webui_port,
-            saved.experimental.webui_proxy_origins.clone(),
-        ));
-        let (mut webui_server, webui_error) = if saved.experimental.webui_enabled {
-            match start_webui_server(&saved.experimental, webui_snapshot.clone()) {
-                Ok(server) => (Some(server), None),
-                Err(error) => {
-                    log::warn!("WebUI HTTP service could not start: {error}");
-                    (None, Some(error))
-                }
-            }
-        } else {
-            (None, None)
-        };
-        let mut inputs = HashMap::new();
+        let mut conversation_ids = irc_events::ConversationIds::empty();
+        let channel_ids = networks
+            .iter()
+            .flat_map(|net| conversation_ids.initial_channels(net))
+            .collect();
+        let state = AppState::with_networks_and_ids(networks, channel_ids);
         let placeholder = draft_placeholder(&i18n, saved.send_key);
-        for key in std::iter::once(Selection::None)
-            .chain(
-                state
-                    .networks()
-                    .iter()
-                    .map(|server| Selection::Server(server.id)),
-            )
-            .chain(
-                state
-                    .conversations()
-                    .iter()
-                    .map(|channel| Selection::Channel(channel.id)),
-            )
-        {
-            inputs.insert(
-                key,
-                cx.new(|cx| {
-                    let mut input = TextInput::new_live(&placeholder, cx);
-                    input.enable_upload_action();
-                    input
-                }),
-            );
-        }
         let selection = state.selection();
-        let draft_input = cx.new(|cx| draft_input::DraftInput::new(selection, inputs, cx));
+        let draft_input =
+            cx.new(|cx| DraftInput::new(selection, draft_selections(&state), &placeholder, cx));
         window.focus(
             &draft_input
                 .read(cx)
@@ -1809,24 +1620,12 @@ impl ChatWindow {
         });
         let chat = cx.entity();
         let log_focus = cx.focus_handle();
-        let webui_snapshot_task = if webui_server.is_some() {
-            webui_snapshot_requests.map(|requests| serve_webui_snapshot_requests(requests, cx))
-        } else {
-            None
-        };
-        let webui_status_task = webui_server
-            .as_mut()
-            .and_then(cayenchat_webui_server::Server::take_failure_receiver)
-            .map(|failure| watch_webui_server_failure(failure, 0, cx));
+        let mut webui = webui::WebuiService::default();
+        webui.apply(&saved.experimental, cx);
         let mut this = Self {
             state,
-            webui_snapshot,
-            webui_server,
-            webui_config,
-            webui_error,
-            webui_snapshot_task,
-            webui_status_task,
-            webui_generation: 0,
+            conversation_ids,
+            webui,
             channel_log: cx.new(|cx| ChannelLog::new(&chat, log_focus.clone(), cx)),
             combined_log: cx.new(|cx| CombinedLog::new(&chat, cx)),
             member_list: cx.new(|cx| member_list::MemberList::new(&chat, cx)),
@@ -2250,6 +2049,55 @@ impl ChatWindow {
             )
     }
 
+    /// The settings spelling of channel `id` and the rule its saved entries
+    /// are matched with. The spelling is the registered name or the joined
+    /// one, whichever the Adapter's configured-name match resolves to `id`
+    /// (so a registered name another conversation holds is never taken). When
+    /// another channel's name compares equal under the server's rule, entries
+    /// match exactly, so this conversation never reads or writes the other's.
+    pub(crate) fn channel_settings_target(
+        &self,
+        network: NetworkId,
+        id: ConversationId,
+    ) -> Option<(String, cayenchat_model::names::NameRule)> {
+        let registered = self.state.conversation(id)?.name.clone();
+        // The names this conversation holds: registered, joined now, last
+        // joined (a channel we left still has its own settings).
+        let joined = self.conversation_ids.joined_name(network, id);
+        let last = self.conversation_ids.resume_name(network, id);
+        let name = std::iter::once(registered.as_str())
+            .chain(joined)
+            .chain(last)
+            .find(|name| {
+                self.conversation_ids
+                    .configured_match(&self.state, network, name)
+                    == Some(id)
+            })?
+            .to_owned();
+        let contested = self
+            .conversation_ids
+            .held_by_another(&self.state, network, id, &name);
+        let rule = self.state.name_rule(network);
+        let rule = if contested {
+            cayenchat_model::names::NameRule::EXACT
+        } else {
+            rule
+        };
+        Some((name, rule))
+    }
+
+    pub(crate) fn channel_tree_name(
+        &self,
+        network: NetworkId,
+        id: ConversationId,
+        registered_name: &str,
+    ) -> String {
+        self.conversation_ids
+            .joined_name(network, id)
+            .unwrap_or(registered_name)
+            .to_owned()
+    }
+
     /// Our current nickname on `network`.
     fn own_nickname(&self, network: NetworkId) -> Option<&str> {
         self.state.own_nickname(network)
@@ -2609,28 +2457,18 @@ impl ChatWindow {
     /// Creates draft inputs for servers and conversations that lack one.
     fn ensure_inputs(&mut self, cx: &mut Context<Self>) {
         let placeholder = draft_placeholder(&self.i18n, self.send_key);
-        // Selection::None has a draft too, shown while no server exists.
-        let keys: Vec<Selection> = std::iter::once(Selection::None)
-            .chain(
-                self.state
-                    .networks()
-                    .iter()
-                    .map(|server| Selection::Server(server.id)),
-            )
-            .chain(
-                self.state
-                    .conversations()
-                    .iter()
-                    .map(|channel| Selection::Channel(channel.id)),
-            )
-            .collect();
         self.draft_input.update(cx, |draft, cx| {
-            draft.ensure_inputs(keys, &placeholder, cx);
+            draft.ensure_inputs(draft_selections(&self.state), &placeholder, cx);
         });
     }
 
     /// Drops UI state kept for conversations that no longer exist.
     fn forget_conversations(&mut self, removed: &[ConversationId], cx: &mut Context<Self>) {
+        self.conversation_ids.forget(removed);
+        self.forget_conversation_views(removed, cx);
+    }
+
+    fn forget_conversation_views(&mut self, removed: &[ConversationId], cx: &mut Context<Self>) {
         for id in removed {
             self.draft_input.update(cx, |draft, _| {
                 draft.forget(Selection::Channel(*id));
@@ -2831,7 +2669,36 @@ impl ChatWindow {
                 self.translate_dialog = None;
             }
         }
-        let removed = self.state.sync_networks(&networks);
+        let mut configured_ids = Vec::new();
+        let mut ambiguous = Vec::new();
+        for network in &networks {
+            if !self.state.networks().iter().any(|n| n.id == network.id) {
+                configured_ids.extend(self.conversation_ids.initial_channels(network));
+                continue;
+            }
+            for (name, id) in self.conversation_ids.configured_channels(
+                &self.state,
+                network.id,
+                network.channels.clone(),
+            ) {
+                match id {
+                    Some(id) => configured_ids.push((network.id, name, id)),
+                    None => ambiguous.push((network.id, name)),
+                }
+            }
+        }
+        let removed = self
+            .state
+            .sync_networks_with_ids(&networks, &configured_ids);
+        self.log_ambiguous_channel_settings(&ambiguous);
+        // A configured name the state made no row for is held by nothing: it
+        // must not match a later JOIN, nor pile up over repeated edits.
+        let unused: Vec<_> = configured_ids
+            .iter()
+            .map(|(_, _, id)| *id)
+            .filter(|id| self.state.conversation(*id).is_none())
+            .collect();
+        self.conversation_ids.forget(&unused);
         self.restore_channel_orders();
         self.forget_conversations(&removed, cx);
         self.ensure_inputs(cx);
@@ -2987,8 +2854,40 @@ impl ChatWindow {
         self.nick_prompts.retain(|prompt| prompt.network != network);
         self.credential_prompts
             .retain(|prompt| prompt.network != network);
-        let removed = self.state.reset_network(network, config.channels.clone());
-        self.forget_conversations(&removed, cx);
+        let channels = self.conversation_ids.configured_channels(
+            &self.state,
+            network,
+            config.channels.clone(),
+        );
+        let ambiguous: Vec<_> = channels
+            .iter()
+            .filter(|(_, id)| id.is_none())
+            .map(|(name, _)| (network, name.clone()))
+            .collect();
+        let configured_ids: Vec<_> = channels.iter().filter_map(|(_, id)| *id).collect();
+        let existing: Vec<_> = self
+            .state
+            .conversations()
+            .iter()
+            .filter(|conversation| conversation.network == network && !conversation.is_private())
+            .map(|conversation| (conversation.name.clone(), conversation.id))
+            .collect();
+        let mut reset_channels: Vec<_> = channels
+            .into_iter()
+            .filter_map(|(name, id)| id.map(|id| (name, id)))
+            .collect();
+        reset_channels.extend(
+            existing
+                .into_iter()
+                .filter(|(_, id)| !configured_ids.contains(id)),
+        );
+        let kept: Vec<_> = reset_channels.iter().map(|(_, id)| *id).collect();
+        let removed = self.state.reset_network_with_ids(network, reset_channels);
+        self.conversation_ids.forget_except(&removed, &kept);
+        self.log_ambiguous_channel_settings(&ambiguous);
+        // A kept conversation starts with an empty log too.
+        let emptied: Vec<_> = removed.iter().chain(&kept).copied().collect();
+        self.forget_conversation_views(&emptied, cx);
         self.channel_log.update(cx, |log, _| {
             log.lists.remove(&Selection::Server(network));
         });
@@ -3469,7 +3368,11 @@ impl ChatWindow {
             .history_resume(network)
             .into_iter()
             .map(|resume| HistoryResume {
-                channel: resume.name,
+                channel: self
+                    .conversation_ids
+                    .resume_name(network, resume.conversation)
+                    .unwrap_or(&resume.name)
+                    .to_owned(),
                 after: MessageReference {
                     msgid: resume.native_id.map(|id| id.as_str().to_owned()),
                     time: resume.timestamp.map(Timestamp::to_system_time),
@@ -3800,17 +3703,14 @@ impl ChatWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let (source, network, channel, private) = match self.state.selected_channel() {
+        let (source, network, private) = match self.state.selected_channel() {
             Some(conversation) => (
                 Selection::Channel(conversation.id),
                 conversation.network,
-                conversation.name.clone(),
                 conversation.is_private(),
             ),
             None => match self.state.selection() {
-                Selection::Server(network) => {
-                    (Selection::Server(network), network, String::new(), false)
-                }
+                Selection::Server(network) => (Selection::Server(network), network, false),
                 _ => return,
             },
         };
@@ -3840,7 +3740,6 @@ impl ChatWindow {
             ),
             network,
             source,
-            channel,
             private,
             sender,
             url,
@@ -3940,14 +3839,24 @@ impl ChatWindow {
                 } else {
                     MemberPromptKind::Mode
                 };
-                self.show_member_prompt(
-                    menu.network,
-                    menu.channel.clone(),
-                    kind,
-                    menu.position,
-                    window,
-                    cx,
-                );
+                // The channel we are in under this row's ID, not the
+                // registered name another row may share.
+                let Selection::Channel(id) = menu.source else {
+                    return;
+                };
+                let Some(joined) = self
+                    .conversation_ids
+                    .send_channel_name(menu.network, id)
+                    .map(str::to_owned)
+                else {
+                    let error = self.i18n.text(Key::WaitJoin);
+                    self.report_sent(menu.network, Err(error), cx);
+                    return;
+                };
+                self.show_member_prompt(menu.network, joined, kind, menu.position, window, cx);
+                if let Some(prompt) = self.member_prompt.as_mut() {
+                    prompt.channel = Some(id);
+                }
                 if let Some(prompt) = self.member_prompt.as_ref().filter(|_| !initial.is_empty()) {
                     prompt.input.update(cx, |input, cx| {
                         input.set_text(&initial, cx);
@@ -3972,27 +3881,15 @@ impl ChatWindow {
             LogMenuChoice::Private => {
                 // Opens the conversation without sending anything.
                 if let Some(sender) = menu.sender {
-                    let key = cayenchat_irc_core::text::nickname_key(
-                        self.state.name_rule(menu.network),
-                        &sender,
-                    );
-                    for effect in self.state.dispatch(Command::OpenPrivate {
-                        network: menu.network,
-                        peer_key: &key,
-                        name: &sender,
-                    }) {
-                        if let CommandEffect::Select(id) = effect {
-                            self.ensure_inputs(cx);
-                            self.dispatch(Command::SelectChannel(id), window, cx);
-                        } else {
-                            let message = self.i18n.text(Key::PrivateConversationLimit);
-                            self.raise_error(
-                                Some(menu.network),
-                                message,
-                                notices::Origin::User,
-                                cx,
-                            );
-                        }
+                    if let Some(id) =
+                        self.conversation_ids
+                            .peer(&mut self.state, menu.network, &sender)
+                    {
+                        self.ensure_inputs(cx);
+                        self.dispatch(Command::SelectChannel(id), window, cx);
+                    } else {
+                        let message = self.i18n.text(Key::PrivateConversationLimit);
+                        self.raise_error(Some(menu.network), message, notices::Origin::User, cx);
                     }
                 }
             }
@@ -4004,25 +3901,38 @@ impl ChatWindow {
         let Some(menu) = self.channel_menu.take() else {
             return;
         };
-        self.join_or_part(menu.network, &menu.channel, join, cx);
+        if join {
+            let result = self.join_channel_id(menu.network, menu.conversation, cx);
+            self.report_sent(menu.network, result, cx);
+            cx.notify();
+        } else {
+            let result = self.part_channel_id(menu.network, menu.conversation);
+            self.report_sent(menu.network, result, cx);
+            cx.notify();
+        }
     }
 
-    /// Joins or parts `channel`, showing why it could not be done.
-    fn join_or_part(
+    fn part_channel_id(&self, network: NetworkId, id: ConversationId) -> Result<(), String> {
+        let name = self
+            .conversation_ids
+            .send_channel_name(network, id)
+            .ok_or_else(|| self.i18n.text(Key::WaitJoin))?;
+        let connection = self.registered_connection(network)?;
+        connection.send_command(&format!("/part {name}"), None)
+    }
+
+    fn join_channel_id(
         &mut self,
         network: NetworkId,
-        channel: &str,
-        join: bool,
+        id: ConversationId,
         cx: &mut Context<Self>,
-    ) {
-        let result = if join {
-            self.join_channel(network, channel, cx)
-        } else {
-            self.registered_connection(network)
-                .and_then(|connection| connection.send_command(&format!("/part {channel}"), None))
-        };
-        self.report_sent(network, result, cx);
-        cx.notify();
+    ) -> Result<(), String> {
+        let channel = self
+            .conversation_ids
+            .resume_name(network, id)
+            .ok_or_else(|| self.i18n.text(Key::SelectChannel))?
+            .to_owned();
+        self.join_channel(network, &channel, cx)
     }
 
     /// What the toolbar's buttons can do now. Computed when the chat state
@@ -4060,12 +3970,16 @@ impl ChatWindow {
         let Some(channel) = self.state.selected_channel().filter(|c| !c.is_private()) else {
             return;
         };
-        let (network, name, join) = (
-            channel.network,
-            channel.name.clone(),
-            !self.state.is_active_channel(channel.id),
-        );
-        self.join_or_part(network, &name, join, cx);
+        let (network, join) = (channel.network, !self.state.is_active_channel(channel.id));
+        if join {
+            let result = self.join_channel_id(network, channel.id, cx);
+            self.report_sent(network, result, cx);
+            cx.notify();
+        } else {
+            let result = self.part_channel_id(network, channel.id);
+            self.report_sent(network, result, cx);
+            cx.notify();
+        }
     }
 
     fn toolbar_whois(&mut self, cx: &mut Context<Self>) {
@@ -4100,20 +4014,33 @@ impl ChatWindow {
         let Some(channel) = self.state.selected_channel().filter(|c| !c.is_private()) else {
             return;
         };
+        let channel_id = channel.id;
         let topic = matches!(kind, MemberPromptKind::Topic);
         let initial = if topic {
             channel.topic.clone()
         } else {
             String::new()
         };
+        let Some(joined) = self
+            .conversation_ids
+            .send_channel_name(channel.network, channel.id)
+            .map(str::to_owned)
+        else {
+            let error = self.i18n.text(Key::WaitJoin);
+            self.report_sent(channel.network, Err(error), cx);
+            return;
+        };
         self.show_member_prompt(
             channel.network,
-            channel.name.clone(),
+            joined,
             kind,
             Self::centered_prompt_position(window),
             window,
             cx,
         );
+        if let Some(prompt) = self.member_prompt.as_mut() {
+            prompt.channel = Some(channel_id);
+        }
         if let Some(prompt) = self.member_prompt.as_ref().filter(|_| !initial.is_empty()) {
             prompt.input.update(cx, |input, cx| {
                 input.set_text(&initial, cx);
@@ -4170,8 +4097,20 @@ impl ChatWindow {
         else {
             return;
         };
-        let mapping = self.state.name_rule(menu.network);
-        self.open_channel_settings_window(&profile_id, &menu.channel, mapping, window, cx);
+        // A name that does not resolve to this conversation opens nothing.
+        let Some((name, mapping)) = self.channel_settings_target(menu.network, menu.conversation)
+        else {
+            cx.notify();
+            return;
+        };
+        self.open_channel_settings_window(
+            &profile_id,
+            &name,
+            mapping,
+            Some((menu.network, menu.conversation)),
+            window,
+            cx,
+        );
         cx.notify();
     }
 
@@ -4217,14 +4156,22 @@ impl ChatWindow {
             .selected_channel()
             .filter(|channel| !channel.is_private())
             .ok_or_else(not_channel)?;
-        let (conversation, name) = (channel.id, channel.name.clone());
+        let conversation = channel.id;
         let network = self.selected_network_id().ok_or_else(not_channel)?;
+        // The saved entry is the one this conversation's ID resolves to; the
+        // live connection is told the spelling joined now.
+        let (name, mapping) = self
+            .channel_settings_target(network, conversation)
+            .ok_or_else(not_channel)?;
+        let live_name = self
+            .conversation_ids
+            .send_channel_name(network, conversation)
+            .map_or_else(|| name.clone(), str::to_owned);
         let profile_id = self
             .sessions
             .get(&network)
             .map(|session| session.profile_id.clone())
             .ok_or_else(not_channel)?;
-        let mapping = self.state.name_rule(network);
         let same = |left: &str, right: &str| mapping.same(left, right);
         let profile = self.saved.profile(&profile_id).ok_or_else(not_channel)?;
         let server = profile.encoding;
@@ -4287,7 +4234,12 @@ impl ChatWindow {
                     .and_then(|session| session.irc.as_ref());
                 if let Some(connection) = connection {
                     connection
-                        .set_channel_encoding(&name, label(decode), label(encode), live_char_refs)
+                        .set_channel_encoding(
+                            &live_name,
+                            label(decode),
+                            label(encode),
+                            live_char_refs,
+                        )
                         .map_err(|error| {
                             if connection.utf8_only() {
                                 self.i18n.text(Key::CharsetUtf8only)
@@ -4303,7 +4255,7 @@ impl ChatWindow {
                         .and_then(|session| session.irc.as_ref())
                     {
                         let _ = connection.set_channel_encoding(
-                            &name,
+                            &live_name,
                             label(was_decode),
                             label(was_encode),
                             live_char_refs,
@@ -4400,7 +4352,18 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let channels = join_command_channels(command);
+        // The adapter's own answer for what is joined: a spelling shared by
+        // two rows must not be looked up by name again.
+        let channels: Vec<_> = join_command_channels(command)
+            .into_iter()
+            .map(|name| {
+                (
+                    name,
+                    self.conversation_ids
+                        .joined_channel(&self.state, network, name),
+                )
+            })
+            .collect();
         for effect in self.state.dispatch(Command::ExpectJoins {
             network,
             channels: &channels,
@@ -4502,7 +4465,12 @@ impl ChatWindow {
         let Some(menu) = self.take_member_menu(cx) else {
             return;
         };
+        let peer = (menu.private && matches!(kind, MemberPromptKind::PrivateMessage))
+            .then_some(menu.conversation);
         self.show_member_prompt(menu.network, menu.nickname, kind, menu.position, window, cx);
+        if let Some(prompt) = self.member_prompt.as_mut() {
+            prompt.peer = peer;
+        }
     }
 
     /// Opens a server-level prompt (join a channel, change nickname) where the
@@ -4526,6 +4494,17 @@ impl ChatWindow {
             })
             .unwrap_or_default();
         self.show_member_prompt(menu.network, nickname, kind, menu.position, window, cx);
+    }
+
+    /// Says in the server log that an auto-join entry matched several open
+    /// channels and was left unapplied: no conversation changed, none made.
+    fn log_ambiguous_channel_settings(&mut self, ambiguous: &[(NetworkId, String)]) {
+        for (network, name) in ambiguous {
+            let line = self
+                .i18n
+                .event_config_channel_ambiguous(&display::neutralize_bidi(name));
+            self.state.append_server_message(*network, line);
+        }
     }
 
     fn show_member_prompt(
@@ -4563,6 +4542,8 @@ impl ChatWindow {
             )),
             network,
             nickname,
+            channel: None,
+            peer: None,
             kind,
             input: input.clone(),
             focus_pending: false,
@@ -4738,8 +4719,25 @@ impl ChatWindow {
         }
         let value = prompt.input.read(cx).text().to_owned();
         let network = prompt.network;
+        let peer = prompt.peer;
         let kind = prompt.kind;
         let nickname = prompt.nickname.clone();
+        // A mode or topic goes to the channel the prompt was opened on, only
+        // while that conversation is still in it under the name shown.
+        if let Some(id) = prompt.channel
+            && self.conversation_ids.send_channel_name(network, id) != Some(nickname.as_str())
+        {
+            self.prompt_feedback = Some(self.i18n.text(Key::WaitJoin));
+            cx.notify();
+            return;
+        }
+        if let Some(id) = prompt.peer
+            && self.conversation_ids.peer_name(network, id) != Some(nickname.as_str())
+        {
+            self.prompt_feedback = Some(self.i18n.text(Key::SelectChannel));
+            cx.notify();
+            return;
+        }
         // A channel list without a key joins with the saved keys.
         let plain_join = matches!(kind, MemberPromptKind::Join)
             .then(|| channel_keys::plain_join_channels(&format!("/join {}", value.trim())))
@@ -4753,7 +4751,7 @@ impl ChatWindow {
                         Err(self.i18n.text(Key::MemberMessageRequired))
                     }
                     MemberPromptKind::PrivateMessage => {
-                        connection.send_private_message(&nickname, &value, false)
+                        connection.send_private_message_for(&nickname, &value, false, peer)
                     }
                     MemberPromptKind::Invite => connection.send_member_command(
                         &nickname,
@@ -5085,7 +5083,14 @@ impl ChatWindow {
         let Some(conversation) = self.state.conversation(id) else {
             return;
         };
-        let (network, channel) = (conversation.network, conversation.name.clone());
+        let network = conversation.network;
+        let Some(channel) = self
+            .conversation_ids
+            .resume_name(network, id)
+            .map(str::to_owned)
+        else {
+            return;
+        };
         let Some(connection) = self.sessions.get(&network).and_then(|s| s.irc.as_ref()) else {
             return;
         };
@@ -5525,7 +5530,10 @@ impl ChatWindow {
                 // A later roster of the channel in this batch replaces this
                 // one (large channels republish on every JOIN and PART);
                 // only who left in between still matters.
-                if let Some(id) = self.state.channel_id(network, channel) {
+                if let Some(id) =
+                    self.conversation_ids
+                        .joined_channel(&self.state, network, channel)
+                {
                     let rule = self.state.name_rule(network);
                     self.member_list.update(cx, |list, _| {
                         if list.selection.retain_present(rule, id, users) {
@@ -5666,7 +5674,11 @@ impl ChatWindow {
         let selected = self.state.selected_channel();
         let private_peer = selected
             .filter(|channel| channel.is_private())
-            .map(|channel| channel.name.clone());
+            .and_then(|channel| {
+                self.conversation_ids
+                    .peer_name(channel.network, channel.id)
+                    .map(str::to_owned)
+            });
         let network = self.selected_network_id();
         let connection = network
             .and_then(|network| self.sessions.get(&network))
@@ -5698,7 +5710,20 @@ impl ChatWindow {
             {
                 Err(self.i18n.text(Key::WaitRegistration))
             } else if text.starts_with('/') {
-                connection.send_command(text, selected.map(|channel| channel.name.as_str()))
+                let implicit_peer_target = selected.is_some_and(|channel| {
+                    channel.is_private()
+                        && private_peer.is_none()
+                        && command_uses_selected_peer(text)
+                });
+                if implicit_peer_target {
+                    Err(self.i18n.text(Key::SelectChannel))
+                } else {
+                    let target = private_peer.as_deref().or_else(|| {
+                        selected
+                            .and_then(|row| self.conversation_ids.joined_name(row.network, row.id))
+                    });
+                    connection.send_command_for(text, target, selected.map(|channel| channel.id))
+                }
             } else {
                 match self
                     .state
@@ -5706,18 +5731,26 @@ impl ChatWindow {
                     .pop()
                 {
                     Some(CommandEffect::SendMessage {
-                        target,
-                        private: true,
+                        network,
+                        conversation,
                         text,
                         notice,
-                        ..
-                    }) => connection.send_private_message(&target, &text, notice),
-                    Some(CommandEffect::SendMessage {
-                        target,
-                        text,
-                        notice,
-                        ..
-                    }) => connection.send_message(&target, &text, notice),
+                    }) => {
+                        if let Some(peer) = self.conversation_ids.peer_name(network, conversation) {
+                            connection.send_private_message_for(
+                                peer,
+                                &text,
+                                notice,
+                                Some(conversation),
+                            )
+                        } else if let Some(target) =
+                            self.conversation_ids.joined_name(network, conversation)
+                        {
+                            connection.send_message_for(target, &text, notice, Some(conversation))
+                        } else {
+                            Err(self.i18n.text(Key::SelectChannel))
+                        }
+                    }
                     Some(CommandEffect::Refused(Refusal::NotJoined)) => {
                         Err(self.i18n.text(Key::WaitJoin))
                     }
@@ -5884,6 +5917,23 @@ enum Submit {
     Key { ctrl: bool },
     /// The NOTICE key from the settings.
     Notice,
+}
+
+// An empty server list still has a draft.
+fn draft_selections(state: &AppState) -> impl Iterator<Item = Selection> {
+    std::iter::once(Selection::None)
+        .chain(
+            state
+                .networks()
+                .iter()
+                .map(|server| Selection::Server(server.id)),
+        )
+        .chain(
+            state
+                .conversations()
+                .iter()
+                .map(|channel| Selection::Channel(channel.id)),
+        )
 }
 
 /// The hint in an empty draft, naming the key that sends.
@@ -6349,146 +6399,14 @@ impl Render for ChatWindow {
     }
 }
 
-/// The input method of the channel log: the log holds no text, so it stands in
-/// for the selected draft. Every call, queries and unmarking included, goes to
-/// the draft so ranges and the composition state stay consistent, and anything
-/// that changes text also moves focus there. Plain typing arrives here too
-/// (unhandled key presses fall through to the input handler), so the first key
-/// still reaches the platform input method. The handler is swapped only at the
-/// next frame, so the calls before it keep arriving here.
-impl EntityInputHandler for ChatWindow {
-    fn text_for_range(
-        &mut self,
-        range: Range<usize>,
-        actual: &mut Option<Range<usize>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<String> {
-        let input = self.draft_for_log_input(cx)?;
-        input.update(cx, |input, cx| {
-            input.text_for_range(range, actual, window, cx)
-        })
-    }
-
-    fn selected_text_range(
-        &mut self,
-        ignore_disabled_input: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<UTF16Selection> {
-        let input = self.draft_for_log_input(cx)?;
-        input.update(cx, |input, cx| {
-            input.selected_text_range(ignore_disabled_input, window, cx)
-        })
-    }
-
-    fn marked_text_range(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Range<usize>> {
-        let input = self.draft_for_log_input(cx)?;
-        input.update(cx, |input, cx| input.marked_text_range(window, cx))
-    }
-
-    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(input) = self.draft_for_log_input(cx) {
-            input.update(cx, |input, cx| input.unmark_text(window, cx));
-        }
-    }
-
-    fn replace_text_in_range(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(input) = self.draft_for_log_input(cx) {
-            window.focus(&input.focus_handle(cx), cx);
-            input.update(cx, |input, cx| {
-                input.replace_text_in_range(range, text, window, cx)
-            });
-        }
-    }
-
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-        selected: Option<Range<usize>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(input) = self.draft_for_log_input(cx) {
-            window.focus(&input.focus_handle(cx), cx);
-            input.update(cx, |input, cx| {
-                input.replace_and_mark_text_in_range(range, text, selected, window, cx)
-            });
-        }
-    }
-
-    fn bounds_for_range(
-        &mut self,
-        range: Range<usize>,
-        bounds: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Bounds<Pixels>> {
-        let input = self.draft_for_log_input(cx)?;
-        input.update(cx, |input, cx| {
-            input.bounds_for_range(range, bounds, window, cx)
-        })
-    }
-
-    fn character_index_for_point(
-        &mut self,
-        point: gpui::Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<usize> {
-        let input = self.draft_for_log_input(cx)?;
-        input.update(cx, |input, cx| {
-            input.character_index_for_point(point, window, cx)
-        })
-    }
-}
-
 impl ChatWindow {
-    /// An invisible element that registers this window as the input method
-    /// while `focus` holds focus, so typing and IME composition in a pane that
-    /// holds no text reach the draft.
-    fn input_to_draft(&self, focus: &FocusHandle, cx: &mut Context<Self>) -> impl IntoElement {
-        let focus = focus.clone();
-        let window_entity = cx.entity();
-        canvas(
-            |_, _, _| {},
-            move |bounds, _, window, cx| {
-                window.handle_input(
-                    &focus,
-                    ElementInputHandler::new(bounds, window_entity.clone()),
-                    cx,
-                );
-            },
-        )
-        .absolute()
-        .size_full()
-    }
-
-    /// The draft that input arriving at the log is meant for.
-    fn draft_for_log_input(&self, cx: &App) -> Option<Entity<TextInput>> {
-        self.draft_input.read(cx).input(self.state.selection())
-    }
-
     fn draft_for(&self, selection: Selection, cx: &App) -> Entity<TextInput> {
         self.draft_input
             .read(cx)
             .input(selection)
             .expect("each selection has a draft input")
     }
-}
 
-impl ChatWindow {
     fn render_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme::current(cx);
         self.sync_log_lists(cx);
@@ -6666,7 +6584,7 @@ impl ChatWindow {
             .when_some(look.text, |d, color| d.text_color(color))
             .children(wallpaper)
             .children(log_frame(channel_log_bg, frame_slice.as_ref()))
-            .child(self.input_to_draft(&self.log_focus, cx))
+            .child(DraftInput::forward_from(&self.draft_input, &self.log_focus))
             .child(panes.channel_log.clone().cached(pane_style()))
             // After the log: it draws where the log's rows asked.
             .child(panes.preview_spinners.clone());
@@ -6720,7 +6638,10 @@ impl ChatWindow {
                 |d, size| d.text_size(size),
             )
             .children(members_wallpaper)
-            .child(self.input_to_draft(&self.members_focus, cx))
+            .child(DraftInput::forward_from(
+                &self.draft_input,
+                &self.members_focus,
+            ))
             .child(panes.member_list.clone().cached(pane_style()));
 
         let mut channel_log_pane = div()
@@ -6930,7 +6851,10 @@ impl ChatWindow {
                     .w_full()
                     .when(!tree_shown, |d| d.bg(theme.panes.channel_tree))
                     .children(tree_wallpaper)
-                    .child(self.input_to_draft(&self.tree_focus, cx))
+                    .child(DraftInput::forward_from(
+                        &self.draft_input,
+                        &self.tree_focus,
+                    ))
                     .child(AnyView::from(panes.channel_tree.clone()).cached(pane_style().w_full())),
             );
 
@@ -8426,12 +8350,24 @@ fn fixed_bindings(channel_modifier: ChannelNumberModifier, cx: &App) -> Vec<KeyB
             FocusPreviousField,
             Some("TranslateDialog > TextInput"),
         ),
-        KeyBinding::new("tab", FocusNextField, Some("TranslatePanel")),
-        KeyBinding::new("shift-tab", FocusPreviousField, Some("TranslatePanel")),
-        KeyBinding::new("tab", FocusNextField, Some("TranslatePanel > TextInput")),
+        KeyBinding::new(
+            "tab",
+            cayenchat_translate_ui::PanelFocusNext,
+            Some("TranslatePanel"),
+        ),
         KeyBinding::new(
             "shift-tab",
-            FocusPreviousField,
+            cayenchat_translate_ui::PanelFocusPrevious,
+            Some("TranslatePanel"),
+        ),
+        KeyBinding::new(
+            "tab",
+            cayenchat_translate_ui::PanelFocusNext,
+            Some("TranslatePanel > TextInput"),
+        ),
+        KeyBinding::new(
+            "shift-tab",
+            cayenchat_translate_ui::PanelFocusPrevious,
             Some("TranslatePanel > TextInput"),
         ),
         KeyBinding::new("tab", FocusNextField, Some("PasteDialog")),
@@ -8566,7 +8502,7 @@ fn main() {
     }
     // The clipboard watcher the app starts for itself (#1179).
     if args.get(1).is_some_and(|arg| arg == "copy-helper") {
-        std::process::exit(copy_helper::main(&args[2..]));
+        std::process::exit(cayenchat_translate_ui::copy_helper::main(&args[2..]));
     }
     diagnostics::init();
     #[cfg(target_os = "windows")]
@@ -8819,6 +8755,35 @@ fn main() {
                 }
             }
         });
+}
+
+fn command_uses_selected_peer(line: &str) -> bool {
+    let body = line.strip_prefix('/').unwrap_or_default().trim_start();
+    let mut parts = body.splitn(2, char::is_whitespace);
+    let verb = parts.next().unwrap_or_default().to_ascii_uppercase();
+    let rest = parts.next().unwrap_or_default().trim_start();
+    match verb.as_str() {
+        "ME" => true,
+        "MSG" | "PRIVMSG" | "NOTICE" => {
+            rest.starts_with(':') || rest.split_whitespace().count() < 2
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod selected_peer_command_tests {
+    use super::command_uses_selected_peer;
+
+    #[test]
+    fn distinguishes_implicit_peer_commands_from_explicit_targets() {
+        for command in ["/me waves", "/msg :hello", "/msg hello", "/notice :hello"] {
+            assert!(command_uses_selected_peer(command), "{command}");
+        }
+        for command in ["/msg carol hello", "/notice carol hello", "/join #room"] {
+            assert!(!command_uses_selected_peer(command), "{command}");
+        }
+    }
 }
 
 #[cfg(test)]

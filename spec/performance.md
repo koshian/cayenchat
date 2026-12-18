@@ -45,6 +45,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | No periodic timers while idle | registration progress/timeout timers stop at 001; the watchdog ends once connected; menu-bar hover polling runs only while the bar is hover-revealed | Idle CPU and wakeups stay near zero. The link still sends its own PING every 180 s per connection. |
 | All credential-store access (Keychain, Credential Manager, Secret Service, local file) runs on one `credential-store` thread, one job at a time; the UI thread only queues a job and receives the result as an event | `ui::secrets::run`, `Worker` (D087) | A permission dialog or a slow D-Bus answer cannot stop the window, and two threads cannot stop it by taking turns at the backend's lock (#638). The queue is unbounded but holds one job per user action or connection attempt; nothing polls. `a_slow_store_does_not_stop_the_window` gates a read and checks that the window keeps working. |
 | Per-channel log cap: 2,000 lines, trimmed to 1,000 when exceeded; server log the same | `app` `push_bounded` | Memory per log is bounded; trimming in chunks amortizes the shift. |
+| Shared event subscriptions: at most 8; at most 4,096 queued changes and an estimated 4 MiB of queued changes plus followed values per subscriber; the receiver holds no changes back (they queue after the sync end); sync snapshots up to 8 MiB, 2,000 conversations, 16 detailed conversations and 500 lines per detail | `app::stream::Hub`, `AppState::subscribe`, `AppState::follow`, `stream::Replica` | A slow subscriber loses its queue at once and its next poll says the subscription ended (no record of it is kept); it cannot back up event application or another subscriber. Member and line values are copied only when a subscriber follows that conversation. |
 | Diagnostics transcript: lines of the server log, whose limit it shares (`MAX_RETAINED`, 2,000 per server) | `AppState::append_diagnostic_message`, `push_bounded` | While the connection diagnostics are on every IRC line is recorded, so it must be bounded; the oldest 1,000 are dropped in one step past the limit. Wire lines may push out older server notices (D080). |
 | IRC lines reach the transcript only during registration or while the debug transcript is on | `irc-core` `Transcript`, `Connection::set_transcript` | An established session does no per-line formatting, allocation or extra event for the transcript, which halves the worker→UI events of incoming traffic. |
 | combined log: newest 1,000 lines held by other channels (any provenance or activity), rebuilt only when the last message sequence, the log revision (history insertions and edits) or the selection changes, by merging conversation tails newest-first | `ui` `SUB_LOG_LIMIT`, `sync_log_lists`, `newest_lines` | Keystrokes do not rebuild it, and the rebuild does not grow with every retained line when there are many conversations. |
@@ -54,7 +55,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | `LogList::sync` splices only rows whose sequences appeared or disappeared | `ui::log_list` | Measured row heights and scroll position survive appends, trims and channel switches. |
 | The four panes are separate views drawn with `AnyView::cached`; one window router sends redraws to panes whose displayed inputs changed | `ui` `ChatWindow::notify_changed_panes`, `log_view`, `member_list`, `tree_view` | A keystroke redraws only the window shell and the draft; a GPUI test (`typing_reuses_panes_and_new_messages_redraw_them`) asserts it. The logs own their selection, hover, emphasis and scroll state, and a change of it redraws that log alone. The member list compares the selected roster and avatar revisions, so line-only changes leave it cached. |
 | Message times stored as minutes (`TimeOfDay`); a retained `Message` is 64 bytes plus its sender and text | `model` | Smaller logs, one fewer allocation per line. |
-| Member changes are sent as deltas (the whole list only at the end of NAMES); a QUIT or NICK touches only the channels that listed the user; a delta is placed by binary search in the sorted list; roster sort keys computed once per member | `irc-core` `MemberTable`, `app` `member_joined` and the like, `sorted_members` | Large channels. |
+| Member changes are sent as deltas (the whole list only at the end of NAMES); a QUIT or NICK touches only the channels that listed the user; a delta is placed by binary search in the sorted list; roster sort keys computed once per member; IRC channel lookup uses the exact JOIN spelling or a folded-name index (an ambiguous fold resolves to nothing) | `irc-core` `MemberTable` and `PresenceIndex`, `sorted_members` | Large channels and late CASEMAPPING changes. |
 | Linux: bounded per-word shaping cache (swept every 128 lines, entries unused for four sweeps dropped). **Not applied since GPUI 0.3.12 (D094):** the cache key lacks the text direction | `vendor/gpui` (0.2.2 reference), see `PATCHES.md` | A channel switch does not reshape every newly visible line from scratch (issue #5). |
 | Image previews are requested only by channel-log rows being drawn; one application-wide `PreviewCache` bounds loads, queue, records and decoded bytes; loads run on GPUI's background executor | `media::cache`, `ui::previews` | Links are found once when a message's text is set (`app::links`); requesting, fetching and decoding image previews costs nothing until a row is on screen; nothing exists while previews are off (no timer, thread or HTTP agent). |
 | A preview reserves its full height only once the fetcher has confirmed an image (final 200 with an image type other than SVG); until then the row is a plain text link, with one status line once the load is slow (200 ms) or has failed (D110); rows whose height changes get only their own measured height replaced | `ui::previews`, `LogList::invalidate` | Images arriving do not move the scroll anchor, reset the list or relayout the history. |
@@ -74,6 +75,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | Received IRC line | 16 KiB including the line ending | per connection | Enforced by the vendored irc-proto codec while reading; a longer line ends the connection. Also bounds the text of every message. |
 | Worker→UI events | 512 | per connection | Back-pressure, not a drop. |
 | UI→worker commands | 128 | per connection | `try_send`; a full queue rejects the command. |
+| XIM (D114) | 8 input contexts, 256 waiting key events | per XIM connection | Each IC bounds incremental preedit at 16,384 characters. Waiting keys carry a weak editor callback and selection offsets. The oldest inactive IC is destroyed first. Excess keys are dropped. |
 | Outgoing queue of the link | 1024 messages and 1 MiB | per connection | `irc-core` `transport::Sender`; every send, automatic PONGs included, passes it. A full queue fails with `OutgoingQueueFull` and the message is not queued. `QUIT` alone is always admitted (#678). |
 | Pasted lines (irc-core) | 100 lines per `send_lines` (one command); 4 sent at once, then one per 2 s; at most 228 waiting | per connection | The worker holds the rest and a timer runs only while some wait (like the CTCP AVATAR queries). A message typed meanwhile waits behind them to keep the order. Waiting lines are dropped when the link ends and not sent on the next connection. The rate follows irssi's default and keeps Excess Flood servers (IRCnet ircd, ratbox, hybrid) from cutting the link and fakelag servers (Ergo, solanum) from delaying PING replies (#629). |
 | WHOIS collection | 32 nicknames × 512 items; 256 KiB of channel-entry bytes and 256 KiB of extra lines in total | per connection | Channel entries and extra lines (320, 671 and the like) that do not fit are skipped; later fitting entries on the same 319 line are retained; end-of-WHOIS (318) still completes the collected reply. |
@@ -182,6 +184,16 @@ with `rustc 1.99.1` measured the 256-event batch at 1,788, 1,917 and 1,905 µs
 (median 1,905 µs). The existing baseline records 2,001–2,094 µs for the same
 batch. This shows no event-batch regression; the runs were not paired against
 a fresh build of the parent commit.
+
+### Conversation log channel identity (#1653, 2026-12-18)
+
+Three release runs of the same headless `perf_baseline` test on Linux x86_64,
+`rustc 1.99.1`, measured the 256-event batch at 1,707.6, 1,806.4 and 1,749.6 µs
+(median 1,749.6 µs), within the previously recorded 1,788–1,917 µs range. This
+fixture leaves conversation logging off, so the new ID-to-joined-name lookup
+is skipped by the existing logging gate; it checks that carrying the resolved
+ID adds no cost to the default receive path. The opt-in log path is covered by
+the file-output regression tests, not by this timing.
 
 ### Scenarios and load
 
@@ -2299,3 +2311,55 @@ the daemon that memory goes back to the system when it exits.
 
 Not measured: macOS, Windows and FreeBSD, any GPU, the `dist` build with the
 dynamic backends, a cold page cache, and the 8B and 31B models.
+
+## Joined roster resolution after a late CASEMAPPING change (#1641)
+
+`irc-core` resolves a channel spelling to its JOIN-owned membership: an exact
+spelling takes the direct path, while alternate spellings and unjoined names use
+a folded-key index.
+
+The ignored `presence::cost::channel_resolution_cost` probe resolved 2,000
+joined channels 100,000 times per case in three release runs. Medians were
+5.38 ms for exact JOIN spelling, 6.23 ms for an ASCII-case variant and 15.45
+ms for an unjoined name. In the same runs, a single folded `HashMap` lookup
+(the former per-connection lookup shape) took 13.00 ms, 16.82 ms and 8.08 ms,
+respectively. These are isolated lookup timings rather than message handling;
+the absent-name path now has two constant-time index probes. The earlier review
+measured whole Presence queries at roughly 1.5 s per 10,000 alternate or absent
+lookups when those fell back to scanning all 2,000 channels. This index removes
+that channel-count-dependent scan.
+
+## IRC adapter conversation lookup (#1625)
+
+The IRC adapter indexes folded names by network, retaining all candidate IDs.
+Ordinary events inspect only the matching bucket when choosing a destination.
+A rule change rebuilds that network's buckets from the original spellings.
+
+One headless Linux run of `perf_baseline_short_urls` per revision in the
+unoptimized test profile, on the same host with one network and ten channels.
+Times are median / p95 in milliseconds. The comparison uses the same base
+before the unrelated translation helper merge.
+
+| Operation | b7b57b73 | With adapter IDs |
+| --- | ---: | ---: |
+| 256 events, 100 samples | 30.75 / 32.24 | 27.93 / 33.83 |
+| 32 roster changes, 20 samples | 9.52 / 10.24 | 7.35 / 7.95 |
+| Typing, 300 samples | 3.70 / 4.77 | 3.93 / 4.66 |
+
+The event median fell and its p95 rose. This single debug run is a smoke
+check only. Release performance and large channel lists remain unmeasured.
+
+## Shared event subscription fan-out (#1628)
+
+Release-mode app probe, Linux x86_64 (6.12, rustc 1.99.1), three runs per
+case and three invocations; reported values are the median of the invocation
+medians. Each run appended 10,000 retained activity lines to one conversation.
+The no-subscriber case is the idle-stream baseline; the other cases
+drained and applied each change to one or two `Replica`s before processing the
+next line. After the re-sync and scope fixes in PR #1698, the median across
+the three invocation medians was 1,462 µs with no subscribers, 4,731 µs with
+one, and 7,004 µs with two. That is 3.2× and 4.8× the no-subscriber time,
+respectively, or 2.11 million and 1.43 million lines per second including receiver
+application. The absolute fan-out cost was 3.27 ms and 5.54 ms per 10,000
+lines. This isolates the app event and replica paths;
+it does not measure IRC transport, serialization or rendering.

@@ -36,6 +36,7 @@ fn right_click_on_self_closes_the_peer_menu(cx: &mut TestAppContext) {
         let peer = MemberMenu {
             position: point(px(0.), px(0.)),
             network,
+            conversation: chat.state.channel_id(network, "#a").unwrap(),
             nickname: "bob".into(),
             channel: "bob".into(),
             private: true,
@@ -64,6 +65,7 @@ fn ctcp_submenu_opens_and_closes_without_closing_the_menu(cx: &mut TestAppContex
         let channel = MemberMenu {
             position: point(px(0.), px(0.)),
             network: NetworkId(1),
+            conversation: chat.state.channel_id(NetworkId(1), "#a").unwrap(),
             nickname: "bob".into(),
             channel: "#a".into(),
             private: false,
@@ -80,4 +82,98 @@ fn ctcp_submenu_opens_and_closes_without_closing_the_menu(cx: &mut TestAppContex
         MEMBER_CTCP_ITEMS.map(|(_, tag)| tag),
         ["PING", "TIME", "VERSION", "USERINFO", "CLIENTINFO"]
     );
+}
+
+/// The private-message prompt of a peer menu goes only to the person the
+/// conversation still means: after a rename collision the old row is history
+/// only, and the nickname now belongs to someone else.
+#[gpui::test]
+fn a_member_menu_message_is_refused_once_a_rename_took_the_peer_name(cx: &mut TestAppContext) {
+    use cayenchat_irc_core::{MessageEvent, RosterEvent};
+    crate::support::install_test_globals(cx);
+    let settings = crate::settings_with_channels("#a");
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    let network = NetworkId(1);
+    let pm = |sender: &str| {
+        Event::Message(MessageEvent::PrivateMessage {
+            sender: sender.into(),
+            text: "hi".into(),
+            notice: false,
+            server_time: None,
+            msgid: None,
+            account: None,
+            replayed: false,
+        })
+    };
+    chat.update_in(cx, |chat, window, cx| {
+        chat.handle_events(
+            network,
+            vec![
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
+                    nickname: "me".into(),
+                }),
+                pm("bob"),
+                pm("alice"),
+            ],
+            Worker::Running,
+            cx,
+        );
+        let old_bob = chat.state.private_id(network, "bob").unwrap();
+        let peer = MemberMenu {
+            position: point(px(0.), px(0.)),
+            network,
+            conversation: old_bob,
+            nickname: "bob".into(),
+            channel: "bob".into(),
+            private: true,
+            group: Vec::new(),
+            ctcp_open: false,
+        };
+        open(chat, peer, cx);
+        chat.open_member_prompt(super::MemberPromptKind::PrivateMessage, window, cx);
+        assert_eq!(chat.member_prompt.as_ref().unwrap().peer, Some(old_bob));
+        // Alice takes the nickname; the old bob's row is history only.
+        chat.handle_event(
+            network,
+            Event::Roster(RosterEvent::UserNickChanged {
+                from: "alice".into(),
+                to: "bob".into(),
+            }),
+            cx,
+        );
+        assert_eq!(chat.conversation_ids.peer_name(network, old_bob), None);
+        chat.member_prompt
+            .as_ref()
+            .unwrap()
+            .input
+            .update(cx, |input, cx| input.set_text("secret", cx));
+        chat.submit_member_prompt(window, cx);
+        assert!(chat.member_prompt.is_some(), "the prompt stays open");
+        assert!(chat.prompt_feedback.is_some());
+
+        // The same menu opened after the collision must also keep the old ID;
+        // dropping it would disable the send-time check.
+        chat.member_prompt = None;
+        open(
+            chat,
+            MemberMenu {
+                position: point(px(0.), px(0.)),
+                network,
+                conversation: old_bob,
+                nickname: "bob".into(),
+                channel: "bob".into(),
+                private: true,
+                group: Vec::new(),
+                ctcp_open: false,
+            },
+            cx,
+        );
+        chat.open_member_prompt(super::MemberPromptKind::PrivateMessage, window, cx);
+        assert_eq!(chat.member_prompt.as_ref().unwrap().peer, Some(old_bob));
+        chat.submit_member_prompt(window, cx);
+        assert!(chat.member_prompt.is_some());
+        assert!(chat.prompt_feedback.is_some());
+    });
 }

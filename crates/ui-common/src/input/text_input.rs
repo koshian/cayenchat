@@ -206,6 +206,8 @@ pub fn extra_line_height(font_size: f32) -> f32 {
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
+    // Distinguish a moved selection from text changed since an IME key press.
+    revision: u64,
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -557,7 +559,7 @@ impl TextInput {
 
     pub fn clear_after_send(&mut self, cx: &mut Context<Self>) {
         self.clipboard_read = None;
-        self.content = "".into();
+        self.set_content("".into());
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -602,7 +604,7 @@ impl TextInput {
             Some(hooks) => (hooks.link_insertion)(before, after, link),
             None => link.to_owned(),
         };
-        self.content = (self.content[..at].to_owned() + &text + &self.content[at..]).into();
+        self.set_content((self.content[..at].to_owned() + &text + &self.content[at..]).into());
         self.selected_range = at..at;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -610,9 +612,14 @@ impl TextInput {
         cx.notify();
     }
 
+    fn set_content(&mut self, content: SharedString) {
+        self.content = content;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub fn set_text(&mut self, value: &str, cx: &mut Context<Self>) {
         self.clipboard_read = None;
-        self.content = value.to_owned().into();
+        self.set_content(value.to_owned().into());
         self.selected_range = value.len()..value.len();
         self.selection_reversed = false;
         self.marked_range = None;
@@ -634,7 +641,7 @@ impl TextInput {
         while !value.is_char_boundary(cursor) {
             cursor -= 1;
         }
-        self.content = value.to_owned().into();
+        self.set_content(value.to_owned().into());
         self.selected_range = cursor..cursor;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -965,7 +972,7 @@ impl TextInput {
     }
 
     fn restore(&mut self, snapshot: EditSnapshot, cx: &mut Context<Self>) {
-        self.content = snapshot.content;
+        self.set_content(snapshot.content);
         self.selected_range = snapshot.selection;
         self.selection_reversed = snapshot.reversed;
         self.marked_range = None;
@@ -1458,6 +1465,58 @@ fn whitespace_around(text: &str, offset: usize) -> Range<usize> {
 }
 
 impl EntityInputHandler for TextInput {
+    fn input_target(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::InputTarget> {
+        let weak = cx.weak_entity();
+        let revision = self.revision;
+        let selection = self.selected_range.clone();
+        Some(gpui::InputTarget::new(
+            cx.entity_id(),
+            window,
+            cx,
+            move |edit, window, cx| {
+                let Some(input) = weak.upgrade() else { return };
+                input.update(cx, |input, cx| {
+                    // Use the original byte range only for the first edit and only
+                    // while valid. Subsequent draws use the editor's live mark.
+                    let original_range = || {
+                        (input.revision == revision
+                            && input.marked_range.is_none()
+                            && input.selected_range != selection)
+                            .then(|| input.range_to_utf16(&selection))
+                    };
+                    match edit {
+                        gpui::InputEdit::Commit(text) => {
+                            input.replace_text_in_range(original_range(), &text, window, cx)
+                        }
+                        // Rendering an unfocused field clears its mark. Drawing
+                        // late preedit there would insert the same text twice
+                        // when the commit follows on a later frame.
+                        gpui::InputEdit::Preedit(..) if !input.focus_handle.is_focused(window) => {}
+                        gpui::InputEdit::Preedit(text, _) if text.is_empty() => {
+                            if input.marked_range.is_some() {
+                                input.replace_text_in_range(None, "", window, cx);
+                            }
+                        }
+                        gpui::InputEdit::Preedit(text, selected) => {
+                            input.replace_and_mark_text_in_range(
+                                original_range(),
+                                &text,
+                                selected,
+                                window,
+                                cx,
+                            );
+                        }
+                        gpui::InputEdit::Unmark => input.unmark_text(window, cx),
+                    }
+                });
+            },
+        ))
+    }
+
     /// The platform IME is detached while this input has focus (vendored
     /// GPUI patch, `vendor/gpui-pre/PATCHES.md`).
     fn prefers_direct_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
@@ -1543,9 +1602,10 @@ impl EntityInputHandler for TextInput {
         if &self.content[range.clone()] != new_text {
             self.record_edit();
         }
-        self.content =
+        self.set_content(
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
+                .into(),
+        );
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.selection_reversed = false;
         self.marked_range.take();
@@ -1572,9 +1632,10 @@ impl EntityInputHandler for TextInput {
             .unwrap_or(self.selected_range.clone());
 
         self.record_edit();
-        self.content =
+        self.set_content(
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
+                .into(),
+        );
         if !new_text.is_empty() {
             self.marked_range = Some(range.start..range.start + new_text.len());
         } else {
@@ -2132,8 +2193,8 @@ impl TextElement {
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The platform ends a composition when focus moves to another field
-        // and does not deliver the commit here; keep the text, drop the mark.
+        // Keep visible text when leaving the field. Deferred input targets
+        // suppress further preedit draws while this field is unfocused.
         if !self.focus_handle.is_focused(window)
             && let Some(marked) = self.marked_range.take()
         {
@@ -2278,6 +2339,7 @@ impl TextInput {
         Self {
             focus_handle: cx.focus_handle(),
             content: "".into(),
+            revision: 0,
             placeholder: "Message draft — offline mock, sending disabled".into(),
             selected_range: 0..0,
             selection_reversed: false,
@@ -2736,6 +2798,69 @@ mod shared_input_tests {
     }
 
     #[gpui::test]
+    fn delayed_input_uses_the_original_selection_once(cx: &mut gpui::TestAppContext) {
+        use gpui::{EntityInputHandler as _, InputEdit};
+
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new(cx));
+        let target = input.update_in(cx, |input, window, cx| {
+            window.focus(&input.focus_handle, cx);
+            input.set_text("TAIL日本語", cx);
+            let target = input.input_target(window, cx).unwrap();
+            input.selected_range = 0..4;
+            target
+        });
+        target.clone().apply(InputEdit::Preedit("あ".into(), None));
+        target.apply(InputEdit::Commit("あ".into()));
+        input.read_with(cx, |input, _| assert_eq!(input.text(), "TAIL日本語あ"));
+
+        let target = input.update_in(cx, |input, window, cx| {
+            input.set_text("TAIL", cx);
+            input.selected_range = 0..0;
+            input.input_target(window, cx).unwrap()
+        });
+        target.clone().apply(InputEdit::Preedit("あ".into(), None));
+        target.apply(InputEdit::Preedit(String::new(), None));
+        input.read_with(cx, |input, _| assert_eq!(input.text(), "TAIL"));
+    }
+
+    #[gpui::test]
+    fn only_the_commit_reaches_an_unfocused_editor(cx: &mut gpui::TestAppContext) {
+        use gpui::{EntityInputHandler as _, InputEdit};
+
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new(cx));
+        let target = input.update_in(cx, |input, window, cx| {
+            window.focus(&input.focus_handle, cx);
+            let target = input.input_target(window, cx).unwrap();
+            window.blur(cx);
+            target
+        });
+        target.clone().apply(InputEdit::Preedit("あ".into(), None));
+        input.read_with(cx, |input, _| assert_eq!(input.text(), ""));
+        target.apply(InputEdit::Commit("あ".into()));
+        input.update_in(cx, |input, window, _| {
+            assert_eq!(input.text(), "あ");
+            assert!(!input.focus_handle.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn focus_round_trip_invalidates_actions_but_keeps_the_editor(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler as _;
+
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new(cx));
+        input.update_in(cx, |input, window, cx| {
+            window.focus(&input.focus_handle, cx);
+            let before = input.input_target(window, cx).unwrap();
+            assert!(before.same_focus(&input.input_target(window, cx).unwrap()));
+            window.blur(cx);
+            window.focus(&input.focus_handle, cx);
+            let after = input.input_target(window, cx).unwrap();
+            assert!(!before.same_focus(&after));
+            assert!(!before.continues_composition(&after));
+        });
+    }
+
+    #[gpui::test]
     fn ime_marked_text_is_preserved_until_the_composition_is_committed(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -2753,6 +2878,25 @@ mod shared_input_tests {
                 input.selected_range,
                 input.content.len()..input.content.len()
             );
+        });
+    }
+
+    #[gpui::test]
+    fn ime_caret_only_update_moves_inside_unchanged_supplementary_preedit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::EntityInputHandler as _;
+
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new(cx));
+        input.update_in(cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "𠮷かな", Some(4..4), window, cx);
+            assert_eq!(input.text(), "𠮷かな");
+            assert_eq!(input.selection(), 10..10);
+
+            input.replace_and_mark_text_in_range(None, "𠮷かな", Some(2..2), window, cx);
+            assert_eq!(input.text(), "𠮷かな");
+            assert_eq!(input.selection(), 4..4);
+            assert!(input.is_composing());
         });
     }
 

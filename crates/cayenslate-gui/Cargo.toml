@@ -1,0 +1,83 @@
+[package]
+name = "cayenslate-gui"
+version = "0.1.0"
+edition.workspace = true
+rust-version = "1.95"
+publish.workspace = true
+license = "GPL-3.0-only"
+description = "Cayenslate's translation window and settings"
+
+# The Debian package `cayenslate` (cargo-deb, from `.github/workflows/cayenslate-package.yml`).
+# It is installed beside CayenChat's `cayenchat-ui`, and shares no file with it:
+# the programs and the daemon `cayenslated` they start from their own directory
+# are in `/usr/lib/cayenslate`, and `postinst` links the two commands into
+# `/usr/bin` (D130). The notices are generated and not committed.
+[package.metadata.deb]
+name = "cayenslate"
+maintainer = "Sugano `Koshian' Yoshihisa(E) <koshian@foxking.org>"
+conflicts = "cayenslate-test"
+license-file = ["../../assets/linux/cayenslate-copyright", "0"]
+maintainer-scripts = "../../assets/linux/cayenslate/debian"
+assets = [
+  ["target/release/cayenslate-gui", "usr/lib/cayenslate/", "755"],
+  ["target/release/cayenslate", "usr/lib/cayenslate/", "755"],
+  ["target/release/cayenslated", "usr/lib/cayenslate/", "755"],
+  ["../../assets/linux/cayenslate.desktop", "usr/share/applications/", "644"],
+  ["../../LICENSE", "usr/share/doc/cayenslate/", "644"],
+  ["../../THIRD_PARTY_NOTICES.md", "usr/share/doc/cayenslate/", "644"],
+  ["../../THIRD_PARTY_LICENSES.html", "usr/share/doc/cayenslate/", "644"],
+  ["../../licenses/*", "usr/share/doc/cayenslate/licenses/", "644"],
+]
+
+# The Test Build package: the same paths, so only one of the two is installed.
+[package.metadata.deb.variants.test]
+name = "cayenslate-test"
+conflicts = "cayenslate"
+assets = [
+  ["target/release/cayenslate-gui", "usr/lib/cayenslate/", "755"],
+  ["target/release/cayenslate", "usr/lib/cayenslate/", "755"],
+  ["target/release/cayenslated", "usr/lib/cayenslate/", "755"],
+  ["../../assets/linux/cayenslate.desktop", "usr/share/applications/", "644"],
+  ["../../LICENSE", "usr/share/doc/cayenslate-test/", "644"],
+  ["../../THIRD_PARTY_NOTICES.md", "usr/share/doc/cayenslate-test/", "644"],
+  ["../../THIRD_PARTY_LICENSES.html", "usr/share/doc/cayenslate-test/", "644"],
+  ["../../licenses/*", "usr/share/doc/cayenslate-test/licenses/", "644"],
+]
+
+[[bin]]
+name = "cayenslate-gui"
+path = "src/main.rs"
+
+[features]
+# See cayenchat-storage's `test-build`.
+test-build = ["cayenslate/test-build", "cayenchat-storage/test-build"]
+
+[dependencies]
+cayenslate = { path = "../cayenslate" }
+cayenchat-model.workspace = true
+cayenchat-translate.workspace = true
+cayenchat-translate-ui.workspace = true
+cayenchat-ui-common.workspace = true
+# Paths and the credential store; never the IRC, upload or app crates.
+cayenchat-storage = { path = "../storage" }
+gpui.workspace = true
+gpui_platform.workspace = true
+# The settings window is the GPUI Kit's `Settings`, as in CayenChat (#1689).
+gpui-component = { version = "=0.9.1", default-features = false }
+gpui-kit-assets = { version = "=0.9.1", default-features = false }
+futures-channel = "0.3"
+futures-util.workspace = true
+log = "0.4"
+
+[target.'cfg(target_os = "freebsd")'.dependencies]
+# See `cayenchat-ui`: FreeBSD gets X11 alone.
+gpui_platform = { workspace = true, features = ["x11"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { workspace = true, features = ["wayland", "x11"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui = { workspace = true, features = ["windows-manifest"] }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

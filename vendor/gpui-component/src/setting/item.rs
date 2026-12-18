@@ -288,7 +288,7 @@ impl SettingItem {
                             v_flex()
                                 .map(|this| {
                                     if layout.is_horizontal() {
-                                        this.flex_1().max_w_3_5()
+                                        this.flex_1().min_w_0().max_w_3_5()
                                     } else {
                                         this.w_full()
                                     }

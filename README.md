@@ -41,6 +41,14 @@ See [development requirements](spec/development.md) for platform prerequisites a
 
 Add a server in the settings window that opens at startup (`Cmd+,` / `Ctrl+,`), then choose **Connect**. See [keyboard shortcuts and IRC commands](SHORTCUTS.md).
 
+## Windows
+
+The releases include `cayenchat-<version>-windows-x86_64.zip` and `cayenchat-<version>-windows-arm64.zip`. Unpack the whole ZIP and run `cayenchat.exe`; keep the files beside it (`locales/` and, with the translation, its DLLs and `backends/`).
+
+The program needs the Microsoft Visual C++ runtime (`VCRUNTIME140.dll`, `MSVCP140.dll`; the x64 build also `VCRUNTIME140_1.dll`). Windows does not always include it; without it, starting the program fails with a message about a missing DLL. Install the latest "Microsoft Visual C++ Redistributable" for your architecture (x64 or ARM64) from [Microsoft's download page](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). An older runtime may also be too old, so update it the same way.
+
+A WinGet package (`Koshian.CayenChat`, which would install the runtime too) is being prepared and is not published yet; see [scripts/winget](scripts/winget/README.md).
+
 ## FreeBSD
 
 The releases include `cayenchat-<version>-freebsd14-x86_64.pkg` and `cayenchat-<version>-freebsd15-x86_64.pkg` (the beta: `cayenchat-freebsd14-x86_64.pkg` and `cayenchat-freebsd15-x86_64.pkg`), one binary built for FreeBSD 14 on 14.4 and packaged for each release series. The packaging workflow installs them on 14.4 and 15.1 VMs and runs the program through argument parsing, but they have not been confirmed to work on a real FreeBSD machine, so please report what you find in an issue. They include the experimental local translation (on the CPU) and run on X11 only.
@@ -52,6 +60,10 @@ pkg install ./cayenchat-<version>-freebsd14-x86_64.pkg
 ```
 
 A newer file installed the same way upgrades it, and `pkg delete cayenchat` removes it; your settings and logs stay. `libheif` (HEIC conversion for uploads) and the file chooser below are optional. A Test Build is the package `cayenchat-test`, which cannot be installed beside `cayenchat`.
+
+## Cayenslate
+
+Cayenslate is the translator of CayenChat as a program of its own, with its own releases: the tags are `cayenslate-v<version>` (CayenChat's are `v<version>`) and the files `cayenslate-<version>-linux-x86_64.deb`, `-windows-x86_64.zip`, `-windows-arm64.zip` and `-macos-arm64.zip` (`Cayenslate.app`). Find them in the [Cayenslate releases](https://github.com/koshian/cayenchat/releases?q=cayenslate). It has its own version and settings, can be installed, updated and removed beside CayenChat, and shares with it only the translation daemon's socket and the downloaded models. It has no own icon, About window or in-app version display yet; third-party license notices are included in the packages. Linux and Windows use the CPU; macOS uses Metal, with no separate GPU module shipped. There is no FreeBSD package. Its releases are never marked "latest", which stays CayenChat's. See [packaging and releasing Cayenslate](spec/development.md).
 
 ## File choosers on Linux and FreeBSD
 

@@ -2,7 +2,7 @@ name: Test Build
 
 # Packages any branch, tag or commit for someone to try before it is merged.
 # Run it from the Actions tab or with
-#   gh workflow run test-build.yml -f ref=<branch or SHA> -f platform=<platform>
+#   gh workflow run test-build.yml --ref <branch> -f ref=<SHA> -f platform=<platform> -f product=both
 # Only people with write access can start it. The packages are workflow
 # artifacts kept for 7 days; nothing is published or released.
 run-name: Test Build ${{ inputs.ref }} (${{ inputs.platform }})
@@ -26,6 +26,15 @@ on:
           - linux-x86_64
           - macos-arm64
           - freebsd-x86_64
+      product:
+        description: Product to build (both builds this commit as each product)
+        required: false
+        type: choice
+        default: cayenchat
+        options:
+          - cayenchat
+          - cayenslate
+          - both
       isolated:
         description: >-
           Build with the test-build feature (fresh settings on every launch,
@@ -46,9 +55,20 @@ permissions:
   contents: read
 
 jobs:
-  package:
-    name: Package
+  package-cayenchat:
+    name: Package CayenChat
+    if: inputs.product != 'cayenslate'
     uses: ./.github/workflows/package.yml
+    with:
+      ref: ${{ inputs.ref }}
+      platform: ${{ inputs.platform }}
+      test: true
+      isolated: ${{ inputs.isolated }}
+
+  package-cayenslate:
+    name: Package Cayenslate
+    if: inputs.product != 'cayenchat'
+    uses: ./.github/workflows/cayenslate-package.yml
     with:
       ref: ${{ inputs.ref }}
       platform: ${{ inputs.platform }}

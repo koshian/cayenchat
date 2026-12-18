@@ -4,11 +4,11 @@
 #[cfg(any(target_arch = "wasm32", test))]
 use cayenchat_app::{
     AppState, ConnectionStatus, Kind, MessageMeta, NetworkConfig, Unread,
-    events::{Event, EventContext, Incoming},
+    events::{Event, EventContext, Incoming, RoutedEvent},
     notifications::NotificationRules,
 };
 #[cfg(any(target_arch = "wasm32", test))]
-use cayenchat_model::{NetworkId, display};
+use cayenchat_model::{ConversationId, NetworkId, display};
 
 #[cfg(target_arch = "wasm32")]
 use gpui::{
@@ -18,6 +18,8 @@ use gpui::{
 #[cfg(target_arch = "wasm32")]
 use gpui_base::input::{Input, InputState};
 
+#[cfg(any(target_arch = "wasm32", test))]
+const DEMO_ID: ConversationId = ConversationId(42);
 #[cfg(any(target_arch = "wasm32", test))]
 const DEMO_NETWORK: NetworkId = NetworkId(1);
 #[cfg(any(target_arch = "wasm32", test))]
@@ -36,16 +38,17 @@ pub struct BrowserChat {
 #[cfg(any(target_arch = "wasm32", test))]
 impl BrowserChat {
     fn demo() -> Self {
-        let mut state = AppState::with_networks(vec![NetworkConfig {
-            id: DEMO_NETWORK,
-            name: "CayenChat demo".into(),
-            channels: vec![DEMO_CHANNEL.into()],
-            name_rule: Default::default(),
-        }]);
+        let mut state = AppState::with_networks_and_ids(
+            vec![NetworkConfig {
+                id: DEMO_NETWORK,
+                name: "CayenChat demo".into(),
+                channels: vec![DEMO_CHANNEL.into()],
+                name_rule: Default::default(),
+            }],
+            vec![(DEMO_NETWORK, DEMO_CHANNEL.into(), DEMO_ID)],
+        );
         state.append_conversation_message(
-            state
-                .channel_id(DEMO_NETWORK, DEMO_CHANNEL)
-                .expect("demo channel"),
+            DEMO_ID,
             "alice",
             "初期状態: shared model を描画しています",
             Kind::Message,
@@ -62,21 +65,27 @@ impl BrowserChat {
     }
 
     fn add_demo_message(&mut self) {
-        self.apply_event(Event::Online {
-            nickname: "me".into(),
-            line: "demo session connected".into(),
-        });
-        self.apply_event(Event::ChannelMessage {
-            channel: DEMO_CHANNEL.into(),
-            message: Incoming {
-                sender: "bob".into(),
-                text: "更新イベント: 同じログに追加されました".into(),
-                kind: Kind::Message,
-                meta: MessageMeta::live(),
-                mentioned: false,
-                keyword: false,
+        self.apply_event(
+            None,
+            Event::Online {
+                nickname: "me".into(),
+                line: "demo session connected".into(),
             },
-        });
+        );
+        self.apply_event(
+            Some(DEMO_ID),
+            Event::ChannelMessage {
+                channel: DEMO_CHANNEL.into(),
+                message: Incoming {
+                    sender: "bob".into(),
+                    text: "更新イベント: 同じログに追加されました".into(),
+                    kind: Kind::Message,
+                    meta: MessageMeta::live(),
+                    mentioned: false,
+                    keyword: false,
+                },
+            },
+        );
         #[cfg(target_arch = "wasm32")]
         {
             self.log.splice(1..1, 1);
@@ -84,11 +93,14 @@ impl BrowserChat {
         }
     }
 
-    fn apply_event(&mut self, event: Event) {
+    fn apply_event(&mut self, conversation: Option<ConversationId>, event: Event) {
         let notifications = NotificationRules::default();
         self.state.apply(
             DEMO_NETWORK,
-            event,
+            RoutedEvent {
+                conversation,
+                event,
+            },
             &EventContext {
                 notifications: &notifications,
                 window_active: true,

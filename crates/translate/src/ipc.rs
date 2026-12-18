@@ -108,6 +108,12 @@ pub struct Peer {
 }
 
 impl Peer {
+    /// A client that never goes away.
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self { probe: None }
+    }
+
     /// Whether the client closed the connection. Cheap, does not block.
     pub fn is_gone(&self) -> bool {
         self.probe.as_ref().is_some_and(|probe| probe())
@@ -648,6 +654,17 @@ static OPENING: Mutex<()> = Mutex::new(());
 
 impl Listening {
     pub fn open(path: &Path, handler: Arc<dyn Handler>) -> Self {
+        Self::open_or(path, handler, |_| {})
+    }
+
+    /// Like `open`; `failed` is called with the error kind (on the door's thread) when the door
+    /// could not be opened, for instance because another process listens
+    /// there. It is not called for a door that was closed first.
+    pub fn open_or(
+        path: &Path,
+        handler: Arc<dyn Handler>,
+        failed: impl FnOnce(io::ErrorKind) + Send + 'static,
+    ) -> Self {
         let closed = Arc::new((Mutex::new(false), Condvar::new()));
         let flag = closed.clone();
         let path = path.to_owned();
@@ -664,6 +681,7 @@ impl Listening {
                     Err(error) => {
                         if error.kind() != io::ErrorKind::Interrupted {
                             log::warn!("translation socket: could not listen: {error}");
+                            failed(error.kind());
                         }
                         return;
                     }

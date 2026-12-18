@@ -1,0 +1,492 @@
+name: Package Cayenslate
+
+# Builds and packages Cayenslate (D126, D130) apart from CayenChat: its own
+# files, names and version. Shared by Cayenslate Release and Cayenslate Test
+# Build. Not meant to be started by hand.
+#
+# With `test` off the packages are the regular ones, uploaded as one archived
+# artifact per platform (named after the platform) for the release to publish.
+# With `test` on they are Test Build packages named after the commit, uploaded
+# as the bare file and kept for 7 days.
+#
+# The local translation is linked statically (the CPU; Metal on macOS). The
+# dynamic backend modules of CayenChat's packages (D121) are not built here, so
+# there is no GPU module for Cayenslate yet; see spec/development.md,
+# "Packaging Cayenslate".
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Branch, tag or commit SHA to build
+        required: true
+        type: string
+      platform:
+        description: all, windows-x86_64, windows-arm64, linux-x86_64 or macos-arm64
+        required: false
+        type: string
+        default: all
+      test:
+        description: Produce Test Build packages instead of regular ones
+        required: false
+        type: boolean
+        default: false
+      isolated:
+        description: Build with the test-build feature (Test Build only)
+        required: false
+        type: boolean
+        default: false
+      prefix:
+        description: File name prefix of the regular packages
+        required: false
+        type: string
+        default: cayenslate
+      profile:
+        description: >-
+          Cargo profile: release (test builds) or dist (versioned releases: fat
+          LTO, one codegen unit, stripped)
+        required: false
+        type: string
+        default: release
+
+# The build runs code from an arbitrary ref, so the token can only read.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The command, the window and the daemon, which the first two start from
+  # their own directory. `isolated` adds test-build, which gives a launch fresh
+  # settings and its own credential store.
+  PACKAGES: -p cayenslate -p cayenslate-gui -p cayenslated
+  FEATURES: ${{ inputs.isolated && 'cayenslated/llama,cayenslate/test-build,cayenslate-gui/test-build' || 'cayenslated/llama' }}
+  SUFFIX: ${{ inputs.isolated && '-isolated' || '' }}
+  TEST: ${{ inputs.test && 'true' || 'false' }}
+  PREFIX: ${{ inputs.prefix }}
+  BUILD_PROFILE: ${{ inputs.profile }}
+
+jobs:
+  linux-x86_64:
+    name: Package Linux x86_64
+    if: inputs.platform == 'all' || inputs.platform == 'linux-x86_64'
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Check out requested ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Name the package
+        shell: bash
+        run: |
+          if [ "$TEST" = true ]; then
+            echo "PACKAGE=cayenslate-test-$(git rev-parse --short=7 HEAD)-linux-x86_64${SUFFIX}" >> "$GITHUB_ENV"
+          else
+            echo "PACKAGE=${PREFIX}-linux-x86_64" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libfontconfig1-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev
+
+      # Pinned like the CayenChat package: a new release is taken only by
+      # changing these versions on purpose.
+      - name: Install cargo-deb
+        run: cargo install cargo-deb --version 3.8.0 --locked
+
+      - name: Install cargo-about
+        run: cargo install cargo-about --version 0.9.2 --locked --features cli
+
+      - name: Generate third-party licenses
+        run: |
+          set -euo pipefail
+          cargo about generate --locked --workspace --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
+          grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list llama.cpp"; exit 1; }
+
+      # ggml turns on AVX, AVX2, BMI2, FMA and F16C by default even without
+      # GGML_NATIVE, so the translation would stop with SIGILL on a CPU
+      # without them. They are turned off to keep the x86-64 baseline of the
+      # rest of the binary, as in CayenChat's package (the build script
+      # forwards GGML_* variables).
+      - name: Build release binaries
+        env:
+          GGML_SSE42: "OFF"
+          GGML_AVX: "OFF"
+          GGML_AVX2: "OFF"
+          GGML_BMI2: "OFF"
+          GGML_FMA: "OFF"
+          GGML_F16C: "OFF"
+        run: cargo build --profile "$BUILD_PROFILE" --locked $PACKAGES --features "$FEATURES"
+
+      - name: Build Debian package
+        run: |
+          set -euxo pipefail
+          VARIANT=()
+          if [ "$TEST" = true ]; then
+            VARIANT=(--variant test)
+          fi
+          cargo deb --no-build --profile "$BUILD_PROFILE" -p cayenslate-gui "${VARIANT[@]}"
+          mv target/debian/*.deb "$PACKAGE.deb"
+          depends=$(dpkg-deb -f "$PACKAGE.deb" Depends)
+          for needed in libc6 libxkbcommon0; do
+            grep -qw "$needed" <<<"$depends" || { echo "::error::the package does not depend on $needed: $depends"; exit 1; }
+          done
+          # Nothing of CayenChat's: the package must install beside it.
+          contents=$(dpkg-deb -c "$PACKAGE.deb")
+          for wanted in ./usr/lib/cayenslate/cayenslate ./usr/lib/cayenslate/cayenslate-gui ./usr/lib/cayenslate/cayenslated; do
+            grep -q " $wanted\$" <<<"$contents" || { echo "::error::the package has no $wanted"; exit 1; }
+          done
+          if grep -E ' \./usr/(bin|share/cayenchat|lib/cayenchat)/' <<<"$contents"; then
+            echo "::error::the package has files of CayenChat's paths"
+            exit 1
+          fi
+
+      # Install, run and remove it on the runner; with CayenChat's own link
+      # `cayenslate` -> `cayenchat` in place first, as its package leaves it.
+      - name: Install, run and remove the package
+        run: |
+          set -euxo pipefail
+          sudo install -m 755 /bin/true /usr/bin/cayenchat
+          sudo ln -s cayenchat /usr/bin/cayenslate
+          sudo dpkg -i "$PACKAGE.deb"
+          [ "$(readlink /usr/bin/cayenslate)" = ../lib/cayenslate/cayenslate ]
+          [ "$(readlink /usr/bin/cayenslate-gui)" = ../lib/cayenslate/cayenslate-gui ]
+          cayenslate --help
+          for exe in cayenslate cayenslate-gui cayenslated; do
+            if ldd "/usr/lib/cayenslate/$exe" | grep 'not found'; then
+              echo "::error::$exe has a missing library"
+              exit 1
+            fi
+          done
+          sudo dpkg -r "$(dpkg-deb -f "$PACKAGE.deb" Package)"
+          test ! -L /usr/bin/cayenslate-gui
+          test ! -e /usr/bin/cayenslate-gui
+          [ "$(readlink /usr/bin/cayenslate)" = cayenchat ]
+          test ! -e /usr/lib/cayenslate
+          sudo rm -f /usr/bin/cayenslate /usr/bin/cayenchat
+
+      - name: Upload package
+        if: inputs.test
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.PACKAGE }}.deb
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload package
+        if: ${{ !inputs.test }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-x86_64
+          path: ${{ env.PACKAGE }}.deb
+          if-no-files-found: error
+
+  windows:
+    name: Package Windows ${{ matrix.arch }}
+    if: inputs.platform == 'all' || startsWith(inputs.platform, 'windows-')
+    runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.platform == 'windows-x86_64' && '["x86_64"]' || inputs.platform == 'windows-arm64' && '["arm64"]' || '["x86_64","arm64"]') }}
+
+    steps:
+      - name: Check out requested ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      # The git dependency's llama.cpp submodule has paths over 260 characters
+      # (D098); cargo fetches it even for a build without the translation.
+      - name: Allow long paths in git
+        shell: pwsh
+        run: git config --global core.longpaths true
+
+      - name: Name the package
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          if [ "$TEST" = true ]; then
+            echo "PACKAGE=cayenslate-test-$(git rev-parse --short=7 HEAD)-windows-${ARCH}${SUFFIX}" >> "$GITHUB_ENV"
+          else
+            echo "PACKAGE=${PREFIX}-windows-${ARCH}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+
+      # Same as the Linux build: no AVX or later instruction set.
+      - name: Build release binaries (x86_64)
+        if: matrix.arch == 'x86_64'
+        shell: bash
+        env:
+          GGML_SSE42: "OFF"
+          GGML_AVX: "OFF"
+          GGML_AVX2: "OFF"
+          GGML_BMI2: "OFF"
+          GGML_FMA: "OFF"
+          GGML_F16C: "OFF"
+        run: cargo build --profile "$BUILD_PROFILE" --locked $PACKAGES --features "$FEATURES"
+
+      # The pinned llama.cpp requires GGML_NATIVE on MSVC ARM, and its build
+      # script turns that on only when the first target-cpu in RUSTFLAGS is
+      # native. The CPU probes are answered in advance (a baseline ARMv8.0
+      # CPU) and the second target-cpu makes the Rust code generic; see the
+      # same step in package.yml.
+      - name: Build release binaries (ARM64)
+        if: matrix.arch == 'arm64'
+        shell: bash
+        env:
+          RUSTFLAGS: -C target-cpu=native -C target-cpu=generic
+        run: |
+          set -euxo pipefail
+          BASELINE="$RUNNER_TEMP/ggml-arm64-baseline.cmake"
+          cat > "$BASELINE" <<'EOF_CMAKE'
+          set(GGML_MACHINE_SUPPORTS_dotprod OFF CACHE BOOL "ggml probe preset" FORCE)
+          set(GGML_MACHINE_SUPPORTS_i8mm OFF CACHE BOOL "ggml probe preset" FORCE)
+          set(GGML_MACHINE_SUPPORTS_sve OFF CACHE BOOL "ggml probe preset" FORCE)
+          set(GGML_MACHINE_SUPPORTS_sme OFF CACHE BOOL "ggml probe preset" FORCE)
+          set(GGML_MACHINE_SUPPORTS_fma ON CACHE BOOL "ggml probe preset" FORCE)
+          EOF_CMAKE
+          export CMAKE_PROJECT_INCLUDE="$(cygpath -m "$BASELINE")"
+          cargo build --profile "$BUILD_PROFILE" --locked $PACKAGES --features "$FEATURES"
+
+      # The presets depend on llama.cpp's internal variable names; if a newer
+      # llama.cpp renames them the build silently targets the runner's CPU.
+      - name: Check the build is baseline ARMv8
+        if: matrix.arch == 'arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t caches < <(find target -name CMakeCache.txt -path '*llama-cpp-sys-2*' 2>/dev/null || true)
+          if [ "${#caches[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one CMakeCache.txt of llama-cpp-sys-2, found ${#caches[@]}: ${caches[*]:-}"
+            exit 1
+          fi
+          cache=${caches[0]}
+          grep -E 'GGML_NATIVE|GGML_MACHINE_SUPPORTS' "$cache" || true
+          fail=0
+          for tag in dotprod i8mm sve sme; do
+            grep -Eq "^GGML_MACHINE_SUPPORTS_$tag:[A-Z]+=(OFF|FALSE|0)$" "$cache" || { echo "::error::$tag was not preset to OFF"; fail=1; }
+          done
+          grep -Eq '^GGML_MACHINE_SUPPORTS_fma:[A-Z]+=(ON|TRUE|1)$' "$cache" || { echo "::error::fma was not ON"; fail=1; }
+          unknown=$(grep -oE '^GGML_MACHINE_SUPPORTS_[A-Za-z0-9_]*' "$cache" | grep -Ev '^GGML_MACHINE_SUPPORTS_(no)?(dotprod|i8mm|sve|sme|fma)$' || true)
+          if [ -n "$unknown" ]; then
+            echo "::error::llama.cpp probes the CPU under new names (update the presets): $unknown"
+            fail=1
+          fi
+          exit $fail
+
+      # The window must not open a console (the command, a console program,
+      # is the one that prints).
+      - name: Check the window's subsystem
+        shell: pwsh
+        run: ./scripts/check-windows-subsystem.ps1 "target/$env:BUILD_PROFILE/cayenslate-gui.exe"
+
+      - name: Install cargo-about
+        shell: bash
+        run: cargo install cargo-about --version 0.9.2 --locked --features cli
+
+      - name: Generate third-party licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo about generate --locked --workspace --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
+          grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list llama.cpp"; exit 1; }
+
+      # One folder, no installer: the files stay together wherever it is
+      # unpacked, apart from CayenChat's, and it is removed by deleting it.
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path package
+          foreach ($name in 'cayenslate', 'cayenslate-gui', 'cayenslated') {
+            Copy-Item "target\$env:BUILD_PROFILE\$name.exe" package\
+          }
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, THIRD_PARTY_LICENSES.html package\
+          Copy-Item licenses package\licenses -Recurse
+          Compress-Archive -Path package\* -DestinationPath "$env:PACKAGE.zip"
+
+      # Unpack the archive and run what is in it, from a path with a space.
+      - name: Run the unpacked package
+        shell: pwsh
+        run: |
+          Expand-Archive "$env:PACKAGE.zip" -DestinationPath "target\tmp\unpacked package"
+          $dir = "target\tmp\unpacked package"
+          foreach ($name in 'cayenslate.exe', 'cayenslate-gui.exe', 'cayenslated.exe', 'LICENSE') {
+            if (-not (Test-Path "$dir\$name")) { throw "$name is not in the package" }
+          }
+          & "$dir\cayenslate.exe" --help
+          if ($LASTEXITCODE -ne 0) { throw "cayenslate --help exited with $LASTEXITCODE" }
+
+      - name: Upload package
+        if: inputs.test
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.PACKAGE }}.zip
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload package
+        if: ${{ !inputs.test }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-${{ matrix.arch }}
+          path: ${{ env.PACKAGE }}.zip
+          if-no-files-found: error
+
+  macos-arm64:
+    name: Package macOS ARM64
+    if: inputs.platform == 'all' || inputs.platform == 'macos-arm64'
+    runs-on: macos-latest
+
+    steps:
+      - name: Check out requested ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Name the package
+        shell: bash
+        run: |
+          if [ "$TEST" = true ]; then
+            echo "PACKAGE=cayenslate-test-$(git rev-parse --short=7 HEAD)-macos-arm64${SUFFIX}" >> "$GITHUB_ENV"
+          else
+            echo "PACKAGE=${PREFIX}-macos-arm64" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+
+      - name: Build release binaries
+        run: cargo build --profile "$BUILD_PROFILE" --locked $PACKAGES --features "$FEATURES"
+
+      - name: Install cargo-about
+        run: cargo install cargo-about --version 0.9.2 --locked --features cli
+
+      - name: Generate third-party licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo about generate --locked --workspace --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
+          grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list llama.cpp"; exit 1; }
+
+      # `Cayenslate.app` has its own name and identifier (a Test Build another
+      # pair), so it never replaces or shares a bundle with CayenChat.app. The
+      # window is the bundle's executable; the command and the daemon sit beside
+      # it, where the window starts the daemon from. The command is also run
+      # from outside as `Cayenslate.app/Contents/MacOS/cayenslate`.
+      - name: Create app bundle
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          VERSION="$(scripts/release/product-version.sh cayenslate)"
+          # Apple's version keys take dot-separated numbers only (see the
+          # CayenChat package).
+          SHORT_VERSION="${VERSION%%[-+]*}"
+          BUILD_VERSION="$(git rev-list --count HEAD)"
+          if [ "$TEST" = true ]; then
+            NAME="Cayenslate Test"
+            IDENTIFIER="com.cayenchat.cayenslate.test"
+          else
+            NAME="Cayenslate"
+            IDENTIFIER="com.cayenchat.cayenslate"
+          fi
+          APP="$NAME.app"
+
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          for name in cayenslate-gui cayenslate cayenslated; do
+            cp "target/$BUILD_PROFILE/$name" "$APP/Contents/MacOS/$name"
+            chmod +x "$APP/Contents/MacOS/$name"
+          done
+          cp LICENSE THIRD_PARTY_NOTICES.md THIRD_PARTY_LICENSES.html "$APP/Contents/Resources/"
+          cp -R licenses "$APP/Contents/Resources/licenses"
+
+          cat > "$APP/Contents/Info.plist" <<EOF_PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>${NAME}</string>
+            <key>CFBundleDisplayName</key>
+            <string>${NAME}</string>
+            <key>CFBundleIdentifier</key>
+            <string>${IDENTIFIER}</string>
+            <key>CFBundleExecutable</key>
+            <string>cayenslate-gui</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${SHORT_VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${BUILD_VERSION}</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF_PLIST
+
+          plutil -lint "$APP/Contents/Info.plist"
+          for KEY in CFBundleShortVersionString CFBundleVersion; do
+            VALUE="$(/usr/libexec/PlistBuddy -c "Print :$KEY" "$APP/Contents/Info.plist")"
+            if ! [[ "$VALUE" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+              echo "::error::$KEY is not a numeric bundle version: $VALUE"
+              exit 1
+            fi
+          done
+
+          # Ad-hoc signed, like CayenChat's bundle: the other executables
+          # first, as signing the bundle signs the main one only.
+          codesign --force --sign - "$APP/Contents/MacOS/cayenslate"
+          codesign --force --sign - "$APP/Contents/MacOS/cayenslated"
+          codesign --force --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$PACKAGE.zip"
+
+          # Check what is shipped: the bundle as it comes out of the zip.
+          mkdir -p target/tmp/unpacked
+          ditto -x -k "$PACKAGE.zip" target/tmp/unpacked
+          codesign --verify --deep --strict "target/tmp/unpacked/$APP"
+          "target/tmp/unpacked/$APP/Contents/MacOS/cayenslate" --help
+
+      - name: Upload package
+        if: inputs.test
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.PACKAGE }}.zip
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload package
+        if: ${{ !inputs.test }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64
+          path: ${{ env.PACKAGE }}.zip
+          if-no-files-found: error

@@ -4,7 +4,7 @@ use crate::translate_dialog::{AUTO_UPDATE_DELAY, Progress};
 use crate::translate_pair::{self, Side};
 use cayenchat_storage::{NoticeKey, SendKey, Settings, TranslateSendKey};
 use cayenchat_translate::{Error, Language, ModelId, Translator};
-use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
+use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext, px, size};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -61,6 +61,7 @@ fn open_chat_recording(
                 }
                 match request.text.as_str() {
                     "FAIL" => Err(Error::Engine("test failure".into())),
+                    "SERVER_FAIL" => Err(Error::Server),
                     "BIDI" => Ok("invoice\u{202E}fdp.exe\u{202C} です".into()),
                     text => Ok(format!(
                         "{}:{text}",
@@ -144,6 +145,67 @@ fn open_dialog(
     assert!(dialog_is_open(&chat, cx), "the key opens the dialog");
     settle(&chat, cx);
     (chat, cx, calls)
+}
+
+fn open_dialog_at_size(
+    cx: &mut TestAppContext,
+    size: gpui::Size<gpui::Pixels>,
+) -> (Entity<ChatWindow>, &mut VisualTestContext) {
+    let settings = settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::AltEnter);
+    cx.update(|cx| {
+        crate::secrets::install_memory(cx);
+        cx.set_global(crate::theme::Theme::new(
+            cayenchat_storage::ThemeMode::Light,
+            gpui::WindowAppearance::Light,
+            &cayenchat_storage::Appearance::default(),
+        ));
+        apply_shortcuts(ShortcutPrefs::from(&settings), cx);
+    });
+    cx.executor().allow_parking();
+    let handle = cx.open_window(size, |window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    let chat = handle.root(cx).unwrap();
+    let cx = VisualTestContext::from_window(*handle, cx).into_mut();
+    cx.run_until_parked();
+    chat.update(cx, |chat, _| {
+        chat.translation.force_ready();
+        chat.translation
+            .use_translator(Translator::from_fn(|request, _| {
+                Ok(format!("en:{}", request.text))
+            }));
+    });
+    type_draft(&chat, cx, "narrow dialog");
+    press(cx, "alt-enter");
+    settle(&chat, cx);
+    (chat, cx)
+}
+
+fn assert_dialog_content_inside_box(cx: &mut VisualTestContext) {
+    let frame = cx
+        .debug_bounds("translate-dialog-box")
+        .expect("dialog frame is drawn");
+    for selector in [
+        "translate-dialog-source",
+        "translate-dialog-translated",
+        "translate-dialog-actions",
+    ] {
+        let child = cx.debug_bounds(selector).expect("dialog content is drawn");
+        assert!(
+            child.right() <= frame.right(),
+            "{selector} extends past the dialog frame"
+        );
+    }
+}
+
+#[gpui::test]
+fn dialog_content_stays_inside_its_frame_at_regular_and_narrow_widths(cx: &mut TestAppContext) {
+    for width in [px(1000.), px(530.)] {
+        let (_chat, cx) = open_dialog_at_size(cx, size(width, px(700.)));
+        assert_dialog_content_inside_box(cx);
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+    }
 }
 
 #[gpui::test]
@@ -272,6 +334,28 @@ fn a_failed_send_keeps_the_dialog_open_with_the_reason(cx: &mut TestAppContext) 
         assert!(chat.translate_dialog.as_ref().unwrap().error().is_some());
     });
     assert_eq!(draft(&chat, cx), "今日のリリース");
+}
+
+#[gpui::test]
+fn a_long_server_failure_status_stays_inside_the_dialog(cx: &mut TestAppContext) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::AltEnter),
+        calls,
+    );
+    type_draft(&chat, cx, "SERVER_FAIL");
+    press(cx, "alt-enter");
+    settle(&chat, cx);
+
+    let dialog = cx
+        .debug_bounds("translate-dialog-box")
+        .expect("dialog drawn");
+    let status = cx
+        .debug_bounds("translate-dialog-status")
+        .expect("failure status drawn");
+    assert!(status.left() >= dialog.left());
+    assert!(status.right() <= dialog.right());
 }
 
 #[gpui::test]
@@ -435,6 +519,19 @@ fn open_panel(
         .read_with(cx, |chat, _| chat.translate_panel)
         .expect("the window opens");
     (chat, cx, calls, handle)
+}
+
+#[gpui::test]
+fn a_new_panel_focuses_its_original_field(cx: &mut TestAppContext) {
+    let (_, cx, _, panel) = open_panel(cx);
+    let (source, _) = panel_inputs(panel, cx);
+    assert!(
+        panel
+            .update(cx, |_, window, cx| source
+                .focus_handle(cx)
+                .is_focused(window))
+            .unwrap()
+    );
 }
 
 fn panel_inputs(
@@ -726,7 +823,7 @@ fn moving_focus_closes_an_open_language_list(cx: &mut TestAppContext) {
     let (_chat, cx, _, panel) = open_panel(cx);
     panel
         .update(cx, |panel, _, cx| {
-            translate_pair::press_picker_for_test(panel, Side::Into, cx)
+            translate_pair::press_picker(panel, Side::Into, cx)
         })
         .unwrap();
     assert!(
@@ -736,7 +833,10 @@ fn moving_focus_closes_an_open_language_list(cx: &mut TestAppContext) {
     );
     panel
         .update(cx, |_, window, cx| {
-            window.dispatch_action(gpui::Action::boxed_clone(&crate::FocusNextField), cx);
+            window.dispatch_action(
+                gpui::Action::boxed_clone(&cayenchat_translate_ui::PanelFocusNext),
+                cx,
+            );
         })
         .unwrap();
     cx.run_until_parked();
@@ -1797,6 +1897,25 @@ fn a_model_that_is_not_downloaded_is_refused_not_replaced(cx: &mut TestAppContex
     assert_eq!(
         ipc_answer(&chat, Command::Translate(ipc_request("ok")), cx).as_deref(),
         Ok("en:ok")
+    );
+}
+
+#[gpui::test]
+fn a_model_deleted_by_the_other_product_is_refused(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::{Command, Reason};
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        Arc::default(),
+    );
+    chat.update(cx, |chat, _| chat.translation.force_ready());
+    // Cayenslate deletes the file behind this app's back.
+    crate::translation::put_test_model(ModelId::Plamo0_8b, false);
+    let mut asked = ipc_request("x");
+    asked.model = Some(ModelId::Plamo0_8b);
+    assert_eq!(
+        ipc_answer(&chat, Command::Panel(asked), cx),
+        Err(Reason::NoModel)
     );
 }
 

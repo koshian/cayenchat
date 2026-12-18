@@ -59,9 +59,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use cayenchat_model::{Member, names::NameRule};
+use cayenchat_model::{ConversationId, Member, MemberChange, names::NameRule};
 use charsets::ChannelCharsets;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 /// Anything sent to these is hidden and keeps its characters; the line codec
 /// goes by the same list.
 pub use irc_proto::charsets::{is_credential_service, is_credential_target};
@@ -967,12 +967,6 @@ pub enum ChannelEvent {
     Joined {
         channel: String,
     },
-    /// Our own JOIN that came from a history batch, sent instead of `Joined`:
-    /// handle it like `Joined`, except that it is the past, not a
-    /// confirmation of a join the user just asked for.
-    JoinedReplayed {
-        channel: String,
-    },
     /// The modes set on a joined channel: from `RPL_CHANNELMODEIS` after our
     /// join, then kept current by `MODE`. `label` is what to show (`+nt`,
     /// the letters in the order learned; empty when none is set). Arguments
@@ -983,6 +977,14 @@ pub enum ChannelEvent {
     },
     Parted {
         channel: String,
+    },
+    /// Our own PART and its log activity as one event, so another connection
+    /// cannot interleave between clearing the joined row and recording it.
+    OwnParted {
+        channel: String,
+        actor: String,
+        reason: Option<String>,
+        server_time: Option<SystemTime>,
     },
     /// The topic of a channel: on joining (`RPL_TOPIC`, `RPL_NOTOPIC`) or
     /// when someone changes it. Empty when there is none. The line itself
@@ -1009,6 +1011,14 @@ pub enum RosterEvent {
         actor: String,
         kind: ChannelActivityKind,
         server_time: Option<SystemTime>,
+        /// Inside an IRCv3 history batch: a past event, not a change of the
+        /// current members or their roles.
+        replayed: bool,
+        /// How the same activity changed `channel`'s member list; empty when
+        /// it changed nothing (a join of one already listed, our own,
+        /// anything replayed). The rules that decide it (names, ranks kept,
+        /// size limits) stay here.
+        members: Vec<MemberChange>,
     },
     /// Another user changed nickname (ours is [`crate::ConnectionEvent::NickChanged`]).
     UserNickChanged { from: String, to: String },
@@ -1019,23 +1029,9 @@ pub enum RosterEvent {
     },
     /// Every member of a channel we joined, with the highest role of each.
     /// Sent at the end of a NAMES reply, and again when the server changes
-    /// `PREFIX`; the changes after it come as [`crate::RosterEvent::MemberJoined`],
-    /// [`crate::RosterEvent::MemberLeft`], [`crate::RosterEvent::MemberRenamed`] and
-    /// [`crate::RosterEvent::MemberRole`].
+    /// `PREFIX`; the changes after it come with the activity that caused
+    /// them ([`crate::RosterEvent::ChannelActivity`]).
     Names { channel: String, users: Vec<Member> },
-    /// Another user joined `channel`, with no role.
-    MemberJoined { channel: String, nickname: String },
-    /// A member left `channel` (PART, KICK or QUIT), named as the list had
-    /// them.
-    MemberLeft { channel: String, nickname: String },
-    /// A member of `channel` changed nickname; the role stays with them.
-    MemberRenamed {
-        channel: String,
-        from: String,
-        to: String,
-    },
-    /// A member's highest rank in `channel` changed: how they are now listed.
-    MemberRole { channel: String, member: Member },
     /// What is known about a user we share a channel with (opt-in "user
     /// accounts"): their services account (`None`: not logged in or not
     /// known) and real name, from `extended-join`, `account-notify` or a
@@ -1100,6 +1096,9 @@ pub enum MessageEvent {
     /// ends first.
     OutgoingAccepted {
         local_id: Option<u64>,
+        /// The conversation selected when the request was made. This survives
+        /// queueing so the host never resolves a delayed acceptance by name.
+        conversation: Option<ConversationId>,
         channel: String,
         /// What the conversation shows (`* waves` for an ACTION, a redaction
         /// for credentials sent to services).
@@ -1306,8 +1305,6 @@ pub enum ChannelActivityKind {
         /// when the mode string cannot be paired with its arguments by the
         /// server's `CHANMODES` and `PREFIX`.
         privileges: Vec<PrivilegeChange>,
-        /// Inside an IRCv3 history batch.
-        replayed: bool,
     },
     /// `target` was removed from the channel by the actor. `own` is set
     /// when that is us.
@@ -1904,6 +1901,7 @@ impl Transcript {
 enum Outgoing {
     Message {
         target: String,
+        conversation: Option<ConversationId>,
         text: String,
         display_text: String,
         notice: bool,
@@ -2150,6 +2148,7 @@ fn parse_slash_command(
             validate_message_text(&text)?;
             Ok(Outgoing::Message {
                 target: target.into(),
+                conversation: None,
                 text,
                 display_text: format!("* {action}"),
                 notice: false,
@@ -2177,6 +2176,7 @@ fn parse_slash_command(
             validate_message_text(text)?;
             Ok(Outgoing::Message {
                 target: target.into(),
+                conversation: None,
                 text: text.into(),
                 display_text: text.into(),
                 notice: verb == "NOTICE",
@@ -2544,12 +2544,23 @@ impl Connection {
     }
 
     pub fn send_message(&self, channel: &str, text: &str, notice: bool) -> Result<(), String> {
+        self.send_message_for(channel, text, notice, None)
+    }
+
+    pub fn send_message_for(
+        &self,
+        channel: &str,
+        text: &str,
+        notice: bool,
+        conversation: Option<ConversationId>,
+    ) -> Result<(), String> {
         if !self.is_channel(channel) {
             return Err("Select a channel before sending.".into());
         }
         validate_message_text(text)?;
         let outgoing = Outgoing::Message {
             target: channel.to_owned(),
+            conversation,
             text: text.to_owned(),
             display_text: text.to_owned(),
             notice,
@@ -2564,12 +2575,23 @@ impl Connection {
         text: &str,
         notice: bool,
     ) -> Result<(), String> {
+        self.send_private_message_for(nickname, text, notice, None)
+    }
+
+    pub fn send_private_message_for(
+        &self,
+        nickname: &str,
+        text: &str,
+        notice: bool,
+        conversation: Option<ConversationId>,
+    ) -> Result<(), String> {
         if !valid_nickname(nickname) {
             return Err("Invalid message target.".into());
         }
         validate_message_text(text)?;
         let outgoing = Outgoing::Message {
             target: nickname.to_owned(),
+            conversation,
             text: text.to_owned(),
             display_text: text.to_owned(),
             notice,
@@ -2590,6 +2612,17 @@ impl Connection {
         notice: bool,
         private: bool,
     ) -> Result<(), String> {
+        self.send_lines_for(target, lines, notice, private, None)
+    }
+
+    pub fn send_lines_for(
+        &self,
+        target: &str,
+        lines: &[String],
+        notice: bool,
+        private: bool,
+        conversation: Option<ConversationId>,
+    ) -> Result<(), String> {
         if lines.len() > MAX_SEND_LINES {
             return Err(format!(
                 "At most {MAX_SEND_LINES} lines can be sent at once."
@@ -2606,6 +2639,7 @@ impl Connection {
             validate_message_text(text)?;
             let line = self.pinned(Outgoing::Message {
                 target: target.to_owned(),
+                conversation,
                 text: text.clone(),
                 display_text: text.clone(),
                 notice,
@@ -2678,7 +2712,30 @@ impl Connection {
     }
 
     pub fn send_command(&self, line: &str, selected_channel: Option<&str>) -> Result<(), String> {
-        let outgoing = parse_slash_command(self.chantypes.get(), line, selected_channel)?;
+        self.send_command_for(line, selected_channel, None)
+    }
+
+    /// As [`Connection::send_command`], carrying the selected conversation
+    /// through a delayed message acceptance when the command uses that target.
+    pub fn send_command_for(
+        &self,
+        line: &str,
+        selected_channel: Option<&str>,
+        conversation: Option<ConversationId>,
+    ) -> Result<(), String> {
+        let mut outgoing = parse_slash_command(self.chantypes.get(), line, selected_channel)?;
+        if let (
+            Outgoing::Message {
+                target,
+                conversation: request_conversation,
+                ..
+            },
+            Some(conversation),
+        ) = (&mut outgoing, conversation)
+            && selected_channel == Some(target.as_str())
+        {
+            *request_conversation = Some(conversation);
+        }
         let outgoing = with_default_part_reason(outgoing, self.part_message.as_deref());
         self.submit(outgoing, "IRC command")
     }
@@ -3189,7 +3246,23 @@ async fn run_cancellable(
                 }
             }
             incoming = link.next() => {
-                if worker.on_incoming(incoming).await.is_break() {
+                // During an alive check, sends the application already got
+                // accepted are taken into `held` first: a NICK or QUIT in
+                // `incoming` must find them there, or they would be written
+                // to the name's next holder. Nothing is written meanwhile, so
+                // this does not reorder sends. A pending quit request keeps
+                // its priority (see `next_command`). Only what is queued now
+                // is taken, so input is not starved.
+                let mut stop = false;
+                let take = if worker.alive_check.is_some() && !worker.events.quit.is_requested() { commands.len() } else { 0 };
+                for _ in 0..take {
+                    let Ok(command) = commands.try_recv() else { break };
+                    if worker.on_command(Some(command), &mut link).await.is_break() {
+                        stop = true;
+                        break;
+                    }
+                }
+                if stop || worker.on_incoming(incoming).await.is_break() {
                     break;
                 }
             }
@@ -3251,7 +3324,7 @@ async fn run_cancellable(
             _ = tokio::time::sleep_until(until(worker.paced_deadline())),
                 if worker.paced_deadline().is_some() =>
             {
-                if worker.send_paced().await.is_break() {
+                if worker.on_paced_deadline(&mut link).await.is_break() {
                     break;
                 }
             }
@@ -3497,6 +3570,36 @@ impl Worker {
         )
     }
 
+    /// A nickname change or QUIT ends the identity addressed by a waiting
+    /// paste. Do not let those lines reach a later holder of the same name.
+    /// This covers the commands held during an alive check as well.
+    fn drop_paced_to(&mut self, nickname: &str) -> usize {
+        let mapping = self.isupport.casemapping;
+        let to_user = |line: &Outgoing| {
+            matches!(line, Outgoing::Message { target, .. }
+                if valid_nickname(target) && mapping.same(target, nickname))
+        };
+        let before = self.paced.len();
+        self.paced.retain(|line| !to_user(line));
+        let mut dropped = before - self.paced.len();
+        let mut held = std::mem::take(&mut self.held);
+        held.retain_mut(|command| match command {
+            Outgoing::Lines(lines) => {
+                let before = lines.len();
+                lines.retain(|line| !to_user(line));
+                dropped += before - lines.len();
+                !lines.is_empty()
+            }
+            other if to_user(other) => {
+                dropped += 1;
+                false
+            }
+            _ => true,
+        });
+        self.held = held;
+        dropped
+    }
+
     /// Queues pasted lines behind any still waiting and sends those due.
     async fn queue_lines(&mut self, lines: Vec<Outgoing>) -> Flow {
         if self.paced.len() + lines.len() > MAX_PACED_LINES {
@@ -3510,8 +3613,28 @@ impl Worker {
         if self.paced.is_empty() && now >= self.paced_ready {
             self.paced_burst = PACED_BURST;
         }
+        let waiting = !self.paced.is_empty();
         self.paced.extend(lines);
+        // Lines already waiting go out only from the timer, after the
+        // server's pending lines were handled (see `on_paced_deadline`).
+        if waiting {
+            return ControlFlow::Continue(());
+        }
         self.send_paced().await
+    }
+
+    /// The paste timer fired. A line the server already sent (a NICK or QUIT
+    /// ending the identity a waiting paste addresses) is handled before the
+    /// paste is written to the name's next holder. One line is taken per
+    /// call and nothing is sent then; the timer, still due, fires again, so
+    /// the other branches of the loop get their turn in between. The probe
+    /// is exempt from Tokio's cooperative budget, which would otherwise
+    /// report a readable socket as not ready.
+    async fn on_paced_deadline(&mut self, link: &mut Link) -> Flow {
+        match tokio::task::unconstrained(link.next()).now_or_never() {
+            Some(incoming) => self.on_incoming(incoming).await,
+            None => self.send_paced().await,
+        }
     }
 
     /// Sends the waiting lines that are due: the burst at once, then one
@@ -3523,6 +3646,7 @@ impl Worker {
         {
             let Some(Outgoing::Message {
                 target,
+                conversation,
                 text,
                 display_text,
                 notice,
@@ -3533,7 +3657,7 @@ impl Worker {
             };
             self.paced_burst = self.paced_burst.saturating_sub(1);
             self.paced_ready = tokio::time::Instant::now() + PACED_INTERVAL;
-            self.send_message(target, text, display_text, notice, encoder)
+            self.send_message(target, conversation, text, display_text, notice, encoder)
                 .await?;
         }
         ControlFlow::Continue(())
@@ -3568,12 +3692,13 @@ impl Worker {
             }
             Outgoing::Message {
                 target,
+                conversation,
                 text,
                 display_text,
                 notice,
                 encoder,
             } => {
-                self.send_message(target, text, display_text, notice, encoder)
+                self.send_message(target, conversation, text, display_text, notice, encoder)
                     .await
             }
             Outgoing::Raw(message) => self.send_raw(message).await,
@@ -3659,6 +3784,7 @@ impl Worker {
     async fn send_message(
         &mut self,
         target: String,
+        conversation: Option<ConversationId>,
         text: String,
         display_text: String,
         notice: bool,
@@ -3738,6 +3864,7 @@ impl Worker {
                 self.transcript.record(WireDirection::Sent, line).await;
                 Event::Message(crate::MessageEvent::OutgoingAccepted {
                     local_id: tracked.then_some(local_id),
+                    conversation,
                     channel: target,
                     text: shown,
                     notice,
@@ -4532,12 +4659,17 @@ impl Worker {
         replayed: bool,
         in_history_batch: bool,
     ) -> Flow {
+        // A line from a history batch describes the past: it must not
+        // change what we know or ask about the user now (accounts, avatars,
+        // lookups). Only live lines drive those lifecycles.
+        let live = !in_history_batch;
         // Peer avatars follow who is present before metadata's events for
         // the same message are looked at, so a departed user's peer state
         // cannot stand in for their metadata.
         let mut lifecycle = self
             .peers
             .as_mut()
+            .filter(|_| live)
             .map(|peers| {
                 let mut events =
                     peers.lifecycle(&message, &self.roster.presence, &self.current_nick);
@@ -4553,7 +4685,7 @@ impl Worker {
             .as_ref()
             .filter(|_| !replayed)
             .and_then(|peers| peers.unseen_speaker_identity(&message));
-        let metadata_events = if self.metadata_enabled {
+        let metadata_events = if self.metadata_enabled && live {
             // Only our own departure ends the synchronization; others
             // leaving are handled by `metadata.lifecycle`.
             let left = match &message.command {
@@ -4568,7 +4700,7 @@ impl Worker {
                     .then_some(channel),
                 _ => None,
             };
-            if let Some(channel) = left {
+            if let Some(channel) = left.filter(|_| !in_history_batch) {
                 self.metadata.forget_channel(channel);
             }
             let handled = self.metadata.lifecycle(
@@ -4587,8 +4719,9 @@ impl Worker {
         };
         lifecycle.extend(merged(&mut self.peers, metadata_events));
         let whois_reply = self.whois.observe(&message, &self.isupport);
-        self.track_own_membership(&message).await?;
-        let mode_events = self.track_channel_modes(&message).await;
+        self.track_own_membership(&message, in_history_batch)
+            .await?;
+        let mode_events = self.track_channel_modes(&message, in_history_batch).await;
         // Echoes, ACKs and errors of messages we sent.
         if self.observe_echoes(&message, in_history_batch).await? {
             return ControlFlow::Continue(());
@@ -4603,7 +4736,7 @@ impl Worker {
             }
             return ControlFlow::Continue(());
         }
-        let mut account_events = if self.track_accounts {
+        let mut account_events = if self.track_accounts && live {
             self.accounts
                 .observe(&message, &self.current_nick, &self.roster.presence)
         } else {
@@ -4671,11 +4804,11 @@ impl Worker {
                 _ => {}
             }
             match &event {
-                Event::Channel(crate::ChannelEvent::Joined { channel })
-                | Event::Channel(crate::ChannelEvent::JoinedReplayed { channel }) => {
+                Event::Channel(crate::ChannelEvent::Joined { channel }) => {
                     self.regain.joined(channel)
                 }
-                Event::Channel(crate::ChannelEvent::Parted { channel }) => {
+                Event::Channel(crate::ChannelEvent::Parted { channel })
+                | Event::Channel(crate::ChannelEvent::OwnParted { channel, .. }) => {
                     regain_steps.extend(self.regain.parted(channel))
                 }
                 Event::Channel(crate::ChannelEvent::Topic { channel, topic, .. }) => {
@@ -4684,10 +4817,9 @@ impl Worker {
                 Event::Roster(crate::RosterEvent::Names { channel, .. }) => {
                     regain_steps.extend(self.regain_summary(channel, names_end))
                 }
-                Event::Roster(crate::RosterEvent::MemberJoined { channel, .. })
-                | Event::Roster(crate::RosterEvent::MemberLeft { channel, .. })
-                | Event::Roster(crate::RosterEvent::MemberRenamed { channel, .. })
-                | Event::Roster(crate::RosterEvent::MemberRole { channel, .. }) => {
+                Event::Roster(crate::RosterEvent::ChannelActivity {
+                    channel, members, ..
+                }) if !members.is_empty() => {
                     regain_steps.extend(self.regain_summary(channel, false))
                 }
                 Event::Roster(crate::RosterEvent::ChannelActivity {
@@ -4702,14 +4834,28 @@ impl Worker {
                     Event::Roster(crate::RosterEvent::Names { channel, users }) => {
                         account_events.extend(self.accounts.names(channel, users))
                     }
-                    Event::Channel(crate::ChannelEvent::Joined { channel })
-                    | Event::Channel(crate::ChannelEvent::JoinedReplayed { channel }) => {
+                    Event::Channel(crate::ChannelEvent::Joined { channel }) => {
                         self.accounts.joined(channel)
                     }
                     _ => {}
                 }
             }
+            let dropped = match &event {
+                Event::Roster(crate::RosterEvent::UserNickChanged { from: nick, .. })
+                | Event::Roster(crate::RosterEvent::UserQuit { nickname: nick, .. }) => {
+                    self.drop_paced_to(nick)
+                }
+                _ => 0,
+            };
             self.emit(event).await?;
+            if dropped > 0 {
+                self.emit(Event::Diagnostic(crate::DiagnosticEvent::ServerLine(
+                    format!(
+                        "{dropped} waiting line(s) not sent: the user left or changed nickname."
+                    ),
+                )))
+                .await?;
+            }
         }
         self.emit_all(account_events).await?;
         self.emit_all(mode_events).await?;
@@ -4844,8 +4990,9 @@ impl Worker {
 
     /// The flags of a joined channel after `message`. Leaving or joining
     /// ourselves discards what was known.
-    async fn track_channel_modes(&mut self, message: &IrcMessage) -> Vec<Event> {
-        let own = self.is_own_source(message);
+    async fn track_channel_modes(&mut self, message: &IrcMessage, in_history: bool) -> Vec<Event> {
+        // A past join or part of ours says nothing about the channels we are in now.
+        let own = self.is_own_source(message) && !in_history;
         match &message.command {
             IrcCommand::JOIN(channel, _, _) if own => {
                 if let Some(note) = self
@@ -4858,7 +5005,7 @@ impl Worker {
             IrcCommand::PART(channel, _) if own => {
                 self.channel_modes.left(channel, self.isupport.casemapping);
             }
-            IrcCommand::KICK(channel, nickname, _) if self.is_own_nick(nickname) => {
+            IrcCommand::KICK(channel, nickname, _) if !in_history && self.is_own_nick(nickname) => {
                 self.channel_modes.left(channel, self.isupport.casemapping);
             }
             _ => {}
@@ -4880,7 +5027,10 @@ impl Worker {
     }
 
     /// Our own joins, parts and kicks decide which channels have history.
-    async fn track_own_membership(&mut self, message: &IrcMessage) -> Flow {
+    async fn track_own_membership(&mut self, message: &IrcMessage, in_history: bool) -> Flow {
+        if in_history {
+            return ControlFlow::Continue(());
+        }
         if self.history_enabled && self.is_own_source(message) {
             match &message.command {
                 IrcCommand::JOIN(channel, _, _) => {
@@ -5126,27 +5276,31 @@ impl RosterTracker {
 
     /// Applies `message` and returns what changed in the member lists.
     /// Called after the trackers that need the membership as it was before
-    /// the line have looked at it.
+    /// the line have looked at it. Each change comes with the channel whose
+    /// list it changed.
     fn apply(
         &mut self,
         message: &IrcMessage,
         isupport: &Isupport,
         is_own: impl Fn(&str) -> bool,
-    ) -> Vec<Event> {
+    ) -> Vec<(String, MemberChange)> {
         let actor = message.source_nickname();
         match &message.command {
             IrcCommand::JOIN(channel, _, _) => match actor {
                 Some(actor) if is_own(actor) => {
-                    self.members.own_join(channel);
-                    self.presence.remove_channel(channel);
+                    if self.members.own_join(channel) {
+                        self.presence.own_join(channel);
+                    }
                     Vec::new()
                 }
                 Some(actor) if self.members.join(channel, actor) => {
                     self.presence.join(channel, actor);
-                    vec![Event::Roster(crate::RosterEvent::MemberJoined {
-                        channel: channel.clone(),
-                        nickname: actor.to_owned(),
-                    })]
+                    vec![(
+                        channel.clone(),
+                        MemberChange::Joined {
+                            nickname: actor.to_owned(),
+                        },
+                    )]
                 }
                 _ => Vec::new(),
             },
@@ -5174,9 +5328,7 @@ impl RosterTracker {
                 self.members
                     .quit(actor)
                     .into_iter()
-                    .map(|(channel, nickname)| {
-                        Event::Roster(crate::RosterEvent::MemberLeft { channel, nickname })
-                    })
+                    .map(|(channel, nickname)| (channel, MemberChange::Left { nickname }))
                     .collect()
             }
             IrcCommand::NICK(new_nick) => {
@@ -5188,19 +5340,21 @@ impl RosterTracker {
                     .rename(actor, new_nick)
                     .into_iter()
                     .flat_map(|renamed| {
-                        let renamed_event = Event::Roster(crate::RosterEvent::MemberRenamed {
-                            channel: renamed.channel.clone(),
+                        let channel = renamed.channel;
+                        let renamed_change = MemberChange::Renamed {
                             from: renamed.from,
                             to: new_nick.clone(),
-                        });
+                        };
                         // Left out of the list for a limit: gone for the app too.
                         let dropped = (!renamed.kept).then(|| {
-                            Event::Roster(crate::RosterEvent::MemberLeft {
-                                channel: renamed.channel,
-                                nickname: new_nick.clone(),
-                            })
+                            (
+                                channel.clone(),
+                                MemberChange::Left {
+                                    nickname: new_nick.clone(),
+                                },
+                            )
                         });
-                        std::iter::once(renamed_event).chain(dropped)
+                        std::iter::once((channel, renamed_change)).chain(dropped)
                     })
                     .collect()
             }
@@ -5211,12 +5365,7 @@ impl RosterTracker {
                 self.members
                     .mode(channel, &changes, &isupport.prefixes)
                     .into_iter()
-                    .map(|member| {
-                        Event::Roster(crate::RosterEvent::MemberRole {
-                            channel: channel.clone(),
-                            member,
-                        })
-                    })
+                    .map(|member| (channel.clone(), MemberChange::Role(member)))
                     .collect()
             }
             IrcCommand::Response(Response::RPL_NAMREPLY, args) if args.len() == 4 => {
@@ -5224,33 +5373,31 @@ impl RosterTracker {
                     .names_reply(&args[2], &args[3], &isupport.prefixes);
                 Vec::new()
             }
-            IrcCommand::Response(Response::RPL_ENDOFNAMES, args) => {
-                let Some(channel) = args.iter().find(|arg| ChanTypes::ALL.is_channel(arg)) else {
-                    return Vec::new();
-                };
-                // Only a channel we joined has a list, so an arbitrary
-                // end-of-NAMES cannot grow the tables.
-                let Some(users) = self.members.names_end(channel, &isupport.prefixes) else {
-                    return Vec::new();
-                };
-                self.presence.replace_channel(channel, &users);
-                vec![Event::Roster(crate::RosterEvent::Names {
-                    channel: channel.clone(),
-                    users,
-                })]
-            }
             _ => Vec::new(),
         }
     }
 
-    fn left(&mut self, channel: &str, nickname: &str) -> Vec<Event> {
+    /// The whole list of a channel, when `message` ends its NAMES reply.
+    fn names_end(&mut self, message: &IrcMessage, isupport: &Isupport) -> Option<Event> {
+        let IrcCommand::Response(Response::RPL_ENDOFNAMES, args) = &message.command else {
+            return None;
+        };
+        let channel = args.iter().find(|arg| ChanTypes::ALL.is_channel(arg))?;
+        // Only a channel we joined has a list, so an arbitrary
+        // end-of-NAMES cannot grow the tables.
+        let users = self.members.names_end(channel, &isupport.prefixes)?;
+        self.presence.replace_channel(channel, &users);
+        Some(Event::Roster(crate::RosterEvent::Names {
+            channel: channel.clone(),
+            users,
+        }))
+    }
+
+    fn left(&mut self, channel: &str, nickname: &str) -> Vec<(String, MemberChange)> {
         match self.members.part(channel, nickname) {
             Some(listed) => {
                 self.presence.part(channel, nickname);
-                vec![Event::Roster(crate::RosterEvent::MemberLeft {
-                    channel: channel.to_owned(),
-                    nickname: listed,
-                })]
+                vec![(channel.to_owned(), MemberChange::Left { nickname: listed })]
             }
             None => Vec::new(),
         }
@@ -5482,6 +5629,7 @@ fn translate_message(
     // TAGMSG carries only tags. None is shown yet: no chat row, unread
     // mark, notification or preview; the transcript still records it.
     replay.observe(&message);
+    let in_history = replay.in_history_batch(&message);
     if matches!(&message.command, IrcCommand::Raw(verb, _) if verb.eq_ignore_ascii_case("TAGMSG")) {
         return Vec::new();
     }
@@ -5492,7 +5640,7 @@ fn translate_message(
         return Vec::new();
     }
     let actor = message.source_nickname().map(str::to_owned);
-    let activity = match &message.command {
+    let mut activity = match &message.command {
         IrcCommand::JOIN(channel, _, _) => actor.as_ref().map(|actor| {
             let mask = message.prefix.as_ref().and_then(|prefix| {
                 let prefix = prefix.to_string();
@@ -5507,18 +5655,24 @@ fn translate_message(
                 actor: actor.clone(),
                 kind: ChannelActivityKind::Joined { mask },
                 server_time,
+                replayed: in_history,
+                members: Vec::new(),
             })
         }),
-        IrcCommand::PART(channel, reason) => actor.as_ref().map(|actor| {
-            Event::Roster(crate::RosterEvent::ChannelActivity {
-                channel: channel.clone(),
-                actor: actor.clone(),
-                kind: ChannelActivityKind::Left {
-                    reason: reason.clone(),
-                },
-                server_time,
+        IrcCommand::PART(channel, reason) if !own_source || in_history => {
+            actor.as_ref().map(|actor| {
+                Event::Roster(crate::RosterEvent::ChannelActivity {
+                    channel: channel.clone(),
+                    actor: actor.clone(),
+                    kind: ChannelActivityKind::Left {
+                        reason: reason.clone(),
+                    },
+                    server_time,
+                    replayed: in_history,
+                    members: Vec::new(),
+                })
             })
-        }),
+        }
         IrcCommand::KICK(channel, target, reason) => {
             Some(Event::Roster(crate::RosterEvent::ChannelActivity {
                 channel: channel.clone(),
@@ -5529,6 +5683,8 @@ fn translate_message(
                     own: is_own(target),
                 },
                 server_time,
+                replayed: in_history,
+                members: Vec::new(),
             }))
         }
         IrcCommand::Response(
@@ -5548,6 +5704,8 @@ fn translate_message(
                         reason: reason.clone(),
                     },
                     server_time,
+                    replayed: in_history,
+                    members: Vec::new(),
                 }))
             }
             _ => None,
@@ -5559,27 +5717,58 @@ fn translate_message(
                 kind: ChannelActivityKind::ModeChanged {
                     modes: mode_words(modes).join(" "),
                     privileges: privilege_changes(isupport.mode_changes(modes)),
-                    // Only a history batch: a server's own live line has no
-                    // user mask but is not a replay.
-                    replayed: replay.in_history_batch(&message),
                 },
                 server_time,
+                // Only a history batch: a server's own live line has no
+                // user mask but is not a replay.
+                replayed: in_history,
+                members: Vec::new(),
             }))
         }
         _ => None,
     };
-    let member_events = roster.apply(&message, isupport, is_own);
-    // The channels a QUIT or NICK changed: only those that listed the user.
-    let changed_channels: Vec<String> = member_events
-        .iter()
-        .filter_map(|event| match event {
-            Event::Roster(crate::RosterEvent::MemberLeft { channel, .. })
-            | Event::Roster(crate::RosterEvent::MemberRenamed { channel, .. }) => {
-                Some(channel.clone())
+    // A line replayed from history describes the past: it must not change
+    // who is in the channel now or what role they hold.
+    let (member_changes, names) = if in_history {
+        (Vec::new(), None)
+    } else {
+        (
+            roster.apply(&message, isupport, is_own),
+            roster.names_end(&message, isupport),
+        )
+    };
+    // The channels a QUIT or NICK changed (only those that listed the user),
+    // each with the changes to its list.
+    let mut changed_channels: Vec<(String, Vec<MemberChange>)> = Vec::new();
+    // JOIN, PART, KICK and MODE name their one channel; a QUIT or NICK has no
+    // activity of its own.
+    if let Some(Event::Roster(crate::RosterEvent::ChannelActivity { members, .. })) = &mut activity
+    {
+        members.extend(member_changes.iter().map(|(_, change)| change.clone()));
+    } else {
+        for (channel, change) in member_changes {
+            match changed_channels
+                .iter_mut()
+                .find(|(seen, _)| *seen == channel)
+            {
+                Some((_, changes)) => changes.push(change),
+                None => changed_channels.push((channel, vec![change])),
             }
-            _ => None,
-        })
-        .collect();
+        }
+    }
+    // A past QUIT or NICK still shows in the channels that list the user, but
+    // changes nothing: look the channels up without touching the roster.
+    if in_history
+        && let (IrcCommand::QUIT(_) | IrcCommand::NICK(_), Some(actor)) = (&message.command, &actor)
+    {
+        changed_channels.extend(
+            roster
+                .presence
+                .channels_of(actor)
+                .into_iter()
+                .map(|channel| (channel.to_owned(), Vec::new())),
+        );
+    }
     let replayed = replay.replayed(&message);
     if let Some(private) =
         private_message(casemapping, &message, current_nick, replayed, server_time)
@@ -5595,17 +5784,20 @@ fn translate_message(
                     .unwrap_or_else(|| current_nick.to_owned()),
             })]
         }
+        // Our own past joins, parts and kicks change where we are now in no way;
+        // the channel activity shows them.
+        IrcCommand::JOIN(..) | IrcCommand::PART(..) if own_source && in_history => Vec::new(),
+        IrcCommand::KICK(_, nickname, _) if in_history && is_own(nickname) => Vec::new(),
         IrcCommand::JOIN(channel, _, _) if own_source => {
             let channel = channel.clone();
-            vec![if replay.in_history_batch(&message) {
-                Event::Channel(crate::ChannelEvent::JoinedReplayed { channel })
-            } else {
-                Event::Channel(crate::ChannelEvent::Joined { channel })
-            }]
+            vec![Event::Channel(crate::ChannelEvent::Joined { channel })]
         }
-        IrcCommand::PART(channel, _) if own_source => {
-            vec![Event::Channel(crate::ChannelEvent::Parted {
+        IrcCommand::PART(channel, reason) if own_source => {
+            vec![Event::Channel(crate::ChannelEvent::OwnParted {
                 channel: channel.clone(),
+                actor: actor.clone().unwrap_or_else(|| current_nick.to_owned()),
+                reason: reason.clone(),
+                server_time,
             })]
         }
         IrcCommand::KICK(channel, nickname, _) if is_own(nickname) => {
@@ -5613,6 +5805,8 @@ fn translate_message(
                 channel: channel.clone(),
             })]
         }
+        // A past rename changes nobody's current nickname.
+        IrcCommand::NICK(_) if in_history => Vec::new(),
         IrcCommand::NICK(nickname) if own_source => {
             vec![Event::Connection(crate::ConnectionEvent::NickChanged {
                 nickname: nickname.clone(),
@@ -5661,34 +5855,39 @@ fn translate_message(
     if let IrcCommand::QUIT(reason) = &message.command
         && let Some(actor) = &actor
     {
-        translated.push(Event::Roster(crate::RosterEvent::UserQuit {
-            nickname: actor.clone(),
-            reason: reason.clone(),
-        }));
-        translated.extend(changed_channels.iter().map(|channel| {
+        if !in_history {
+            translated.push(Event::Roster(crate::RosterEvent::UserQuit {
+                nickname: actor.clone(),
+                reason: reason.clone(),
+            }));
+        }
+        translated.extend(changed_channels.into_iter().map(|(channel, members)| {
             Event::Roster(crate::RosterEvent::ChannelActivity {
-                channel: channel.clone(),
+                channel,
                 actor: actor.clone(),
                 kind: ChannelActivityKind::Quit {
                     reason: reason.clone(),
                 },
                 server_time,
+                replayed: in_history,
+                members,
             })
         }));
-    }
-    if let IrcCommand::NICK(to) = &message.command
+    } else if let IrcCommand::NICK(to) = &message.command
         && let Some(actor) = &actor
     {
-        translated.extend(changed_channels.iter().map(|channel| {
+        translated.extend(changed_channels.into_iter().map(|(channel, members)| {
             Event::Roster(crate::RosterEvent::ChannelActivity {
-                channel: channel.clone(),
+                channel,
                 actor: actor.clone(),
                 kind: ChannelActivityKind::NickChanged { to: to.clone() },
                 server_time,
+                replayed: in_history,
+                members,
             })
         }));
     }
-    translated.extend(member_events);
+    translated.extend(names);
     translated
 }
 

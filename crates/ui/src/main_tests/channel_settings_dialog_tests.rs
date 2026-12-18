@@ -36,6 +36,7 @@ pub(super) fn open_channel_window(
                 &id,
                 channel,
                 CaseMapping::default().rule(),
+                None,
                 window,
                 cx,
             );
@@ -206,6 +207,7 @@ fn a_second_request_raises_the_open_window(cx: &mut TestAppContext) {
                     &id,
                     channel,
                     CaseMapping::default().rule(),
+                    None,
                     window,
                     cx,
                 );
@@ -609,6 +611,67 @@ fn opening_and_editing_a_channel_keeps_the_standard_wallpapers_saved_meanwhile(
     chat.update(cx, |chat, cx| chat.discard_look_preview(cx));
     assert_eq!(wallpapers(&chat, cx), kept);
     drop(file);
+}
+
+fn quit_with_tree_edit(cx: &mut TestAppContext, stale: bool) {
+    use cayenchat_app::events::Event;
+    let (chat, app, cx, _file) = new_chat(cx, "#room[");
+    let network = crate::NetworkId(1);
+    let join = |name: &str| Event::Joined {
+        channel: name.into(),
+        replayed: false,
+    };
+    let handle = chat.update_in(cx, |chat, window, cx| {
+        chat.apply_event(network, Event::NameRule(CaseMapping::Rfc1459.rule()), cx);
+        chat.apply_event(network, join("#room{"), cx);
+        let profile = chat.saved.selected_profile().unwrap().id.clone();
+        let id = chat.state.conversations()[0].id;
+        let (name, rule) = chat.channel_settings_target(network, id).unwrap();
+        chat.open_channel_settings_window(&profile, &name, rule, Some((network, id)), window, cx);
+        chat.channel_settings_windows.last().unwrap().handle
+    });
+    let view = handle.root(cx).unwrap();
+    let wcx = VisualTestContext::from_window(handle.into(), &app).into_mut();
+    wcx.run_until_parked();
+    view.update(wcx, |view, cx| {
+        view.choices.enabled = false;
+        view.set_opacity(51, cx)
+    });
+    if stale {
+        chat.update(cx, |chat, cx| {
+            chat.apply_event(network, Event::NameRule(CaseMapping::Ascii.rule()), cx);
+            chat.apply_event(network, join("#room["), cx);
+        });
+        view.update_in(wcx, |view, window, cx| {
+            view.save_now(window, cx);
+            assert!(view.error.is_some());
+        });
+    }
+    chat.update_in(cx, |chat, window, cx| chat.request_quit(window, cx));
+    app.update(|cx| cx.shutdown());
+    let settings = crate::settings_file::load().unwrap().unwrap();
+    assert_eq!(
+        settings.selected_profile().unwrap().channels,
+        if stale { "#room[" } else { "-#room[" }
+    );
+    assert_eq!(
+        settings
+            .appearance
+            .channel_looks
+            .first()
+            .and_then(|look| look.background_opacity),
+        (!stale).then_some(51)
+    );
+}
+
+#[gpui::test]
+fn quitting_preserves_a_pending_tree_edit(cx: &mut TestAppContext) {
+    quit_with_tree_edit(cx, false)
+}
+
+#[gpui::test]
+fn quitting_does_not_retry_a_rejected_tree_edit(cx: &mut TestAppContext) {
+    quit_with_tree_edit(cx, true)
 }
 
 #[gpui::test]
