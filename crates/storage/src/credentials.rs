@@ -99,6 +99,11 @@ pub enum SecretKey {
     ChannelKey { profile: String, channel: String },
     /// The API key of the external translation server (#1390).
     TranslationServerKey,
+    /// The API key of the external translation server of Cayenslate (#1587),
+    /// kept apart from CayenChat's: each product's server, and so its key,
+    /// is its own setting, and neither product deletes or replaces the
+    /// other's.
+    CayenslateServerKey,
 }
 
 impl SecretKey {
@@ -165,6 +170,7 @@ impl SecretKey {
                 format!("connection/{profile}/channel-key/{channel}")
             }
             Self::TranslationServerKey => "translation/server/api-key".to_owned(),
+            Self::CayenslateServerKey => "cayenslate/server/api-key".to_owned(),
         }
     }
 }
@@ -589,6 +595,21 @@ impl VaultBackend {
         Ok(state.secrets.as_mut().expect("vault loaded above"))
     }
 
+    /// The vault as the store holds it now, replacing what this process read
+    /// earlier. A write starts from this, not from the copy kept since the
+    /// first read: another program of the user (CayenChat and Cayenslate
+    /// share the entry, #1587) may have saved a secret since, and writing
+    /// the old copy back whole would delete it. A write is rare, so the
+    /// extra read costs little; lookups still read once. Two writes at the
+    /// same instant can still lose one: there is no lock across programs.
+    fn reload<'a>(
+        &self,
+        state: &'a mut VaultState,
+    ) -> Result<&'a mut BTreeMap<String, String>, CredentialError> {
+        state.secrets = None;
+        self.loaded(state)
+    }
+
     /// Writes `secrets` as the vault; memory changes only after it is stored.
     fn store(
         &self,
@@ -629,7 +650,7 @@ impl CredentialBackend for VaultBackend {
             state.separate_checked.insert(name);
             return Ok(None);
         };
-        let mut secrets = self.loaded(&mut state)?.clone();
+        let mut secrets = self.reload(&mut state)?.clone();
         secrets.insert(name.clone(), value.clone());
         if self.store(&mut state, secrets).is_ok() {
             self.clear_separate(&mut state, &name);
@@ -640,7 +661,7 @@ impl CredentialBackend for VaultBackend {
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
         let name = key.name();
         let mut state = self.lock();
-        let secrets = self.loaded(&mut state)?;
+        let secrets = self.reload(&mut state)?;
         if secrets.get(&name).map(String::as_str) != Some(value.expose()) {
             let mut secrets = secrets.clone();
             secrets.insert(name.clone(), value.expose().to_owned());
@@ -653,7 +674,7 @@ impl CredentialBackend for VaultBackend {
     fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
         let name = key.name();
         let mut state = self.lock();
-        let secrets = self.loaded(&mut state)?;
+        let secrets = self.reload(&mut state)?;
         if secrets.contains_key(&name) {
             let mut secrets = secrets.clone();
             secrets.remove(&name);
@@ -1213,6 +1234,7 @@ mod tests {
         }
         assert_eq!(entries.names(), [VAULT_ENTRY]);
 
+        let before = entries.prompts();
         // A new process: every lookup, present or not, costs one prompt.
         let second = vault(&entries);
         for (index, key) in keys.iter().enumerate() {
@@ -1222,7 +1244,70 @@ mod tests {
         }
         assert!(!second.contains(&SecretKey::sasl_password("other")).unwrap());
         assert!(!second.contains(&SecretKey::sasl_password("other")).unwrap());
-        assert_eq!(entries.prompts(), 1);
+        assert_eq!(entries.prompts() - before, 1);
+    }
+
+    /// CayenChat and Cayenslate are two processes over one vault (#1587): a
+    /// secret one saves after the other has read the vault is not deleted by
+    /// the other's next write, and each product's translation server key is
+    /// its own.
+    #[test]
+    fn vault_writes_keep_what_another_process_saved() {
+        let entries = Arc::new(FakeEntries::default());
+        let chat = vault(&entries);
+        let slate = vault(&entries);
+        let password = SecretKey::sasl_password("ircnet");
+        chat.set(&SecretKey::TranslationServerKey, &Secret::new("chat-key"))
+            .unwrap();
+        // Cayenslate reads the vault now, and CayenChat saves a password after.
+        assert!(
+            slate
+                .get(&SecretKey::CayenslateServerKey)
+                .unwrap()
+                .is_none()
+        );
+        chat.set(&password, &Secret::new("pass")).unwrap();
+        slate
+            .set(&SecretKey::CayenslateServerKey, &Secret::new("slate-key"))
+            .unwrap();
+
+        let fresh = vault(&entries);
+        assert_eq!(fresh.get(&password).unwrap().unwrap().expose(), "pass");
+        assert_eq!(
+            fresh
+                .get(&SecretKey::TranslationServerKey)
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "chat-key"
+        );
+        assert_eq!(
+            fresh
+                .get(&SecretKey::CayenslateServerKey)
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "slate-key"
+        );
+        // Deleting one product's key leaves the other's.
+        slate.delete(&SecretKey::CayenslateServerKey).unwrap();
+        let after = vault(&entries);
+        assert!(
+            after
+                .get(&SecretKey::CayenslateServerKey)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            after
+                .get(&SecretKey::TranslationServerKey)
+                .unwrap()
+                .is_some()
+        );
+        assert_ne!(
+            SecretKey::CayenslateServerKey.name(),
+            SecretKey::TranslationServerKey.name()
+        );
     }
 
     #[test]

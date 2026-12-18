@@ -426,3 +426,43 @@ fn the_helper_refuses_a_key_it_cannot_use() {
         2
     );
 }
+
+fn not_running() -> Option<Result<(), ipc::ClientError>> {
+    Some(Err(ipc::ClientError::NotRunning(std::io::Error::from(
+        std::io::ErrorKind::NotFound,
+    ))))
+}
+
+/// Runs `hand_over` with the Cayenslate window's answer and says which doors
+/// were knocked on, in order.
+fn doors(cayenslate: Option<Result<(), ipc::ClientError>>) -> Vec<&'static str> {
+    let knocked = std::cell::RefCell::new(Vec::new());
+    hand_over(
+        || {
+            knocked.borrow_mut().push("cayenslate");
+            cayenslate
+        },
+        || {
+            knocked.borrow_mut().push("cayenchat");
+            Some(Ok(()))
+        },
+    );
+    knocked.into_inner()
+}
+
+#[test]
+fn a_running_cayenslate_window_alone_gets_the_double_copy() {
+    assert_eq!(doors(Some(Ok(()))), ["cayenslate"]);
+}
+
+#[test]
+fn without_a_cayenslate_window_the_double_copy_goes_to_cayenchat() {
+    assert_eq!(doors(not_running()), ["cayenslate", "cayenchat"]);
+    assert_eq!(doors(None), ["cayenslate", "cayenchat"]);
+}
+
+#[test]
+fn a_cayenslate_window_that_refuses_is_not_asked_around() {
+    let refused = Some(Err(ipc::ClientError::Refused(ipc::Reason::Busy)));
+    assert_eq!(doors(refused), ["cayenslate"]);
+}

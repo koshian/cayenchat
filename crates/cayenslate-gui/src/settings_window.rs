@@ -423,7 +423,7 @@ impl SettingsView {
         let backend = self.settings(cx).credential_backend;
         let secret = bind_translation_key(&url, &key);
         self.key_written(
-            move || CredentialStore::open(backend).set(&SecretKey::TranslationServerKey, &secret),
+            move || CredentialStore::open(backend).set(&SecretKey::CayenslateServerKey, &secret),
             Some(url),
             cx,
         );
@@ -432,7 +432,7 @@ impl SettingsView {
     fn delete_key(&mut self, cx: &mut Context<Self>) {
         let backend = self.settings(cx).credential_backend;
         self.key_written(
-            move || CredentialStore::open(backend).delete(&SecretKey::TranslationServerKey),
+            move || CredentialStore::open(backend).delete(&SecretKey::CayenslateServerKey),
             None,
             cx,
         );

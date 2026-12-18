@@ -181,12 +181,30 @@ pub(crate) fn watch_key(source: &mut (impl Source + ?Sized), mut fire: impl FnMu
     }
 }
 
-/// Hands `text` to the running app. Nothing happens when it is not running,
-/// the translation is off or the model is missing: the helper says nothing.
+/// Which window opens for a double copy (#1587). Cayenslate's window, when
+/// one is running, gets it and CayenChat's does not: the program made for
+/// translating is the one the user is looking at, and one copy opens one
+/// window, never one in each. Only a window that is not there
+/// ([`ipc::ClientError::NotRunning`]) passes the text on to CayenChat's; a
+/// window that is there and refuses (its rate limit, a model it lacks) has
+/// answered, and is not asked for again elsewhere. Cayenslate has no watcher
+/// of its own, so CayenChat's helper is the only one that sees the copies.
+fn hand_over(
+    cayenslate: impl FnOnce() -> Option<Result<(), ipc::ClientError>>,
+    cayenchat: impl FnOnce() -> Option<Result<(), ipc::ClientError>>,
+) {
+    match cayenslate() {
+        Some(Err(ipc::ClientError::NotRunning(_))) | None => {
+            let _ = cayenchat();
+        }
+        Some(Ok(())) | Some(Err(_)) => {}
+    }
+}
+
+/// Hands `text` to the running Cayenslate window, else to the running app.
+/// Nothing happens when neither is running, the translation is off or the
+/// model is missing: the helper says nothing.
 fn open_panel(text: String) {
-    let Ok(path) = cayenchat_storage::translation_ipc_path() else {
-        return;
-    };
     // The window's own defaults: the language of the original is detected
     // and the translation is into the user's locale. The same language on
     // both sides is the window's to handle (it shows the original as it is).
@@ -198,7 +216,13 @@ fn open_panel(text: String) {
         // starts with the settings'.
         model: None,
     };
-    let _ = ipc::open_panel(&path, &request);
+    let send = |path: Result<std::path::PathBuf, String>| {
+        path.ok().map(|path| ipc::open_panel(&path, &request))
+    };
+    hand_over(
+        || send(cayenchat_storage::cayenslate_ipc_path()),
+        || send(cayenchat_storage::translation_ipc_path()),
+    );
 }
 
 /// The process entry of `cayenchat copy-helper`; the result is the exit

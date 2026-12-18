@@ -3549,6 +3549,31 @@ pub fn keep_unreadable_copy_of(path: &Path) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
 
+    /// CayenChat and Cayenslate run side by side (#1587): what is each
+    /// product's own must never be the other's, and what is shared (the
+    /// daemon, the models) is one place by construction, not by two
+    /// functions that happen to agree.
+    #[test]
+    fn the_two_products_have_their_own_settings_doors_and_keys() {
+        let settings = settings_path().unwrap();
+        let slate_settings = cayenslate_settings_path().unwrap();
+        assert_ne!(settings, slate_settings);
+        assert_ne!(
+            translation_ipc_path().unwrap(),
+            cayenslate_ipc_path().unwrap()
+        );
+        assert_ne!(
+            SecretKey::TranslationServerKey.name(),
+            SecretKey::CayenslateServerKey.name()
+        );
+        // Shared: one daemon destination and one model directory, neither
+        // named after a product's own settings.
+        let daemon = translation_daemon_path().unwrap();
+        assert_ne!(daemon, translation_ipc_path().unwrap());
+        assert_ne!(daemon, cayenslate_ipc_path().unwrap());
+        assert!(translation_model_directory().unwrap().ends_with("models"));
+    }
+
     #[test]
     fn disabled_auto_join_entries_stay_saved_but_are_not_joined() {
         let mut profile = ServerProfile {
