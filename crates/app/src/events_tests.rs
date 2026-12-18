@@ -375,6 +375,7 @@ fn a_channel_message_marks_unread_and_asks_for_a_log_and_notification() {
         effects,
         [Effect::Received(Received {
             channel: Some("#b".into()),
+            channel_id: Some(b),
             sender: "bob".into(),
             text: "me: hi".into(),
             kind: Kind::Message,
@@ -1011,6 +1012,7 @@ fn channel_activity_is_logged_and_a_refused_join_is_shown() {
         effects,
         [Effect::Log(LogLine {
             private: false,
+            channel_id: Some(id(&state, "#a")),
             conversation: "#a".into(),
             kind: LogKind::Join,
             nick: "bob".into(),
@@ -1116,6 +1118,7 @@ fn an_accepted_message_is_confirmed_once() {
         [Effect::OwnMessage(OwnMessage {
             local_id: Some(7),
             private: false,
+            channel_id: Some(id(&state, "#a")),
             conversation: "#a".into(),
             own_nickname: "me".into(),
             text: "helo".into(),
