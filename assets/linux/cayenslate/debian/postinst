@@ -1,0 +1,29 @@
+#!/bin/sh
+# The executables live in /usr/lib/cayenslate, where the command and the window
+# find the daemon beside them (D126). Their names in /usr/bin are links; the
+# daemon is not linked, so it never meets CayenChat's /usr/bin/cayenslated.
+set -e
+link() { # link NAME: /usr/bin/NAME -> ../lib/cayenslate/NAME
+    target="../lib/cayenslate/$1"
+    path="/usr/bin/$1"
+    if [ -L "$path" ]; then
+        # CayenChat's own link (`cayenslate` -> `cayenchat`) gives way: this
+        # package is the real command. Anything else is somebody's own.
+        if [ "$(readlink "$path")" = cayenchat ] || [ "$(readlink "$path")" = "$target" ]; then
+            ln -sfn "$target" "$path"
+        else
+            echo "cayenslate: $path exists, not replaced" >&2
+        fi
+    elif [ -e "$path" ]; then
+        echo "cayenslate: $path exists, not replaced" >&2
+    else
+        ln -s "$target" "$path"
+    fi
+}
+case "$1" in
+    configure)
+        link cayenslate
+        link cayenslate-gui
+        ;;
+esac
+exit 0

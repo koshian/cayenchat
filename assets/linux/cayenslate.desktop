@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Cayenslate
+GenericName=Translator
+GenericName[ja]=翻訳
+Comment=Translate text on your own computer.
+Comment[ja]=自分のコンピューター上でテキストを翻訳します。
+Exec=cayenslate-gui
+Terminal=false
+Categories=Utility;Office;
+StartupNotify=true
+StartupWMClass=cayenslate-gui

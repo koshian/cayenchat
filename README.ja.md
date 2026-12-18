@@ -61,6 +61,10 @@ pkg install ./cayenchat-<version>-freebsd14-x86_64.pkg
 
 新しいファイルを同じようにインストールすると更新され、`pkg delete cayenchat` で削除できます。設定とログは残ります。`libheif`(アップロード時の HEIC の変換)と、下のファイル選択画面は任意です。Test Build はパッケージ名が `cayenchat-test` で、`cayenchat` と同時には入れられません。
 
+## Cayenslate
+
+Cayenslate は CayenChat の翻訳機能を単独のプログラムにしたもので、リリースも別です。タグは `cayenslate-v<version>`（CayenChat は `v<version>`）、ファイルは `cayenslate-<version>-linux-x86_64.deb`、`-windows-x86_64.zip`、`-windows-arm64.zip`、`-macos-arm64.zip`（`Cayenslate.app`）です。バージョンと設定は独立していて、CayenChat と並べてインストール・更新・削除でき、共有するのは翻訳デーモンのソケットとダウンロードしたモデルだけです。FreeBSD 向けのパッケージはありません。Cayenslate のリリースは「Latest」にならず、Latest は CayenChat のままです。詳しくは[Cayenslate のパッケージとリリース](spec/development.md)を参照してください。
+
 ## Linux・FreeBSD のファイル選択画面
 
 ファイルやフォルダー、保存先を選ぶときに OS のファイル選択画面を使うには、次の3つが必要です。

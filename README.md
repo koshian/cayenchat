@@ -61,6 +61,10 @@ pkg install ./cayenchat-<version>-freebsd14-x86_64.pkg
 
 A newer file installed the same way upgrades it, and `pkg delete cayenchat` removes it; your settings and logs stay. `libheif` (HEIC conversion for uploads) and the file chooser below are optional. A Test Build is the package `cayenchat-test`, which cannot be installed beside `cayenchat`.
 
+## Cayenslate
+
+Cayenslate is the translator of CayenChat as a program of its own, with its own releases: the tags are `cayenslate-v<version>` (CayenChat's are `v<version>`) and the files `cayenslate-<version>-linux-x86_64.deb`, `-windows-x86_64.zip`, `-windows-arm64.zip` and `-macos-arm64.zip` (`Cayenslate.app`). It has its own version and settings, can be installed, updated and removed beside CayenChat, and shares with it only the translation daemon's socket and the downloaded models. There is no FreeBSD package. Its releases are never marked "latest", which stays CayenChat's. See [packaging and releasing Cayenslate](spec/development.md).
+
 ## File choosers on Linux and FreeBSD
 
 The system's chooser for files, folders and save destinations needs all of:
