@@ -19,7 +19,7 @@ use cayenchat_model::{
 
 use crate::{
     ActivityChange, AppState, Command, ConnectionStatus, Kind, MessageMeta, Selection, Unread,
-    notice_marked,
+    ViewId, notice_marked,
     notifications::{IncomingMessage, NotificationRules, Trigger},
     timeline::TimelineLine,
 };
@@ -372,8 +372,12 @@ pub enum Effect {
     MembersChanged(ConversationId),
     /// We left the conversation's channel.
     Parted(ConversationId),
-    /// A join the user typed was confirmed and its channel selected.
-    JoinSelected(ConversationId),
+    /// A join the user typed in `view` was confirmed and its channel selected
+    /// there. Other views did not move.
+    JoinSelected {
+        view: ViewId,
+        conversation: ConversationId,
+    },
 }
 
 /// What of the host's situation decides an event's effects.
@@ -405,7 +409,6 @@ pub struct NetworkSession {
     /// Folded channels we asked to join and have no answer for yet,
     /// bounded, so a refusal of a new channel can be shown.
     pub pending_joins: HashSet<String>,
-    pub join_switch: Option<JoinSwitch>,
     /// Our messages waiting for the server's confirmation, by the
     /// backend's id: the conversation, the line's sequence and its kind.
     pub pending_sends: HashMap<u64, (ConversationId, u64, Kind)>,
@@ -456,8 +459,14 @@ impl AppState {
             .is_some_and(|session| session.pending_joins.contains(&folded))
     }
 
+    /// Sets what the primary view's typed join waits for.
     pub fn set_join_switch(&mut self, network: NetworkId, switch: Option<JoinSwitch>) {
-        self.session_mut(network).join_switch = switch;
+        self.set_join_switch_in(ViewId::PRIMARY, network, switch);
+    }
+
+    /// What the primary view's typed join of `network` waits for.
+    pub fn join_switch(&self, network: NetworkId) -> Option<&JoinSwitch> {
+        self.join_switch_in(ViewId::PRIMARY, network)
     }
 
     /// The channel log lines for our own quit from every channel we are in.
@@ -622,7 +631,9 @@ impl AppState {
                 self.end_avatars(network);
                 let session = self.session_mut(network);
                 session.own_nickname = Some(nickname);
-                session.join_switch = None;
+                for state in self.views.values_mut() {
+                    state.join_switches.remove(&network);
+                }
                 self.set_status(network, ConnectionStatus::Online);
                 self.append_server_message(network, line);
             }
@@ -1016,6 +1027,8 @@ impl AppState {
             .to_owned()
     }
 
+    /// A join of `channel` was confirmed. Each view that typed it and still
+    /// shows what it showed then selects the channel; no other view moves.
     fn join_confirmed_for(
         &mut self,
         network: NetworkId,
@@ -1024,45 +1037,54 @@ impl AppState {
         effects: &mut Vec<Effect>,
     ) {
         let folded = self.name_rule(network).fold(channel);
-        let selection = self.selection();
-        let session = self.session_mut(network);
-        let Some(switch) = session.join_switch.as_mut() else {
-            return;
-        };
-        if !switch.channels.remove(&folded) {
-            return;
-        }
-        let selected = match target {
-            Some(id) if switch.expected == selection => {
-                switch.expected = Selection::Channel(id);
-                Some(id)
+        for view in self.view_ids() {
+            let selection = self.selection_in(view);
+            let Some(switch) = self
+                .views
+                .get_mut(&view)
+                .and_then(|state| state.join_switches.get_mut(&network))
+            else {
+                continue;
+            };
+            if !switch.channels.remove(&folded) {
+                continue;
             }
-            _ => {
-                switch.channels.clear();
-                None
+            let selected = match target {
+                Some(id) if switch.expected == selection => {
+                    switch.expected = Selection::Channel(id);
+                    Some(id)
+                }
+                _ => {
+                    switch.channels.clear();
+                    None
+                }
+            };
+            if switch.channels.is_empty() {
+                self.set_join_switch_in(view, network, None);
             }
-        };
-        if switch.channels.is_empty() {
-            session.join_switch = None;
-        }
-        if let Some(id) = selected {
-            self.dispatch(Command::SelectChannel(id));
-            effects.push(Effect::JoinSelected(id));
+            if let Some(id) = selected {
+                self.dispatch_in(view, Command::SelectChannel(id));
+                effects.push(Effect::JoinSelected {
+                    view,
+                    conversation: id,
+                });
+            }
         }
     }
 
-    /// A join of `channel` was refused: it will not be selected. Whether it
+    /// A join of `channel` was refused: no view will select it. Whether it
     /// was one we asked for.
     fn join_refused(&mut self, network: NetworkId, channel: &str) -> bool {
         let folded = self.name_rule(network).fold(channel);
-        let session = self.session_mut(network);
-        if let Some(switch) = session.join_switch.as_mut() {
-            switch.channels.remove(&folded);
-            if switch.channels.is_empty() {
-                session.join_switch = None;
+        for state in self.views.values_mut() {
+            if let Some(switch) = state.join_switches.get_mut(&network) {
+                switch.channels.remove(&folded);
+                if switch.channels.is_empty() {
+                    state.join_switches.remove(&network);
+                }
             }
         }
-        session.pending_joins.remove(&folded)
+        self.session_mut(network).pending_joins.remove(&folded)
     }
 
     fn apply_channel_message_to(
@@ -1218,15 +1240,31 @@ impl AppState {
         context: &EventContext,
     ) -> Option<Trigger> {
         let trigger = context.notifications.attention(incoming)?;
-        let visible = context.window_active
-            && self.selection()
-                == conversation.map_or(Selection::Server(network), Selection::Channel);
+        let shown = conversation.map_or(Selection::Server(network), Selection::Channel);
+        // Whether the user has the line in front of them in `view`.
+        let visible_in = |state: &AppState, view: ViewId| {
+            let in_front = if view == ViewId::PRIMARY {
+                context.window_active
+            } else {
+                state.views.get(&view).is_some_and(|v| v.in_front)
+            };
+            in_front && state.selection_in(view) == shown
+        };
         // Visitable with desktop notifications off; a line in front of the
-        // user needs no visit.
-        if let (Some(conversation), false) = (conversation, visible) {
-            self.note_attention(conversation);
+        // user needs no visit. Each view keeps its own list.
+        if let Some(conversation) = conversation
+            && let Some(sequence) = self.newest_sequence(conversation)
+        {
+            for view in self.view_ids() {
+                if !visible_in(self, view) {
+                    self.note_attention_in(view, conversation, sequence);
+                }
+            }
         }
-        // Replayed history is visitable but never shown to the desktop.
+        // The host shows the desktop notification once, for the primary
+        // window. Replayed history is visitable but never shown to the
+        // desktop.
+        let visible = visible_in(self, ViewId::PRIMARY);
         (context.notifications.enabled && !incoming.replayed && !visible).then_some(trigger)
     }
 }

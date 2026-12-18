@@ -90,7 +90,7 @@ fn mock() -> AppState {
     }
     state.active_channels = state.conversations.iter().map(|c| c.id).collect();
     state.active_servers = state.networks.iter().map(|n| n.id).collect();
-    state.unread = HashSet::from([ConversationId(2), ConversationId(4)]);
+    state.primary_mut().unread = HashSet::from([ConversationId(2), ConversationId(4)]);
     state
 }
 
@@ -2669,7 +2669,7 @@ fn a_line_is_noted_once_and_the_list_is_bounded() {
     for n in 0..MAX_ATTENTION + 5 {
         notified(&mut state, "#a", &n.to_string());
     }
-    assert_eq!(state.attention.len(), MAX_ATTENTION);
+    assert_eq!(state.primary_mut().attention.len(), MAX_ATTENTION);
     let (id, sequence) = jump(&mut state).unwrap();
     let text = &state
         .conversation(id)
@@ -2714,7 +2714,7 @@ fn history_cannot_push_an_unvisited_live_line_out_of_the_full_list() {
         state.insert_older_history(id, request.request, lines, false);
         next += OLDER_PAGE_LIMIT as u64;
     }
-    assert_eq!(state.attention.len(), MAX_ATTENTION);
+    assert_eq!(state.primary_mut().attention.len(), MAX_ATTENTION);
 
     // The live line is still there, and still the last one visited in its
     // conversation (history sits before it).
@@ -2742,7 +2742,7 @@ fn history_cannot_push_an_unvisited_live_line_out_of_the_full_list() {
     let mut lines = page(400..404);
     lines[0].attention = true;
     state.insert_older_history(id, request.request, lines, false);
-    assert_eq!(state.attention.len(), MAX_ATTENTION);
+    assert_eq!(state.primary_mut().attention.len(), MAX_ATTENTION);
     let (_, sequence) = jump(&mut state).unwrap();
     let first = state
         .conversation(id)
@@ -2772,7 +2772,7 @@ fn trimmed_lines_and_closed_conversations_leave_the_list() {
     let a = state.channel_id(NetworkId(1), "#a").unwrap();
     assert!(state.conversation(a).unwrap().messages.len() < MAX_RETAINED);
     // "old" went with the trimmed lines; only the line of #b remains.
-    assert_eq!(state.attention.len(), 1);
+    assert_eq!(state.primary_mut().attention.len(), 1);
     state.dispatch(Command::NextNotifiedMessage);
     let b = state.channel_id(NetworkId(1), "#b").unwrap();
     assert_eq!(state.selection(), Selection::Channel(b));
@@ -2808,10 +2808,10 @@ fn resetting_or_removing_a_network_drops_its_notified_lines() {
         let id = state.channel_id(network, name).unwrap();
         state.note_attention(id);
     }
-    assert_eq!(state.attention.len(), 3);
+    assert_eq!(state.primary_mut().attention.len(), 3);
 
     state.reset_network(NetworkId(1), vec!["#a".into()]);
-    assert_eq!(state.attention.len(), 1);
+    assert_eq!(state.primary_mut().attention.len(), 1);
     assert!(jump(&mut state).is_some());
     assert_eq!(state.selection(), Selection::Channel(two));
     assert!(!state.has_attention());
@@ -3004,12 +3004,12 @@ fn diagnostic_lines_join_the_server_log_in_time_order() {
 #[test]
 fn diagnostic_lines_raise_no_unread_highlight_or_notification() {
     let mut state = mock();
-    let unread = state.unread.clone();
-    let highlighted = state.highlighted.clone();
+    let unread = state.primary_mut().unread.clone();
+    let highlighted = state.primary_mut().highlighted.clone();
     state.append_diagnostic_message(NetworkId(1), "← :s PRIVMSG #rust :me: hello".into());
-    assert_eq!(state.unread, unread);
-    assert_eq!(state.highlighted, highlighted);
-    assert!(state.attention.is_empty());
+    assert_eq!(state.primary_mut().unread, unread);
+    assert_eq!(state.primary_mut().highlighted, highlighted);
+    assert!(state.primary_mut().attention.is_empty());
     let line = &state.server_messages(NetworkId(1))[0];
     assert!(line.highlights.as_slice().is_empty());
 }
