@@ -117,11 +117,7 @@ fn a_join_of_a_channel_already_joined_selects_it_at_once(cx: &mut TestAppContext
     assert_eq!(selected_name(&chat, cx).as_deref(), Some("#a"));
     typed(&chat, cx, NetworkId(1), "/join #B");
     assert_eq!(selected_name(&chat, cx).as_deref(), Some("#b"));
-    assert!(chat.update(cx, |chat, _| {
-        crate::session::app_session(&chat.state, NetworkId(1))
-            .join_switch
-            .is_none()
-    }));
+    assert!(chat.update(cx, |chat, _| chat.state.join_switch(NetworkId(1)).is_none()));
 }
 
 #[gpui::test]
@@ -149,11 +145,7 @@ fn several_channels_end_on_the_last_one_joined(cx: &mut TestAppContext) {
         )],
     );
     assert_eq!(selected_name(&chat, cx).as_deref(), Some("#y"));
-    assert!(chat.update(cx, |chat, _| {
-        crate::session::app_session(&chat.state, NetworkId(1))
-            .join_switch
-            .is_none()
-    }));
+    assert!(chat.update(cx, |chat, _| chat.state.join_switch(NetworkId(1)).is_none()));
 }
 
 #[gpui::test]

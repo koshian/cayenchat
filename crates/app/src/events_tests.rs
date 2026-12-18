@@ -976,9 +976,15 @@ fn a_typed_join_selects_its_channel_once() {
     assert!(apply(&mut state, B, replayed).is_empty());
     let effects = apply(&mut state, B, joined("#b"));
     let b = id(&state, "#b");
-    assert_eq!(effects, [Effect::JoinSelected(b)]);
+    assert_eq!(
+        effects,
+        [Effect::JoinSelected {
+            view: ViewId::PRIMARY,
+            conversation: b
+        }]
+    );
     assert_eq!(state.selection(), Selection::Channel(b));
-    assert!(state.session(NET).unwrap().join_switch.is_none());
+    assert!(state.join_switch(NET).is_none());
     assert!(apply(&mut state, B, joined("#b")).is_empty());
 }
 
