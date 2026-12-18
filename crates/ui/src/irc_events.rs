@@ -66,6 +66,31 @@ fn activity_log(actor: &str, kind: &ChannelActivityKind) -> Vec<ActivityLog> {
     }]
 }
 
+/// The fact that `actor` did `kind` in `channel`: what is shown and what a
+/// log would record. It does not depend on the log settings; whether the
+/// lines are written is decided where they are written.
+fn activity_event(
+    channel: String,
+    actor: &str,
+    kind: ChannelActivityKind,
+    server_time: Option<std::time::SystemTime>,
+) -> app::Event {
+    let level = if matches!(kind, ChannelActivityKind::JoinFailed { .. }) {
+        ActivityLevel::JoinFailed
+    } else if kind.is_alert() {
+        ActivityLevel::Alert
+    } else {
+        ActivityLevel::Note
+    };
+    app::Event::ChannelActivity {
+        channel,
+        log: activity_log(actor, &kind),
+        text: channel_activity_text(actor, kind),
+        level,
+        meta: MessageMeta::at(server_time),
+    }
+}
+
 impl ChatWindow {
     /// Handles connection side effects that must happen before the event is
     /// translated and applied, while returning what the batch aggregates.
@@ -603,12 +628,10 @@ impl ChatWindow {
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.pending_parts.remove(&folded);
                 }
+                // What the log records is part of the fact; whether it is
+                // written is decided where the line is written.
                 let kind = ChannelActivityKind::Left { reason };
-                let log = if self.conversation_logs.wants(Scope::Channel) {
-                    activity_log(&actor, &kind)
-                } else {
-                    Vec::new()
-                };
+                let log = activity_log(&actor, &kind);
                 app::Event::OwnParted {
                     line: self.i18n.event_parted(&channel),
                     activity: channel_activity_text(&actor, kind),
@@ -640,27 +663,7 @@ impl ChatWindow {
                 actor,
                 kind,
                 server_time,
-            } => {
-                let log = if self.conversation_logs.wants(Scope::Channel) {
-                    activity_log(&actor, &kind)
-                } else {
-                    Vec::new()
-                };
-                let level = if matches!(kind, ChannelActivityKind::JoinFailed { .. }) {
-                    ActivityLevel::JoinFailed
-                } else if kind.is_alert() {
-                    ActivityLevel::Alert
-                } else {
-                    ActivityLevel::Note
-                };
-                app::Event::ChannelActivity {
-                    channel,
-                    text: channel_activity_text(&actor, kind),
-                    level,
-                    meta: MessageMeta::at(server_time),
-                    log,
-                }
-            }
+            } => activity_event(channel, &actor, kind, server_time),
             E::UserNickChanged { from, to } => app::Event::UserNickChanged {
                 line: format!("{from} is now known as {to}"),
                 from,

@@ -833,3 +833,82 @@ fn offline_channel_keeps_its_id_until_removal_and_late_history_cannot_reopen_it(
     dispatch(&mut ids, &mut state, net, join("#chat"));
     assert_ne!(state.conversations()[0].id, offline);
 }
+
+fn logged_lines(effects: &[Effect]) -> usize {
+    effects
+        .iter()
+        .filter(|effect| matches!(effect, Effect::Log(_)))
+        .count()
+}
+
+#[::core::prelude::v1::test]
+fn an_activity_fact_carries_its_log_lines_whatever_the_log_settings() {
+    let joined = super::super::activity_event(
+        "#room[".into(),
+        "bob",
+        ChannelActivityKind::Joined { mask: None },
+        None,
+    );
+    let app::Event::ChannelActivity { text, log, .. } = joined else {
+        panic!("a join is channel activity");
+    };
+    assert_eq!(text, "bob has joined");
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].nick, "bob");
+
+    let replayed = super::super::activity_event(
+        "#room[".into(),
+        "bob",
+        ChannelActivityKind::ModeChanged {
+            modes: "+o alice".into(),
+            privileges: Vec::new(),
+            replayed: true,
+        },
+        None,
+    );
+    let app::Event::ChannelActivity { log, .. } = replayed else {
+        panic!("a mode change is channel activity");
+    };
+    assert!(log.is_empty(), "replayed modes are not logged");
+}
+
+#[::core::prelude::v1::test]
+fn the_current_member_list_logs_no_joins() {
+    let mut p = pair(NetworkId(42));
+    let network = p.network;
+    dispatch(&mut p.ids, &mut p.state, network, join("#room["));
+    let effects = dispatch(
+        &mut p.ids,
+        &mut p.state,
+        network,
+        app::Event::Members {
+            channel: "#room[".into(),
+            members: vec![
+                cayenchat_model::Member::plain("alice"),
+                cayenchat_model::Member::plain("bob"),
+            ],
+        },
+    );
+    assert_eq!(logged_lines(&effects), 0);
+}
+
+#[::core::prelude::v1::test]
+fn a_live_join_is_one_log_effect_however_many_subscribers_apply_it() {
+    let mut p = pair(NetworkId(43));
+    let network = p.network;
+    dispatch(&mut p.ids, &mut p.state, network, join("#room["));
+    let mut second = AppState::with_networks(vec![NetworkConfig {
+        id: network,
+        name: "pair".into(),
+        channels: vec!["#room[".into()],
+        name_rule: NameRule::ascii_caseless(&[]),
+    }]);
+    let event = super::super::activity_event(
+        "#room[".into(),
+        "bob",
+        ChannelActivityKind::Joined { mask: None },
+        None,
+    );
+    let effects = dispatch_to(&mut p.ids, &mut p.state, &mut [&mut second], network, event);
+    assert_eq!(logged_lines(&effects), 1);
+}
