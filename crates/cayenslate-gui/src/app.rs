@@ -111,6 +111,30 @@ impl Cayenslate {
         this
     }
 
+    /// An application for tests: no door, no helper, and settings that are
+    /// never written (they count as unreadable), so a test cannot touch the
+    /// user's file.
+    #[cfg(test)]
+    pub fn for_test(settings: Settings) -> Self {
+        Self {
+            settings,
+            unreadable: Some("test".into()),
+            i18n: Text::new(),
+            translator: None,
+            installed: HashSet::new(),
+            panel: None,
+            panels_aside: Vec::new(),
+            settings_window: None,
+            last_panel_request: None,
+            key_busy: false,
+            quit_pending: false,
+            door: CancelToken::new(),
+            _listening: None,
+            copy_helper: None,
+            copy_helper_want: None,
+        }
+    }
+
     /// Runs the copy-twice helper while the setting is on (macOS and
     /// Windows). It hands the text to this program's own door only
     /// (`copy_helper::take_the_watch` makes one helper watch at a time).

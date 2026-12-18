@@ -1233,11 +1233,17 @@ mod tests {
     #[gpui::test]
     fn clicking_the_search_field_ends_recording_and_keeps_edits(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
-        let (view, cx) = cx
-            .add_window_view(|window, cx| SettingsView::new(WeakEntity::new_invalid(), window, cx));
+        let saved = cayenslate::Settings {
+            copy_helper_key: Some("ctrl-shift-t".into()),
+            ..Default::default()
+        };
+        let app = gpui::AppContext::new(cx, |_| crate::app::Cayenslate::for_test(saved));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| SettingsView::new(app.downgrade(), window, cx));
         cx.run_until_parked();
         cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
         cx.run_until_parked();
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("zzzz-no-such-row".into()));
         // The second page of the sidebar is "Translate from other apps".
         for y in [70., 90., 110., 130.] {
             if cx.debug_bounds("copy-key-change").is_some() {
@@ -1261,8 +1267,18 @@ mod tests {
         );
         cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.recording.is_none()));
-        cx.simulate_input("v");
+        // The click has been handled; now the paste reaches the field.
+        cx.simulate_keystrokes("ctrl-v");
+        cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.recording.is_none()));
+        // The pasted text narrowed the rows to none, so it is in the search
+        // field.
+        assert!(
+            cx.debug_bounds("copy-key-change").is_none(),
+            "the paste reached the search field"
+        );
+        let key = app.read_with(cx, |app, _| app.settings.copy_helper_key.clone());
+        assert_eq!(key.as_deref(), Some("ctrl-shift-t"), "the key is kept");
     }
 
     /// Searching for a model and pressing its "Download…" button still shows
