@@ -11,6 +11,9 @@ use cayenchat_app::events::{
 
 use super::*;
 
+mod conversation_ids;
+pub(crate) use conversation_ids::ConversationIds;
+
 pub(crate) enum BatchConnectionEvent {
     Other,
     Disconnected,
@@ -148,7 +151,13 @@ impl ChatWindow {
             notifications: &self.notification_rules,
             window_active: self.window_active,
         };
-        let effects = self.state.apply(network, event, &context);
+        let effects = self.conversation_ids.apply_event(
+            &mut self.state,
+            network,
+            event,
+            &context,
+            &mut |_| {},
+        );
         for effect in effects {
             self.run_effect(network, effect, cx);
         }
@@ -756,6 +765,7 @@ impl ChatWindow {
             }
             E::OutgoingAccepted {
                 local_id,
+                conversation,
                 channel,
                 text,
                 notice,
@@ -772,6 +782,7 @@ impl ChatWindow {
                 };
                 app::Event::OutgoingAccepted {
                     local_id,
+                    conversation,
                     target: channel,
                     place,
                     text,

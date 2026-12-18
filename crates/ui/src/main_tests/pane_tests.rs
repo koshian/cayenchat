@@ -105,16 +105,16 @@ fn rosters_around_a_case_mapping_change_update_both_conversations(cx: &mut TestA
     };
     let events = || {
         vec![
-            names("#foo{1}", "before"),
+            names("#foo[1]", "before"),
             Event::Connection(cayenchat_irc_core::ConnectionEvent::NameRule(
                 CaseMapping::Rfc1459.rule(),
             )),
             names("#foo{1}", "after"),
         ]
     };
-    // As ASCII the two names are different conversations, so the first
-    // roster must not be dropped in favour of the last. Applying the
-    // events one batch at a time is the reference.
+    // The first roster is for the exact square spelling before folding, and
+    // the second is for the curly channel after the server changes folding.
+    // Applying the events one batch at a time is the reference.
     let (separate, cx) = cx.add_window_view(|window, cx| {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
@@ -359,6 +359,7 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
         let menu = crate::member_list::MemberMenu {
             position: row(1),
             network: NetworkId(1),
+            conversation: chat.state.channel_id(NetworkId(1), "#a").unwrap(),
             nickname: "alice".into(),
             channel: "#a".into(),
             private: false,
@@ -2700,6 +2701,7 @@ fn sent_messages_are_confirmed_in_place_and_unconfirmed_ones_are_marked(cx: &mut
     let accepted = |local_id, text: &str| {
         Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
             local_id,
+            conversation: None,
             channel: "#a".into(),
             text: text.into(),
             notice: false,
@@ -3061,6 +3063,7 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
                 pm("carol", "old", false, true),
                 Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: None,
+                    conversation: None,
                     channel: "BOB".into(),
                     text: "hi bob".into(),
                     notice: false,
@@ -3219,7 +3222,6 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
             position: gpui::point(gpui::px(0.), gpui::px(0.)),
             network: one,
             conversation: new_bob,
-            channel: "bob".into(),
             joined: true,
             private: true,
             grouped: false,
@@ -3982,6 +3984,7 @@ fn safe_channel_events_keep_messages_and_members_in_the_channel(cx: &mut TestApp
                 }),
                 Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: None,
+                    conversation: None,
                     channel: channel.into(),
                     text: "reply".into(),
                     notice: false,
@@ -3989,6 +3992,7 @@ fn safe_channel_events_keep_messages_and_members_in_the_channel(cx: &mut TestApp
                 }),
                 Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: None,
+                    conversation: None,
                     channel: channel.into(),
                     text: "notice".into(),
                     notice: true,
@@ -4767,6 +4771,7 @@ fn actions_are_kept_as_their_own_text_on_every_path(cx: &mut TestAppContext) {
                 }),
                 Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: Some(1),
+                    conversation: None,
                     channel: "#a".into(),
                     text: "* dances".into(),
                     notice: false,
@@ -5289,4 +5294,34 @@ fn quit_request_from_the_platform_flushes_deferred_work(cx: &mut TestAppContext)
     });
     assert!(!cx.simulate_platform_quit_request());
     assert!(ran.get(), "deferred work runs without another update");
+}
+
+/// A channel added to the auto-join list of a server already shown gets its
+/// row, and the ID it was given, before any JOIN: the JOIN keeps that ID.
+#[gpui::test]
+fn a_reloaded_auto_join_name_keeps_its_id_through_the_join(cx: &mut TestAppContext) {
+    crate::support::install_test_globals(cx);
+    let settings = crate::settings_with_channels("#a");
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    let network = NetworkId(1);
+    chat.update(cx, |chat, cx| {
+        let mut next = settings.clone();
+        next.servers[0].channels = "#a,#late".into();
+        chat.apply_servers(next.clone(), cx);
+        let late = chat.state.channel_id(network, "#late").expect("a row");
+        // The same list again adds nothing.
+        chat.apply_servers(next, cx);
+        assert_eq!(chat.state.channel_id(network, "#late"), Some(late));
+        chat.handle_event(
+            network,
+            cayenchat_irc_core::Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
+                channel: "#late".into(),
+            }),
+            cx,
+        );
+        assert_eq!(chat.state.channel_id(network, "#late"), Some(late));
+        assert!(chat.state.is_active_channel(late));
+    });
 }
