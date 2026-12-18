@@ -1006,6 +1006,9 @@ fn i18n_error(language: Language, key: Key) -> String {
 
 struct ChatWindow {
     state: AppState,
+    /// Stable IDs assigned at the IRC adapter boundary and shared by every
+    /// consumer of this host's event stream.
+    conversation_ids: irc_events::ConversationIds,
     /// The logs, views of their own that keep their scroll positions,
     /// selection and rows.
     channel_log: Entity<ChannelLog>,
@@ -1276,7 +1279,6 @@ struct ChannelMenu {
     position: Point<Pixels>,
     network: NetworkId,
     conversation: ConversationId,
-    channel: String,
     joined: bool,
     /// A private conversation offers Close instead of Join and Part.
     private: bool,
@@ -1292,10 +1294,9 @@ struct ChannelMenu {
 struct LogMenu {
     position: Point<Pixels>,
     network: NetworkId,
-    /// The log clicked: a conversation, or a server's own log (then
-    /// `channel` is empty and the channel entries are left out).
+    /// The log clicked: a conversation, or a server's own log (then the
+    /// channel entries are left out).
     source: Selection,
-    channel: String,
     private: bool,
     sender: Option<String>,
     /// The URL under the pointer when the menu was opened, which "Copy URL"
@@ -1367,6 +1368,15 @@ struct MemberPrompt {
     position: Option<Point<Pixels>>,
     network: NetworkId,
     nickname: String,
+    /// For a channel mode or topic prompt, the conversation it was opened
+    /// on. `nickname` is the name that conversation was joined under then;
+    /// the prompt sends only while the Adapter still says so.
+    channel: Option<ConversationId>,
+    /// For a private message opened on the peer of a private conversation,
+    /// that conversation. The message goes only while the Adapter still holds
+    /// `nickname` as its peer: a row left history-only by a rename collision
+    /// must not reach whoever holds the nickname now.
+    peer: Option<ConversationId>,
     kind: MemberPromptKind,
     input: Entity<TextInput>,
     /// Set when opened without a window; render focuses the input.
@@ -1551,9 +1561,10 @@ impl ChatWindow {
     fn selected_channel_look(&self) -> Option<&ChannelLook> {
         let channel = self.state.selected_channel()?;
         let profile = &self.sessions.get(&channel.network)?.profile_id;
-        let mapping = self.state.name_rule(channel.network);
+        // The same entry the settings window of this conversation writes.
+        let (name, mapping) = self.channel_settings_target(channel.network, channel.id)?;
         self.appearance
-            .channel_look(profile, &channel.name, |a, b| mapping.same(a, b))
+            .channel_look(profile, &name, |a, b| mapping.same(a, b))
     }
 
     fn selected_network_id(&self) -> Option<NetworkId> {
@@ -1599,7 +1610,12 @@ impl ChatWindow {
             .into_iter()
             .filter_map(|profile| network_of(&profile))
             .collect();
-        let state = AppState::with_networks(networks);
+        let mut conversation_ids = irc_events::ConversationIds::empty();
+        let channel_ids = networks
+            .iter()
+            .flat_map(|net| conversation_ids.initial_channels(net))
+            .collect();
+        let state = AppState::with_networks_and_ids(networks, channel_ids);
         let placeholder = draft_placeholder(&i18n, saved.send_key);
         let selection = state.selection();
         let draft_input =
@@ -1623,6 +1639,7 @@ impl ChatWindow {
         let log_focus = cx.focus_handle();
         let mut this = Self {
             state,
+            conversation_ids,
             channel_log: cx.new(|cx| ChannelLog::new(&chat, log_focus.clone(), cx)),
             combined_log: cx.new(|cx| CombinedLog::new(&chat, cx)),
             member_list: cx.new(|cx| member_list::MemberList::new(&chat, cx)),
@@ -2046,6 +2063,55 @@ impl ChatWindow {
             )
     }
 
+    /// The settings spelling of channel `id` and the rule its saved entries
+    /// are matched with. The spelling is the registered name or the joined
+    /// one, whichever the Adapter's configured-name match resolves to `id`
+    /// (so a registered name another conversation holds is never taken). When
+    /// another channel's name compares equal under the server's rule, entries
+    /// match exactly, so this conversation never reads or writes the other's.
+    pub(crate) fn channel_settings_target(
+        &self,
+        network: NetworkId,
+        id: ConversationId,
+    ) -> Option<(String, cayenchat_model::names::NameRule)> {
+        let registered = self.state.conversation(id)?.name.clone();
+        // The names this conversation holds: registered, joined now, last
+        // joined (a channel we left still has its own settings).
+        let joined = self.conversation_ids.joined_name(network, id);
+        let last = self.conversation_ids.resume_name(network, id);
+        let name = std::iter::once(registered.as_str())
+            .chain(joined)
+            .chain(last)
+            .find(|name| {
+                self.conversation_ids
+                    .configured_match(&self.state, network, name)
+                    == Some(id)
+            })?
+            .to_owned();
+        let contested = self
+            .conversation_ids
+            .held_by_another(&self.state, network, id, &name);
+        let rule = self.state.name_rule(network);
+        let rule = if contested {
+            cayenchat_model::names::NameRule::EXACT
+        } else {
+            rule
+        };
+        Some((name, rule))
+    }
+
+    pub(crate) fn channel_tree_name(
+        &self,
+        network: NetworkId,
+        id: ConversationId,
+        registered_name: &str,
+    ) -> String {
+        self.conversation_ids
+            .joined_name(network, id)
+            .unwrap_or(registered_name)
+            .to_owned()
+    }
+
     /// Our current nickname on `network`.
     fn own_nickname(&self, network: NetworkId) -> Option<&str> {
         self.state.own_nickname(network)
@@ -2412,6 +2478,11 @@ impl ChatWindow {
 
     /// Drops UI state kept for conversations that no longer exist.
     fn forget_conversations(&mut self, removed: &[ConversationId], cx: &mut Context<Self>) {
+        self.conversation_ids.forget(removed);
+        self.forget_conversation_views(removed, cx);
+    }
+
+    fn forget_conversation_views(&mut self, removed: &[ConversationId], cx: &mut Context<Self>) {
         for id in removed {
             self.draft_input.update(cx, |draft, _| {
                 draft.forget(Selection::Channel(*id));
@@ -2612,7 +2683,36 @@ impl ChatWindow {
                 self.translate_dialog = None;
             }
         }
-        let removed = self.state.sync_networks(&networks);
+        let mut configured_ids = Vec::new();
+        let mut ambiguous = Vec::new();
+        for network in &networks {
+            if !self.state.networks().iter().any(|n| n.id == network.id) {
+                configured_ids.extend(self.conversation_ids.initial_channels(network));
+                continue;
+            }
+            for (name, id) in self.conversation_ids.configured_channels(
+                &self.state,
+                network.id,
+                network.channels.clone(),
+            ) {
+                match id {
+                    Some(id) => configured_ids.push((network.id, name, id)),
+                    None => ambiguous.push((network.id, name)),
+                }
+            }
+        }
+        let removed = self
+            .state
+            .sync_networks_with_ids(&networks, &configured_ids);
+        self.log_ambiguous_channel_settings(&ambiguous);
+        // A configured name the state made no row for is held by nothing: it
+        // must not match a later JOIN, nor pile up over repeated edits.
+        let unused: Vec<_> = configured_ids
+            .iter()
+            .map(|(_, _, id)| *id)
+            .filter(|id| self.state.conversation(*id).is_none())
+            .collect();
+        self.conversation_ids.forget(&unused);
         self.restore_channel_orders();
         self.forget_conversations(&removed, cx);
         self.ensure_inputs(cx);
@@ -2768,8 +2868,38 @@ impl ChatWindow {
         self.nick_prompts.retain(|prompt| prompt.network != network);
         self.credential_prompts
             .retain(|prompt| prompt.network != network);
-        let removed = self.state.reset_network(network, config.channels.clone());
-        self.forget_conversations(&removed, cx);
+        let channels = self.conversation_ids.configured_channels(
+            &self.state,
+            network,
+            config.channels.clone(),
+        );
+        let ambiguous: Vec<_> = channels
+            .iter()
+            .filter(|(_, id)| id.is_none())
+            .map(|(name, _)| (network, name.clone()))
+            .collect();
+        let configured_ids: Vec<_> = channels.iter().filter_map(|(_, id)| *id).collect();
+        let existing: Vec<_> = self
+            .state
+            .conversations()
+            .iter()
+            .filter(|conversation| conversation.network == network && !conversation.is_private())
+            .map(|conversation| (conversation.name.clone(), conversation.id))
+            .collect();
+        let mut reset_channels: Vec<_> = channels
+            .into_iter()
+            .filter_map(|(name, id)| id.map(|id| (name, id)))
+            .collect();
+        reset_channels.extend(
+            existing
+                .into_iter()
+                .filter(|(_, id)| !configured_ids.contains(id)),
+        );
+        let kept: Vec<_> = reset_channels.iter().map(|(_, id)| *id).collect();
+        let removed = self.state.reset_network_with_ids(network, reset_channels);
+        self.conversation_ids.forget_except(&removed, &kept);
+        self.log_ambiguous_channel_settings(&ambiguous);
+        self.forget_conversation_views(&removed, cx);
         self.channel_log.update(cx, |log, _| {
             log.lists.remove(&Selection::Server(network));
         });
@@ -3250,7 +3380,11 @@ impl ChatWindow {
             .history_resume(network)
             .into_iter()
             .map(|resume| HistoryResume {
-                channel: resume.name,
+                channel: self
+                    .conversation_ids
+                    .resume_name(network, resume.conversation)
+                    .unwrap_or(&resume.name)
+                    .to_owned(),
                 after: MessageReference {
                     msgid: resume.native_id.map(|id| id.as_str().to_owned()),
                     time: resume.timestamp.map(Timestamp::to_system_time),
@@ -3581,17 +3715,14 @@ impl ChatWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let (source, network, channel, private) = match self.state.selected_channel() {
+        let (source, network, private) = match self.state.selected_channel() {
             Some(conversation) => (
                 Selection::Channel(conversation.id),
                 conversation.network,
-                conversation.name.clone(),
                 conversation.is_private(),
             ),
             None => match self.state.selection() {
-                Selection::Server(network) => {
-                    (Selection::Server(network), network, String::new(), false)
-                }
+                Selection::Server(network) => (Selection::Server(network), network, false),
                 _ => return,
             },
         };
@@ -3621,7 +3752,6 @@ impl ChatWindow {
             ),
             network,
             source,
-            channel,
             private,
             sender,
             url,
@@ -3721,14 +3851,24 @@ impl ChatWindow {
                 } else {
                     MemberPromptKind::Mode
                 };
-                self.show_member_prompt(
-                    menu.network,
-                    menu.channel.clone(),
-                    kind,
-                    menu.position,
-                    window,
-                    cx,
-                );
+                // The channel we are in under this row's ID, not the
+                // registered name another row may share.
+                let Selection::Channel(id) = menu.source else {
+                    return;
+                };
+                let Some(joined) = self
+                    .conversation_ids
+                    .send_channel_name(menu.network, id)
+                    .map(str::to_owned)
+                else {
+                    let error = self.i18n.text(Key::WaitJoin);
+                    self.report_sent(menu.network, Err(error), cx);
+                    return;
+                };
+                self.show_member_prompt(menu.network, joined, kind, menu.position, window, cx);
+                if let Some(prompt) = self.member_prompt.as_mut() {
+                    prompt.channel = Some(id);
+                }
                 if let Some(prompt) = self.member_prompt.as_ref().filter(|_| !initial.is_empty()) {
                     prompt.input.update(cx, |input, cx| {
                         input.set_text(&initial, cx);
@@ -3753,27 +3893,15 @@ impl ChatWindow {
             LogMenuChoice::Private => {
                 // Opens the conversation without sending anything.
                 if let Some(sender) = menu.sender {
-                    let key = cayenchat_irc_core::text::nickname_key(
-                        self.state.name_rule(menu.network),
-                        &sender,
-                    );
-                    for effect in self.state.dispatch(Command::OpenPrivate {
-                        network: menu.network,
-                        peer_key: &key,
-                        name: &sender,
-                    }) {
-                        if let CommandEffect::Select(id) = effect {
-                            self.ensure_inputs(cx);
-                            self.dispatch(Command::SelectChannel(id), window, cx);
-                        } else {
-                            let message = self.i18n.text(Key::PrivateConversationLimit);
-                            self.raise_error(
-                                Some(menu.network),
-                                message,
-                                notices::Origin::User,
-                                cx,
-                            );
-                        }
+                    if let Some(id) =
+                        self.conversation_ids
+                            .peer(&mut self.state, menu.network, &sender)
+                    {
+                        self.ensure_inputs(cx);
+                        self.dispatch(Command::SelectChannel(id), window, cx);
+                    } else {
+                        let message = self.i18n.text(Key::PrivateConversationLimit);
+                        self.raise_error(Some(menu.network), message, notices::Origin::User, cx);
                     }
                 }
             }
@@ -3785,25 +3913,38 @@ impl ChatWindow {
         let Some(menu) = self.channel_menu.take() else {
             return;
         };
-        self.join_or_part(menu.network, &menu.channel, join, cx);
+        if join {
+            let result = self.join_channel_id(menu.network, menu.conversation, cx);
+            self.report_sent(menu.network, result, cx);
+            cx.notify();
+        } else {
+            let result = self.part_channel_id(menu.network, menu.conversation);
+            self.report_sent(menu.network, result, cx);
+            cx.notify();
+        }
     }
 
-    /// Joins or parts `channel`, showing why it could not be done.
-    fn join_or_part(
+    fn part_channel_id(&self, network: NetworkId, id: ConversationId) -> Result<(), String> {
+        let name = self
+            .conversation_ids
+            .send_channel_name(network, id)
+            .ok_or_else(|| self.i18n.text(Key::WaitJoin))?;
+        let connection = self.registered_connection(network)?;
+        connection.send_command(&format!("/part {name}"), None)
+    }
+
+    fn join_channel_id(
         &mut self,
         network: NetworkId,
-        channel: &str,
-        join: bool,
+        id: ConversationId,
         cx: &mut Context<Self>,
-    ) {
-        let result = if join {
-            self.join_channel(network, channel, cx)
-        } else {
-            self.registered_connection(network)
-                .and_then(|connection| connection.send_command(&format!("/part {channel}"), None))
-        };
-        self.report_sent(network, result, cx);
-        cx.notify();
+    ) -> Result<(), String> {
+        let channel = self
+            .conversation_ids
+            .resume_name(network, id)
+            .ok_or_else(|| self.i18n.text(Key::SelectChannel))?
+            .to_owned();
+        self.join_channel(network, &channel, cx)
     }
 
     /// What the toolbar's buttons can do now. Computed when the chat state
@@ -3841,12 +3982,16 @@ impl ChatWindow {
         let Some(channel) = self.state.selected_channel().filter(|c| !c.is_private()) else {
             return;
         };
-        let (network, name, join) = (
-            channel.network,
-            channel.name.clone(),
-            !self.state.is_active_channel(channel.id),
-        );
-        self.join_or_part(network, &name, join, cx);
+        let (network, join) = (channel.network, !self.state.is_active_channel(channel.id));
+        if join {
+            let result = self.join_channel_id(network, channel.id, cx);
+            self.report_sent(network, result, cx);
+            cx.notify();
+        } else {
+            let result = self.part_channel_id(network, channel.id);
+            self.report_sent(network, result, cx);
+            cx.notify();
+        }
     }
 
     fn toolbar_whois(&mut self, cx: &mut Context<Self>) {
@@ -3881,20 +4026,33 @@ impl ChatWindow {
         let Some(channel) = self.state.selected_channel().filter(|c| !c.is_private()) else {
             return;
         };
+        let channel_id = channel.id;
         let topic = matches!(kind, MemberPromptKind::Topic);
         let initial = if topic {
             channel.topic.clone()
         } else {
             String::new()
         };
+        let Some(joined) = self
+            .conversation_ids
+            .send_channel_name(channel.network, channel.id)
+            .map(str::to_owned)
+        else {
+            let error = self.i18n.text(Key::WaitJoin);
+            self.report_sent(channel.network, Err(error), cx);
+            return;
+        };
         self.show_member_prompt(
             channel.network,
-            channel.name.clone(),
+            joined,
             kind,
             Self::centered_prompt_position(window),
             window,
             cx,
         );
+        if let Some(prompt) = self.member_prompt.as_mut() {
+            prompt.channel = Some(channel_id);
+        }
         if let Some(prompt) = self.member_prompt.as_ref().filter(|_| !initial.is_empty()) {
             prompt.input.update(cx, |input, cx| {
                 input.set_text(&initial, cx);
@@ -3951,8 +4109,20 @@ impl ChatWindow {
         else {
             return;
         };
-        let mapping = self.state.name_rule(menu.network);
-        self.open_channel_settings_window(&profile_id, &menu.channel, mapping, window, cx);
+        // A name that does not resolve to this conversation opens nothing.
+        let Some((name, mapping)) = self.channel_settings_target(menu.network, menu.conversation)
+        else {
+            cx.notify();
+            return;
+        };
+        self.open_channel_settings_window(
+            &profile_id,
+            &name,
+            mapping,
+            Some((menu.network, menu.conversation)),
+            window,
+            cx,
+        );
         cx.notify();
     }
 
@@ -3998,14 +4168,22 @@ impl ChatWindow {
             .selected_channel()
             .filter(|channel| !channel.is_private())
             .ok_or_else(not_channel)?;
-        let (conversation, name) = (channel.id, channel.name.clone());
+        let conversation = channel.id;
         let network = self.selected_network_id().ok_or_else(not_channel)?;
+        // The saved entry is the one this conversation's ID resolves to; the
+        // live connection is told the spelling joined now.
+        let (name, mapping) = self
+            .channel_settings_target(network, conversation)
+            .ok_or_else(not_channel)?;
+        let live_name = self
+            .conversation_ids
+            .send_channel_name(network, conversation)
+            .map_or_else(|| name.clone(), str::to_owned);
         let profile_id = self
             .sessions
             .get(&network)
             .map(|session| session.profile_id.clone())
             .ok_or_else(not_channel)?;
-        let mapping = self.state.name_rule(network);
         let same = |left: &str, right: &str| mapping.same(left, right);
         let profile = self.saved.profile(&profile_id).ok_or_else(not_channel)?;
         let server = profile.encoding;
@@ -4068,7 +4246,12 @@ impl ChatWindow {
                     .and_then(|session| session.irc.as_ref());
                 if let Some(connection) = connection {
                     connection
-                        .set_channel_encoding(&name, label(decode), label(encode), live_char_refs)
+                        .set_channel_encoding(
+                            &live_name,
+                            label(decode),
+                            label(encode),
+                            live_char_refs,
+                        )
                         .map_err(|error| {
                             if connection.utf8_only() {
                                 self.i18n.text(Key::CharsetUtf8only)
@@ -4084,7 +4267,7 @@ impl ChatWindow {
                         .and_then(|session| session.irc.as_ref())
                     {
                         let _ = connection.set_channel_encoding(
-                            &name,
+                            &live_name,
                             label(was_decode),
                             label(was_encode),
                             live_char_refs,
@@ -4181,7 +4364,18 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let channels = join_command_channels(command);
+        // The adapter's own answer for what is joined: a spelling shared by
+        // two rows must not be looked up by name again.
+        let channels: Vec<_> = join_command_channels(command)
+            .into_iter()
+            .map(|name| {
+                (
+                    name,
+                    self.conversation_ids
+                        .joined_channel(&self.state, network, name),
+                )
+            })
+            .collect();
         for effect in self.state.dispatch(Command::ExpectJoins {
             network,
             channels: &channels,
@@ -4283,7 +4477,12 @@ impl ChatWindow {
         let Some(menu) = self.take_member_menu(cx) else {
             return;
         };
+        let peer = (menu.private && matches!(kind, MemberPromptKind::PrivateMessage))
+            .then_some(menu.conversation);
         self.show_member_prompt(menu.network, menu.nickname, kind, menu.position, window, cx);
+        if let Some(prompt) = self.member_prompt.as_mut() {
+            prompt.peer = peer;
+        }
     }
 
     /// Opens a server-level prompt (join a channel, change nickname) where the
@@ -4307,6 +4506,17 @@ impl ChatWindow {
             })
             .unwrap_or_default();
         self.show_member_prompt(menu.network, nickname, kind, menu.position, window, cx);
+    }
+
+    /// Says in the server log that an auto-join entry matched several open
+    /// channels and was left unapplied: no conversation changed, none made.
+    fn log_ambiguous_channel_settings(&mut self, ambiguous: &[(NetworkId, String)]) {
+        for (network, name) in ambiguous {
+            let line = self
+                .i18n
+                .event_config_channel_ambiguous(&display::neutralize_bidi(name));
+            self.state.append_server_message(*network, line);
+        }
     }
 
     fn show_member_prompt(
@@ -4344,6 +4554,8 @@ impl ChatWindow {
             )),
             network,
             nickname,
+            channel: None,
+            peer: None,
             kind,
             input: input.clone(),
             focus_pending: false,
@@ -4519,8 +4731,25 @@ impl ChatWindow {
         }
         let value = prompt.input.read(cx).text().to_owned();
         let network = prompt.network;
+        let peer = prompt.peer;
         let kind = prompt.kind;
         let nickname = prompt.nickname.clone();
+        // A mode or topic goes to the channel the prompt was opened on, only
+        // while that conversation is still in it under the name shown.
+        if let Some(id) = prompt.channel
+            && self.conversation_ids.send_channel_name(network, id) != Some(nickname.as_str())
+        {
+            self.prompt_feedback = Some(self.i18n.text(Key::WaitJoin));
+            cx.notify();
+            return;
+        }
+        if let Some(id) = prompt.peer
+            && self.conversation_ids.peer_name(network, id) != Some(nickname.as_str())
+        {
+            self.prompt_feedback = Some(self.i18n.text(Key::SelectChannel));
+            cx.notify();
+            return;
+        }
         // A channel list without a key joins with the saved keys.
         let plain_join = matches!(kind, MemberPromptKind::Join)
             .then(|| channel_keys::plain_join_channels(&format!("/join {}", value.trim())))
@@ -4534,7 +4763,7 @@ impl ChatWindow {
                         Err(self.i18n.text(Key::MemberMessageRequired))
                     }
                     MemberPromptKind::PrivateMessage => {
-                        connection.send_private_message(&nickname, &value, false)
+                        connection.send_private_message_for(&nickname, &value, false, peer)
                     }
                     MemberPromptKind::Invite => connection.send_member_command(
                         &nickname,
@@ -4866,7 +5095,14 @@ impl ChatWindow {
         let Some(conversation) = self.state.conversation(id) else {
             return;
         };
-        let (network, channel) = (conversation.network, conversation.name.clone());
+        let network = conversation.network;
+        let Some(channel) = self
+            .conversation_ids
+            .resume_name(network, id)
+            .map(str::to_owned)
+        else {
+            return;
+        };
         let Some(connection) = self.sessions.get(&network).and_then(|s| s.irc.as_ref()) else {
             return;
         };
@@ -5306,7 +5542,10 @@ impl ChatWindow {
                 // A later roster of the channel in this batch replaces this
                 // one (large channels republish on every JOIN and PART);
                 // only who left in between still matters.
-                if let Some(id) = self.state.channel_id(network, channel) {
+                if let Some(id) =
+                    self.conversation_ids
+                        .joined_channel(&self.state, network, channel)
+                {
                     let rule = self.state.name_rule(network);
                     self.member_list.update(cx, |list, _| {
                         if list.selection.retain_present(rule, id, users) {
@@ -5447,7 +5686,11 @@ impl ChatWindow {
         let selected = self.state.selected_channel();
         let private_peer = selected
             .filter(|channel| channel.is_private())
-            .map(|channel| channel.name.clone());
+            .and_then(|channel| {
+                self.conversation_ids
+                    .peer_name(channel.network, channel.id)
+                    .map(str::to_owned)
+            });
         let network = self.selected_network_id();
         let connection = network
             .and_then(|network| self.sessions.get(&network))
@@ -5479,7 +5722,20 @@ impl ChatWindow {
             {
                 Err(self.i18n.text(Key::WaitRegistration))
             } else if text.starts_with('/') {
-                connection.send_command(text, selected.map(|channel| channel.name.as_str()))
+                let implicit_peer_target = selected.is_some_and(|channel| {
+                    channel.is_private()
+                        && private_peer.is_none()
+                        && command_uses_selected_peer(text)
+                });
+                if implicit_peer_target {
+                    Err(self.i18n.text(Key::SelectChannel))
+                } else {
+                    let target = private_peer.as_deref().or_else(|| {
+                        selected
+                            .and_then(|row| self.conversation_ids.joined_name(row.network, row.id))
+                    });
+                    connection.send_command_for(text, target, selected.map(|channel| channel.id))
+                }
             } else {
                 match self
                     .state
@@ -5487,18 +5743,26 @@ impl ChatWindow {
                     .pop()
                 {
                     Some(CommandEffect::SendMessage {
-                        target,
-                        private: true,
+                        network,
+                        conversation,
                         text,
                         notice,
-                        ..
-                    }) => connection.send_private_message(&target, &text, notice),
-                    Some(CommandEffect::SendMessage {
-                        target,
-                        text,
-                        notice,
-                        ..
-                    }) => connection.send_message(&target, &text, notice),
+                    }) => {
+                        if let Some(peer) = self.conversation_ids.peer_name(network, conversation) {
+                            connection.send_private_message_for(
+                                peer,
+                                &text,
+                                notice,
+                                Some(conversation),
+                            )
+                        } else if let Some(target) =
+                            self.conversation_ids.joined_name(network, conversation)
+                        {
+                            connection.send_message_for(target, &text, notice, Some(conversation))
+                        } else {
+                            Err(self.i18n.text(Key::SelectChannel))
+                        }
+                    }
                     Some(CommandEffect::Refused(Refusal::NotJoined)) => {
                         Err(self.i18n.text(Key::WaitJoin))
                     }
@@ -8503,6 +8767,35 @@ fn main() {
                 }
             }
         });
+}
+
+fn command_uses_selected_peer(line: &str) -> bool {
+    let body = line.strip_prefix('/').unwrap_or_default().trim_start();
+    let mut parts = body.splitn(2, char::is_whitespace);
+    let verb = parts.next().unwrap_or_default().to_ascii_uppercase();
+    let rest = parts.next().unwrap_or_default().trim_start();
+    match verb.as_str() {
+        "ME" => true,
+        "MSG" | "PRIVMSG" | "NOTICE" => {
+            rest.starts_with(':') || rest.split_whitespace().count() < 2
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod selected_peer_command_tests {
+    use super::command_uses_selected_peer;
+
+    #[test]
+    fn distinguishes_implicit_peer_commands_from_explicit_targets() {
+        for command in ["/me waves", "/msg :hello", "/msg hello", "/notice :hello"] {
+            assert!(command_uses_selected_peer(command), "{command}");
+        }
+        for command in ["/msg carol hello", "/notice carol hello", "/join #room"] {
+            assert!(!command_uses_selected_peer(command), "{command}");
+        }
+    }
 }
 
 #[cfg(test)]

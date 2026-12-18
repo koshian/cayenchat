@@ -169,7 +169,6 @@ fn new_group_field_is_revealed_in_a_scrolled_tree(cx: &mut TestAppContext) {
             position: gpui::point(px(0.), px(0.)),
             network,
             conversation,
-            channel: name,
             joined: true,
             private: false,
             grouped: false,

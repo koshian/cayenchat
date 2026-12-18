@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use crate::wallpaper_crop::CropState;
 
-use cayenchat_model::{display, names::NameRule};
+use cayenchat_model::{ConversationId, NetworkId, display, names::NameRule};
 use cayenchat_storage::{
     AutoJoinEntry, ChannelLook, CharRefMode, DEFAULT_WALLPAPER_BLUR, MAX_FONT_SIZE,
     MAX_WALLPAPER_BLUR, MAX_WALLPAPER_BRIGHTNESS, MAX_WALLPAPER_PATH_BYTES,
@@ -145,25 +145,27 @@ pub(crate) fn apply_auto_join(
     text
 }
 
-/// Whether the profile's auto-join list holds `channel`, on or off.
-pub(crate) fn auto_join_listed(profile: &ServerProfile, channel: &str, mapping: NameRule) -> bool {
+/// Whether the profile's auto-join list holds an entry `is_channel` accepts,
+/// on or off. The caller says which entry names mean its conversation (the
+/// Adapter's match of a configured name), so one name that merely compares
+/// equal to another conversation's is not taken for it.
+pub(crate) fn auto_join_listed(profile: &ServerProfile, is_channel: impl Fn(&str) -> bool) -> bool {
     profile
         .auto_join_entries()
         .iter()
-        .any(|entry| mapping.same(&entry.name, channel))
+        .any(|entry| is_channel(&entry.name))
 }
 
-/// Takes every entry of `channel` out of the profile's auto-join list,
-/// rather than switching it off (#1375). Whether any was there; a list
+/// Takes every entry `is_channel` accepts out of the profile's auto-join
+/// list, rather than switching it off (#1375). Whether any was there; a list
 /// without it is left as written.
 pub(crate) fn remove_auto_join(
     profile: &mut ServerProfile,
-    channel: &str,
-    mapping: NameRule,
+    is_channel: impl Fn(&str) -> bool,
 ) -> bool {
     let mut entries = profile.auto_join_entries();
     let before = entries.len();
-    entries.retain(|entry| !mapping.same(&entry.name, channel));
+    entries.retain(|entry| !is_channel(&entry.name));
     if entries.len() == before {
         return false;
     }
@@ -565,6 +567,9 @@ pub(crate) struct ChannelSettingsView {
     profile_id: String,
     channel: String,
     mapping: NameRule,
+    /// The conversation the window was opened for, when it was opened from
+    /// the tree: a save is refused once it no longer resolves to `channel`.
+    target: Option<(NetworkId, ConversationId)>,
     /// The server's name as shown under the title.
     server: String,
     /// Whether the server allows only UTF-8, read when the window opened so
@@ -608,6 +613,7 @@ impl ChannelSettingsView {
         profile_id: String,
         channel: &str,
         mapping: NameRule,
+        target: Option<(NetworkId, ConversationId)>,
         server: String,
         utf8_only: bool,
         choices: Choices,
@@ -664,6 +670,7 @@ impl ChannelSettingsView {
             look,
             channel: channel.to_owned(),
             mapping,
+            target,
             server,
             utf8_only,
             choices,
@@ -710,14 +717,17 @@ impl ChannelSettingsView {
         let Ok(look) = self.look(cx) else {
             return;
         };
-        let (profile_id, channel, mapping, base) = (
+        let (profile_id, channel, mapping, target, base) = (
             self.profile_id.clone(),
             self.channel.clone(),
             self.mapping,
+            self.target,
             self.base.1.clone(),
         );
         let _ = self.owner.update(cx, |chat, _, cx| {
-            chat.preview_channel_look(&profile_id, &channel, mapping, &base, &look, cx);
+            if chat.channel_settings_current(&channel, mapping, target) {
+                chat.preview_channel_look(&profile_id, &channel, mapping, &base, &look, cx);
+            }
         });
     }
 
@@ -772,6 +782,7 @@ impl ChannelSettingsView {
             profile_id: self.profile_id.clone(),
             channel: self.channel.clone(),
             mapping: self.mapping,
+            target: self.target,
             base: self.base.clone(),
             choices: self.choices,
             look,
@@ -779,8 +790,8 @@ impl ChannelSettingsView {
     }
 
     /// The application is quitting: writes an edit still waiting out its
-    /// pause, to the settings file alone. No window is read or updated (the
-    /// chat window can be in the middle of the quit), and the quit is never
+    /// pause, to the settings file alone. A tree edit must still belong to
+    /// its original conversation. No window is updated and the quit is never
     /// held back: an edit that cannot be written (at most the last pause's
     /// worth) is lost. A window without an edit, or holding a value that
     /// cannot be used, writes nothing.
@@ -789,6 +800,13 @@ impl ChannelSettingsView {
         let Ok(Some(job)) = self.job(cx) else {
             return;
         };
+        if job.target.is_some()
+            && !job.owner.read(cx).is_ok_and(|chat| {
+                chat.channel_settings_current(&job.channel, job.mapping, job.target)
+            })
+        {
+            return;
+        }
         let Ok(Some(mut settings)) = settings_file::load() else {
             return;
         };
@@ -1503,6 +1521,7 @@ impl ChatWindow {
         profile_id: &str,
         channel: &str,
         mapping: NameRule,
+        target: Option<(NetworkId, ConversationId)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1578,6 +1597,7 @@ impl ChatWindow {
                         profile_owned,
                         &channel_owned,
                         mapping,
+                        target,
                         server,
                         utf8_only,
                         choices,
@@ -1619,6 +1639,21 @@ impl ChatWindow {
             }
         }
         cx.notify();
+    }
+
+    /// Whether a window opened for `target` with settings spelling `channel`
+    /// and `mapping` still addresses that conversation's entries. A window
+    /// opened without a conversation (from the settings list) always does.
+    pub(crate) fn channel_settings_current(
+        &self,
+        channel: &str,
+        mapping: NameRule,
+        target: Option<(NetworkId, ConversationId)>,
+    ) -> bool {
+        target.is_none_or(|(network, id)| {
+            self.channel_settings_target(network, id)
+                .is_some_and(|(name, rule)| name == channel && rule == mapping)
+        })
     }
 
     /// Shows `look` (changed from `base`) in the log of the channel before
@@ -1665,12 +1700,18 @@ impl ChatWindow {
         profile_id: &str,
         channel: &str,
         mapping: NameRule,
+        target: Option<(NetworkId, ConversationId)>,
         base: &(Choices, ChannelLook),
         choices: Choices,
         look: ChannelLook,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        // The entry this window was opened for must still be this
+        // conversation's: another channel may have taken its place since.
+        if !self.channel_settings_current(channel, mapping, target) {
+            return Err(self.i18n.text(Key::ChannelSettingsStale));
+        }
         let mut settings = self.channel_settings_source(profile_id)?;
         let utf8_only = self.channel_settings_context(profile_id).1;
         let job = SaveJob {
@@ -1678,6 +1719,7 @@ impl ChatWindow {
             profile_id: profile_id.to_owned(),
             channel: channel.to_owned(),
             mapping,
+            target,
             base: base.clone(),
             choices,
             look,
@@ -1686,14 +1728,14 @@ impl ChatWindow {
         self.commit_channel_settings(settings, window, cx)
     }
 
-    /// Takes `channel` out of the auto-join list of profile `profile_id`
+    /// Takes the entries naming conversation `id` out of the auto-join list of profile `profile_id`
     /// (the channel tree's Remove, #1375), by the same path as
     /// [`Self::apply_channel_settings`]. A channel not listed changes nothing.
     pub(crate) fn remove_auto_join_channel(
         &mut self,
         profile_id: &str,
-        channel: &str,
-        mapping: NameRule,
+        network: NetworkId,
+        id: ConversationId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -1701,7 +1743,11 @@ impl ChatWindow {
         let Some(profile) = settings.profile_mut(profile_id) else {
             return Err(format!("unknown server profile: {profile_id}"));
         };
-        if !remove_auto_join(profile, channel, mapping) {
+        let conversation_ids = &self.conversation_ids;
+        let state = &self.state;
+        if !remove_auto_join(profile, |name| {
+            conversation_ids.configured_match(state, network, name) == Some(id)
+        }) {
             return Ok(());
         }
         self.commit_channel_settings(settings, window, cx)
@@ -1743,6 +1789,7 @@ pub(crate) struct SaveJob {
     profile_id: String,
     channel: String,
     mapping: NameRule,
+    target: Option<(NetworkId, ConversationId)>,
     base: (Choices, ChannelLook),
     choices: Choices,
     look: ChannelLook,
@@ -1756,6 +1803,7 @@ impl SaveJob {
                 &self.profile_id,
                 &self.channel,
                 self.mapping,
+                self.target,
                 &self.base,
                 self.choices,
                 self.look.clone(),
