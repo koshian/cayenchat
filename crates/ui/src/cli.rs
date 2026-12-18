@@ -43,9 +43,9 @@ A language left out is the one of the experimental \"translate and send\"
 setting (Japanese into English by default). Use --from auto to have the
 language of the text detected.
 
-Without --model the translation uses the default model of CayenChat's
-settings. With --panel it uses the model selected in the open translation
-window; a new window starts with the window's model of the settings.
+Without --model the translation uses the default model of the translation
+service, which Cayenslate's settings share, and runs on its device. With
+--panel it uses the model selected in the open translation window; a new window starts with the window's model of the settings.
 ";
 
 /// The saved settings, or why they cannot be read.
@@ -90,15 +90,8 @@ fn translate_by(settings: &Settings, request: Request) -> Result<String, String>
             .get(&SecretKey::TranslationServerKey)
             .map_err(|_| Error::Server)
     };
-    let translator = translation::backend_translator(server.as_ref(), read_key)
+    let translator = translation::command_translator(server.as_ref(), read_key)
         .ok_or("could not find the translation daemon's directories")?;
-    translator.set_device(translation::engine_device(experimental.translation_device));
-    let request = Request {
-        model: request
-            .model
-            .or(Some(translation::model_id(experimental.translation_model))),
-        ..request
-    };
     let (done, result) = std::sync::mpsc::channel();
     translator
         .submit(request, CancelToken::new(), move |translated| {

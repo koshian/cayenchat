@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
-use cayenchat_storage::{TranslationBackend, TranslationModel};
+use cayenchat_storage::{TranslationBackend, TranslationDevice, TranslationModel};
+use cayenchat_translate::daemon::{DeviceChoice, Update};
 use cayenchat_translate::ipc::{ClientError, Command, Handler, Peer, Reason, Server};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -294,17 +295,37 @@ fn a_translation_is_refused_as_the_settings_say() {
 
 #[test]
 fn a_translation_is_asked_of_the_daemon() {
-    let daemon = crate::support::daemon(|request, _| {
-        assert_eq!(request.model, Some(ModelId::Plamo8b));
+    // The model and the device the daemon sees, to check what was asked.
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let daemon = crate::support::daemon(move |request, _| {
+        seen.lock().unwrap().push(request.model);
         Ok(format!("<{}>", request.text))
     });
+    // What CayenChat's own settings say about the engine is not used (D131).
     let mut settings = switched_on();
-    settings.experimental.translation_model = TranslationModel::Plamo8b;
-    // Not downloaded: nothing is asked.
-    let error = translate_by(&settings, request("x")).unwrap_err();
-    assert!(error.contains("not downloaded"), "{error}");
-    daemon.install(ModelId::Plamo8b);
+    settings.experimental.translation_model = TranslationModel::Plamo31b;
+    settings.experimental.translation_device = TranslationDevice::Gpu;
+    let (client, _) = translate_daemon::daemon().unwrap();
+    client
+        .change_settings(Update {
+            model: Some(ModelId::Plamo8b),
+            device: Some(DeviceChoice::Cpu),
+        })
+        .unwrap();
+    // The daemon's model is used, and it is the daemon that checks it.
     assert_eq!(translate_by(&settings, request("x")), Ok("<x>".into()));
+    assert_eq!(*asked.lock().unwrap(), [Some(ModelId::Plamo8b)]);
+    // A model the command names is used as named, and must be downloaded.
+    let named = Request {
+        model: Some(ModelId::Plamo2b),
+        ..request("x")
+    };
+    let error = translate_by(&settings, named.clone()).unwrap_err();
+    assert!(error.contains("not downloaded"), "{error}");
+    daemon.install(ModelId::Plamo2b);
+    assert_eq!(translate_by(&settings, named), Ok("<x>".into()));
+    assert_eq!(asked.lock().unwrap()[1], Some(ModelId::Plamo2b));
 }
 
 #[test]

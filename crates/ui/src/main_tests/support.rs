@@ -75,9 +75,10 @@ pub(crate) fn daemon(
     let at = endpoint.clone();
     #[cfg(windows)]
     let at = endpoint.clone();
+    let models = directory.path().to_owned();
     std::thread::spawn(move || {
         // Left to the end of the test run: it exits only when idle.
-        serve(&at, translator, std::time::Duration::from_secs(60)).unwrap();
+        serve(&at, translator, &models, std::time::Duration::from_secs(60)).unwrap();
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     // Until it listens: a client that finds nothing would start a program.
