@@ -1372,6 +1372,11 @@ struct MemberPrompt {
     /// on. `nickname` is the name that conversation was joined under then;
     /// the prompt sends only while the Adapter still says so.
     channel: Option<ConversationId>,
+    /// For a private message opened on the peer of a private conversation,
+    /// that conversation. The message goes only while the Adapter still holds
+    /// `nickname` as its peer: a row left history-only by a rename collision
+    /// must not reach whoever holds the nickname now.
+    peer: Option<ConversationId>,
     kind: MemberPromptKind,
     input: Entity<TextInput>,
     /// Set when opened without a window; render focuses the input.
@@ -4472,7 +4477,15 @@ impl ChatWindow {
         let Some(menu) = self.take_member_menu(cx) else {
             return;
         };
+        let peer = (menu.private && matches!(kind, MemberPromptKind::PrivateMessage))
+            .then_some(menu.conversation)
+            .filter(|id| {
+                self.conversation_ids.peer_name(menu.network, *id) == Some(menu.nickname.as_str())
+            });
         self.show_member_prompt(menu.network, menu.nickname, kind, menu.position, window, cx);
+        if let Some(prompt) = self.member_prompt.as_mut() {
+            prompt.peer = peer;
+        }
     }
 
     /// Opens a server-level prompt (join a channel, change nickname) where the
@@ -4545,6 +4558,7 @@ impl ChatWindow {
             network,
             nickname,
             channel: None,
+            peer: None,
             kind,
             input: input.clone(),
             focus_pending: false,
@@ -4728,6 +4742,13 @@ impl ChatWindow {
             && self.conversation_ids.send_channel_name(network, id) != Some(nickname.as_str())
         {
             self.prompt_feedback = Some(self.i18n.text(Key::WaitJoin));
+            cx.notify();
+            return;
+        }
+        if let Some(id) = prompt.peer
+            && self.conversation_ids.peer_name(network, id) != Some(nickname.as_str())
+        {
+            self.prompt_feedback = Some(self.i18n.text(Key::SelectChannel));
             cx.notify();
             return;
         }
