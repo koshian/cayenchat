@@ -11,6 +11,7 @@ use cayenchat_app::events::{
 
 use super::*;
 use cayenchat_model::ConversationKind;
+use cayenchat_model::names::NameRule;
 use std::collections::{HashMap, HashSet};
 
 /// Host-owned IRC conversation identities. One instance covers every IRC
@@ -18,12 +19,16 @@ use std::collections::{HashMap, HashSet};
 /// with another. Removed keys are forgotten, but `next` never moves back.
 pub(crate) struct ConversationIds {
     next: u32,
+    /// Channel IDs by the folded name each is looked up with: its joined
+    /// name, else its last joined name, else its registered name.
     channels: HashMap<(NetworkId, String), Vec<ConversationId>>,
-    /// The channel ID accepted by JOIN for each current IRC destination.
-    /// Unlike the folded conversation index, this tracks which row is active
-    /// when previously distinct configured spellings now compare equal.
-    channel_routes: HashMap<(NetworkId, String), ConversationId>,
+    /// The name each channel was registered with, in its original spelling.
     channel_names: HashMap<(NetworkId, ConversationId), String>,
+    /// The complete channel name the server confirmed on our JOIN, for the
+    /// channels we are in now. Cleared when we leave or the session ends.
+    joined_names: HashMap<(NetworkId, ConversationId), String>,
+    /// The most recent joined name, kept after we leave.
+    last_joined: HashMap<(NetworkId, ConversationId), String>,
     configured: HashMap<(NetworkId, String), ConversationId>,
     peers: HashMap<(NetworkId, String), Vec<ConversationId>>,
     /// The current, unfolded peer name for every routable private ID. The
@@ -35,13 +40,33 @@ pub(crate) struct ConversationIds {
     announced: HashSet<ConversationId>,
 }
 
+/// How a channel name resolves among the channels of one network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pick {
+    Found(ConversationId),
+    Missing,
+    /// Several candidates and no exact spelling: nothing is chosen, and no
+    /// ID or order decides.
+    Ambiguous,
+}
+
+impl Pick {
+    fn id(self) -> Option<ConversationId> {
+        match self {
+            Pick::Found(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
 impl ConversationIds {
     pub(crate) fn empty() -> Self {
         Self {
             next: 1,
             channels: HashMap::new(),
-            channel_routes: HashMap::new(),
             channel_names: HashMap::new(),
+            joined_names: HashMap::new(),
+            last_joined: HashMap::new(),
             configured: HashMap::new(),
             peers: HashMap::new(),
             peer_names: HashMap::new(),
@@ -55,8 +80,9 @@ impl ConversationIds {
         let mut ids = Self {
             next: state.next_conversation_id_hint(),
             channels: HashMap::new(),
-            channel_routes: HashMap::new(),
             channel_names: HashMap::new(),
+            joined_names: HashMap::new(),
+            last_joined: HashMap::new(),
             configured: HashMap::new(),
             peers: HashMap::new(),
             peer_names: HashMap::new(),
@@ -129,98 +155,174 @@ impl ConversationIds {
         id
     }
 
-    fn channel_id(
+    /// The name `id` is looked up with: where we are now, else where we last
+    /// were, else how it was registered.
+    fn match_name(&self, network: NetworkId, id: ConversationId) -> Option<&str> {
+        let key = (network, id);
+        self.joined_names
+            .get(&key)
+            .or_else(|| self.last_joined.get(&key))
+            .or_else(|| self.channel_names.get(&key))
+            .map(String::as_str)
+    }
+
+    /// Resolves `name` among the channels we are in (`joined`) or are not in.
+    /// An exact spelling wins; otherwise only a single candidate is taken.
+    fn pick(&self, rule: NameRule, network: NetworkId, name: &str, joined: bool) -> Pick {
+        let Some(ids) = self.channels.get(&(network, rule.fold(name))) else {
+            return Pick::Missing;
+        };
+        let (mut total, mut exact_count) = (0, 0);
+        let (mut first, mut exact) = (None, None);
+        for id in ids {
+            if self.joined_names.contains_key(&(network, *id)) != joined {
+                continue;
+            }
+            total += 1;
+            first.get_or_insert(*id);
+            if self.match_name(network, *id) == Some(name) {
+                exact_count += 1;
+                exact = Some(*id);
+            }
+        }
+        match (exact_count, total, first, exact) {
+            (1, _, _, Some(id)) | (0, 1, Some(id), _) => Pick::Found(id),
+            (0, 0, _, _) => Pick::Missing,
+            _ => Pick::Ambiguous,
+        }
+    }
+
+    /// The channel we are in that the server's `name` means. Updates of
+    /// members, topic, modes and our own departure use only this.
+    pub(crate) fn joined_channel(
         &self,
         state: &AppState,
         network: NetworkId,
         name: &str,
     ) -> Option<ConversationId> {
-        let key = state.name_rule(network).fold(name);
-        let candidates = self.channels.get(&(network, key.clone()));
-        if let Some(id) = candidates.and_then(|candidates| {
-            candidates.iter().copied().find(|id| {
+        self.pick(state.name_rule(network), network, name, true)
+            .id()
+    }
+
+    /// The channel a message or a send to `name` belongs to: one we are in
+    /// first, and only when there is none, one we are not in.
+    fn message_pick(&self, state: &AppState, network: NetworkId, name: &str) -> Pick {
+        let rule = state.name_rule(network);
+        match self.pick(rule, network, name, true) {
+            Pick::Missing => self.pick(rule, network, name, false),
+            pick => pick,
+        }
+    }
+
+    fn message_channel(
+        &self,
+        state: &AppState,
+        network: NetworkId,
+        name: &str,
+    ) -> Option<ConversationId> {
+        self.message_pick(state, network, name).id()
+    }
+
+    /// Rebuilds the folded lookup of `network` from the spellings kept.
+    fn rebuild_channels(&mut self, state: &AppState, network: NetworkId, rule: NameRule) {
+        for conversation in state.conversations() {
+            if conversation.network == network && conversation.kind == ConversationKind::Channel {
                 self.channel_names
-                    .get(&(network, *id))
-                    .is_some_and(|channel| channel == name)
-            })
-        }) {
-            return Some(id);
+                    .insert((network, conversation.id), conversation.name.clone());
+            }
         }
-        if let Some(id) = self.channel_routes.get(&(network, key.clone()))
-            && state.conversation(*id).is_some_and(|conversation| {
-                conversation.network == network && conversation.kind == ConversationKind::Channel
-            })
-        {
-            return Some(*id);
+        for ((owner, name), id) in &self.configured {
+            if *owner == network {
+                self.channel_names.insert((network, *id), name.clone());
+            }
         }
-        let candidates = self.channels.get(&(network, key))?;
-        candidates.iter().copied().min_by_key(|id| id.0)
+        let mut ids: Vec<_> = self
+            .channel_names
+            .keys()
+            .filter(|(owner, _)| *owner == network)
+            .map(|(_, id)| *id)
+            .collect();
+        ids.sort_by_key(|id| id.0);
+        self.channels.retain(|(owner, _), _| *owner != network);
+        for id in ids {
+            if let Some(name) = self.match_name(network, id) {
+                let key = (network, rule.fold(name));
+                self.channels.entry(key).or_default().push(id);
+            }
+        }
     }
 
-    fn channel_destination_id(
-        &self,
+    /// The ID for a channel the adapter does not know: the row the state
+    /// already holds under exactly `name`, else a new ID.
+    fn unregistered_or_new(
+        &mut self,
         state: &AppState,
         network: NetworkId,
         name: &str,
-    ) -> Option<ConversationId> {
-        let key = state.name_rule(network).fold(name);
-        self.channel_routes
-            .get(&(network, key))
-            .copied()
-            .filter(|id| {
-                state.conversation(*id).is_some_and(|conversation| {
-                    conversation.network == network
-                        && conversation.kind == ConversationKind::Channel
-                })
-            })
-            .or_else(|| self.channel_id(state, network, name))
-    }
-
-    fn channel_message_event(
-        &self,
-        state: &AppState,
-        network: NetworkId,
-        channel: &str,
-        message: Incoming,
-    ) -> app::Event {
-        app::Event::ConversationChannelMessage {
-            conversation: self.channel_id(state, network, channel),
-            channel: channel.to_owned(),
-            message,
+    ) -> ConversationId {
+        let held = state.conversations().iter().find(|conversation| {
+            conversation.network == network
+                && conversation.kind == ConversationKind::Channel
+                && conversation.name == name
+                && !self.channel_names.contains_key(&(network, conversation.id))
+        });
+        match held {
+            Some(conversation) => conversation.id,
+            None => self.allocate(state),
         }
     }
 
-    fn channel(
+    /// The channel for our own JOIN of `name`: the one it resolves to, or a
+    /// new one. `None` when the match is ambiguous or the network is full.
+    fn join_channel(
         &mut self,
         state: &mut AppState,
         network: NetworkId,
         name: &str,
     ) -> Option<ConversationId> {
-        let key = state.name_rule(network).fold(name);
-        if let Some(id) = state.conversations().iter().find_map(|conversation| {
-            (conversation.network == network
-                && conversation.kind == ConversationKind::Channel
-                && conversation.name == name)
-                .then_some(conversation.id)
-        }) {
-            self.channel_names.insert((network, id), name.to_owned());
-            let ids = self.channels.entry((network, key)).or_default();
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-            return Some(id);
-        }
-        let id = self
-            .channel_id(state, network, name)
-            .unwrap_or_else(|| self.allocate(state));
-        let conversation = state.ensure_channel_with_id(network, name, id)?;
+        let id = match self.message_pick(state, network, name) {
+            Pick::Found(id) => id,
+            Pick::Ambiguous => return None,
+            Pick::Missing => self.unregistered_or_new(state, network, name),
+        };
+        let id = state.ensure_channel_with_id(network, name, id)?;
         self.channel_names
-            .insert((network, conversation), name.to_owned());
-        let ids = self.channels.entry((network, key)).or_default();
-        if !ids.contains(&conversation) {
-            ids.push(conversation);
+            .entry((network, id))
+            .or_insert_with(|| name.to_owned());
+        self.joined_names.insert((network, id), name.to_owned());
+        self.last_joined.insert((network, id), name.to_owned());
+        self.rebuild_channels(state, network, state.name_rule(network));
+        Some(id)
+    }
+
+    /// The channel for a failed join we asked for: a row the user can see
+    /// the refusal in, which is not a membership.
+    fn registered_channel(
+        &mut self,
+        state: &mut AppState,
+        network: NetworkId,
+        name: &str,
+    ) -> Option<ConversationId> {
+        let id = match self.message_pick(state, network, name) {
+            Pick::Found(id) => id,
+            Pick::Ambiguous => return None,
+            Pick::Missing => self.unregistered_or_new(state, network, name),
+        };
+        let id = state.ensure_channel_with_id(network, name, id)?;
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.channel_names.entry((network, id))
+        {
+            entry.insert(name.to_owned());
+            self.rebuild_channels(state, network, state.name_rule(network));
         }
-        Some(conversation)
+        Some(id)
+    }
+
+    /// Ends our membership of `id`; its last joined name stays.
+    fn leave_channel(&mut self, state: &AppState, network: NetworkId, id: ConversationId) {
+        if self.joined_names.remove(&(network, id)).is_some() {
+            self.rebuild_channels(state, network, state.name_rule(network));
+        }
     }
 
     pub(crate) fn configured_channels(
@@ -232,7 +334,6 @@ impl ConversationIds {
         channels
             .into_iter()
             .map(|name| {
-                let key = state.name_rule(network).fold(&name);
                 let exact = (network, name.clone());
                 let id = self
                     .configured
@@ -248,11 +349,14 @@ impl ConversationIds {
                     })
                     .unwrap_or_else(|| self.allocate(state));
                 self.configured.insert(exact, id);
+                self.channel_names.insert((network, id), name.clone());
+                let key = state
+                    .name_rule(network)
+                    .fold(self.match_name(network, id).unwrap_or(&name));
                 let ids = self.channels.entry((network, key)).or_default();
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
-                self.channel_names.insert((network, id), name.clone());
                 (name, Some(id))
             })
             .collect()
@@ -317,30 +421,11 @@ impl ConversationIds {
         }
     }
 
-    fn joined_event(
-        &mut self,
-        state: &AppState,
-        network: NetworkId,
-        channel: String,
-        replayed: bool,
-        line: String,
-    ) -> app::Event {
-        if let Some(id) = self.channel_id(state, network, &channel) {
-            self.channel_routes
-                .insert((network, state.name_rule(network).fold(&channel)), id);
-        }
-        app::Event::ConversationJoined {
-            conversation: self.channel_id(state, network, &channel),
-            channel,
-            replayed,
-            line,
-        }
-    }
-
     fn outgoing_accepted_event(
         &self,
         state: &AppState,
         network: NetworkId,
+        channel: Option<ConversationId>,
         event: app::Event,
     ) -> app::Event {
         let app::Event::OutgoingAccepted {
@@ -356,7 +441,7 @@ impl ConversationIds {
         };
         let conversation = match place {
             Place::Private => self.peer_id(state, network, &target),
-            Place::Channel => self.channel_destination_id(state, network, &target),
+            Place::Channel => channel,
             Place::Elsewhere { .. } => unreachable!(),
         };
         app::Event::ConversationOutgoingAccepted {
@@ -370,32 +455,54 @@ impl ConversationIds {
         }
     }
 
-    fn channel_update_event(
-        &mut self,
-        state: &AppState,
-        network: NetworkId,
-        event: app::Event,
-    ) -> app::Event {
-        let channel = match &event {
+    /// The channel an update names, which the adapter resolves once for it.
+    fn update_channel(event: &app::Event) -> Option<&str> {
+        match event {
             app::Event::Parted { channel, .. }
+            | app::Event::OwnParted { channel, .. }
             | app::Event::ChannelModes { channel, .. }
             | app::Event::Members { channel, .. }
             | app::Event::MemberJoined { channel, .. }
             | app::Event::MemberLeft { channel, .. }
             | app::Event::MemberRenamed { channel, .. }
             | app::Event::MemberRole { channel, .. }
-            | app::Event::Topic { channel, .. } => channel.clone(),
-            _ => return event,
-        };
-        let conversation = self.channel_id(state, network, &channel);
-        if matches!(event, app::Event::Parted { .. }) {
-            self.channel_routes
-                .remove(&(network, state.name_rule(network).fold(&channel)));
+            | app::Event::Topic { channel, .. }
+            | app::Event::ChannelActivity { channel, .. } => Some(channel),
+            _ => None,
         }
-        app::Event::ConversationChannelUpdate {
-            conversation,
-            channel,
-            update: Box::new(event),
+    }
+
+    /// `event` with the channel `conversation` that `prepare_event` resolved
+    /// for it. The receiver applies it to that ID and never looks the name up.
+    fn channel_event(conversation: Option<ConversationId>, event: app::Event) -> app::Event {
+        match event {
+            app::Event::Joined {
+                channel,
+                replayed,
+                line,
+            } => app::Event::ConversationJoined {
+                conversation,
+                channel,
+                replayed,
+                line,
+            },
+            app::Event::ChannelMessage { channel, message } => {
+                app::Event::ConversationChannelMessage {
+                    conversation,
+                    channel,
+                    message,
+                }
+            }
+            event => {
+                let Some(channel) = Self::update_channel(&event).map(str::to_owned) else {
+                    return event;
+                };
+                app::Event::ConversationChannelUpdate {
+                    conversation,
+                    channel,
+                    update: Box::new(event),
+                }
+            }
         }
     }
 
@@ -470,7 +577,8 @@ impl ConversationIds {
             !ids.is_empty()
         });
         self.channel_names.retain(|(_, id), _| !forget(id));
-        self.channel_routes.retain(|_, id| !forget(id));
+        self.joined_names.retain(|(_, id), _| !forget(id));
+        self.last_joined.retain(|(_, id), _| !forget(id));
         self.configured.retain(|_, id| !forget(id));
         self.peers.retain(|_, ids| {
             ids.retain(|id| !forget(id));
@@ -487,47 +595,7 @@ impl ConversationIds {
         network: NetworkId,
         rule: cayenchat_model::names::NameRule,
     ) {
-        let mut routes: Vec<_> = self
-            .channel_routes
-            .iter()
-            .filter_map(|((owner, _), id)| {
-                (*owner == network)
-                    .then(|| {
-                        self.channel_names
-                            .get(&(network, *id))
-                            .map(|name| (name.clone(), *id))
-                    })
-                    .flatten()
-            })
-            .collect();
-        routes.sort_by_key(|(_, id)| id.0);
-        self.channel_routes
-            .retain(|(owner, _), _| *owner != network);
-        for (name, id) in routes {
-            self.channel_routes
-                .entry((network, rule.fold(&name)))
-                .or_insert(id);
-        }
-        self.channels.retain(|(owner, _), _| *owner != network);
-        for conversation in state.conversations() {
-            if conversation.network == network && conversation.kind == ConversationKind::Channel {
-                self.channel_names
-                    .insert((network, conversation.id), conversation.name.clone());
-                self.channels
-                    .entry((network, rule.fold(&conversation.name)))
-                    .or_default()
-                    .push(conversation.id);
-            }
-        }
-        for ((owner, name), id) in &self.configured {
-            if *owner == network {
-                self.channel_names.insert((network, *id), name.clone());
-                let ids = self.channels.entry((network, rule.fold(name))).or_default();
-                if !ids.contains(id) {
-                    ids.push(*id);
-                }
-            }
-        }
+        self.rebuild_channels(state, network, rule);
         let peers: Vec<_> = self
             .peer_names
             .iter()
@@ -598,46 +666,59 @@ impl ConversationIds {
         })
     }
 
-    fn prepare_event(
+    /// Decides where `event` goes, once, and records what it changes in the
+    /// adapter. `None` drops the event; otherwise the inner value is the
+    /// channel it resolved to, for the events that concern a channel.
+    fn route_event(
         &mut self,
         state: &mut AppState,
         network: NetworkId,
         event: &app::Event,
-    ) -> bool {
+    ) -> Option<Option<ConversationId>> {
+        let mut routed = None;
         match event {
             app::Event::SessionEnded => {
                 self.pending_history.remove(&network);
-                self.channel_routes
-                    .retain(|(owner, _), _| *owner != network);
+                // The connection's memberships end with it; where we were
+                // stays as the name to rejoin by.
+                self.joined_names.retain(|(owner, _), _| *owner != network);
+                self.rebuild_channels(state, network, state.name_rule(network));
             }
-            app::Event::Joined { channel, .. } => {
-                self.channel(state, network, channel);
+            app::Event::Joined { channel: name, .. } => {
+                routed = self.join_channel(state, network, name);
             }
-            app::Event::Parted { channel, .. }
-            | app::Event::ChannelModes { channel, .. }
-            | app::Event::Members { channel, .. }
-            | app::Event::MemberJoined { channel, .. }
-            | app::Event::MemberLeft { channel, .. }
-            | app::Event::MemberRenamed { channel, .. }
-            | app::Event::MemberRole { channel, .. }
-            | app::Event::Topic { channel, .. } => {
-                if self.channel_id(state, network, channel).is_some() {
-                    self.channel(state, network, channel);
+            app::Event::Parted { channel: name, .. }
+            | app::Event::OwnParted { channel: name, .. } => {
+                routed = self.joined_channel(state, network, name);
+                if let Some(id) = routed {
+                    self.leave_channel(state, network, id);
                 }
             }
-            app::Event::ChannelMessage { channel, .. }
-            | app::Event::ChannelActivity { channel, .. } => {
-                let known = self.channel_id(state, network, channel).is_some();
-                let failed_join = matches!(
-                    event,
-                    app::Event::ChannelActivity {
-                        level: ActivityLevel::JoinFailed,
-                        ..
+            app::Event::ChannelModes { channel: name, .. }
+            | app::Event::Members { channel: name, .. }
+            | app::Event::MemberJoined { channel: name, .. }
+            | app::Event::MemberLeft { channel: name, .. }
+            | app::Event::MemberRenamed { channel: name, .. }
+            | app::Event::MemberRole { channel: name, .. }
+            | app::Event::Topic { channel: name, .. } => {
+                routed = self.joined_channel(state, network, name);
+            }
+            app::Event::ChannelMessage { channel: name, .. }
+            | app::Event::ChannelActivity { channel: name, .. } => {
+                routed = match self.message_pick(state, network, name) {
+                    Pick::Missing
+                        if matches!(
+                            event,
+                            app::Event::ChannelActivity {
+                                level: ActivityLevel::JoinFailed,
+                                ..
+                            }
+                        ) && state.join_expected(network, name) =>
+                    {
+                        self.registered_channel(state, network, name)
                     }
-                ) && state.join_expected(network, channel);
-                if known || failed_join {
-                    self.channel(state, network, channel);
-                }
+                    pick => pick.id(),
+                };
             }
             app::Event::PrivateMessage(message) if !message.kind.is_notice() => {
                 self.peer(state, network, &message.sender);
@@ -665,16 +746,12 @@ impl ConversationIds {
             }
             app::Event::HistoryRequested { name, channel, .. } => {
                 let id = if *channel {
-                    let Some(id) = self.channel_id(state, network, name) else {
-                        return false;
-                    };
-                    Some(id)
+                    routed = self.message_channel(state, network, name);
+                    routed
                 } else {
                     self.peer(state, network, name)
                 };
-                let Some(id) = id else {
-                    return false;
-                };
+                let id = id?;
                 self.pending_history.insert(network, id);
             }
             app::Event::UserNickChanged { from, to, .. } => {
@@ -684,33 +761,35 @@ impl ConversationIds {
                 self.peer(state, network, target);
             }
             app::Event::OutgoingAccepted {
+                target,
                 place: Place::Channel,
                 ..
-            } => {}
+            } => {
+                routed = self.message_channel(state, network, target);
+            }
             app::Event::HistoryLine { request, .. } if request.is_some() => {}
             app::Event::HistoryLine { .. } | app::Event::HistoryEnded { .. } => {
-                let Some(id) = self.pending_history.get(&network).copied() else {
-                    return false;
-                };
+                let id = self.pending_history.get(&network).copied()?;
                 if state.conversation(id).is_none() {
                     self.pending_history.remove(&network);
-                    return false;
+                    return None;
                 }
             }
             app::Event::OlderHistoryEnded { request, .. }
                 if state.older_history_target(network, *request).is_none() =>
             {
-                return false;
+                return None;
             }
             _ => {}
         }
-        true
+        Some(routed)
     }
 
     fn identified_event(
         &mut self,
         state: &AppState,
         network: NetworkId,
+        routed: Option<ConversationId>,
         event: &app::Event,
     ) -> Option<app::Event> {
         let (channel, name) = match event {
@@ -729,7 +808,7 @@ impl ConversationIds {
             _ => return None,
         };
         let id = if channel {
-            self.channel_id(state, network, name)?
+            routed?
         } else {
             self.peer_id(state, network, name)?
         };
@@ -897,19 +976,19 @@ impl ChatWindow {
                 .map(|id| (id, from.clone(), to.clone())),
             _ => None,
         };
-        if !self
+        let Some(routed) = self
             .conversation_ids
-            .prepare_event(&mut self.state, network, &event)
-        {
+            .route_event(&mut self.state, network, &event)
+        else {
             return;
-        }
+        };
         let context = EventContext {
             notifications: &self.notification_rules,
             window_active: self.window_active,
         };
         if let Some(identified) =
             self.conversation_ids
-                .identified_event(&self.state, network, &event)
+                .identified_event(&self.state, network, routed, &event)
         {
             self.state.apply(network, identified, &context);
         }
@@ -925,16 +1004,6 @@ impl ChatWindow {
         }
         let history_ended = matches!(&event, app::Event::HistoryEnded { .. });
         let event = match event {
-            app::Event::Joined {
-                channel,
-                replayed,
-                line,
-            } => self
-                .conversation_ids
-                .joined_event(&self.state, network, channel, replayed, line),
-            app::Event::ChannelMessage { channel, message } => self
-                .conversation_ids
-                .channel_message_event(&self.state, network, &channel, message),
             app::Event::PrivateMessage(message) => {
                 self.conversation_ids
                     .private_message_event(&self.state, network, message)
@@ -974,24 +1043,25 @@ impl ChatWindow {
                 ..
             } => self
                 .conversation_ids
-                .outgoing_accepted_event(&self.state, network, event),
+                .outgoing_accepted_event(&self.state, network, routed, event),
             app::Event::UserNickChanged { .. } => {
                 let Some([_, event]) = rename_events else {
                     return;
                 };
                 event
             }
-            event @ (app::Event::Parted { .. }
+            event @ (app::Event::Joined { .. }
+            | app::Event::ChannelMessage { .. }
+            | app::Event::Parted { .. }
+            | app::Event::OwnParted { .. }
             | app::Event::ChannelModes { .. }
             | app::Event::Members { .. }
             | app::Event::MemberJoined { .. }
             | app::Event::MemberLeft { .. }
             | app::Event::MemberRenamed { .. }
             | app::Event::MemberRole { .. }
-            | app::Event::Topic { .. }) => {
-                self.conversation_ids
-                    .channel_update_event(&self.state, network, event)
-            }
+            | app::Event::Topic { .. }
+            | app::Event::ChannelActivity { .. }) => ConversationIds::channel_event(routed, event),
             event => event,
         };
         let Some(event) = self
@@ -1777,6 +1847,106 @@ mod conversation_id_tests {
     use cayenchat_app::NetworkConfig;
     use cayenchat_model::names::NameRule;
 
+    /// What the window does with an event, short of applying it.
+    impl ConversationIds {
+        fn prepare_event(
+            &mut self,
+            state: &mut AppState,
+            network: NetworkId,
+            event: &app::Event,
+        ) -> bool {
+            self.route_event(state, network, event).is_some()
+        }
+
+        /// A channel row that exists without our being in it.
+        fn channel(
+            &mut self,
+            state: &mut AppState,
+            network: NetworkId,
+            name: &str,
+        ) -> Option<ConversationId> {
+            self.registered_channel(state, network, name)
+        }
+
+        fn channel_id(
+            &self,
+            state: &AppState,
+            network: NetworkId,
+            name: &str,
+        ) -> Option<ConversationId> {
+            self.message_channel(state, network, name)
+        }
+
+        /// The identity announcement for an event already routed.
+        fn identify(
+            &mut self,
+            state: &AppState,
+            network: NetworkId,
+            event: &app::Event,
+        ) -> Option<app::Event> {
+            let routed = match event {
+                app::Event::Joined { channel, .. } => self.joined_channel(state, network, channel),
+                app::Event::HistoryRequested {
+                    name,
+                    channel: true,
+                    ..
+                } => self.message_channel(state, network, name),
+                app::Event::OutgoingAccepted {
+                    target,
+                    place: Place::Channel,
+                    ..
+                } => self.message_channel(state, network, target),
+                _ => None,
+            };
+            self.identified_event(state, network, routed, event)
+        }
+
+        fn channel_message_event(
+            &self,
+            state: &AppState,
+            network: NetworkId,
+            channel: &str,
+            message: Incoming,
+        ) -> app::Event {
+            Self::channel_event(
+                self.message_channel(state, network, channel),
+                app::Event::ChannelMessage {
+                    channel: channel.to_owned(),
+                    message,
+                },
+            )
+        }
+
+        fn joined_event(
+            &self,
+            state: &AppState,
+            network: NetworkId,
+            channel: String,
+            replayed: bool,
+            line: String,
+        ) -> app::Event {
+            Self::channel_event(
+                self.joined_channel(state, network, &channel),
+                app::Event::Joined {
+                    channel,
+                    replayed,
+                    line,
+                },
+            )
+        }
+
+        fn channel_update_event(
+            &self,
+            state: &AppState,
+            network: NetworkId,
+            event: app::Event,
+        ) -> app::Event {
+            let routed = Self::update_channel(&event)
+                .and_then(|name| self.joined_channel(state, network, name));
+            Self::channel_event(routed, event)
+        }
+    }
+
     fn state() -> AppState {
         AppState::with_networks(vec![
             NetworkConfig {
@@ -2075,7 +2245,7 @@ mod conversation_id_tests {
 
         let old_bob = ids.peer(&mut desktop, network, "bob").unwrap();
         let bob = ids
-            .identified_event(
+            .identify(
                 &desktop,
                 network,
                 &app::Event::PrivateMessage(Incoming {
@@ -2106,7 +2276,7 @@ mod conversation_id_tests {
 
         let carol = ids.peer(&mut desktop, network, "carol").unwrap();
         let carol_identity = ids
-            .identified_event(
+            .identify(
                 &desktop,
                 network,
                 &app::Event::PrivateMessage(Incoming {
@@ -2311,7 +2481,7 @@ mod conversation_id_tests {
             line: "joined #room{".into(),
         };
         assert!(ids.prepare_event(&mut desktop, network, &join));
-        let identity = ids.identified_event(&desktop, network, &join).unwrap();
+        let identity = ids.identify(&desktop, network, &join).unwrap();
         desktop.apply(network, identity.clone(), &context);
         second.apply(network, identity, &context);
         let joined = ids.joined_event(
@@ -2333,7 +2503,12 @@ mod conversation_id_tests {
             action: None,
         };
         assert!(ids.prepare_event(&mut desktop, network, &accepted));
-        let routed = ids.outgoing_accepted_event(&desktop, network, accepted.clone());
+        let routed = ids.outgoing_accepted_event(
+            &desktop,
+            network,
+            ids.message_channel(&desktop, network, "#room["),
+            accepted.clone(),
+        );
         desktop.apply(network, routed.clone(), &context);
         second.apply(network, routed, &context);
         let confirmed = app::Event::OutgoingConfirmed {
@@ -2497,7 +2672,12 @@ mod conversation_id_tests {
             action: None,
         };
         assert!(ids.prepare_event(&mut state, network, &accepted));
-        let routed = ids.outgoing_accepted_event(&state, network, accepted.clone());
+        let routed = ids.outgoing_accepted_event(
+            &state,
+            network,
+            ids.message_channel(&state, network, "#room"),
+            accepted.clone(),
+        );
         state.apply(network, routed, &context);
         assert!(
             state
@@ -3086,7 +3266,7 @@ mod conversation_id_tests {
         state.rename_private(NetworkId(1), "alice", "bob", "bob");
 
         let event = ids
-            .identified_event(
+            .identify(
                 &state,
                 NetworkId(1),
                 &app::Event::OutgoingAccepted {
@@ -3112,5 +3292,348 @@ mod conversation_id_tests {
         }
         assert_eq!(ids.peer_name(NetworkId(1), alice), Some("bob"));
         assert_eq!(ids.peer_name(NetworkId(1), old_bob), None);
+    }
+    /// Routes `event` as the window does and applies it, returning what the
+    /// host would then do.
+    fn dispatch(
+        ids: &mut ConversationIds,
+        state: &mut AppState,
+        network: NetworkId,
+        event: app::Event,
+    ) -> Vec<Effect> {
+        let notifications = cayenchat_app::notifications::NotificationRules::default();
+        let context = EventContext {
+            notifications: &notifications,
+            window_active: false,
+        };
+        let Some(routed) = ids.route_event(state, network, &event) else {
+            return Vec::new();
+        };
+        if let Some(identified) = ids.identified_event(state, network, routed, &event) {
+            state.apply(network, identified, &context);
+        }
+        state.apply(
+            network,
+            ConversationIds::channel_event(routed, event),
+            &context,
+        )
+    }
+
+    fn join(channel: &str) -> app::Event {
+        app::Event::Joined {
+            channel: channel.into(),
+            replayed: false,
+            line: format!("joined {channel}"),
+        }
+    }
+
+    fn part(channel: &str) -> app::Event {
+        app::Event::OwnParted {
+            channel: channel.into(),
+            line: format!("left {channel}"),
+            activity: format!("left {channel}"),
+            meta: cayenchat_app::MessageMeta::live(),
+            log: Vec::new(),
+        }
+    }
+
+    struct Pair {
+        state: AppState,
+        ids: ConversationIds,
+        network: NetworkId,
+        square: ConversationId,
+        curly: ConversationId,
+    }
+
+    /// `#room[` and `#room{` configured under ASCII, which RFC1459 later
+    /// compares equal.
+    fn pair(network: NetworkId) -> Pair {
+        let ascii = NameRule::ascii_caseless(&[]);
+        let mut state = AppState::with_networks(vec![NetworkConfig {
+            id: network,
+            name: "pair".into(),
+            channels: Vec::new(),
+            name_rule: ascii,
+        }]);
+        let mut ids = ConversationIds::empty();
+        let configured =
+            ids.configured_channels(&state, network, vec!["#room[".into(), "#room{".into()]);
+        let (square, curly) = (configured[0].1.unwrap(), configured[1].1.unwrap());
+        state.reset_network_with_ids(network, configured);
+        Pair {
+            state,
+            ids,
+            network,
+            square,
+            curly,
+        }
+    }
+
+    fn rfc1459() -> NameRule {
+        NameRule::ascii_caseless(&[('[', '{'), (']', '}'), ('\\', '|')])
+    }
+
+    fn set_rule(pair: &mut Pair, rule: NameRule) {
+        pair.state.set_name_rule(pair.network, rule);
+        pair.ids.reindex(&pair.state, pair.network, rule);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_single_joined_channel_takes_every_spelling_that_compares_equal() {
+        let mut p = pair(NetworkId(41));
+        set_rule(&mut p, rfc1459());
+        let network = p.network;
+        dispatch(&mut p.ids, &mut p.state, network, join("#room{"));
+        assert!(p.state.is_active_channel(p.curly));
+        assert!(!p.state.is_active_channel(p.square));
+        // Receiving, sending and updating by the other spelling all reach B.
+        assert_eq!(
+            p.ids.message_channel(&p.state, network, "#room["),
+            Some(p.curly)
+        );
+        assert_eq!(
+            p.ids.joined_channel(&p.state, network, "#room["),
+            Some(p.curly)
+        );
+        dispatch(
+            &mut p.ids,
+            &mut p.state,
+            network,
+            app::Event::Members {
+                channel: "#room[".into(),
+                members: vec![cayenchat_model::Member::plain("alice")],
+            },
+        );
+        dispatch(
+            &mut p.ids,
+            &mut p.state,
+            network,
+            app::Event::Topic {
+                channel: "#room[".into(),
+                topic: "t".into(),
+                changed_by: None,
+                server_time: None,
+            },
+        );
+        dispatch(
+            &mut p.ids,
+            &mut p.state,
+            network,
+            app::Event::ChannelModes {
+                channel: "#room[".into(),
+                label: "+nt".into(),
+            },
+        );
+        assert_eq!(p.state.conversation(p.curly).unwrap().members.len(), 1);
+        assert_eq!(p.state.conversation(p.curly).unwrap().topic, "t");
+        assert_eq!(
+            p.state.conversation(p.curly).unwrap().mode_label.as_deref(),
+            Some("+nt")
+        );
+        assert!(p.state.conversation(p.square).unwrap().members.is_empty());
+        // Leaving by the other spelling ends B's membership and keeps both IDs.
+        let effects = dispatch(&mut p.ids, &mut p.state, network, part("#room["));
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Parted(id) if *id == p.curly))
+        );
+        assert!(!p.state.is_active_channel(p.curly));
+        assert!(p.state.conversation(p.square).is_some());
+        assert!(p.state.conversation(p.curly).is_some());
+    }
+
+    #[::core::prelude::v1::test]
+    fn two_joined_channels_that_now_compare_equal_are_never_picked_by_id_or_order() {
+        let mut p = pair(NetworkId(42));
+        let network = p.network;
+        dispatch(&mut p.ids, &mut p.state, network, join("#room["));
+        dispatch(&mut p.ids, &mut p.state, network, join("#room{"));
+        set_rule(&mut p, rfc1459());
+        assert_eq!(
+            p.ids.message_channel(&p.state, network, "#room["),
+            Some(p.square)
+        );
+        assert_eq!(
+            p.ids.message_channel(&p.state, network, "#room{"),
+            Some(p.curly)
+        );
+        // No exact spelling and two candidates: neither is left.
+        let effects = dispatch(&mut p.ids, &mut p.state, network, part("#ROOM{"));
+        assert!(effects.is_empty());
+        assert!(p.state.is_active_channel(p.square));
+        assert!(p.state.is_active_channel(p.curly));
+        // After A is gone, the other spelling reaches the one left.
+        dispatch(&mut p.ids, &mut p.state, network, part("#room["));
+        assert!(!p.state.is_active_channel(p.square));
+        assert_eq!(
+            p.ids.message_channel(&p.state, network, "#ROOM{"),
+            Some(p.curly)
+        );
+        assert_eq!(
+            p.ids.joined_channel(&p.state, network, "#ROOM{"),
+            Some(p.curly)
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn leaving_one_of_two_channels_keeps_the_selection_clean_in_the_other() {
+        use crate::member_selection::{Click, MemberSelection};
+
+        let rule = rfc1459();
+        for (leaves, stays, stay_id_is_square) in
+            [("#room[", "#room{", false), ("#room{", "#room[", true)]
+        {
+            // The remaining channel's updates are delivered by whichever
+            // spelling the server uses, here the other case.
+            for update in ["left", "renamed", "names", "names-skipped"] {
+                let mut p = pair(NetworkId(43));
+                let network = p.network;
+                dispatch(&mut p.ids, &mut p.state, network, join("#room["));
+                dispatch(&mut p.ids, &mut p.state, network, join("#room{"));
+                set_rule(&mut p, rule);
+                let remaining = if stay_id_is_square { p.square } else { p.curly };
+                for channel in ["#room[", "#room{"] {
+                    dispatch(
+                        &mut p.ids,
+                        &mut p.state,
+                        network,
+                        app::Event::Members {
+                            channel: channel.into(),
+                            members: vec![
+                                cayenchat_model::Member::plain("alice"),
+                                cayenchat_model::Member::plain("bob"),
+                            ],
+                        },
+                    );
+                }
+                dispatch(&mut p.ids, &mut p.state, network, part(leaves));
+                assert!(p.state.is_active_channel(remaining));
+
+                let mut selection = MemberSelection::default();
+                let members = p.state.conversation(remaining).unwrap().members.clone();
+                selection.click(rule, remaining, &members, 0, Click::Only);
+                assert!(selection.contains(rule, remaining, &members[0]));
+                let chosen = members[0].nickname.clone();
+
+                let names = |nicks: &[&str]| app::Event::Members {
+                    channel: stays.into(),
+                    members: nicks
+                        .iter()
+                        .map(|nick| cayenchat_model::Member::plain(*nick))
+                        .collect(),
+                };
+                let event = match update {
+                    "left" => app::Event::MemberLeft {
+                        channel: stays.into(),
+                        nickname: chosen.clone(),
+                    },
+                    "renamed" => app::Event::MemberRenamed {
+                        channel: stays.into(),
+                        from: chosen.clone(),
+                        to: "renamed".into(),
+                    },
+                    _ => names(&["bob"]),
+                };
+                let effects = if update == "names-skipped" {
+                    // A roster skipped inside a batch: the adapter still
+                    // resolves the channel and the selection follows it.
+                    let id = p.ids.joined_channel(&p.state, network, stays);
+                    assert_eq!(id, Some(remaining));
+                    let users = vec![cayenchat_model::Member::plain("bob")];
+                    assert!(selection.retain_present(rule, remaining, &users));
+                    Vec::new()
+                } else {
+                    dispatch(&mut p.ids, &mut p.state, network, event)
+                };
+                for effect in effects {
+                    if let Effect::MembersChanged(id) = effect {
+                        let members = p.state.conversation(id).unwrap().members.clone();
+                        selection.retain_present(rule, id, &members);
+                    }
+                }
+                // Somebody else takes the nickname: nothing is chosen for them.
+                dispatch(
+                    &mut p.ids,
+                    &mut p.state,
+                    network,
+                    app::Event::MemberJoined {
+                        channel: stays.into(),
+                        nickname: chosen.clone(),
+                    },
+                );
+                let members = p.state.conversation(remaining).unwrap().members.clone();
+                for member in &members {
+                    assert!(
+                        !selection.contains(rule, remaining, member),
+                        "{leaves} left, {update}: {} stayed chosen",
+                        member.nickname
+                    );
+                }
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn own_part_activity_and_join_failure_go_to_the_resolved_channel() {
+        let mut p = pair(NetworkId(44));
+        let network = p.network;
+        dispatch(&mut p.ids, &mut p.state, network, join("#room{"));
+        set_rule(&mut p, rfc1459());
+        let effects = dispatch(
+            &mut p.ids,
+            &mut p.state,
+            network,
+            app::Event::ChannelActivity {
+                channel: "#room[".into(),
+                text: "alice joined".into(),
+                level: ActivityLevel::Note,
+                meta: cayenchat_app::MessageMeta::live(),
+                log: Vec::new(),
+            },
+        );
+        assert!(effects.is_empty());
+        assert_eq!(p.state.conversation(p.curly).unwrap().messages.len(), 1);
+        assert!(p.state.conversation(p.square).unwrap().messages.is_empty());
+    }
+    #[::core::prelude::v1::test]
+    fn the_last_joined_name_is_what_a_rejoin_matches() {
+        let network = NetworkId(45);
+        let ascii = NameRule::ascii_caseless(&[]);
+        let mut state = AppState::with_networks(vec![NetworkConfig {
+            id: network,
+            name: "rejoin".into(),
+            channels: Vec::new(),
+            name_rule: rfc1459(),
+        }]);
+        let mut ids = ConversationIds::empty();
+        let configured = ids.configured_channels(&state, network, vec!["#room[".into()]);
+        let a = configured[0].1.unwrap();
+        state.reset_network_with_ids(network, configured);
+
+        // RFC1459: `#room{` joins A and becomes its last joined name.
+        dispatch(&mut ids, &mut state, network, join("#room{"));
+        assert!(state.is_active_channel(a));
+        // ASCII: A is in as `#room{`, so `#room[` is a new channel.
+        state.set_name_rule(network, ascii);
+        ids.reindex(&state, network, ascii);
+        dispatch(&mut ids, &mut state, network, join("#room["));
+        let b = ids.joined_channel(&state, network, "#room[").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(ids.joined_channel(&state, network, "#room{"), Some(a));
+
+        // The connection drops; both rejoin by what they last were.
+        dispatch(&mut ids, &mut state, network, app::Event::SessionEnded);
+        for channel in ["#room{", "#room["] {
+            assert_eq!(ids.joined_channel(&state, network, channel), None);
+        }
+        for order in [["#room[", "#room{"], ["#room{", "#room["]] {
+            dispatch(&mut ids, &mut state, network, app::Event::SessionEnded);
+            for channel in order {
+                dispatch(&mut ids, &mut state, network, join(channel));
+            }
+            assert_eq!(ids.joined_channel(&state, network, "#room["), Some(b));
+            assert_eq!(ids.joined_channel(&state, network, "#room{"), Some(a));
+        }
     }
 }

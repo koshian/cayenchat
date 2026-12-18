@@ -5374,7 +5374,10 @@ impl ChatWindow {
                 // A later roster of the channel in this batch replaces this
                 // one (large channels republish on every JOIN and PART);
                 // only who left in between still matters.
-                if let Some(id) = self.state.channel_id(network, channel) {
+                if let Some(id) =
+                    self.conversation_ids
+                        .joined_channel(&self.state, network, channel)
+                {
                     let rule = self.state.name_rule(network);
                     self.member_list.update(cx, |list, _| {
                         if list.selection.retain_present(rule, id, users) {

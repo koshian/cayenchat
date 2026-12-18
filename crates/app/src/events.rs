@@ -563,6 +563,77 @@ impl AppState {
             })
     }
 
+    /// What follows our own departure from the channel `id`, whose
+    /// membership the caller already ended: the activity and log lines.
+    #[allow(clippy::too_many_arguments)]
+    fn own_parted_for(
+        &mut self,
+        id: ConversationId,
+        channel: &str,
+        activity: String,
+        meta: MessageMeta,
+        log: Vec<ActivityLog>,
+        effects: &mut Vec<Effect>,
+    ) {
+        effects.push(Effect::Parted(id));
+        let time = meta.server_time;
+        effects.extend(log.into_iter().map(|entry| {
+            Effect::Log(LogLine {
+                private: false,
+                conversation: channel.to_owned(),
+                kind: entry.kind,
+                nick: entry.nick,
+                body: entry.body,
+                time,
+            })
+        }));
+        self.append_to_conversation(
+            id,
+            crate::new_message(String::new(), activity, crate::Line::Activity, meta),
+        );
+    }
+
+    /// Records channel activity for `activity_id`, the conversation the
+    /// caller resolved (none when the channel is unknown).
+    fn channel_activity_for(
+        &mut self,
+        network: NetworkId,
+        activity_id: Option<ConversationId>,
+        activity: (String, String, ActivityLevel, MessageMeta, Vec<ActivityLog>),
+        effects: &mut Vec<Effect>,
+    ) {
+        let (channel, text, level, meta, log) = activity;
+        if activity_id.is_some() {
+            let time = meta.server_time;
+            effects.extend(log.into_iter().map(|entry| {
+                Effect::Log(LogLine {
+                    private: false,
+                    conversation: channel.clone(),
+                    kind: entry.kind,
+                    nick: entry.nick,
+                    body: entry.body,
+                    time,
+                })
+            }));
+        }
+        let requested = level == ActivityLevel::JoinFailed && self.join_refused(network, &channel);
+        if requested {
+            self.append_requested_join_alert_at(network, &channel, text, meta);
+        } else if level == ActivityLevel::Note {
+            if let Some(id) = activity_id {
+                self.append_to_conversation(
+                    id,
+                    crate::new_message(String::new(), text, crate::Line::Activity, meta),
+                );
+            }
+        } else if let Some(id) = activity_id {
+            self.append_to_conversation(
+                id,
+                crate::new_message(String::new(), text, crate::Line::Alert, meta),
+            );
+        }
+    }
+
     /// Applies `event` of `network` and returns what the host has to do.
     pub fn apply(
         &mut self,
@@ -714,6 +785,36 @@ impl AppState {
                     }
                     (Event::Topic { .. }, None) | (Event::ChannelModes { .. }, None) => {}
                     (Event::Parted { line, .. }, None) => self.append_server_message(network, line),
+                    (
+                        Event::OwnParted {
+                            line,
+                            activity,
+                            meta,
+                            log,
+                            ..
+                        },
+                        id,
+                    ) => {
+                        if let Some(id) = id.filter(|id| self.parted_channel_for(network, *id)) {
+                            self.own_parted_for(id, &channel, activity, meta, log, &mut effects);
+                        }
+                        self.append_server_message(network, line);
+                    }
+                    (
+                        Event::ChannelActivity {
+                            text,
+                            level,
+                            meta,
+                            log,
+                            ..
+                        },
+                        id,
+                    ) => self.channel_activity_for(
+                        network,
+                        id,
+                        (channel, text, level, meta, log),
+                        &mut effects,
+                    ),
                     _ => {}
                 }
             }
@@ -734,22 +835,7 @@ impl AppState {
                 log,
             } => {
                 if let Some(id) = self.parted_channel(network, &channel) {
-                    effects.push(Effect::Parted(id));
-                    let time = meta.server_time;
-                    effects.extend(log.into_iter().map(|entry| {
-                        Effect::Log(LogLine {
-                            private: false,
-                            conversation: channel.clone(),
-                            kind: entry.kind,
-                            nick: entry.nick,
-                            body: entry.body,
-                            time,
-                        })
-                    }));
-                    self.append_to_conversation(
-                        id,
-                        crate::new_message(String::new(), activity, crate::Line::Activity, meta),
-                    );
+                    self.own_parted_for(id, &channel, activity, meta, log, &mut effects);
                 }
                 self.append_server_message(network, line);
             }
@@ -866,36 +952,12 @@ impl AppState {
                 log,
             } => {
                 let activity_id = self.channel_id(network, &channel);
-                if activity_id.is_some() {
-                    let time = meta.server_time;
-                    effects.extend(log.into_iter().map(|entry| {
-                        Effect::Log(LogLine {
-                            private: false,
-                            conversation: channel.clone(),
-                            kind: entry.kind,
-                            nick: entry.nick,
-                            body: entry.body,
-                            time,
-                        })
-                    }));
-                }
-                let requested =
-                    level == ActivityLevel::JoinFailed && self.join_refused(network, &channel);
-                if requested {
-                    self.append_requested_join_alert_at(network, &channel, text, meta);
-                } else if level == ActivityLevel::Note {
-                    if let Some(id) = activity_id {
-                        self.append_to_conversation(
-                            id,
-                            crate::new_message(String::new(), text, crate::Line::Activity, meta),
-                        );
-                    }
-                } else if let Some(id) = activity_id {
-                    self.append_to_conversation(
-                        id,
-                        crate::new_message(String::new(), text, crate::Line::Alert, meta),
-                    );
-                }
+                self.channel_activity_for(
+                    network,
+                    activity_id,
+                    (channel, text, level, meta, log),
+                    &mut effects,
+                );
             }
             Event::UserNickChanged { from, to, line } => {
                 let rule = self.name_rule(network);
