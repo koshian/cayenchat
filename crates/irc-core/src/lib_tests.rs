@@ -1175,6 +1175,7 @@ fn backlogged_end_of_identity(ending: &'static str, flood_lines: usize) {
     let port = listener.local_addr().unwrap().port();
     let (burst_seen, wait_burst) = std_mpsc::channel::<()>();
     let (flood_sent, wait_flood) = std_mpsc::channel::<()>();
+    let (control_seen, wait_control) = std_mpsc::channel::<()>();
     let server = thread::spawn(move || {
         let mut reader = registered_server(listener, b"");
         let first = timed_privmsgs(&mut reader, PACED_BURST);
@@ -1187,7 +1188,14 @@ fn backlogged_end_of_identity(ending: &'static str, flood_lines: usize) {
         reader.get_mut().write_all(flood.as_bytes()).unwrap();
         flood_sent.send(()).unwrap();
         let mut rest = Vec::new();
-        while reader.read_until(b'\n', &mut rest).unwrap() > 0 {}
+        let mut control_reported = false;
+        while reader.read_until(b'\n', &mut rest).unwrap() > 0 {
+            if !control_reported && String::from_utf8_lossy(&rest).contains("PRIVMSG #control end")
+            {
+                control_reported = true;
+                control_seen.send(()).unwrap();
+            }
+        }
         let rest = String::from_utf8_lossy(&rest).into_owned();
         assert!(!rest.contains("PRIVMSG bob"), "{rest:?}");
         assert!(rest.contains("PRIVMSG #control end"), "{rest:?}");
@@ -1216,6 +1224,8 @@ fn backlogged_end_of_identity(ending: &'static str, flood_lines: usize) {
         )
         .then_some(())
     });
+    // Disconnect only once the waiting message has reached the server.
+    wait_control.recv_timeout(Duration::from_secs(5)).unwrap();
     connection.disconnect().unwrap();
     assert_eq!(server.join().unwrap(), PACED_BURST);
 }
