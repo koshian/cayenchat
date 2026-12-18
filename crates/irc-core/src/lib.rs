@@ -3253,7 +3253,12 @@ async fn run_cancellable(
     };
 
     loop {
+        // Biased: a timer only runs once nothing else is ready. A line the
+        // server already sent (a NICK or QUIT ending the identity a waiting
+        // paste addresses) must be handled before the paste is written to
+        // the name's next holder; a random pick would let the timer win.
         tokio::select! {
+            biased;
             command = next_command(&mut commands, &worker.events.quit) => {
                 if worker.on_command(command, &mut link).await.is_break() {
                     break;
