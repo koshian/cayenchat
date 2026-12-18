@@ -369,6 +369,11 @@ Protocols with native media must not route through it.
 
 ### translate
 
+The [translation service design](translation-service.md) (D131) describes the
+planned move of engine settings to `cayenslated` and of the standalone panel
+and clipboard shortcuts to Cayenslate alone. The sections below describe the
+current implementation during that transition.
+
 `openai::OpenAiBackend` sends requests to an OpenAI-compatible chat-completions
 server without GPUI. Its caller supplies the server root (or `/v1` root), model
 ID and optional bearer key; the existing local `Translator` remains the default

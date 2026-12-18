@@ -65,6 +65,16 @@ individual messages. Keep protocol extensions optional and host effects local.
 This lets a second frontend attach without replaying session transitions or
 maintaining a separate WebUI snapshot model.
 
+## D131 — Separate chat translation, the translation window and the engine
+
+**Status:** Planned
+
+Follow the [translation service design](translation-service.md). Both clients
+edit one set of engine settings owned by the on-demand daemon. Each product
+authorizes external destinations independently. Only Cayenslate opens the
+general translation window and manages the optional shortcut helper. This
+replaces the settings and clipboard ownership rules of D125 and D129 in stages.
+
 ## D003 — LimeChat as behavioral reference
 
 **Status:** Accepted
