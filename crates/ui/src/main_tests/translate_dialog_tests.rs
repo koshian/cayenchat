@@ -1349,7 +1349,9 @@ fn recorded(models: &Arc<Mutex<Vec<Option<ModelId>>>>) -> Vec<Option<ModelId>> {
 }
 
 #[gpui::test]
-fn each_use_asks_for_the_model_of_its_own_setting(cx: &mut TestAppContext) {
+fn unnamed_use_settings_leave_the_model_to_daemon_and_named_settings_override(
+    cx: &mut TestAppContext,
+) {
     use cayenchat_storage::TranslationModel as M;
     use cayenchat_translate::ipc::Command;
     let models = Arc::default();
@@ -1368,20 +1370,17 @@ fn each_use_asks_for_the_model_of_its_own_setting(cx: &mut TestAppContext) {
                 .map(crate::translation::model_id),
         );
     });
-    // Translate and send follows the default model: the 0.8B.
+    // An unnamed translate-and-send setting leaves the choice to the daemon.
     press(cx, "alt-enter");
     settle(&chat, cx);
-    assert_eq!(recorded(&models), [Some(ModelId::Plamo0_8b)]);
+    assert_eq!(recorded(&models), [None]);
     // The window follows its own setting: the 8B, also for a text from
     // another program that names no model (the copy helper's, cayenslate
     // --panel).
     ipc_answer(&chat, Command::Panel(ipc_request("外から")), cx).unwrap();
     let panel = chat.read_with(cx, |chat, _| chat.translate_panel).unwrap();
     settle_panel(panel, cx);
-    assert_eq!(
-        recorded(&models),
-        [Some(ModelId::Plamo0_8b), Some(ModelId::Plamo8b)]
-    );
+    assert_eq!(recorded(&models), [None, Some(ModelId::Plamo8b)]);
     // A command that names a model gets it, whatever the settings say.
     let mut named = ipc_request("named");
     named.model = Some(ModelId::Plamo2b);
@@ -1389,12 +1388,9 @@ fn each_use_asks_for_the_model_of_its_own_setting(cx: &mut TestAppContext) {
         ipc_answer(&chat, Command::Translate(named), cx).as_deref(),
         Ok("en:named")
     );
-    // And one that does not gets the default model.
+    // An unnamed command also leaves the default to the daemon.
     ipc_answer(&chat, Command::Translate(ipc_request("plain")), cx).unwrap();
-    assert_eq!(
-        recorded(&models)[2..],
-        [Some(ModelId::Plamo2b), Some(ModelId::Plamo0_8b)]
-    );
+    assert_eq!(recorded(&models)[2..], [Some(ModelId::Plamo2b), None]);
 }
 
 #[gpui::test]
