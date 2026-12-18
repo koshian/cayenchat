@@ -614,9 +614,17 @@ fn opening_and_editing_a_channel_keeps_the_standard_wallpapers_saved_meanwhile(
 }
 
 fn quit_with_tree_edit(cx: &mut TestAppContext, stale: bool) {
+    use cayenchat_app::events::Event;
     let (chat, app, cx, _file) = new_chat(cx, "#room[");
     let network = crate::NetworkId(1);
+    let join = |name: &str| Event::Joined {
+        channel: name.into(),
+        replayed: false,
+        line: format!("joined {name}"),
+    };
     let handle = chat.update_in(cx, |chat, window, cx| {
+        chat.apply_event(network, Event::NameRule(CaseMapping::Rfc1459.rule()), cx);
+        chat.apply_event(network, join("#room{"), cx);
         let profile = chat.saved.selected_profile().unwrap().id.clone();
         let id = chat.state.conversations()[0].id;
         let (name, rule) = chat.channel_settings_target(network, id).unwrap();
@@ -626,14 +634,14 @@ fn quit_with_tree_edit(cx: &mut TestAppContext, stale: bool) {
     let view = handle.root(cx).unwrap();
     let wcx = VisualTestContext::from_window(handle.into(), &app).into_mut();
     wcx.run_until_parked();
-    view.update(wcx, |view, cx| view.set_opacity(51, cx));
+    view.update(wcx, |view, cx| {
+        view.choices.enabled = false;
+        view.set_opacity(51, cx)
+    });
     if stale {
         chat.update(cx, |chat, cx| {
-            chat.apply_event(
-                network,
-                cayenchat_app::events::Event::NameRule(CaseMapping::Ascii.rule()),
-                cx,
-            )
+            chat.apply_event(network, Event::NameRule(CaseMapping::Ascii.rule()), cx);
+            chat.apply_event(network, join("#room["), cx);
         });
         view.update_in(wcx, |view, window, cx| {
             view.save_now(window, cx);
@@ -643,6 +651,10 @@ fn quit_with_tree_edit(cx: &mut TestAppContext, stale: bool) {
     chat.update_in(cx, |chat, window, cx| chat.request_quit(window, cx));
     app.update(|cx| cx.shutdown());
     let settings = crate::settings_file::load().unwrap().unwrap();
+    assert_eq!(
+        settings.selected_profile().unwrap().channels,
+        if stale { "#room[" } else { "-#room[" }
+    );
     assert_eq!(
         settings
             .appearance
