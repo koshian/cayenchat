@@ -447,6 +447,7 @@ impl AppState {
         self.sort_conversations();
         for config in added {
             self.name_rules.insert(config.id, config.name_rule);
+            self.publish_network_added(config.id);
         }
         // Every configured name the host numbered gets its row, on an existing
         // network too, so it keeps that ID until a JOIN. Rows that cannot be
@@ -495,13 +496,49 @@ impl AppState {
             .into_iter()
             .filter(|view| self.selected_network_in(*view).map(|n| n.id) == Some(network))
             .collect();
+        let requested: HashSet<_> = channels.iter().map(|(_, id)| *id).collect();
         let previous_names: HashMap<_, _> = self
             .conversations
             .iter()
             .filter(|conversation| conversation.network == network)
             .map(|conversation| (conversation.id, conversation.name.clone()))
             .collect();
-        let removed = self.remove_conversations(network);
+        let removed: Vec<_> = self
+            .conversations
+            .iter()
+            .filter(|conversation| {
+                conversation.network == network && !requested.contains(&conversation.id)
+            })
+            .map(|conversation| conversation.id)
+            .collect();
+        for id in removed.iter().copied() {
+            self.drop_conversation(id);
+        }
+        let retained: Vec<_> = self
+            .conversations
+            .iter()
+            .filter(|conversation| conversation.network == network)
+            .map(|conversation| conversation.id)
+            .collect();
+        for id in retained {
+            self.duplicates.remove(&id);
+            self.pending_history.remove(&id);
+            self.history_blocks.remove(&id);
+            self.remove_older_history(network, id);
+            self.resume_points.remove(&id);
+            self.active_channels.remove(&id);
+            if let Some(position) = self.conversation_position(id) {
+                let conversation = self.changed_conversation(position);
+                conversation.messages.clear();
+                conversation.members.clear();
+                conversation.topic.clear();
+                conversation.mode_label = None;
+                conversation.members_revision = conversation.members_revision.wrapping_add(1);
+            }
+            self.publish_conversation(id);
+            self.publish_members(id);
+            self.publish_empty_lines(id);
+        }
         self.server_messages.remove(&network);
         self.system_messages.retain(|(owner, _)| *owner != network);
         self.active_servers.remove(&network);
@@ -991,7 +1028,7 @@ impl AppState {
                 .then_some(id);
         }
         let id = self.add_conversation_with_id(network, ConversationKind::Channel, name, id)?;
-        self.publish_conversation(id);
+        self.publish_conversation_added(id);
         Some(id)
     }
 
@@ -1044,7 +1081,7 @@ impl AppState {
         if self.status(network) == Some(&ConnectionStatus::Online) {
             self.active_channels.insert(id);
         }
-        self.publish_conversation(id);
+        self.publish_conversation_added(id);
         Some(id)
     }
 
@@ -1224,7 +1261,7 @@ impl AppState {
     ) -> Option<ConversationId> {
         let id = ConversationId(self.fixture_next_id);
         let id = self.add_conversation_with_id(network, kind, name, id)?;
-        self.publish_conversation(id);
+        self.publish_conversation_added(id);
         Some(id)
     }
 
