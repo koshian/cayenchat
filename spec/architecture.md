@@ -54,8 +54,11 @@ conversations, members and retained messages. `app::AppState` coordinates the
 live state built from those values, including connection status, groups,
 history and bounded logs. It also currently stores desktop selection and
 unread state; these are frontend interaction state, not shared display values.
-The desktop starts it with `AppState::with_networks` from configured profiles
-and applies IRC events through `app::events::Event` and `AppState::apply`.
+The desktop IRC adapter (`ui::irc_events::ConversationIds`) assigns IDs across
+networks, including the offline channels passed to `AppState::with_networks_and_ids`.
+It resolves each event once and delivers an `events::RoutedEvent` to
+`AppState::apply`. The same event can reach subscribers in different states.
+Only test fixtures offer the older name-based setup helpers.
 Desktop and WebUI use the same `model` values and `app::ConnectionStatus` for
 initial display and subsequent updates, while each frontend owns its own
 selection and unread interaction state. A WebUI must not construct a second
@@ -106,9 +109,9 @@ conversation keys. RFC 1459 applies
 until the server advertises one (the UI's IRC adapter configures each network
 with it, `NetworkConfig::name_rule`), and again on each new connection. The
 worker sends `Event::NameRule` when the mapping changes;
-`AppState::set_name_rule` re-keys the network's channel index (behind `AppState::channel_id`, a hash lookup
-rather than a scan of every conversation) and its private conversations (from
-the peer's name), and drops its avatar keys. If a mapping change makes two
+the IRC adapter rebuilds its channel and peer indexes from the original
+spellings on that network. `AppState::set_name_rule` updates the comparison
+rule for display and drops obsolete avatar keys. If a mapping change makes two
 existing channel rows share an index key, a PART or own KICK resolves among
 currently joined rows matching the current `NameRule`: an exact spelling wins;
 without one, the row is cleared only when there is a single matching joined
@@ -475,7 +478,7 @@ storage formats) (#1503). A backend's adapter translates on the way in:
   `CASEMAPPING`). `app` chooses no protocol's default.
 
 What a backend reports changes that state through one entry,
-`AppState::apply(network, events::Event, &EventContext) -> Vec<events::Effect>`
+`AppState::apply(network, events::RoutedEvent, &EventContext) -> Vec<events::Effect>`
 (#1504). It runs nothing itself:
 
 - The adapter (`ui`'s `irc_events.rs` for IRC) translates each protocol
@@ -1253,8 +1256,8 @@ The core emits a member snapshot after NAMES completion and a small delta event
 for each incoming JOIN, PART, KICK, QUIT, NICK and channel MODE change.
 Application state sorts each snapshot with operators first and case-insensitive
 nickname order within each group, and puts each delta at its place in that
-order (`AppState::member_joined`, `member_left`, `member_renamed`,
-`member_role`). The member list selects members like a file list: click chooses one,
+order (`AppState::member_joined_for`, `member_left_for`, `member_renamed_for`,
+`member_role_for`). The member list selects members like a file list: click chooses one,
 Cmd/Ctrl-click adds or removes one, Shift-click chooses the range from the
 member clicked last. The choice is kept by nickname for one channel (it
 follows roster updates and starts empty in another channel), and a
@@ -1329,8 +1332,7 @@ pair the key with another mode such as `-l+k`; the prompt covers the
 background so clicks do not reach the message input);
 Change my nickname… (the Nick prompt); and, on a message row whose sender is
 a valid nickname other than ours, Open private conversation with <sender>
-(`private_conversation` with `Missing::Create`, then select; nothing is
-sent). Activity rows and blank space offer no sender entry. Escape (handled
+(the adapter resolves or creates the ID and selects it without sending). Activity rows and blank space offer no sender entry. Escape (handled
 at the window, whichever pane has focus) or a click
 outside closes it, and it is closed by any other menu, a prompt or a change of
 selection.
@@ -2318,8 +2320,9 @@ only WHOIS and private message (no invite or op, no group menu), and our own row
 has no menu. Identity: `ConversationKind::Private { peer_key }`, where the
 key is the adapter's folded peer name (IRC: RFC 1459 case-mapped nickname,
 the same key avatars use) and is only compared within one network, so the
-same nickname on two servers is two conversations. `channel_id` never
-matches a private conversation, and `private_id` never a channel.
+same nickname on two servers is two conversations. The adapter keeps
+separate indexes for channels and peers. A send command returns the selected
+ID. Only the adapter knows its current wire destination.
 
 IRC routing (the adapter):
 
@@ -2343,9 +2346,9 @@ IRC routing (the adapter):
   `OwnPrivateMessage`, redacted the same way, and goes to that conversation too;
   after our nickname changed, such old lines stay in the server log.
 - `/me` and `/msg :text` in a private conversation target the peer.
-- NICK of another user renames a conversation with them and adds an
-  activity line, unless a conversation with the new name exists (then
-  nothing is merged; the line still goes to the old one). A later user of
+- NICK of another user renames the conversation and adds an activity line.
+  On a collision the renamed peer keeps its ID and takes the new route.
+  The displaced ID retains its own history and has no send destination. A later user of
   the old nickname starts a new conversation. QUIT adds an activity line
   to the quitter's conversation, so a reused nickname's messages are
   visibly after a boundary. Only users sharing a channel are seen to

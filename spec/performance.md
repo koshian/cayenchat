@@ -2300,3 +2300,23 @@ the daemon that memory goes back to the system when it exits.
 
 Not measured: macOS, Windows and FreeBSD, any GPU, the `dist` build with the
 dynamic backends, a cold page cache, and the 8B and 31B models.
+
+## IRC adapter conversation lookup (#1625)
+
+The IRC adapter indexes folded names by network, retaining all candidate IDs.
+Ordinary events inspect only the matching bucket when choosing a destination.
+A rule change rebuilds that network's buckets from the original spellings.
+
+One headless Linux run of `perf_baseline_short_urls` per revision in the
+unoptimized test profile, on the same host with one network and ten channels.
+Times are median / p95 in milliseconds. The comparison uses the same base
+before the unrelated translation helper merge.
+
+| Operation | b7b57b73 | With adapter IDs |
+| --- | ---: | ---: |
+| 256 events, 100 samples | 30.75 / 32.24 | 27.93 / 33.83 |
+| 32 roster changes, 20 samples | 9.52 / 10.24 | 7.35 / 7.95 |
+| Typing, 300 samples | 3.70 / 4.77 | 3.93 / 4.66 |
+
+The event median fell and its p95 rose. This single debug run is a smoke
+check only. Release performance and large channel lists remain unmeasured.
