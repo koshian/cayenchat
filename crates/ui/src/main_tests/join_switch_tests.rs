@@ -89,6 +89,8 @@ fn a_refused_join_keeps_the_view(cx: &mut TestAppContext) {
                     banned: false,
                 },
                 server_time: None,
+                replayed: false,
+                members: Vec::new(),
             },
         )],
     );
@@ -141,6 +143,8 @@ fn several_channels_end_on_the_last_one_joined(cx: &mut TestAppContext) {
                     banned: false,
                 },
                 server_time: None,
+                replayed: false,
+                members: Vec::new(),
             },
         )],
     );
@@ -203,9 +207,14 @@ fn the_same_channel_name_on_another_network_is_not_confused(cx: &mut TestAppCont
 }
 
 fn replayed(channel: &str) -> Vec<Event> {
-    vec![Event::Channel(
-        cayenchat_irc_core::ChannelEvent::JoinedReplayed {
+    vec![Event::Roster(
+        cayenchat_irc_core::RosterEvent::ChannelActivity {
             channel: channel.into(),
+            actor: "me".into(),
+            kind: ChannelActivityKind::Joined { mask: None },
+            server_time: None,
+            replayed: true,
+            members: Vec::new(),
         },
     )]
 }
@@ -220,6 +229,8 @@ fn refused(channel: &str) -> Event {
             banned: false,
         },
         server_time: None,
+        replayed: false,
+        members: Vec::new(),
     })
 }
 

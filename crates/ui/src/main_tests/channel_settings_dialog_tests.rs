@@ -620,7 +620,6 @@ fn quit_with_tree_edit(cx: &mut TestAppContext, stale: bool) {
     let join = |name: &str| Event::Joined {
         channel: name.into(),
         replayed: false,
-        line: format!("joined {name}"),
     };
     let handle = chat.update_in(cx, |chat, window, cx| {
         chat.apply_event(network, Event::NameRule(CaseMapping::Rfc1459.rule()), cx);

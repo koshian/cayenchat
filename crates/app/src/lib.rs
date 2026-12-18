@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Application state and commands, independent of any rendering framework.
+pub mod activity;
 pub mod amazon;
 pub mod attachments;
 pub mod avatars;
@@ -19,6 +20,7 @@ use std::{
     time::SystemTime,
 };
 
+pub use activity::{ActivityChange, RoleChange};
 use cayenchat_model::{
     Conversation, ConversationId, ConversationKind, Highlights, Links, Member, Message,
     NativeMessageId, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display,
