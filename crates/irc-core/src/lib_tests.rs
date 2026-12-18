@@ -9648,7 +9648,7 @@ fn names_after_rekey_updates_the_joined_spelling_without_adding_an_alias() {
 }
 
 #[test]
-fn changed_case_part_then_folded_names_keep_core_membership_aligned() {
+fn ambiguous_part_keeps_both_rows_and_exact_part_then_folded_names_update_the_survivor() {
     let mut roster = RosterTracker::default();
     let mut isupport = Isupport::default();
     isupport.casemapping = CaseMapping::Ascii;
@@ -9671,7 +9671,20 @@ fn changed_case_part_then_folded_names_keep_core_membership_aligned() {
         let message: IrcMessage = line.parse().unwrap();
         roster.apply(&message, &isupport, |nickname| nickname == "me")
     };
+    // No exact spelling and two joined candidates: nothing is released.
     assert!(feed(":me!u@h PART #ROOM[[").is_empty());
+    assert!(feed(":me!u@h KICK #ROOM{{ me").is_empty());
+    let mut names = roster.members.channel_names();
+    names.sort();
+    assert_eq!(names, ["#room[[", "#room{{"]);
+    assert!(roster.presence.in_channel("#room{{", "bob"));
+    assert!(roster.presence.in_channel("#room[[", "alice"));
+    let mut feed = |line: &str| {
+        let message: IrcMessage = line.parse().unwrap();
+        roster.apply(&message, &isupport, |nickname| nickname == "me")
+    };
+    // The exact spelling releases only its own row.
+    feed(":me!u@h PART #room[[");
     feed(":irc 353 me = #room[{ :newpeer");
     let events = feed(":irc 366 me #room[{ :End of NAMES");
     drop(feed);

@@ -144,11 +144,12 @@ impl Channel {
 
 impl MemberTable {
     fn channel_key(&self, channel: &str) -> String {
-        channel.to_ascii_lowercase()
+        channel.to_owned()
     }
 
-    /// Resolves an incoming channel to one JOIN-owned roster. Exact IRC
-    /// spelling wins; a folded fallback is safe only when it is unambiguous.
+    /// Resolves an incoming channel to one JOIN-owned roster. The spelling
+    /// of our own JOIN wins; a folded fallback is safe only when it is
+    /// unambiguous, so an ambiguous name changes nothing.
     fn resolve_channel_key(&self, channel: &str) -> Option<String> {
         let exact = self.channel_key(channel);
         if self.channels.contains_key(&exact) {
@@ -197,7 +198,9 @@ impl MemberTable {
     /// stay left.
     pub(crate) fn own_join(&mut self, channel: &str) -> bool {
         let key = self.channel_key(channel);
-        self.forget_key(&key);
+        if let Some(old) = self.resolve_channel_key(channel) {
+            self.forget_key(&old);
+        }
         if self.channels.len() >= MAX_CHANNELS {
             return false;
         }

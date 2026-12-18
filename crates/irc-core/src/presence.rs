@@ -55,11 +55,12 @@ pub(crate) struct PresenceIndex {
 
 impl PresenceIndex {
     fn channel_key(&self, channel: &str) -> String {
-        channel.to_ascii_lowercase()
+        channel.to_owned()
     }
 
-    /// Resolves an incoming channel to one JOIN-owned membership. A folded
-    /// fallback is used only when it identifies one joined spelling.
+    /// Resolves an incoming channel to one JOIN-owned membership. The
+    /// spelling of our own JOIN wins; a folded fallback is used only when
+    /// it identifies one joined spelling.
     fn resolve_channel_key(&self, channel: &str) -> Option<String> {
         let exact = self.channel_key(channel);
         if self.channels.contains_key(&exact) {
@@ -73,10 +74,12 @@ impl PresenceIndex {
     /// Starts a fresh presence bucket for one own JOIN spelling.
     pub(crate) fn own_join(&mut self, channel: &str) {
         let key = self.channel_key(channel);
-        if let Some(old) = self.channels.remove(&key) {
-            self.remove_folded_key(&key, &old.name);
+        if let Some(old_key) = self.resolve_channel_key(channel)
+            && let Some(old) = self.channels.remove(&old_key)
+        {
+            self.remove_folded_key(&old_key, &old.name);
             for id in old.users {
-                self.leave(id, &key);
+                self.leave(id, &old_key);
             }
         }
         let arc_key: Arc<str> = Arc::from(key.as_str());
@@ -150,7 +153,8 @@ impl PresenceIndex {
         })
     }
 
-    /// The stable own-JOIN identity keys of memberships holding `nickname`.
+    /// The memberships holding `nickname`, as keys folded with the current
+    /// case mapping (not the own-JOIN spellings the memberships are stored under).
     pub(crate) fn channel_keys_of(&self, nickname: &str) -> Vec<String> {
         self.user(nickname)
             .and_then(|id| self.users.get(&id))
@@ -489,8 +493,13 @@ mod tests {
         // A mapping change does not merge independent own JOINs.
         snapshot(&mut index, "#foo{1}", &names(&["carol"]));
         index.rekey(CaseMapping::Rfc1459);
-        assert!(index.in_channel("#FOO{1}", "carol"));
+        assert!(index.in_channel("#foo{1}", "carol"));
         assert!(!index.in_channel("#foo[1]", "carol"));
+        // A spelling that matches neither exactly, with both joined, is
+        // ambiguous: it resolves to nothing and removes nothing.
+        assert!(!index.in_channel("#FOO{1}", "carol"));
+        index.remove_channel("#FOO{1}");
+        assert!(index.in_channel("#foo{1}", "carol"));
         index.remove_channel("#foo{1}");
         assert!(index.in_channel("#foo[1]", "bob"));
         assert!(!index.in_channel("#foo[1]", "carol"));
