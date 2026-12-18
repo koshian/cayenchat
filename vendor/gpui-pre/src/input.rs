@@ -4,6 +4,81 @@ use crate::{
 };
 use std::ops::Range;
 
+/// An edit returned by a text service, possibly after focus moved.
+pub enum InputEdit {
+    /// Replace the current composition or insert committed text.
+    Commit(String),
+    /// Update the composition, with the selected clause in UTF-16 units.
+    Preedit(String, Option<Range<usize>>),
+    /// End the composition, keeping its visible text.
+    Unmark,
+}
+
+/// A destination for asynchronous text input. The editor supplies a weak
+/// callback so a platform context cannot keep an unmounted field alive.
+#[derive(Clone)]
+pub struct InputTarget {
+    /// The editor, which can change while the same pane retains focus.
+    editor: crate::EntityId,
+    /// Changes even when focus leaves and then returns to the same field.
+    generation: u64,
+    cx: crate::AsyncWindowContext,
+    edit: std::rc::Rc<EditCallback>,
+}
+
+type EditCallback = dyn Fn(InputEdit, &mut Window, &mut App);
+
+impl InputTarget {
+    /// Bind an edit to the window and editor at key press time.
+    pub fn new(
+        editor: crate::EntityId,
+        window: &Window,
+        cx: &App,
+        edit: impl Fn(InputEdit, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            editor,
+            generation: window.focus_generation,
+            cx: window.to_async(cx),
+            edit: std::rc::Rc::new(edit),
+        }
+    }
+
+    /// Let a proxy validate its destination before applying a delayed edit.
+    pub fn guarded(
+        mut self,
+        guard: impl Fn(Option<&mut Window>, &mut App) -> bool + 'static,
+    ) -> Self {
+        let apply = self.edit;
+        let generation = self.generation;
+        self.edit = std::rc::Rc::new(move |edit, window, cx| {
+            let current = window.focus_generation == generation;
+            if guard(current.then_some(&mut *window), cx) {
+                apply(edit, window, cx);
+            }
+        });
+        self
+    }
+
+    /// Apply the edit without routing a keystroke through the current focus.
+    pub fn apply(mut self, edit: InputEdit) {
+        self.cx
+            .update(|window, cx| (self.edit)(edit, window, cx))
+            .ok();
+    }
+
+    /// A key may trigger actions only in the uninterrupted focus that received it.
+    pub fn same_focus(&self, other: &Self) -> bool {
+        self.editor == other.editor && self.generation == other.generation
+    }
+
+    /// A proxy can hand focus directly to its editor during the first draw.
+    /// Leaving the field and coming back takes at least two focus changes.
+    pub fn continues_composition(&self, next: &Self) -> bool {
+        self.editor == next.editor && next.generation.wrapping_sub(self.generation) <= 1
+    }
+}
+
 /// Implement this trait to allow views to handle textual input when implementing an editor, field, etc.
 ///
 /// Once your view implements this trait, you can use it to construct an [`ElementInputHandler<V>`].
@@ -24,6 +99,11 @@ use std::ops::Range;
 ///
 /// See [`InputHandler`] for details on how to implement each method.
 pub trait EntityInputHandler: 'static + Sized {
+    /// Opt in to receiving asynchronous text on the editor that requested it.
+    fn input_target(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<InputTarget> {
+        None
+    }
+
     /// See [`InputHandler::text_for_range`] for details
     fn text_for_range(
         &mut self,
@@ -172,6 +252,11 @@ impl<V: 'static> ElementInputHandler<V> {
 }
 
 impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
+    fn input_target(&mut self, window: &mut Window, cx: &mut App) -> Option<InputTarget> {
+        self.view
+            .update(cx, |view, cx| view.input_target(window, cx))
+    }
+
     fn selected_text_range(
         &mut self,
         ignore_disabled_input: bool,
