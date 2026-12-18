@@ -20,7 +20,6 @@ use std::{rc::Rc, sync::OnceLock};
 use cayenchat_storage::{Language, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme as _,
     select::{SearchableVec, Select, SelectDelegate, SelectEvent, SelectItem, SelectState},
     setting::{
         NumberFieldOptions, SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage,
@@ -67,9 +66,9 @@ impl EnglishSearch for SettingItem {
     }
 }
 
-/// A row whose control `build` draws, with `description` under the name.
-/// `build` runs with the window, so it may use `cx.listener` as the
-/// previous controls did.
+/// A row whose control `build` draws, with `description` under the name,
+/// findable by its English wording too. `build` runs with the window, so it
+/// may use `cx.listener` as the previous controls did.
 pub(crate) fn field_item(
     this: &WeakEntity<SettingsWindow>,
     title: impl Into<SharedString>,
@@ -77,21 +76,9 @@ pub(crate) fn field_item(
     build: impl Fn(&mut SettingsWindow, &mut Window, &mut Context<SettingsWindow>) -> AnyElement
     + 'static,
 ) -> SettingItem {
-    let this = this.clone();
     let (title, description) = (title.into(), description.into());
-    SettingItem::new(
-        title.clone(),
-        SettingField::render(move |_, window, cx| {
-            // The Kit's field box may shrink; a long description would
-            // squeeze the control, so it keeps its own width.
-            let control = this
-                .update(cx, |this, cx| build(this, window, cx))
-                .unwrap_or_else(|_| div().into_any_element());
-            div().flex_none().child(control).into_any_element()
-        }),
-    )
-    .english(&[&title, &description])
-    .description(description)
+    cayenchat_translate_ui::kit::field_item(this, title.clone(), description.clone(), build)
+        .english(&[&title, &description])
 }
 
 /// An item that is drawn whole by `build` (a Kit row without its own name).
@@ -100,11 +87,7 @@ pub(crate) fn element_item(
     build: impl Fn(&mut SettingsWindow, &mut Window, &mut Context<SettingsWindow>) -> AnyElement
     + 'static,
 ) -> SettingItem {
-    let this = this.clone();
-    SettingItem::render(move |_, window, cx| {
-        this.update(cx, |this, cx| build(this, window, cx))
-            .unwrap_or_else(|_| div().into_any_element())
-    })
+    cayenchat_translate_ui::kit::element_item(this, build)
 }
 
 /// One entry of a font dropdown: a font name (empty for the default font) and
@@ -304,11 +287,9 @@ pub(crate) fn page(
     groups: impl IntoIterator<Item = Group>,
     cx: &App,
 ) -> SettingPage {
-    let border = cx.theme().border;
     let groups: Vec<SettingGroup> = groups
         .into_iter()
-        .enumerate()
-        .map(|(at, group)| {
+        .map(|group| {
             let mut names = vec![title.as_str()];
             names.extend(group.title.as_deref());
             let terms = search_terms(&names);
@@ -323,14 +304,10 @@ pub(crate) fn page(
             if let Some(description) = group.description {
                 kit = kit.description(description);
             }
-            if at == 0 {
-                kit
-            } else {
-                kit.border_t_1().border_color(border)
-            }
+            kit
         })
         .collect();
-    SettingPage::new(title).groups(groups)
+    cayenchat_translate_ui::kit::page(title, groups, cx)
 }
 
 impl SettingsWindow {

@@ -3246,7 +3246,23 @@ async fn run_cancellable(
                 }
             }
             incoming = link.next() => {
-                if worker.on_incoming(incoming).await.is_break() {
+                // During an alive check, sends the application already got
+                // accepted are taken into `held` first: a NICK or QUIT in
+                // `incoming` must find them there, or they would be written
+                // to the name's next holder. Nothing is written meanwhile, so
+                // this does not reorder sends. A pending quit request keeps
+                // its priority (see `next_command`). Only what is queued now
+                // is taken, so input is not starved.
+                let mut stop = false;
+                let take = if worker.alive_check.is_some() && !worker.events.quit.is_requested() { commands.len() } else { 0 };
+                for _ in 0..take {
+                    let Ok(command) = commands.try_recv() else { break };
+                    if worker.on_command(Some(command), &mut link).await.is_break() {
+                        stop = true;
+                        break;
+                    }
+                }
+                if stop || worker.on_incoming(incoming).await.is_break() {
                     break;
                 }
             }
@@ -3556,14 +3572,32 @@ impl Worker {
 
     /// A nickname change or QUIT ends the identity addressed by a waiting
     /// paste. Do not let those lines reach a later holder of the same name.
+    /// This covers the commands held during an alive check as well.
     fn drop_paced_to(&mut self, nickname: &str) -> usize {
         let mapping = self.isupport.casemapping;
-        let before = self.paced.len();
-        self.paced.retain(|line| {
-            !matches!(line, Outgoing::Message { target, .. }
+        let to_user = |line: &Outgoing| {
+            matches!(line, Outgoing::Message { target, .. }
                 if valid_nickname(target) && mapping.same(target, nickname))
+        };
+        let before = self.paced.len();
+        self.paced.retain(|line| !to_user(line));
+        let mut dropped = before - self.paced.len();
+        let mut held = std::mem::take(&mut self.held);
+        held.retain_mut(|command| match command {
+            Outgoing::Lines(lines) => {
+                let before = lines.len();
+                lines.retain(|line| !to_user(line));
+                dropped += before - lines.len();
+                !lines.is_empty()
+            }
+            other if to_user(other) => {
+                dropped += 1;
+                false
+            }
+            _ => true,
         });
-        before - self.paced.len()
+        self.held = held;
+        dropped
     }
 
     /// Queues pasted lines behind any still waiting and sends those due.

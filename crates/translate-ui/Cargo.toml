@@ -11,6 +11,11 @@ cayenchat-model.workspace = true
 cayenchat-translate.workspace = true
 cayenchat-ui-common.workspace = true
 gpui.workspace = true
+# The Kit and its native look, shared by both products' settings (#1689). The
+# pins and features are `cayenchat-ui`'s.
+native-theme-gpui = { version = "=0.7.1", default-features = false, features = ["svg-rasterize", "widgets"] }
+native-theme = { version = "=0.7.1", default-features = false, features = ["linux-kde", "linux-portal", "macos", "windows"] }
+gpui-component = { version = "=0.9.1", default-features = false }
 unicode-segmentation = "1.12"
 sys-locale = "0.3.2"
 futures-channel = "0.3"
@@ -25,6 +30,7 @@ tempfile = "3"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
+  "Win32_System_Com",
   "Win32_System_DataExchange",
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",

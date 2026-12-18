@@ -5,6 +5,8 @@
 //! `cayenchat-translate-ui`; this window supplies the files, the settings and
 //! the credential store.
 
+use std::rc::Rc;
+
 use cayenchat_storage::{
     CredentialStore, SecretKey, TranslationBackend, TranslationDevice, bind_translation_key,
 };
@@ -12,15 +14,20 @@ use cayenchat_translate::download::{self, DownloadError, Phase, Progress};
 use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA, ModelStore};
 use cayenchat_translate::openai::{self, ServerUrlError};
 use cayenchat_translate::{CancelToken, ModelId};
+use cayenchat_translate_ui::kit::{self, KeyControls, ServerRows, ServerState};
 use cayenchat_translate_ui::settings::{
-    ModelActionHandler, ModelEntry, ModelRowLabels, ModelState, ServerField, ServerKeyStatus,
-    ServerSettings, ServerSettingsView, download_percent, model_row, server_settings_view,
+    ModelActionHandler, ModelEntry, ModelRowLabels, ModelState, ModelStatusTexts, ServerField,
+    ServerKeyStatus, ServerSettings, model_row, model_status, size_text,
 };
 use cayenchat_ui_common::input::TextInput;
-use cayenchat_ui_common::theme::{self, UiTheme};
+use cayenchat_ui_common::theme;
 use cayenslate::{Settings, backend};
 use futures_util::StreamExt;
 use gpui::{prelude::*, *};
+use gpui_component::{
+    ActiveTheme as _,
+    setting::{SettingGroup, SettingItem, SettingPage, Settings as KitSettings},
+};
 
 use crate::app::Cayenslate;
 use crate::text::Text;
@@ -63,15 +70,6 @@ fn store(model: ModelId) -> Option<ModelStore> {
     directory().map(|directory| ModelStore::for_model(directory, model))
 }
 
-/// A file size as shown: megabytes, or gigabytes from 1 GB on.
-fn size_text(bytes: u64) -> String {
-    if bytes >= 1_000_000_000 {
-        format!("{:.1} GB", bytes as f64 / 1e9)
-    } else {
-        format!("{:.0} MB", bytes as f64 / 1e6)
-    }
-}
-
 fn model_name(i18n: &Text, model: ModelId) -> String {
     let key = match model {
         ModelId::Plamo0_8b => "translation_model_name_0_8b",
@@ -95,40 +93,22 @@ fn url_problem(url: &str) -> Option<&'static str> {
     }
 }
 
-/// A button. The look is the shared dialog buttons': a border, filled when
-/// it is the chosen one.
-fn button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    chosen: bool,
-    theme: &UiTheme,
-) -> Stateful<Div> {
-    let hover = theme.hover;
-    let focus_border = theme.text;
-    div()
-        .id(id)
-        // A tab stop: Tab and Shift+Tab reach it, Enter or Space presses it.
-        .tab_index(0)
-        .focus(move |style| style.border_color(focus_border))
-        .px_2()
-        .py_1()
-        .border_1()
-        .border_color(theme.border)
-        .cursor_pointer()
-        .when(chosen, |button| {
-            button.bg(theme.selected).border_color(theme.selected)
-        })
-        .hover(move |style| style.bg(hover))
-        .child(label.into())
-}
-
+/// A button in the OS's look, a tab stop: Tab and Shift+Tab reach it, Enter or
+/// Space presses it.
 fn model_button(
     id: String,
     label: SharedString,
     click: ModelActionHandler,
     cx: &App,
 ) -> AnyElement {
-    button(SharedString::from(id), label, false, &theme::current(cx))
+    let theme = theme::current(cx);
+    let focus_border = theme.text;
+    let selector = id.clone();
+    kit::native_button(SharedString::from(id), false, kit::current(cx), &theme)
+        .debug_selector(move || selector.clone())
+        .tab_index(0)
+        .focus(move |style| style.border_color(focus_border))
+        .child(label)
         .on_click(click)
         .into_any_element()
 }
@@ -137,6 +117,8 @@ impl SettingsView {
     pub fn new(app: WeakEntity<Cayenslate>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // Read once when the window opens, like the settings of the OS.
+        kit::refresh(cx);
         let (settings, installed) = app
             .read_with(cx, |app, _| (app.settings.clone(), app.installed().clone()))
             .unwrap_or_default();
@@ -148,7 +130,7 @@ impl SettingsView {
         });
         let i18n = Text::new();
         let field = |placeholder: &str, value: &str, secret: bool, cx: &mut Context<Self>| {
-            cx.new(|cx| TextInput::new_settings_field(placeholder, value, secret, cx))
+            cx.new(|cx| kit::settings_field(placeholder, value, secret, cx))
         };
         Self {
             entries,
@@ -500,208 +482,343 @@ impl SettingsView {
     }
 
     // ----- drawing -----
-
-    fn heading(i18n: &Text, key: &str, hint: &str, theme: &UiTheme) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(div().font_weight(FontWeight::BOLD).child(i18n.text(key)))
-            .child(
-                div()
-                    .text_color(theme.text_secondary)
-                    .child(i18n.text(hint)),
-            )
+    /// A row choosing one of `options` from a dropdown; `get` and `set` read
+    /// and change the setting, `rebuild` says whether the translator must be
+    /// made again for it.
+    fn choice_row<T: Copy + PartialEq + 'static>(
+        this: &WeakEntity<Self>,
+        title: String,
+        hint: String,
+        options: Vec<(T, String)>,
+        get: fn(&Settings) -> T,
+        set: fn(&mut Settings, T),
+        rebuild: bool,
+    ) -> SettingItem {
+        let values: Rc<Vec<T>> = Rc::new(options.iter().map(|(value, _)| *value).collect());
+        let shown = options
+            .into_iter()
+            .enumerate()
+            .map(|(at, (_, label))| (SharedString::from(at.to_string()), label.into()))
+            .collect();
+        let read = {
+            let (this, values) = (this.clone(), values.clone());
+            move |cx: &App| {
+                let current = this.read_with(cx, |this, cx| get(&this.settings(cx))).ok();
+                let at = current
+                    .and_then(|current| values.iter().position(|value| *value == current))
+                    .unwrap_or(0);
+                SharedString::from(at.to_string())
+            }
+        };
+        let write = {
+            let this = this.clone();
+            move |chosen: SharedString, cx: &mut App| {
+                let Some(&value) = chosen.parse::<usize>().ok().and_then(|at| values.get(at))
+                else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.change(rebuild, |settings| set(settings, value), cx)
+                });
+            }
+        };
+        kit::choice_item(title, hint, shown, read, write)
     }
 
-    fn backend_choice(
-        &self,
-        settings: &Settings,
-        i18n: &Text,
-        theme: &UiTheme,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let choice = |id: &'static str,
-                      key: &str,
-                      backend: TranslationBackend,
-                      cx: &mut Context<Self>| {
-            button(id, i18n.text(key), settings.backend == backend, theme).on_click(cx.listener(
-                move |this, _, _, cx| this.change(true, |settings| settings.backend = backend, cx),
-            ))
-        };
-        Self::heading(
-            i18n,
-            "translation_backend",
-            "translation_backend_hint",
-            theme,
-        )
-        .child(
+    /// A line of text in its own row.
+    fn note(this: &WeakEntity<Self>, text: String, warning: bool) -> SettingItem {
+        kit::element_item(this, move |_, _, cx| {
+            let theme = cx.theme();
             div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .child(choice(
-                    "backend-local",
-                    "translation_backend_local",
+                .text_color(if warning {
+                    theme.warning
+                } else {
+                    theme.muted_foreground
+                })
+                .child(text.clone())
+                .into_any_element()
+        })
+    }
+
+    fn translation_page(
+        &mut self,
+        this: &WeakEntity<Self>,
+        i18n: &Text,
+        cx: &mut Context<Self>,
+    ) -> SettingPage {
+        let settings = self.settings(cx);
+        let unreadable = self
+            .app
+            .read_with(cx, |app, _| app.unreadable.clone())
+            .ok()
+            .flatten();
+        let mut intro = vec![Self::note(
+            this,
+            i18n.text("cayenslate_settings_hint"),
+            false,
+        )];
+        if let Some(error) = unreadable {
+            intro.push(Self::note(
+                this,
+                i18n.format("cayenslate_settings_unreadable", &[("error", &error)]),
+                true,
+            ));
+        }
+        intro.push(Self::choice_row(
+            this,
+            i18n.text("translation_backend"),
+            i18n.text("translation_backend_hint"),
+            vec![
+                (
                     TranslationBackend::Local,
-                    cx,
-                ))
-                .child(choice(
-                    "backend-external",
-                    "translation_backend_external",
+                    i18n.text("translation_backend_local"),
+                ),
+                (
                     TranslationBackend::External,
-                    cx,
-                )),
+                    i18n.text("translation_backend_external"),
+                ),
+            ],
+            |settings| settings.backend,
+            |settings, backend| settings.backend = backend,
+            true,
+        ));
+        let mut groups = vec![SettingGroup::new().items(intro)];
+        if settings.backend == TranslationBackend::External {
+            groups.push(self.server_group(this, i18n));
+        } else {
+            groups.push(self.model_group(this, i18n));
+        }
+        if let Some(feedback) = &self.feedback {
+            // The result of what was done above stays with it while searching.
+            let terms: Vec<_> = if settings.backend == TranslationBackend::External {
+                [
+                    "translation_server_url",
+                    "translation_server_url_hint",
+                    "translation_server_model",
+                    "translation_server_model_hint",
+                ]
+                .map(|key| i18n.text(key))
+                .to_vec()
+            } else {
+                ModelId::ALL.map(|model| model_name(i18n, model)).to_vec()
+            };
+            groups.push(
+                SettingGroup::new().item(Self::note(this, feedback.clone(), false).keywords(terms)),
+            );
+        }
+        kit::page(i18n.text("cayenslate_page_translation"), groups, cx)
+    }
+
+    /// The default model, the device and the models to download.
+    fn model_group(&mut self, this: &WeakEntity<Self>, i18n: &Text) -> SettingGroup {
+        let mut items = Vec::new();
+        if backend::daemon_program().is_none() {
+            items.push(Self::note(this, i18n.text("cayenslate_no_daemon"), true));
+        }
+        items.push(Self::choice_row(
+            this,
+            i18n.text("cayenslate_model_default"),
+            i18n.text("cayenslate_model_default_hint"),
+            ModelId::ALL
+                .map(|model| (model, model_name(i18n, model)))
+                .to_vec(),
+            Settings::model,
+            Settings::set_model,
+            false,
+        ));
+        items.push(Self::choice_row(
+            this,
+            i18n.text("translation_device"),
+            i18n.text("translation_device_hint"),
+            vec![
+                (TranslationDevice::Cpu, i18n.text("translation_device_cpu")),
+                (
+                    TranslationDevice::Auto,
+                    i18n.text("translation_device_auto"),
+                ),
+                (TranslationDevice::Gpu, i18n.text("translation_device_gpu")),
+            ],
+            |settings| settings.device,
+            |settings, device| settings.device = device,
+            false,
+        ));
+        items.push(Self::note(this, i18n.text("translation_model_hint"), false));
+        for model in ModelId::ALL {
+            items.push(kit::field_item(
+                this,
+                model_name(i18n, model),
+                size_text(model.spec().bytes),
+                move |this, _, cx| this.model_row(model, cx),
+            ));
+            // The question is asked right below the row of its model.
+            if self.consent == Some(model) {
+                // The Kit drops a row without keywords while searching; it
+                // is found by the model's name, as the row is.
+                items.push(
+                    kit::element_item(this, move |this, _, cx| this.license_panel(model, cx))
+                        .keywords([model_name(i18n, model)]),
+                );
+            }
+        }
+        SettingGroup::new()
+            .title(i18n.text("translation_model"))
+            .items(items)
+    }
+
+    /// The external server: that the text goes to it, its address and model,
+    /// its key, and the button that saves the address and model.
+    fn server_group(&mut self, this: &WeakEntity<Self>, i18n: &Text) -> SettingGroup {
+        let field =
+            |id: &'static str, label: &str, hint: &str, input: &Entity<TextInput>| ServerField {
+                id,
+                label: i18n.text(label).into(),
+                hint: i18n.text(hint).into(),
+                input: input.clone(),
+            };
+        let mut items = vec![Self::note(
+            this,
+            i18n.text("translation_server_privacy"),
+            true,
+        )];
+        let url = field(
+            "url",
+            "translation_server_url",
+            "translation_server_url_hint",
+            &self.url,
+        );
+        let model = field(
+            "model",
+            "translation_server_model",
+            "translation_server_model_hint",
+            &self.server_model,
+        );
+        let terms = kit::server_search_terms(&url, &model);
+        items.extend(kit::server_items(
+            this,
+            ServerRows {
+                url,
+                model,
+                key_missing: i18n.text("translation_server_key_none").into(),
+                key_current: i18n.text("translation_server_key_saved").into(),
+                key_other: i18n.text("translation_server_key_other_address").into(),
+                field_width: px(320.),
+                state: Rc::new(|this, cx| {
+                    let i18n = this.i18n(cx);
+                    let settings = this.settings(cx);
+                    let key = match settings.key_url() {
+                        Some(url) if url == settings.server_url.trim() => {
+                            ServerKeyStatus::ForCurrentUrl
+                        }
+                        Some(_) => ServerKeyStatus::ForOtherUrl,
+                        None => ServerKeyStatus::Missing,
+                    };
+                    let warning = url_problem(this.url.read(cx).text()).or_else(|| {
+                        this.server_model
+                            .read(cx)
+                            .text()
+                            .trim()
+                            .is_empty()
+                            .then_some("translation_server_not_set_up")
+                    });
+                    ServerState {
+                        settings: ServerSettings { key },
+                        warning: warning.map(|key| i18n.text(key).into()),
+                    }
+                }),
+                key_controls: Rc::new(|this, settings, _, cx| this.key_row(settings, cx)),
+            },
+        ));
+        let apply = i18n.text("cayenslate_server_apply");
+        items.push(
+            kit::element_item(this, move |_, _, cx| {
+                let theme = theme::current(cx);
+                div()
+                    .flex()
+                    .child(
+                        kit::native_button("server-apply", true, kit::current(cx), &theme)
+                            .tab_index(0)
+                            .child(apply.clone())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.apply_server(cx);
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .keywords(terms),
+        );
+        SettingGroup::new()
+            .title(i18n.text("translation_backend_external"))
+            .items(items)
+    }
+
+    /// The field for a new key and its buttons.
+    fn key_row(&mut self, settings: &ServerSettings, cx: &mut Context<Self>) -> AnyElement {
+        let i18n = self.i18n(cx);
+        kit::key_controls(
+            KeyControls {
+                input: self.key.clone(),
+                width: px(320.),
+                save: i18n.text("translation_server_key_save").into(),
+                delete: (settings.key_status() != ServerKeyStatus::Missing)
+                    .then(|| i18n.text("translation_server_key_delete").into()),
+                hint: Some(i18n.text("translation_server_key_hint").into()),
+                save_action: Box::new(cx.listener(|this, _, _, cx| this.save_key(cx))),
+                delete_action: Box::new(cx.listener(|this, _, _, cx| this.delete_key(cx))),
+                button: model_button,
+            },
+            cx,
         )
     }
 
     /// The copy-twice helper's switch (macOS and Windows, #1587).
-    fn copy_helper_choice(
-        &self,
-        settings: &Settings,
-        i18n: &Text,
-        theme: &UiTheme,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let choice = |id: &'static str, key: &str, on: bool, cx: &mut Context<Self>| {
-            button(id, i18n.text(key), settings.copy_helper == on, theme).on_click(cx.listener(
-                move |this, _, _, cx| this.change(false, |settings| settings.copy_helper = on, cx),
-            ))
-        };
-        Self::heading(
-            i18n,
-            "cayenslate_copy_helper",
-            if cfg!(target_os = "windows") {
+    fn other_apps_page(&self, this: &WeakEntity<Self>, i18n: &Text, cx: &App) -> SettingPage {
+        let (read, write) = (this.clone(), this.clone());
+        let item = kit::switch_item(
+            i18n.text("cayenslate_copy_helper"),
+            i18n.text(if cfg!(target_os = "windows") {
                 "cayenslate_copy_helper_hint_windows"
             } else {
                 "cayenslate_copy_helper_hint"
+            }),
+            move |cx| {
+                read.read_with(cx, |this, cx| this.settings(cx).copy_helper)
+                    .unwrap_or(false)
             },
-            theme,
-        )
-        .child(
-            div()
-                .flex()
-                .gap_2()
-                .child(choice("copy-helper-on", "on", true, cx))
-                .child(choice("copy-helper-off", "off", false, cx)),
-        )
-    }
-
-    fn device_choice(
-        &self,
-        settings: &Settings,
-        i18n: &Text,
-        theme: &UiTheme,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let choice = |id: &'static str,
-                      key: &str,
-                      device: TranslationDevice,
-                      cx: &mut Context<Self>| {
-            button(id, i18n.text(key), settings.device == device, theme).on_click(cx.listener(
-                move |this, _, _, cx| this.change(false, |settings| settings.device = device, cx),
-            ))
-        };
-        Self::heading(i18n, "translation_device", "translation_device_hint", theme).child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .child(choice(
-                    "device-cpu",
-                    "translation_device_cpu",
-                    TranslationDevice::Cpu,
-                    cx,
-                ))
-                .child(choice(
-                    "device-auto",
-                    "translation_device_auto",
-                    TranslationDevice::Auto,
-                    cx,
-                ))
-                .child(choice(
-                    "device-gpu",
-                    "translation_device_gpu",
-                    TranslationDevice::Gpu,
-                    cx,
-                )),
+            move |on, cx| {
+                let _ = write.update(cx, |this, cx| {
+                    this.change(false, |settings| settings.copy_helper = on, cx)
+                });
+            },
+        );
+        kit::page(
+            i18n.text("cayenslate_page_other_apps"),
+            vec![SettingGroup::new().item(item)],
+            cx,
         )
     }
 
-    fn default_model_choice(
-        &self,
-        settings: &Settings,
-        i18n: &Text,
-        theme: &UiTheme,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let mut row = div().flex().flex_wrap().gap_2();
-        for model in ModelId::ALL {
-            let id = SharedString::from(format!("default-model-{}", model.code()));
-            row = row.child(
-                button(
-                    id,
-                    i18n.text(&format!(
-                        "translation_model_name_{}",
-                        model.code().replace('.', "_")
-                    )),
-                    settings.model() == model,
-                    theme,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.change(false, |settings| settings.set_model(model), cx)
-                })),
-            );
-        }
-        Self::heading(
-            i18n,
-            "cayenslate_model_default",
-            "cayenslate_model_default_hint",
-            theme,
-        )
-        .child(row)
-    }
-
-    fn model_row(
-        &self,
-        model: ModelId,
-        i18n: &Text,
-        theme: &UiTheme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// One model's state and the buttons that fit it.
+    fn model_row(&self, model: ModelId, cx: &mut Context<Self>) -> AnyElement {
+        let i18n = self.i18n(cx);
         let entry = &self.entries[slot(model)];
-        let size = size_text(model.spec().bytes);
-        let (status, color) = match &entry.state {
-            ModelState::Downloading { progress, .. } => {
-                let percent = download_percent(progress).to_string();
-                let text = match progress.phase {
-                    Phase::Downloading => i18n.format(
+        let status = model_status(
+            entry,
+            model.spec().bytes,
+            &ModelStatusTexts {
+                downloading: &|percent, done, size| {
+                    i18n.format(
                         "translation_model_downloading",
-                        &[
-                            ("percent", &percent),
-                            ("done", &size_text(progress.done)),
-                            ("size", &size),
-                        ],
-                    ),
-                    Phase::Verifying => {
-                        i18n.format("translation_model_verifying", &[("percent", &percent)])
-                    }
-                };
-                (text, theme.text_secondary)
-            }
-            ModelState::Failed(text) | ModelState::RemovalFailed(text) => {
-                (text.clone(), theme.warning)
-            }
-            ModelState::Idle if entry.installed => (
-                i18n.format("translation_model_ready", &[("size", &size)]),
-                theme.text_secondary,
-            ),
-            ModelState::Idle => (
-                i18n.format("translation_model_missing", &[("size", &size)]),
-                theme.text_secondary,
-            ),
-        };
-        let row = model_row(
+                        &[("percent", percent), ("done", done), ("size", size)],
+                    )
+                },
+                verifying: &|percent| {
+                    i18n.format("translation_model_verifying", &[("percent", percent)])
+                },
+                ready: &|size| i18n.format("translation_model_ready", &[("size", size)]),
+                missing: &|size| i18n.format("translation_model_missing", &[("size", size)]),
+            },
+        );
+        model_row(
             model.code(),
             entry,
             ModelRowLabels {
@@ -724,26 +841,15 @@ impl SettingsView {
                     cx.listener(move |this, _, _, cx| this.ask_license(model, cx)),
                 ),
                 button: model_button,
-                status_color: color.into(),
             },
             cx,
-        );
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(div().child(model_name(i18n, model)))
-            .child(row)
-            .into_any_element()
+        )
     }
 
-    fn license_panel(
-        &self,
-        model: ModelId,
-        i18n: &Text,
-        theme: &UiTheme,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    fn license_panel(&self, model: ModelId, cx: &mut Context<Self>) -> AnyElement {
+        let i18n = self.i18n(cx);
+        let theme = cx.theme();
+        let (border, bold) = (theme.border, FontWeight::BOLD);
         let spec = model.spec();
         let url = if i18n.text("translation_license_lang") == "ja" {
             LICENSE_URL_JA
@@ -753,22 +859,26 @@ impl SettingsView {
         let intro = i18n.format(
             "translation_license_intro",
             &[
-                ("model", &model_name(i18n, model)),
+                ("model", &model_name(&i18n, model)),
                 ("size", &size_text(spec.bytes)),
                 ("source", spec.repo),
             ],
         );
+        let button = |id: &'static str, key: &str, click: ModelActionHandler, cx: &App| {
+            model_button(id.into(), i18n.text(key).into(), click, cx)
+        };
         div()
             .id("translation-license")
+            .debug_selector(|| "translation-license".into())
             .flex()
             .flex_col()
             .gap_2()
             .p_2()
             .border_1()
-            .border_color(theme.separator)
+            .border_color(border)
             .child(
                 div()
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(bold)
                     .child(i18n.text("translation_license_title")),
             )
             .child(intro)
@@ -781,140 +891,31 @@ impl SettingsView {
                 ]
                 .map(|key| div().child(format!("・{}", i18n.text(key)))),
             )
-            .child(
-                button(
-                    "translation-license-open",
-                    i18n.text("translation_license_open"),
-                    false,
-                    theme,
-                )
-                .on_click(cx.listener(move |_, _, _, cx| cx.open_url(url))),
-            )
+            .child(div().flex().child(button(
+                "translation-license-open",
+                "translation_license_open",
+                Box::new(cx.listener(move |_, _, _, cx| cx.open_url(url))),
+                cx,
+            )))
             .child(
                 div()
                     .flex()
                     .gap_2()
-                    .child(
-                        button(
-                            "translation-license-accept",
-                            i18n.text("translation_license_accept"),
-                            true,
-                            theme,
-                        )
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.accept_license(model, cx)),
-                        ),
-                    )
-                    .child(
-                        button(
-                            "translation-license-decline",
-                            i18n.text("translation_license_decline"),
-                            false,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    .child(button(
+                        "translation-license-accept",
+                        "translation_license_accept",
+                        Box::new(cx.listener(move |this, _, _, cx| this.accept_license(model, cx))),
+                        cx,
+                    ))
+                    .child(button(
+                        "translation-license-decline",
+                        "translation_license_decline",
+                        Box::new(cx.listener(|this, _, _, cx| {
                             this.consent = None;
                             cx.notify();
                         })),
-                    ),
-            )
-    }
-
-    fn server_section(
-        &self,
-        settings: &Settings,
-        i18n: &Text,
-        theme: &UiTheme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let key_status = match settings.key_url() {
-            Some(url) if url == settings.server_url.trim() => ServerKeyStatus::ForCurrentUrl,
-            Some(_) => ServerKeyStatus::ForOtherUrl,
-            None => ServerKeyStatus::Missing,
-        };
-        let warning = url_problem(self.url.read(cx).text()).or_else(|| {
-            self.server_model
-                .read(cx)
-                .text()
-                .trim()
-                .is_empty()
-                .then_some("translation_server_not_set_up")
-        });
-        let key_controls = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(div().w(px(320.)).child(self.key.clone()))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        button(
-                            "server-key-save",
-                            i18n.text("translation_server_key_save"),
-                            false,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.save_key(cx))),
-                    )
-                    .child(
-                        button(
-                            "server-key-delete",
-                            i18n.text("translation_server_key_delete"),
-                            false,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.delete_key(cx))),
-                    ),
-            )
-            .into_any_element();
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_color(theme.warning)
-                    .child(i18n.text("translation_server_privacy")),
-            )
-            .child(server_settings_view(
-                &ServerSettings { key: key_status },
-                ServerSettingsView {
-                    url: ServerField {
-                        id: "url",
-                        label: i18n.text("translation_server_url").into(),
-                        hint: i18n.text("translation_server_url_hint").into(),
-                        input: self.url.clone(),
-                    },
-                    model: ServerField {
-                        id: "model",
-                        label: i18n.text("translation_server_model").into(),
-                        hint: i18n.text("translation_server_model_hint").into(),
-                        input: self.server_model.clone(),
-                    },
-                    key_missing: i18n.text("translation_server_key_none").into(),
-                    key_current: i18n.text("translation_server_key_saved").into(),
-                    key_other: i18n.text("translation_server_key_other_address").into(),
-                    warning: warning.map(|key| i18n.text(key).into()),
-                    key_controls,
-                    warning_color: theme.warning.into(),
-                    secondary_color: theme.text_secondary.into(),
-                    field_width: px(320.),
-                },
-            ))
-            .child(
-                div().child(
-                    button(
-                        "server-apply",
-                        i18n.text("cayenslate_server_apply"),
-                        true,
-                        theme,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.apply_server(cx);
-                    })),
-                ),
+                        cx,
+                    )),
             )
             .into_any_element()
     }
@@ -922,65 +923,15 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = theme::current(cx);
+        kit::sync(cx);
+        let this = cx.entity().downgrade();
         let i18n = self.i18n(cx);
-        let settings = self.settings(cx);
-        let unreadable = self
-            .app
-            .read_with(cx, |app, _| app.unreadable.clone())
-            .ok()
-            .flatten();
-        let mut content = div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .p_4()
-            .child(
-                div()
-                    .text_color(theme.text_secondary)
-                    .child(i18n.text("cayenslate_settings_hint")),
-            )
-            .child(self.backend_choice(&settings, &i18n, &theme, cx));
+        let mut pages = vec![self.translation_page(&this, &i18n, cx)];
         if cfg!(any(target_os = "macos", target_os = "windows")) {
-            content = content.child(self.copy_helper_choice(&settings, &i18n, &theme, cx));
+            pages.push(self.other_apps_page(&this, &i18n, cx));
         }
-        if let Some(error) = unreadable {
-            content = content.child(
-                div()
-                    .text_color(theme.warning)
-                    .child(i18n.format("cayenslate_settings_unreadable", &[("error", &error)])),
-            );
-        }
-        if settings.backend == TranslationBackend::External {
-            content = content.child(self.server_section(&settings, &i18n, &theme, cx));
-        } else {
-            if backend::daemon_program().is_none() {
-                content = content.child(
-                    div()
-                        .text_color(theme.warning)
-                        .child(i18n.text("cayenslate_no_daemon")),
-                );
-            }
-            content = content
-                .child(self.default_model_choice(&settings, &i18n, &theme, cx))
-                .child(self.device_choice(&settings, &i18n, &theme, cx))
-                .child(
-                    Self::heading(&i18n, "translation_model", "translation_model_hint", &theme)
-                        .children(
-                            ModelId::ALL.map(|model| self.model_row(model, &i18n, &theme, cx)),
-                        ),
-                );
-            if let Some(model) = self.consent {
-                content = content.child(self.license_panel(model, &i18n, &theme, cx));
-            }
-        }
-        if let Some(feedback) = &self.feedback {
-            content = content.child(
-                div()
-                    .text_color(theme.text_secondary)
-                    .child(feedback.clone()),
-            );
-        }
+        let theme = cx.theme();
+        let (background, foreground) = (theme.background, theme.foreground);
         div()
             .id("cayenslate-settings")
             .key_context("CayenslateSettings")
@@ -988,9 +939,67 @@ impl Render for SettingsView {
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
             .size_full()
-            .bg(theme.window)
-            .text_color(theme.text)
-            .overflow_y_scroll()
-            .child(content)
+            .bg(background)
+            .text_color(foreground)
+            .when_some(kit::current(cx), |d, native| {
+                d.font_family(native.defaults.font.family.clone())
+                    .text_size(px(native.defaults.font.size))
+            })
+            .child(
+                KitSettings::new("cayenslate-settings-pages")
+                    .sidebar_width(px(170.))
+                    .sidebar_size_range(px(120.)..px(300.))
+                    .pages(pages),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ModelId, SettingsView};
+    use gpui::WeakEntity;
+
+    /// Searching for a model and pressing its "Download…" button still shows
+    /// the license question: the Kit drops a row without keywords while
+    /// searching, and the question is a row of its own.
+    #[gpui::test]
+    fn license_question_stays_while_searching_for_its_model(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (_view, cx) = cx
+            .add_window_view(|window, cx| SettingsView::new(WeakEntity::new_invalid(), window, cx));
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(2000.)));
+        cx.run_until_parked();
+        let id: &'static str = Box::leak(
+            format!("translation-model-download-{}", ModelId::ALL[0].code()).into_boxed_str(),
+        );
+        assert!(cx.debug_bounds(id).is_some(), "shown without a search");
+        // The search box is the first thing Tab reaches in the Kit.
+        cx.simulate_click(
+            gpui::point(gpui::px(85.), gpui::px(24.)),
+            gpui::Modifiers::none(),
+        );
+        cx.simulate_input("0.8");
+        cx.run_until_parked();
+        let other: &'static str = Box::leak(
+            format!("translation-model-download-{}", ModelId::ALL[1].code()).into_boxed_str(),
+        );
+        assert!(
+            cx.debug_bounds(other).is_none(),
+            "the search narrows the rows"
+        );
+        let code = ModelId::ALL[0].code();
+        let button = cx
+            .debug_bounds(Box::leak(
+                format!("translation-model-download-{code}").into_boxed_str(),
+            ))
+            .expect("the model is found by its name");
+        assert!(cx.debug_bounds("translation-license").is_none());
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("translation-license").is_some(),
+            "the question must be shown within the search results"
+        );
     }
 }

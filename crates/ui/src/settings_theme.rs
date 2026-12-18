@@ -243,10 +243,7 @@ pub fn accent(cx: &App) -> Option<Hsla> {
     }
 }
 
-pub fn color(value: native_theme_gpui::Rgba) -> Rgba {
-    let [r, g, b, a] = value.to_f32_array();
-    Rgba { r, g, b, a }
-}
+pub use cayenchat_translate_ui::kit::color;
 
 /// Settings-only palette: never changes user-configured chat/log colors.
 pub fn palette(cx: &App) -> crate::theme::Theme {
@@ -289,22 +286,7 @@ pub fn input_palette_shared(cx: &App) -> cayenchat_ui_common::theme::UiTheme {
 }
 
 pub fn input_appearance(cx: &App) -> Option<cayenchat_ui_common::input::SettingsInputAppearance> {
-    let native = current(cx)?;
-    Some(cayenchat_ui_common::input::SettingsInputAppearance {
-        font_family: native.input.font.family.clone().into(),
-        font_size: native.input.font.size,
-        min_height: native.input.min_height,
-        corner_radius: native.input.border.corner_radius,
-        border_width: native.input.border.line_width,
-        border_color: color(native.input.border.color),
-        focus_border_color: color(
-            native
-                .input
-                .focus_border_color
-                .unwrap_or(native.defaults.focus_ring_color),
-        ),
-        caret_color: color(native.input.caret_color).into(),
-    })
+    current(cx).map(cayenchat_translate_ui::kit::input_appearance_of)
 }
 
 /// The fill of a primary button, for controls that should look as active.
@@ -317,81 +299,7 @@ pub fn primary_color(cx: &App) -> Hsla {
 
 /// Preserve each caller's click handler, labels and stable element IDs.
 pub fn button(id: impl Into<ElementId>, primary: bool, cx: &App) -> Stateful<Div> {
-    let fallback = crate::theme::current(cx);
-    let mut button = div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .px_3()
-        .py_1()
-        .border_1()
-        .border_color(fallback.border)
-        .bg(if primary {
-            fallback.selected
-        } else {
-            fallback.surface
-        })
-        .text_color(fallback.text)
-        .cursor_pointer();
-    if let Some(native) = current(cx) {
-        let b = &native.button;
-        let background = color(if primary {
-            b.primary_background
-        } else {
-            b.background_color
-        });
-        let foreground = color(if primary {
-            b.primary_text_color
-        } else {
-            b.font.color
-        });
-        // Primary states retain the matching foreground/accent pair. The
-        // reader's hover/active pair describes a secondary button only.
-        let hover = if primary {
-            background
-        } else {
-            color(b.hover_background)
-        };
-        let active = if primary {
-            background
-        } else {
-            color(b.active_background.unwrap_or(b.hover_background))
-        };
-        let hover_text = if primary {
-            foreground
-        } else {
-            color(b.hover_text_color)
-        };
-        let active_text = if primary {
-            foreground
-        } else {
-            color(b.active_text_color)
-        };
-        button = button
-            .bg(background)
-            .text_color(foreground)
-            .font_family(b.font.family.clone())
-            .text_size(px(b.font.size))
-            .min_w(px(b.min_width))
-            .min_h(px(b.min_height))
-            .rounded(px(b.border.corner_radius))
-            .border(px(b.border.line_width))
-            .border_color(if primary {
-                background
-            } else {
-                color(b.border.color)
-            })
-            .when_some(b.border.padding.left, |d, left| d.pl(px(left)))
-            .when_some(b.border.padding.right, |d, right| d.pr(px(right)))
-            .when_some(b.border.padding.top, |d, top| d.pt(px(top)))
-            .when_some(b.border.padding.bottom, |d, bottom| d.pb(px(bottom)))
-            .hover(move |d| d.bg(hover).text_color(hover_text))
-            .active(move |d| d.bg(active).text_color(active_text));
-    }
-    button.style().align_self = Some(AlignSelf::FlexStart);
-    button
+    cayenchat_translate_ui::kit::native_button(id, primary, current(cx), &crate::theme::current(cx))
 }
 
 /// A tooltip in the platform's tooltip style (small text, tooltip fill,
