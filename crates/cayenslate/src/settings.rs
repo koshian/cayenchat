@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Cayenslate's own settings file (#1586): `Cayenslate/settings.json` in the
+//! user's configuration directory. CayenChat's settings are neither read nor
+//! written here, and this file is not read by CayenChat.
+//!
+//! Secrets are not in it: the external server's API key is in the credential
+//! store, and the file only says for which address one is saved.
+
+use std::path::Path;
+
+use cayenchat_model::display;
+use cayenchat_storage::{
+    CredentialBackendKind, TranslationBackend, TranslationDevice, TranslationTarget,
+};
+use cayenchat_translate::{Language, ModelId};
+use serde::{Deserialize, Serialize};
+
+/// The longest settings file read. The real one is a few hundred bytes.
+const MAX_FILE_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub version: u32,
+    /// The model of the window and of the command (its code: `0.8b`, `2b`,
+    /// `8b` or `31b`). An unknown code is read as the default.
+    pub model: String,
+    pub backend: TranslationBackend,
+    pub device: TranslationDevice,
+    /// The language of the text and the one it is translated into when the
+    /// command is not told: Japanese into English, as CayenChat's
+    /// "translate and send".
+    pub source: TranslationTarget,
+    pub target: TranslationTarget,
+    pub server_url: String,
+    pub server_model: String,
+    /// Whether the credential store holds an API key, and for which address.
+    pub server_key_saved: bool,
+    pub server_key_url: String,
+    /// Where the API key is kept.
+    pub credential_backend: CredentialBackendKind,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            model: ModelId::default().code().to_owned(),
+            backend: TranslationBackend::Local,
+            device: TranslationDevice::Cpu,
+            source: TranslationTarget::Japanese,
+            target: TranslationTarget::English,
+            server_url: String::new(),
+            server_model: String::new(),
+            server_key_saved: false,
+            server_key_url: String::new(),
+            credential_backend: CredentialBackendKind::default(),
+        }
+    }
+}
+
+fn language(target: TranslationTarget) -> Language {
+    match target {
+        TranslationTarget::Japanese => Language::Japanese,
+        TranslationTarget::English => Language::English,
+    }
+}
+
+impl Settings {
+    /// The model, whatever the file said.
+    pub fn model(&self) -> ModelId {
+        ModelId::from_code(&self.model).unwrap_or_default()
+    }
+
+    pub fn set_model(&mut self, model: ModelId) {
+        self.model = model.code().to_owned();
+    }
+
+    pub fn source_language(&self) -> Language {
+        language(self.source)
+    }
+
+    pub fn target_language(&self) -> Language {
+        language(self.target)
+    }
+
+    /// The address the saved API key was saved for; `None` without a key.
+    pub fn key_url(&self) -> Option<String> {
+        self.server_key_saved
+            .then(|| self.server_key_url.trim().to_owned())
+    }
+}
+
+/// The settings file's path.
+pub fn path() -> Result<std::path::PathBuf, String> {
+    cayenchat_storage::cayenslate_settings_path()
+}
+
+/// The saved settings; the defaults when there is no file. A file that cannot
+/// be read is an error, so that it is not replaced by the defaults unseen.
+pub fn load() -> Result<Settings, String> {
+    load_from(&path()?)
+}
+
+pub fn load_from(path: &Path) -> Result<Settings, String> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Settings::default());
+        }
+        Err(error) => return Err(format!("could not read Cayenslate's settings: {error}")),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read Cayenslate's settings: {error}"))?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(format!(
+            "Cayenslate's settings at {} are too large",
+            path.display()
+        ));
+    }
+    serde_json::from_slice(&bytes).map_err(|error| {
+        // serde's message can quote the file's text.
+        let error = display::terminal_text(&error.to_string());
+        format!(
+            "Cayenslate's settings at {} are not valid: {error}",
+            path.display()
+        )
+    })
+}
+
+pub fn save(settings: &Settings) -> Result<(), String> {
+    save_to(&path()?, settings)
+}
+
+pub fn save_to(path: &Path, settings: &Settings) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(settings)
+        .map_err(|error| format!("could not serialize Cayenslate's settings: {error}"))?;
+    cayenchat_storage::write_private_file(path, &bytes)
+}
+
+#[cfg(test)]
+mod tests;

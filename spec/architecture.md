@@ -23,7 +23,7 @@ The exact crate boundaries may evolve as implementation experience accumulates.
 ### License boundary (D042)
 
 The GPUI-free crates (`model`, `irc-core`, `storage`, `media`, `upload`, `translate`,
-`translate-cli`, `cayenslated`, `app`) are MPL-2.0; `ui`, `ui-common`, `translate-ui` and
+`translate-cli`, `cayenslate`, `cayenslated`, `app`) are MPL-2.0; `ui`, `ui-common`, `translate-ui`, `cayenslate-gui` and
 `webui` are GPL-3.0-only. Each
 crate states its own
 `license` in `Cargo.toml` and core crates carry a `LICENSE` notice in their
@@ -36,7 +36,7 @@ MPL-2.0 as well.
 Every `.rs` file under `crates/` (including `tests/` and `benches/`) starts
 with an SPDX identifier on line 1, before any `//!` module doc:
 `// SPDX-License-Identifier: MPL-2.0` in the core crates and
-`GPL-3.0-only` in `ui`, `ui-common`, `translate-ui` and `webui`.
+`GPL-3.0-only` in `ui`, `ui-common`, `translate-ui`, `cayenslate-gui` and `webui`.
 `crates/ui-common/src/input/text_input.rs`,
 adapted from GPUI, keeps its Apache-2.0 provenance and license notice. `vendor/` keeps its upstream
 licenses and gets no identifier. `ui-common` contains reusable GPUI components
@@ -426,7 +426,21 @@ adapter supplies its help, settings, credential lookup, translator and panel
 IPC operation; the library starts no GUI and depends on neither chat UI nor
 storage. It translates through the daemon or external server and delegates
 `--panel` to the host; `cli_link.rs` makes the
-macOS `cayenslate` link. `copy_helper.rs` (with `copy_helper/macos.rs` and
+macOS `cayenslate` link.
+
+Cayenslate, the product that translates without CayenChat (#1586, D126), is
+two crates on the same boundary: `cayenslate` (MPL-2.0; its settings file, the
+translator they choose through the shared daemon or an external server, the
+`panel` call that starts the window, and the executable `cayenslate`, the
+command line over `translate-cli`, not a link to an app) and `cayenslate-gui`
+(GPL-3.0-only; the `translate-ui::panel` window through a `PanelHost`, the
+settings window and the `panel` socket). Their dependency tree has `model`,
+`translate`, `translate-cli`/`translate-ui`, `ui-common`, `storage` (paths and
+the credential store) and GPUI; it has no `irc-core`, `app`, `upload`, `media`
+or `ui`. They share the daemon's destination and the model directory with
+CayenChat and have a settings file and a `panel` socket of their own.
+
+`copy_helper.rs` (with `copy_helper/macos.rs` and
 `copy_helper/windows.rs`) is `cayenchat copy-helper`, the clipboard watcher the
 app starts as a child process (#1179, D102): the clipboard of each system is a
 `Source`, and no content is read before a double copy. That decision is
