@@ -2867,7 +2867,9 @@ impl ChatWindow {
         let removed = self.state.reset_network_with_ids(network, reset_channels);
         self.conversation_ids.forget_except(&removed, &kept);
         self.log_ambiguous_channel_settings(&ambiguous);
-        self.forget_conversation_views(&removed, cx);
+        // A kept conversation starts with an empty log too.
+        let emptied: Vec<_> = removed.iter().chain(&kept).copied().collect();
+        self.forget_conversation_views(&emptied, cx);
         self.channel_log.update(cx, |log, _| {
             log.lists.remove(&Selection::Server(network));
         });

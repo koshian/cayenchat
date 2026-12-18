@@ -527,6 +527,8 @@ impl AppState {
             self.remove_older_history(network, id);
             self.resume_points.remove(&id);
             self.active_channels.remove(&id);
+            // Its log is gone, so are the marks about that log.
+            self.forget_in_views(id, network);
             if let Some(position) = self.conversation_position(id) {
                 let conversation = self.changed_conversation(position);
                 conversation.messages.clear();
