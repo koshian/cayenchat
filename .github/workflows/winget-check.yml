@@ -1,0 +1,65 @@
+name: Check WinGet manifests
+
+on:
+  push:
+    branches: [chore/winget-validation-1673]
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            arch: x64
+          - os: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Generate the release manifests
+        shell: bash
+        run: |
+          scripts/winget/test-generate.sh
+          scripts/winget/generate.sh 1.2.0 target/tmp/winget 14.52.37029.0
+      - name: Prepare WinGet on the disposable runner
+        shell: pwsh
+        run: |
+          Install-Module Microsoft.WinGet.Client -Scope CurrentUser -Repository PSGallery -Force
+          Repair-WinGetPackageManager -Latest -Force
+          "$env:LOCALAPPDATA\Microsoft\WindowsApps" >> $env:GITHUB_PATH
+      - name: Validate and install the local manifest
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $dir = Resolve-Path 'target/tmp/winget/manifests/k/Koshian/CayenChat/1.2.0'
+          winget --version
+          winget validate --manifest "$dir"
+          winget settings --enable LocalManifestFiles
+          winget install --manifest "$dir" --architecture ${{ matrix.arch }} --accept-source-agreements --accept-package-agreements --disable-interactivity
+      - name: Inspect installed files, command and Start menu
+        shell: pwsh
+        run: |
+          $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+          $exe = Get-Command cayenchat.exe -CommandType Application -ErrorAction Stop
+          "Command: $($exe.Source)"
+          $package = Get-Item "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Koshian.CayenChat_*" -ErrorAction Stop
+          foreach ($file in 'cayenchat.exe', 'locales\ja.json', 'LICENSE') {
+            Get-Item (Join-Path $package.FullName $file) -ErrorAction Stop
+          }
+          foreach ($folder in 'Programs','CommonPrograms') {
+            $links = Get-ChildItem ([Environment]::GetFolderPath($folder)) -Recurse -Filter '*CayenChat*.lnk'
+            "Start menu ($folder): $(@($links).Count) matching shortcuts"
+            $links.FullName
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: winget-${{ matrix.arch }}
+          path: target/tmp/winget/
+          if-no-files-found: error
