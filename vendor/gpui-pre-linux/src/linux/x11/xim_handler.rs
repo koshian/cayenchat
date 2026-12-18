@@ -254,17 +254,89 @@ pub enum XimCallbackEvent {
 
 // A Commit identifies an IC, not a key. Keep its incremental preedit and
 // destination together, even while another IC is being created.
-#[derive(Default)]
-struct Delivery {
-    target: Option<gpui::InputTarget>,
+struct Delivery<T = gpui::InputTarget> {
+    /// The destination of the latest key. Later keys replace it.
+    target: Option<T>,
+    /// The key (its keycode) and destination that began what the IME has not
+    /// answered yet. It carries the selection the key was typed at, so a
+    /// later key pressed after the user moved the selection cannot replace
+    /// it. Composition text and the commit use it. The commit, the key
+    /// coming back unhandled, or the start of a new composition after the
+    /// previous one ended releases it, so it never reaches the next
+    /// composition. A commit can still follow the end of a composition.
+    origin: Option<(u8, T)>,
+    /// `PreeditDone` came and the origin waits for the commit that may follow.
+    ended: bool,
     preedit_text: String,
     preedit_feedbacks: Vec<xim::Feedback>,
 }
 
-impl Delivery {
+impl<T> Default for Delivery<T> {
+    fn default() -> Self {
+        Self {
+            target: None,
+            origin: None,
+            ended: false,
+            preedit_text: String::new(),
+            preedit_feedbacks: Vec::new(),
+        }
+    }
+}
+
+impl<T: Clone> Delivery<T> {
     fn clear(&mut self) {
         self.preedit_text.clear();
         self.preedit_feedbacks.clear();
+    }
+
+    /// A key is forwarded. `keycode` is `None` for a modifier, which never
+    /// begins a composition.
+    fn note_key(&mut self, keycode: Option<u8>, target: Option<&T>) {
+        if self.origin.is_none()
+            && let (Some(keycode), Some(target)) = (keycode, target)
+        {
+            self.origin = Some((keycode, target.clone()));
+            self.ended = false;
+        }
+        self.target = target.cloned();
+    }
+
+    /// The destination of composition text: the origin while it holds.
+    fn preedit_target(&self) -> Option<T> {
+        self.origin
+            .as_ref()
+            .map(|(_, target)| target.clone())
+            .or_else(|| self.target.clone())
+    }
+
+    /// The destination of a commit, which uses up the origin.
+    fn commit_target(&mut self) -> Option<T> {
+        self.ended = false;
+        self.origin
+            .take()
+            .map(|(_, target)| target)
+            .or_else(|| self.target.clone())
+    }
+
+    /// The composition ended; only its commit may still use the origin.
+    fn composition_ended(&mut self) {
+        self.ended = self.origin.is_some();
+    }
+
+    /// A new composition starts, so a finished one leaves nothing behind.
+    fn composition_started(&mut self) {
+        if self.ended {
+            self.origin = None;
+            self.ended = false;
+        }
+    }
+
+    /// The IME handed this key back, so nothing waits on it.
+    fn key_returned(&mut self, keycode: u8) {
+        if self.origin.as_ref().is_some_and(|(key, _)| *key == keycode) {
+            self.origin = None;
+            self.ended = false;
+        }
     }
 }
 
@@ -464,6 +536,7 @@ impl XimHandler {
         &mut self,
         client: &mut C,
         target: Option<&gpui::InputTarget>,
+        keycode: Option<u8>,
     ) -> Result<(), ClientError> {
         // A pane can focus its editor on the first draw. IBus may send an
         // empty draw and Done between syllables, so use editor identity.
@@ -487,7 +560,7 @@ impl XimHandler {
             self.pending_keys = Some(Vec::new());
         }
         if self.connected {
-            self.active.target = target.cloned();
+            self.active.note_key(keycode, target);
         }
         Ok(())
     }
@@ -596,7 +669,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
             return Ok(());
         };
         delivery.clear();
-        let target = delivery.target.clone();
+        let target = delivery.commit_target();
         self.last_callback_event = Some(XimCallbackEvent::XimCommitEvent(
             self.window,
             String::from(text),
@@ -617,6 +690,9 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
             return Ok(());
         };
         let target = delivery.target.clone();
+        if xev.response_type == x11rb::protocol::xproto::KEY_PRESS_EVENT {
+            delivery.key_returned(xev.detail);
+        }
         match xev.response_type {
             x11rb::protocol::xproto::KEY_PRESS_EVENT => {
                 self.last_callback_event =
@@ -664,7 +740,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         let selected =
             preedit_selection(caret, &delivery.preedit_text, &delivery.preedit_feedbacks);
         let text = delivery.preedit_text.clone();
-        let target = delivery.target.clone();
+        let target = delivery.preedit_target();
         self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
             self.window,
             text,
@@ -682,6 +758,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
     ) -> Result<(), ClientError> {
         if let Some(delivery) = self.delivery(input_context_id) {
             delivery.clear();
+            delivery.composition_started();
         }
         Ok(())
     }
@@ -696,6 +773,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
             return Ok(());
         };
         delivery.clear();
+        delivery.composition_ended();
         let target = delivery.target.clone();
         self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
             self.window,
@@ -1291,6 +1369,71 @@ mod tests {
             &mut handler
         ));
         assert!(handler.is_none());
+    }
+
+    /// Destinations are numbered; the number stands for the selection a key
+    /// was typed at.
+    fn typed(d: &mut Delivery<u32>, keycode: Option<u8>, at: u32) {
+        d.note_key(keycode, Some(&at));
+    }
+
+    #[test]
+    fn first_key_keeps_its_selection_against_later_keys() {
+        // `a` at the end (1), the selection moves, Enter (2).
+        let mut d = Delivery::<u32>::default();
+        typed(&mut d, Some(38), 1);
+        typed(&mut d, Some(36), 2);
+        assert_eq!(d.preedit_target(), Some(1));
+        assert_eq!(d.preedit_target(), Some(1));
+        assert_eq!(d.commit_target(), Some(1));
+        // Used up: the next commit follows the latest key.
+        assert_eq!(d.commit_target(), Some(2));
+    }
+
+    #[test]
+    fn a_modifier_or_an_unhandled_key_does_not_take_the_selection_of_the_next() {
+        let mut d = Delivery::<u32>::default();
+        typed(&mut d, None, 1); // Shift
+        typed(&mut d, Some(38), 1); // a
+        typed(&mut d, Some(36), 2); // Enter, after the selection moved
+        // Shift coming back changes nothing.
+        d.key_returned(50);
+        assert_eq!(d.preedit_target(), Some(1));
+
+        // Ctrl+C: `c` came back, so a later key starts from its own place.
+        let mut d = Delivery::<u32>::default();
+        typed(&mut d, Some(54), 1);
+        d.key_returned(54);
+        typed(&mut d, Some(38), 2);
+        assert_eq!(d.preedit_target(), Some(2));
+    }
+
+    #[test]
+    fn a_cancelled_composition_does_not_reach_the_next_one() {
+        // `a` (1), Esc, the selection moves, `i` and Enter (2).
+        let mut d = Delivery::<u32>::default();
+        typed(&mut d, Some(38), 1);
+        typed(&mut d, Some(9), 2);
+        typed(&mut d, Some(31), 2);
+        typed(&mut d, Some(36), 2);
+        assert_eq!(d.preedit_target(), Some(1)); // あ
+        d.composition_ended(); // Esc
+        d.composition_started(); // い
+        assert_eq!(d.preedit_target(), Some(2));
+        assert_eq!(d.commit_target(), Some(2));
+    }
+
+    #[test]
+    fn a_commit_after_the_end_of_the_composition_keeps_the_selection() {
+        let mut d = Delivery::<u32>::default();
+        typed(&mut d, Some(38), 1);
+        typed(&mut d, Some(36), 2);
+        assert_eq!(d.preedit_target(), Some(1));
+        d.composition_ended(); // PreeditDone, then Commit
+        assert_eq!(d.commit_target(), Some(1));
+        // The key that begins the next composition uses its own place.
+        typed(&mut d, Some(38), 3);
+        assert_eq!(d.preedit_target(), Some(3));
     }
 
     #[test]

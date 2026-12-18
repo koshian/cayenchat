@@ -1634,7 +1634,10 @@ impl X11Client {
         handler.window = key.event;
         // A key release must not replace the destination of the press.
         let prepared = if matches!(event, Event::KeyPress(_)) {
-            handler.prepare_key(&mut ximc, target.as_ref())
+            // A modifier alone never begins a composition.
+            let keycode = (!state.xkb.key_get_one_sym(key.detail.into()).is_modifier_key())
+                .then_some(key.detail);
+            handler.prepare_key(&mut ximc, target.as_ref(), keycode)
         } else {
             Ok(())
         };

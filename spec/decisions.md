@@ -6046,7 +6046,17 @@ the original is never sent instead.
   transfer focus directly to its own editor without breaking a composition.
   Keep at most eight ICs per connection. Destroy the oldest when necessary
   and ignore its later replies. A retired IC cannot run key bindings in
-  another editor.
+  another editor. A retired IC is only for late replies; it is never used
+  for new input again, and returning to an editor creates a new IC (#1671
+  measures whether reuse is worth its cost).
+- An IC remembers the destination of the first non-modifier key that the IME
+  has not answered, with the selection it was typed at. Later keys, such as an
+  Enter pressed after the user moved the selection, do not replace it. The
+  first composition text and the commit of that IC use it. The commit, that key
+  coming back unhandled, or a new composition starting after
+  `PreeditDone` releases it, so a cancelled composition does not reach the
+  next one. Accepted limitation: with several keys unanswered, only the first
+  one's position is kept.
 - During replacement, hold up to 256 key events in order with their original
   GPUI targets. Drop excess events and discard the queue on connection loss.
   The editor owns the selection and marked text. Returned keys can run
