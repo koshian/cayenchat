@@ -254,38 +254,6 @@ enum Worker {
     Closed,
 }
 
-fn channel_activity_text(actor: &str, kind: ChannelActivityKind) -> String {
-    fn with_detail(actor: &str, action: &str, detail: Option<String>) -> String {
-        match detail.filter(|detail| !detail.is_empty()) {
-            Some(detail) => format!("{actor} {action} ({detail})"),
-            None => format!("{actor} {action}"),
-        }
-    }
-
-    match kind {
-        ChannelActivityKind::Joined { mask } => with_detail(actor, "has joined", mask),
-        ChannelActivityKind::Left { reason } => with_detail(actor, "has left", reason),
-        ChannelActivityKind::Quit { reason } => with_detail(actor, "has quit", reason),
-        ChannelActivityKind::NickChanged { to } => format!("{actor} is now known as {to}"),
-        ChannelActivityKind::ModeChanged { modes, .. } => {
-            format!("{actor} has changed mode: {modes}")
-        }
-        ChannelActivityKind::Kicked {
-            reason, own: true, ..
-        } => with_detail("You were kicked from the channel by", actor, reason),
-        ChannelActivityKind::Kicked { target, reason, .. } => {
-            with_detail(&format!("{target} was kicked by"), actor, reason)
-        }
-        ChannelActivityKind::JoinFailed { banned, reason, .. } => {
-            if banned {
-                format!("Cannot join: you are banned from this channel ({reason})")
-            } else {
-                format!("Cannot join: {reason}")
-            }
-        }
-    }
-}
-
 /// The valid channel names a typed `/join` command lists; none for any other
 /// command.
 fn join_command_channels(command: &str) -> Vec<&str> {

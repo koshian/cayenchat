@@ -43,10 +43,9 @@ fn join(channel: &str) -> app::Event {
 fn part(channel: &str) -> app::Event {
     app::Event::OwnParted {
         channel: channel.into(),
-        line: format!("left {channel}"),
-        activity: format!("left {channel}"),
+        actor: "me".into(),
+        reason: None,
         meta: cayenchat_app::MessageMeta::live(),
-        log: Vec::new(),
     }
 }
 
@@ -349,13 +348,12 @@ fn own_part_activity_and_join_failure_go_to_the_resolved_channel() {
         network,
         app::Event::ChannelActivity {
             channel: "#room[".into(),
-            text: "alice joined".into(),
-            level: ActivityLevel::Note,
+            actor: "alice".into(),
+            change: cayenchat_app::ActivityChange::Joined { mask: None },
             meta: cayenchat_app::MessageMeta::live(),
-            log: Vec::new(),
         },
     );
-    assert!(effects.is_empty());
+    assert_eq!(logged_lines(&effects), 1);
     assert_eq!(p.state.conversation(p.curly).unwrap().messages.len(), 1);
     assert!(p.state.conversation(p.square).unwrap().messages.is_empty());
 
@@ -369,10 +367,12 @@ fn own_part_activity_and_join_failure_go_to_the_resolved_channel() {
         network,
         app::Event::ChannelActivity {
             channel: "#room{".into(),
-            text: "join refused".into(),
-            level: ActivityLevel::JoinFailed,
+            actor: "server".into(),
+            change: cayenchat_app::ActivityChange::JoinFailed {
+                banned: false,
+                reason: "full".into(),
+            },
             meta: cayenchat_app::MessageMeta::live(),
-            log: Vec::new(),
         },
     );
     assert_eq!(
@@ -416,10 +416,13 @@ fn self_kick_activity_uses_the_id_resolved_before_membership_ended() {
         network,
         app::Event::ChannelActivity {
             channel: "#room[".into(),
-            text: "me was kicked".into(),
-            level: ActivityLevel::Alert,
+            actor: "op".into(),
+            change: cayenchat_app::ActivityChange::Kicked {
+                target: "me".into(),
+                reason: None,
+                own: true,
+            },
             meta: cayenchat_app::MessageMeta::live(),
-            log: Vec::new(),
         },
     );
     assert!(!p.state.is_active_channel(p.square));
@@ -653,7 +656,6 @@ fn rename_collision_preserves_both_histories_and_only_the_new_owner_gets_message
         app::Event::UserNickChanged {
             from: "alice".into(),
             to: "bob".into(),
-            line: "rename".into(),
         },
         app::Event::SessionEnded,
         app::Event::SigningIn {
@@ -764,7 +766,6 @@ fn history_follows_the_id_even_after_a_rename_and_reuse_of_the_old_nick() {
         app::Event::UserNickChanged {
             from: "alice".into(),
             to: "bob".into(),
-            line: "rename".into(),
         },
         app::Event::PrivateMessage(message("alice")),
         app::Event::HistoryLine {
@@ -842,36 +843,6 @@ fn logged_lines(effects: &[Effect]) -> usize {
 }
 
 #[::core::prelude::v1::test]
-fn an_activity_fact_carries_its_log_lines_whatever_the_log_settings() {
-    let mode = || ChannelActivityKind::ModeChanged {
-        modes: "+o alice".into(),
-        privileges: vec![cayenchat_irc_core::PrivilegeChange {
-            granted: true,
-            mode: 'o',
-            target: "alice".into(),
-        }],
-    };
-    let fact = |replayed| {
-        let app::Event::ChannelActivity {
-            text, log, meta, ..
-        } = super::super::activity_event("#room[".into(), "bob", mode(), None, replayed)
-        else {
-            panic!("a mode change is channel activity");
-        };
-        (text, log, meta.provenance)
-    };
-    let (live_text, live_log, live) = fact(false);
-    let (past_text, past_log, past) = fact(true);
-    // The same words and the same change; only where it came from differs.
-    assert_eq!(live_text, past_text);
-    assert_eq!(live, cayenchat_model::Provenance::Live);
-    assert_eq!(past, cayenchat_model::Provenance::Replayed);
-    assert_eq!(live_log.len(), 1);
-    assert_eq!(live_log[0].body, "+o alice");
-    assert!(past_log.is_empty(), "a replayed change is not logged again");
-}
-
-#[::core::prelude::v1::test]
 fn the_current_member_list_logs_no_joins() {
     let mut p = pair(NetworkId(42));
     let network = p.network;
@@ -889,56 +860,4 @@ fn the_current_member_list_logs_no_joins() {
         },
     );
     assert_eq!(logged_lines(&effects), 0);
-}
-
-#[::core::prelude::v1::test]
-fn a_live_join_is_one_log_effect_however_many_subscribers_apply_it() {
-    let mut p = pair(NetworkId(43));
-    let network = p.network;
-    dispatch(&mut p.ids, &mut p.state, network, join("#room["));
-    let mut second = AppState::with_networks(vec![NetworkConfig {
-        id: network,
-        name: "pair".into(),
-        channels: vec!["#room[".into()],
-        name_rule: NameRule::ascii_caseless(&[]),
-    }]);
-    let event = super::super::activity_event(
-        "#room[".into(),
-        "bob",
-        ChannelActivityKind::Joined { mask: None },
-        None,
-        false,
-    );
-    let effects = dispatch_to(&mut p.ids, &mut p.state, &mut [&mut second], network, event);
-    // The host runs the effects of its own application only: the second
-    // subscriber's would write the same line again.
-    assert_eq!(logged_lines(&effects), 1);
-    // The member change of the same join reaches both, and logs nothing.
-    let effects = dispatch_to(
-        &mut p.ids,
-        &mut p.state,
-        &mut [&mut second],
-        network,
-        app::Event::MemberJoined {
-            channel: "#room[".into(),
-            nickname: "bob".into(),
-        },
-    );
-    assert_eq!(logged_lines(&effects), 0);
-    for state in [&p.state, &second] {
-        let listed = state
-            .conversations()
-            .iter()
-            .any(|row| row.members.iter().any(|member| member.nickname == "bob"));
-        assert!(listed, "every subscriber lists the new member");
-    }
-    // Both destinations show the join.
-    for state in [&p.state, &second] {
-        let shown = state.conversations().iter().any(|row| {
-            row.messages
-                .iter()
-                .any(|line| line.text == "bob has joined")
-        });
-        assert!(shown, "every subscriber shows the live join");
-    }
 }

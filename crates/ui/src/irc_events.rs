@@ -5,9 +5,10 @@
 //! session's connection fields) is handled here.
 
 use cayenchat_app::events::{
-    self as app, ActivityLevel, ActivityLog, Effect, EventContext, Incoming, LogKind as NoteKind,
-    LogLine, OlderHistory, OwnMessage, Place, Received,
+    self as app, Effect, EventContext, Incoming, LogKind as NoteKind, LogLine, OlderHistory,
+    OwnMessage, Place, Received,
 };
+use cayenchat_app::{ActivityChange, RoleChange};
 
 use super::*;
 
@@ -20,72 +21,54 @@ pub(crate) enum BatchConnectionEvent {
     Refused(Option<connect_auth::Refusal>),
 }
 
-/// What a conversation log records for channel activity: joins, parts, nick
-/// changes, kicks and operator or voice (`+o`, `-v`) changes. Other modes
-/// and refused joins are not logged; [`activity_event`] drops replayed lines.
-fn activity_log(actor: &str, kind: &ChannelActivityKind) -> Vec<ActivityLog> {
-    let detail = |reason: &Option<String>| reason.clone().unwrap_or_default();
-    let (kind, body) = match kind {
-        ChannelActivityKind::Joined { .. } => (NoteKind::Join, String::new()),
-        ChannelActivityKind::Left { reason } => (NoteKind::Part, detail(reason)),
-        ChannelActivityKind::Quit { reason } => (NoteKind::Quit, detail(reason)),
-        ChannelActivityKind::NickChanged { to } => (NoteKind::Nick, to.clone()),
-        ChannelActivityKind::Kicked { target, reason, .. } => {
-            let body = match reason.as_deref().filter(|reason| !reason.is_empty()) {
-                Some(reason) => format!("{target} {reason}"),
-                None => target.clone(),
-            };
-            (NoteKind::Kick, body)
-        }
-        ChannelActivityKind::ModeChanged { privileges, .. } => {
-            return privileges
-                .iter()
-                .map(|change| {
-                    let sign = if change.granted { '+' } else { '-' };
-                    ActivityLog {
-                        kind: NoteKind::Mode,
-                        nick: actor.to_owned(),
-                        body: format!("{sign}{} {}", change.mode, change.target),
-                    }
+/// What the IRC activity `kind` changed, in the words the shared layer
+/// shows and logs from. Nothing here reads the log settings or the language.
+fn activity_change(kind: ChannelActivityKind) -> ActivityChange {
+    match kind {
+        ChannelActivityKind::Joined { mask } => ActivityChange::Joined { mask },
+        ChannelActivityKind::Left { reason } => ActivityChange::Left { reason },
+        ChannelActivityKind::Quit { reason } => ActivityChange::Quit { reason },
+        ChannelActivityKind::NickChanged { to } => ActivityChange::NickChanged { to },
+        ChannelActivityKind::ModeChanged { modes, privileges } => ActivityChange::ModeChanged {
+            modes,
+            roles: privileges
+                .into_iter()
+                .map(|change| RoleChange {
+                    granted: change.granted,
+                    mode: change.mode,
+                    target: change.target,
                 })
-                .collect();
+                .collect(),
+        },
+        ChannelActivityKind::Kicked {
+            target,
+            reason,
+            own,
+        } => ActivityChange::Kicked {
+            target,
+            reason,
+            own,
+        },
+        ChannelActivityKind::JoinFailed { banned, reason, .. } => {
+            ActivityChange::JoinFailed { banned, reason }
         }
-        ChannelActivityKind::JoinFailed { .. } => return Vec::new(),
-    };
-    vec![ActivityLog {
-        kind,
-        nick: actor.to_owned(),
-        body,
-    }]
+    }
 }
 
-/// The fact that `actor` did `kind` in `channel`: what is shown and what a
-/// log would record. It does not depend on the log settings; whether the
-/// lines are written is decided where they are written.
+/// The fact that `actor` did `kind` in `channel`. Whether it is shown, in
+/// which words, and whether a log keeps it is decided from this fact where
+/// it is applied; a replayed one is marked so.
 fn activity_event(
     channel: String,
-    actor: &str,
+    actor: String,
     kind: ChannelActivityKind,
     server_time: Option<std::time::SystemTime>,
     replayed: bool,
 ) -> app::Event {
-    let level = if matches!(kind, ChannelActivityKind::JoinFailed { .. }) {
-        ActivityLevel::JoinFailed
-    } else if kind.is_alert() {
-        ActivityLevel::Alert
-    } else {
-        ActivityLevel::Note
-    };
     app::Event::ChannelActivity {
         channel,
-        // A replayed line is already in the log it was replayed from.
-        log: if replayed {
-            Vec::new()
-        } else {
-            activity_log(actor, &kind)
-        },
-        text: channel_activity_text(actor, kind),
-        level,
+        actor,
+        change: activity_change(kind),
         meta: MessageMeta {
             server_time,
             ..MessageMeta::with_provenance(event_provenance(replayed))
@@ -189,7 +172,7 @@ impl ChatWindow {
         }
     }
 
-    fn run_effect(&mut self, network: NetworkId, effect: Effect, cx: &mut App) {
+    pub(crate) fn run_effect(&mut self, network: NetworkId, effect: Effect, cx: &mut App) {
         match effect {
             Effect::Received(received) => self.announce(network, received),
             Effect::Log(line) => self.write_log_line(network, line),
@@ -356,8 +339,19 @@ impl ChatWindow {
             list.avatar_event_affects(self, network, &event)
         });
         let log_avatar_changed = self.log_avatar_event_affects(network, &event);
+        // Our own part is a fact with no words; the server tab's note of it
+        // is the window's own wording.
+        let own_part_note = match &event {
+            Event::Channel(cayenchat_irc_core::ChannelEvent::OwnParted { channel, .. }) => {
+                Some(self.i18n.event_parted(channel))
+            }
+            _ => None,
+        };
         if let Some(event) = self.translate_event(network, event, cx) {
             self.apply_event(network, event, cx);
+            if let Some(note) = own_part_note {
+                self.apply_event(network, app::Event::ServerNotice(note), cx);
+            }
             if avatar_event && self.avatars_shown(network) && log_avatar_changed {
                 self.redraw_channel_log(cx);
             }
@@ -407,7 +401,7 @@ impl ChatWindow {
 
     /// The application event an IRC event stands for; `None` when this
     /// window has dealt with it by itself.
-    fn translate_event(
+    pub(crate) fn translate_event(
         &mut self,
         network: NetworkId,
         event: Event,
@@ -624,16 +618,13 @@ impl ChatWindow {
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.pending_parts.remove(&folded);
                 }
-                // What the log records is part of the fact; whether it is
-                // written is decided where the line is written.
-                let kind = ChannelActivityKind::Left { reason };
-                let log = activity_log(&actor, &kind);
+                // The server tab's own "left" note is told apart in
+                // `handle_event`: it is words, not part of the fact.
                 app::Event::OwnParted {
-                    line: self.i18n.event_parted(&channel),
-                    activity: channel_activity_text(&actor, kind),
                     channel,
+                    actor,
+                    reason,
                     meta: MessageMeta::at(server_time),
-                    log,
                 }
             }
             E::Topic {
@@ -660,17 +651,9 @@ impl ChatWindow {
                 kind,
                 server_time,
                 replayed,
-            } => activity_event(channel, &actor, kind, server_time, replayed),
-            E::UserNickChanged { from, to } => app::Event::UserNickChanged {
-                line: format!("{from} is now known as {to}"),
-                from,
-                to,
-            },
-            E::UserQuit { nickname, reason } => app::Event::UserQuit {
-                reason: reason.clone().unwrap_or_default(),
-                line: channel_activity_text(&nickname, ChannelActivityKind::Quit { reason }),
-                nickname,
-            },
+            } => activity_event(channel, actor, kind, server_time, replayed),
+            E::UserNickChanged { from, to } => app::Event::UserNickChanged { from, to },
+            E::UserQuit { nickname, reason } => app::Event::UserQuit { nickname, reason },
             E::Names { channel, users } => app::Event::Members {
                 channel,
                 members: users,

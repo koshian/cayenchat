@@ -18,7 +18,8 @@ use cayenchat_model::{
 };
 
 use crate::{
-    AppState, Command, ConnectionStatus, Kind, MessageMeta, Selection, Unread, notice_marked,
+    ActivityChange, AppState, Command, ConnectionStatus, Kind, MessageMeta, Selection, Unread,
+    notice_marked,
     notifications::{IncomingMessage, NotificationRules, Trigger},
     timeline::TimelineLine,
 };
@@ -84,10 +85,9 @@ pub enum Event {
     /// Our own departure and its channel activity, kept atomic across servers.
     OwnParted {
         channel: String,
-        line: String,
-        activity: String,
+        actor: String,
+        reason: Option<String>,
         meta: MessageMeta,
-        log: Vec<ActivityLog>,
     },
     ChannelModes {
         channel: String,
@@ -111,27 +111,25 @@ pub enum Event {
         kind: Kind,
         meta: MessageMeta,
     },
-    /// A join, part, mode change… in a channel.
+    /// `actor` did `change` in a channel. The words shown and the lines a
+    /// log keeps are made from it ([`ActivityChange`]); a replayed one is
+    /// shown but not logged again.
     ChannelActivity {
         channel: String,
-        text: String,
-        level: ActivityLevel,
+        actor: String,
+        change: ActivityChange,
         meta: MessageMeta,
-        /// What a conversation log records for it, when it records anything.
-        log: Vec<ActivityLog>,
     },
-    /// Another user changed nickname. `line` is noted in a private
-    /// conversation with them.
+    /// Another user changed nickname; a private conversation with them notes
+    /// it.
     UserNickChanged {
         from: String,
         to: String,
-        line: String,
     },
     UserQuit {
         nickname: String,
-        /// The reason they gave, for the conversation log.
-        reason: String,
-        line: String,
+        /// The reason they gave.
+        reason: Option<String>,
     },
     Members {
         channel: String,
@@ -490,33 +488,54 @@ impl AppState {
             })
     }
 
+    /// The log lines of `change` by `actor` in `channel`: none for a past
+    /// event, which the log it was replayed from already has.
+    fn activity_log_lines(
+        channel: &str,
+        actor: &str,
+        change: &ActivityChange,
+        meta: &MessageMeta,
+    ) -> Vec<Effect> {
+        if meta.provenance == Provenance::Replayed {
+            return Vec::new();
+        }
+        change
+            .log(actor)
+            .into_iter()
+            .map(|entry| {
+                Effect::Log(LogLine {
+                    private: false,
+                    conversation: channel.to_owned(),
+                    kind: entry.kind,
+                    nick: entry.nick,
+                    body: entry.body,
+                    time: meta.server_time,
+                })
+            })
+            .collect()
+    }
+
     /// What follows our own departure from the channel `id`, whose
     /// membership the caller already ended: the activity and log lines.
-    #[allow(clippy::too_many_arguments)]
     fn own_parted_for(
         &mut self,
         id: ConversationId,
         channel: &str,
-        activity: String,
+        actor: &str,
+        change: &ActivityChange,
         meta: MessageMeta,
-        log: Vec<ActivityLog>,
         effects: &mut Vec<Effect>,
     ) {
         effects.push(Effect::Parted(id));
-        let time = meta.server_time;
-        effects.extend(log.into_iter().map(|entry| {
-            Effect::Log(LogLine {
-                private: false,
-                conversation: channel.to_owned(),
-                kind: entry.kind,
-                nick: entry.nick,
-                body: entry.body,
-                time,
-            })
-        }));
+        effects.extend(Self::activity_log_lines(channel, actor, change, &meta));
         self.append_to_conversation(
             id,
-            crate::new_message(String::new(), activity, crate::Line::Activity, meta),
+            crate::new_message(
+                String::new(),
+                change.text(actor),
+                crate::Line::Activity,
+                meta,
+            ),
         );
     }
 
@@ -526,23 +545,14 @@ impl AppState {
         &mut self,
         network: NetworkId,
         activity_id: Option<ConversationId>,
-        activity: (String, String, ActivityLevel, MessageMeta, Vec<ActivityLog>),
+        activity: (String, String, ActivityChange, MessageMeta),
         effects: &mut Vec<Effect>,
     ) {
-        let (channel, text, level, meta, log) = activity;
+        let (channel, actor, change, meta) = activity;
         if activity_id.is_some() {
-            let time = meta.server_time;
-            effects.extend(log.into_iter().map(|entry| {
-                Effect::Log(LogLine {
-                    private: false,
-                    conversation: channel.clone(),
-                    kind: entry.kind,
-                    nick: entry.nick,
-                    body: entry.body,
-                    time,
-                })
-            }));
+            effects.extend(Self::activity_log_lines(&channel, &actor, &change, &meta));
         }
+        let (text, level) = (change.text(&actor), change.level());
         let requested = level == ActivityLevel::JoinFailed && self.join_refused(network, &channel);
         if requested {
             if let Some(id) = activity_id.filter(|id| self.channel_is(network, *id)) {
@@ -672,15 +682,14 @@ impl AppState {
             }
             Event::OwnParted {
                 channel,
-                line,
-                activity,
+                actor,
+                reason,
                 meta,
-                log,
             } => {
                 if let Some(id) = channel_id.filter(|id| self.parted_channel_for(network, *id)) {
-                    self.own_parted_for(id, &channel, activity, meta, log, &mut effects);
+                    let change = ActivityChange::Left { reason };
+                    self.own_parted_for(id, &channel, &actor, &change, meta, &mut effects);
                 }
-                self.append_server_message(network, line);
             }
             Event::ChannelModes { label, .. } => {
                 if let Some(id) = channel_id {
@@ -689,14 +698,13 @@ impl AppState {
             }
             Event::ChannelActivity {
                 channel,
-                text,
-                level,
+                actor,
+                change,
                 meta,
-                log,
             } => self.channel_activity_for(
                 network,
                 channel_id,
-                (channel, text, level, meta, log),
+                (channel, actor, change, meta),
                 &mut effects,
             ),
             Event::Members { members, .. } => {
@@ -805,10 +813,11 @@ impl AppState {
                 }
             }
 
-            Event::UserNickChanged { from, to, line } => {
+            Event::UserNickChanged { from, to } => {
                 if let Some(conversation) = private_id {
                     self.rename_private_id(network, conversation, &to);
-                    self.append_conversation_activity(conversation, line);
+                    let change = ActivityChange::NickChanged { to: to.clone() };
+                    self.append_conversation_activity(conversation, change.text(&from));
                     effects.push(Effect::Log(LogLine {
                         private: true,
                         conversation: from.clone(),
@@ -819,19 +828,18 @@ impl AppState {
                     }));
                 }
             }
-            Event::UserQuit {
-                nickname,
-                reason,
-                line,
-            } => {
+            Event::UserQuit { nickname, reason } => {
                 if let Some(conversation) = private_id {
-                    self.append_conversation_activity(conversation, line);
+                    let change = ActivityChange::Quit {
+                        reason: reason.clone(),
+                    };
+                    self.append_conversation_activity(conversation, change.text(&nickname));
                     effects.push(Effect::Log(LogLine {
                         private: true,
                         conversation: nickname.clone(),
                         kind: LogKind::Quit,
                         nick: nickname,
-                        body: reason,
+                        body: reason.unwrap_or_default(),
                         time: None,
                     }));
                 }

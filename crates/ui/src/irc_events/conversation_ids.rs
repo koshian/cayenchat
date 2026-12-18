@@ -491,7 +491,7 @@ impl ConversationIds {
                             if matches!(
                                 event,
                                 app::Event::ChannelActivity {
-                                    level: ActivityLevel::JoinFailed,
+                                    change: cayenchat_app::ActivityChange::JoinFailed { .. },
                                     ..
                                 }
                             ) && state.join_expected(network, name) =>
