@@ -9940,3 +9940,77 @@ fn an_untrusted_certificate_is_refused_unless_verification_is_off() {
     );
     server.join().unwrap();
 }
+
+/// Lines held during an alive check for a user who then renames or quits are
+/// not sent to the later holder of the name; others keep their order, and
+/// without a rename everything goes out after the answer.
+#[test]
+fn held_lines_for_a_user_who_left_are_not_sent_after_the_alive_check() {
+    for (leave, expected) in [
+        (Some(&b":bob!u@h NICK carol\r\n"[..]), &["#control end"][..]),
+        (Some(&b":bob!u@h QUIT :bye\r\n"[..]), &["#control end"][..]),
+        (
+            None,
+            &["bob one", "bob two", "bob solo", "#control end"][..],
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (pinged, ping_seen) = std_mpsc::channel();
+        let (typed, wait_typed) = std_mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let mut reader = registered_server(listener, b"");
+            let mut socket = reader.get_ref().try_clone().unwrap();
+            let token = read_alive_token(&mut reader);
+            pinged.send(()).unwrap();
+            wait_typed.recv().unwrap();
+            if let Some(line) = leave {
+                socket.write_all(line).unwrap();
+                socket.write_all(b":dave!u2@h2 NICK bob\r\n").unwrap();
+            }
+            socket
+                .write_all(format!(":server PONG server :{token}\r\n").as_bytes())
+                .unwrap();
+            let mut sent = Vec::new();
+            loop {
+                let line = String::from_utf8(read_line_starting(&mut reader, b"PRIVMSG ")).unwrap();
+                let line = line.trim_end().strip_prefix("PRIVMSG ").unwrap().to_owned();
+                let done = line.ends_with("end");
+                sent.push(line);
+                if done {
+                    return sent;
+                }
+            }
+        });
+        let mut connection = alive_check_connection(port);
+        wait_for_event(&mut connection, "registration", |event| {
+            matches!(
+                event,
+                Event::Connection(crate::ConnectionEvent::Registered { .. })
+            )
+            .then_some(())
+        });
+        connection.check_alive().unwrap();
+        ping_seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        let lines = ["one".to_owned(), "two".to_owned()];
+        connection
+            .send_lines_for("bob", &lines, false, true, Some(ConversationId(42)))
+            .unwrap();
+        connection
+            .send_private_message("bob", "solo", false)
+            .unwrap();
+        connection.send_message("#control", "end", false).unwrap();
+        typed.send(()).unwrap();
+        if leave.is_some() {
+            wait_for_event(&mut connection, "the notice of dropped lines", |event| {
+                matches!(
+                    event,
+                    Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line))
+                        if line.starts_with("3 waiting line(s) not sent")
+                )
+                .then_some(())
+            });
+        }
+        assert_eq!(server.join().unwrap(), expected);
+    }
+}

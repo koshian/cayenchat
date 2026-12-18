@@ -3570,14 +3570,32 @@ impl Worker {
 
     /// A nickname change or QUIT ends the identity addressed by a waiting
     /// paste. Do not let those lines reach a later holder of the same name.
+    /// This covers the commands held during an alive check as well.
     fn drop_paced_to(&mut self, nickname: &str) -> usize {
         let mapping = self.isupport.casemapping;
-        let before = self.paced.len();
-        self.paced.retain(|line| {
-            !matches!(line, Outgoing::Message { target, .. }
+        let to_user = |line: &Outgoing| {
+            matches!(line, Outgoing::Message { target, .. }
                 if valid_nickname(target) && mapping.same(target, nickname))
+        };
+        let before = self.paced.len();
+        self.paced.retain(|line| !to_user(line));
+        let mut dropped = before - self.paced.len();
+        let mut held = std::mem::take(&mut self.held);
+        held.retain_mut(|command| match command {
+            Outgoing::Lines(lines) => {
+                let before = lines.len();
+                lines.retain(|line| !to_user(line));
+                dropped += before - lines.len();
+                !lines.is_empty()
+            }
+            other if to_user(other) => {
+                dropped += 1;
+                false
+            }
+            _ => true,
         });
-        before - self.paced.len()
+        self.held = held;
+        dropped
     }
 
     /// Queues pasted lines behind any still waiting and sends those due.
