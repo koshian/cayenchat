@@ -74,6 +74,14 @@ impl PresenceIndex {
     /// Starts a fresh presence bucket for one own JOIN spelling.
     pub(crate) fn own_join(&mut self, channel: &str) {
         let key = self.channel_key(channel);
+        if !self.channels.contains_key(&key)
+            && self
+                .folded_channels
+                .get(&self.casemapping.fold(channel))
+                .is_some_and(|matches| matches.len() > 1)
+        {
+            return;
+        }
         if let Some(old_key) = self.resolve_channel_key(channel)
             && let Some(old) = self.channels.remove(&old_key)
         {

@@ -194,9 +194,22 @@ impl MemberTable {
         }
     }
 
+    /// Whether `channel` has no exact spelling but folds like several joined
+    /// ones, so no single roster can be named for it.
+    fn is_ambiguous(&self, channel: &str) -> bool {
+        !self.channels.contains_key(&self.channel_key(channel))
+            && self
+                .folded_channels
+                .get(&self.mapping.fold(channel))
+                .is_some_and(|matches| matches.len() > 1)
+    }
+
     /// Our own JOIN: a new, empty table for `channel`, whatever an earlier
-    /// stay left.
+    /// stay left. An ambiguous spelling changes nothing and returns false.
     pub(crate) fn own_join(&mut self, channel: &str) -> bool {
+        if self.is_ambiguous(channel) {
+            return false;
+        }
         let key = self.channel_key(channel);
         if let Some(old) = self.resolve_channel_key(channel) {
             self.forget_key(&old);
@@ -649,6 +662,29 @@ mod tests {
         assert_eq!(table.len("#room["), Some(1));
         assert_eq!(table.part("#room[", "alice").as_deref(), Some("alice"));
         assert_eq!(table.len("#room["), Some(0));
+    }
+
+    #[test]
+    fn an_ambiguous_own_join_changes_nothing() {
+        let mut table = MemberTable::default();
+        table.rekey(CaseMapping::Ascii);
+        table.own_join("#room[");
+        table.names_reply("#room[", "alice", &Prefixes::default());
+        table.own_join("#room{");
+        table.names_reply("#room{", "bob", &Prefixes::default());
+        table.rekey(CaseMapping::Rfc1459);
+
+        assert!(!table.own_join("#ROOM{"));
+        assert_eq!(table.channel_names().len(), 2);
+        assert_eq!(table.len("#room["), Some(1));
+        assert_eq!(table.len("#room{"), Some(1));
+
+        table.forget_channel("#room[");
+        assert_eq!(table.channel_names().len(), 1);
+        assert_eq!(table.part("#room{", "bob").as_deref(), Some("bob"));
+        // One row left: the folded spelling now resolves uniquely.
+        assert!(table.own_join("#ROOM{"));
+        assert_eq!(table.channel_names().len(), 1);
     }
 
     #[test]
