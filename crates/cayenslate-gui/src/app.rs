@@ -354,7 +354,7 @@ fn open_settings_window(app: WeakEntity<Cayenslate>, cx: &mut App) {
         },
         move |window, cx| {
             follow_appearance(window, cx);
-            cx.new(|cx| SettingsView::new(app, cx))
+            cx.new(|cx| SettingsView::new(app, window, cx))
         },
     );
     match opened {
