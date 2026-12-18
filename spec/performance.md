@@ -2337,4 +2337,3 @@ before the unrelated translation helper merge.
 
 The event median fell and its p95 rose. This single debug run is a smoke
 check only. Release performance and large channel lists remain unmeasured.
-
