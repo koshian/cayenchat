@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 use cayenchat_app::NetworkConfig;
-use cayenchat_model::names::NameRule;
+use cayenchat_model::{MemberChange, names::NameRule};
 fn dispatch(
     ids: &mut ConversationIds,
     state: &mut AppState,
@@ -36,17 +36,26 @@ fn join(channel: &str) -> app::Event {
     app::Event::Joined {
         channel: channel.into(),
         replayed: false,
-        line: format!("joined {channel}"),
+    }
+}
+
+/// A change to `channel`'s member list that comes with an activity.
+fn list_change(channel: &str, change: cayenchat_model::MemberChange) -> app::Event {
+    app::Event::ChannelActivity {
+        channel: channel.into(),
+        actor: "someone".into(),
+        change: cayenchat_app::ActivityChange::Joined { mask: None },
+        members: vec![change],
+        meta: cayenchat_app::MessageMeta::live(),
     }
 }
 
 fn part(channel: &str) -> app::Event {
     app::Event::OwnParted {
         channel: channel.into(),
-        line: format!("left {channel}"),
-        activity: format!("left {channel}"),
+        actor: "me".into(),
+        reason: None,
         meta: cayenchat_app::MessageMeta::live(),
-        log: Vec::new(),
     }
 }
 
@@ -287,15 +296,19 @@ fn leaving_one_of_two_channels_keeps_the_selection_clean_in_the_other() {
                     .collect(),
             };
             let event = match update {
-                "left" => app::Event::MemberLeft {
-                    channel: stays.into(),
-                    nickname: chosen.clone(),
-                },
-                "renamed" => app::Event::MemberRenamed {
-                    channel: stays.into(),
-                    from: chosen.clone(),
-                    to: "renamed".into(),
-                },
+                "left" => list_change(
+                    stays,
+                    MemberChange::Left {
+                        nickname: chosen.clone(),
+                    },
+                ),
+                "renamed" => list_change(
+                    stays,
+                    MemberChange::Renamed {
+                        from: chosen.clone(),
+                        to: "renamed".into(),
+                    },
+                ),
                 _ => names(&["bob"]),
             };
             let effects = if update == "names-skipped" {
@@ -320,10 +333,12 @@ fn leaving_one_of_two_channels_keeps_the_selection_clean_in_the_other() {
                 &mut p.ids,
                 &mut p.state,
                 network,
-                app::Event::MemberJoined {
-                    channel: stays.into(),
-                    nickname: chosen.clone(),
-                },
+                list_change(
+                    stays,
+                    MemberChange::Joined {
+                        nickname: chosen.clone(),
+                    },
+                ),
             );
             let members = p.state.conversation(remaining).unwrap().members.clone();
             for member in &members {
@@ -349,13 +364,13 @@ fn own_part_activity_and_join_failure_go_to_the_resolved_channel() {
         network,
         app::Event::ChannelActivity {
             channel: "#room[".into(),
-            text: "alice joined".into(),
-            level: ActivityLevel::Note,
+            actor: "alice".into(),
+            change: cayenchat_app::ActivityChange::Joined { mask: None },
+            members: Vec::new(),
             meta: cayenchat_app::MessageMeta::live(),
-            log: Vec::new(),
         },
     );
-    assert!(effects.is_empty());
+    assert_eq!(logged_lines(&effects), 1);
     assert_eq!(p.state.conversation(p.curly).unwrap().messages.len(), 1);
     assert!(p.state.conversation(p.square).unwrap().messages.is_empty());
 
@@ -369,10 +384,13 @@ fn own_part_activity_and_join_failure_go_to_the_resolved_channel() {
         network,
         app::Event::ChannelActivity {
             channel: "#room{".into(),
-            text: "join refused".into(),
-            level: ActivityLevel::JoinFailed,
+            actor: "server".into(),
+            change: cayenchat_app::ActivityChange::JoinFailed {
+                banned: false,
+                reason: "full".into(),
+            },
+            members: Vec::new(),
             meta: cayenchat_app::MessageMeta::live(),
-            log: Vec::new(),
         },
     );
     assert_eq!(
@@ -407,7 +425,6 @@ fn self_kick_activity_uses_the_id_resolved_before_membership_ended() {
         network,
         app::Event::Parted {
             channel: "#room[".into(),
-            line: "kicked from #room[".into(),
         },
     );
     dispatch(
@@ -416,10 +433,14 @@ fn self_kick_activity_uses_the_id_resolved_before_membership_ended() {
         network,
         app::Event::ChannelActivity {
             channel: "#room[".into(),
-            text: "me was kicked".into(),
-            level: ActivityLevel::Alert,
+            actor: "op".into(),
+            change: cayenchat_app::ActivityChange::Kicked {
+                target: "me".into(),
+                reason: None,
+                own: true,
+            },
+            members: Vec::new(),
             meta: cayenchat_app::MessageMeta::live(),
-            log: Vec::new(),
         },
     );
     assert!(!p.state.is_active_channel(p.square));
@@ -653,7 +674,6 @@ fn rename_collision_preserves_both_histories_and_only_the_new_owner_gets_message
         app::Event::UserNickChanged {
             from: "alice".into(),
             to: "bob".into(),
-            line: "rename".into(),
         },
         app::Event::SessionEnded,
         app::Event::SigningIn {
@@ -764,7 +784,6 @@ fn history_follows_the_id_even_after_a_rename_and_reuse_of_the_old_nick() {
         app::Event::UserNickChanged {
             from: "alice".into(),
             to: "bob".into(),
-            line: "rename".into(),
         },
         app::Event::PrivateMessage(message("alice")),
         app::Event::HistoryLine {
@@ -832,4 +851,31 @@ fn offline_channel_keeps_its_id_until_removal_and_late_history_cannot_reopen_it(
     assert!(state.conversations().is_empty());
     dispatch(&mut ids, &mut state, net, join("#chat"));
     assert_ne!(state.conversations()[0].id, offline);
+}
+
+fn logged_lines(effects: &[Effect]) -> usize {
+    effects
+        .iter()
+        .filter(|effect| matches!(effect, Effect::Log(_)))
+        .count()
+}
+
+#[::core::prelude::v1::test]
+fn the_current_member_list_logs_no_joins() {
+    let mut p = pair(NetworkId(42));
+    let network = p.network;
+    dispatch(&mut p.ids, &mut p.state, network, join("#room["));
+    let effects = dispatch(
+        &mut p.ids,
+        &mut p.state,
+        network,
+        app::Event::Members {
+            channel: "#room[".into(),
+            members: vec![
+                cayenchat_model::Member::plain("alice"),
+                cayenchat_model::Member::plain("bob"),
+            ],
+        },
+    );
+    assert_eq!(logged_lines(&effects), 0);
 }

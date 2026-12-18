@@ -49,7 +49,6 @@ fn joined(channel: &str) -> Event {
     Event::Joined {
         channel: channel.into(),
         replayed: false,
-        line: format!("joined {channel}"),
     }
 }
 
