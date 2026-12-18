@@ -78,6 +78,7 @@ fn refused(channel: &str, bad_key: bool) -> Event {
         },
         server_time: None,
         replayed: false,
+        members: Vec::new(),
     })
 }
 

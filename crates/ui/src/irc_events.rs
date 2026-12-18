@@ -64,11 +64,13 @@ fn activity_event(
     kind: ChannelActivityKind,
     server_time: Option<std::time::SystemTime>,
     replayed: bool,
+    members: Vec<cayenchat_model::MemberChange>,
 ) -> app::Event {
     app::Event::ChannelActivity {
         channel,
         actor,
         change: activity_change(kind),
+        members,
         meta: MessageMeta {
             server_time,
             ..MessageMeta::with_provenance(event_provenance(replayed))
@@ -172,7 +174,7 @@ impl ChatWindow {
         }
     }
 
-    pub(crate) fn run_effect(&mut self, network: NetworkId, effect: Effect, cx: &mut App) {
+    fn run_effect(&mut self, network: NetworkId, effect: Effect, cx: &mut App) {
         match effect {
             Effect::Received(received) => self.announce(network, received),
             Effect::Log(line) => self.write_log_line(network, line),
@@ -343,17 +345,24 @@ impl ChatWindow {
             list.avatar_event_affects(self, network, &event)
         });
         let log_avatar_changed = self.log_avatar_event_affects(network, &event);
-        // Our own part is a fact with no words; the server tab's note of it
-        // is the window's own wording.
-        let own_part_note = match &event {
-            Event::Channel(cayenchat_irc_core::ChannelEvent::OwnParted { channel, .. }) => {
-                Some(self.i18n.event_parted(channel))
+        // Our own joins, parts and renames are facts with no words; the
+        // server tab's note of each is the window's own wording.
+        let own_note = match &event {
+            Event::Channel(
+                cayenchat_irc_core::ChannelEvent::OwnParted { channel, .. }
+                | cayenchat_irc_core::ChannelEvent::Parted { channel },
+            ) => Some(self.i18n.event_parted(channel)),
+            Event::Channel(cayenchat_irc_core::ChannelEvent::Joined { channel }) => {
+                Some(self.i18n.event_joined(channel))
+            }
+            Event::Connection(cayenchat_irc_core::ConnectionEvent::NickChanged { nickname }) => {
+                Some(self.i18n.event_nick_changed(nickname))
             }
             _ => None,
         };
         if let Some(event) = self.translate_event(network, event, cx) {
             self.apply_event(network, event, cx);
-            if let Some(note) = own_part_note {
+            if let Some(note) = own_note {
                 self.apply_event(network, app::Event::ServerNotice(note), cx);
             }
             if avatar_event && self.avatars_shown(network) && log_avatar_changed {
@@ -505,10 +514,7 @@ impl ChatWindow {
                     nickname,
                 }
             }
-            E::NickChanged { nickname } => app::Event::NickChanged {
-                line: self.i18n.event_nick_changed(&nickname),
-                nickname,
-            },
+            E::NickChanged { nickname } => app::Event::NickChanged { nickname },
             E::RealNameChanged { realname } => {
                 app::Event::ServerNotice(self.i18n.event_realname_changed(&realname))
             }
@@ -577,7 +583,6 @@ impl ChatWindow {
 
         Some(match event {
             E::Joined { channel } => app::Event::Joined {
-                line: self.i18n.event_joined(&channel),
                 channel,
                 replayed: false,
             },
@@ -607,10 +612,7 @@ impl ChatWindow {
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.pending_parts.remove(&folded);
                 }
-                app::Event::Parted {
-                    line: self.i18n.event_parted(&channel),
-                    channel,
-                }
+                app::Event::Parted { channel }
             }
             E::OwnParted {
                 channel,
@@ -655,19 +657,14 @@ impl ChatWindow {
                 kind,
                 server_time,
                 replayed,
-            } => activity_event(channel, actor, kind, server_time, replayed),
+                members,
+            } => activity_event(channel, actor, kind, server_time, replayed, members),
             E::UserNickChanged { from, to } => app::Event::UserNickChanged { from, to },
             E::UserQuit { nickname, reason } => app::Event::UserQuit { nickname, reason },
             E::Names { channel, users } => app::Event::Members {
                 channel,
                 members: users,
             },
-            E::MemberJoined { channel, nickname } => app::Event::MemberJoined { channel, nickname },
-            E::MemberLeft { channel, nickname } => app::Event::MemberLeft { channel, nickname },
-            E::MemberRenamed { channel, from, to } => {
-                app::Event::MemberRenamed { channel, from, to }
-            }
-            E::MemberRole { channel, member } => app::Event::MemberRole { channel, member },
             E::UserAccount {
                 nickname,
                 account,

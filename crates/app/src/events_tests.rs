@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-use cayenchat_model::Message;
+use cayenchat_model::{MemberChange, Message};
 
 use super::*;
 use crate::{NetworkConfig, test_rules};
@@ -105,7 +105,6 @@ fn joined(channel: &str) -> Event {
     Event::Joined {
         channel: channel.into(),
         replayed: false,
-        line: format!("joined {channel}"),
     }
 }
 
@@ -140,7 +139,6 @@ fn part_after_casemapping_change_clears_the_exact_channel_row() {
         Some(curly),
         Event::Parted {
             channel: "#room{".into(),
-            line: "me left #room{".into(),
         },
     );
 
@@ -226,6 +224,7 @@ fn own_part_activity_stays_with_departed_row_without_cross_event_state() {
             channel: "#room{".into(),
             actor: "bob".into(),
             change: ActivityChange::Left { reason: None },
+            members: Vec::new(),
             meta: MessageMeta::live(),
         },
     );
@@ -269,6 +268,7 @@ fn activity_uses_the_folded_channel_row_when_exact_row_is_unjoined() {
             channel: "#room{".into(),
             actor: "bob".into(),
             change: ActivityChange::Left { reason: None },
+            members: Vec::new(),
             meta: MessageMeta::live(),
         },
     );
@@ -315,7 +315,6 @@ fn part_clears_the_only_joined_folded_channel_when_exact_row_is_unjoined() {
         Some(square),
         Event::Parted {
             channel: "#room{".into(),
-            line: "me left #room{".into(),
         },
     );
 
@@ -505,7 +504,6 @@ fn older_history_stays_with_its_conversation_when_name_rules_change() {
         Some(second),
         Event::Parted {
             channel: "#room{".into(),
-            line: "parted #room{".into(),
         },
     );
     assert_eq!(effects, [Effect::Parted(second)]);
@@ -613,7 +611,6 @@ fn part_after_older_history_completion_targets_the_named_conversation() {
         Some(second),
         Event::Parted {
             channel: "#room{".into(),
-            line: "parted #room{".into(),
         },
     );
     assert_eq!(effects, [Effect::Parted(second)]);
@@ -653,7 +650,6 @@ fn part_with_an_equivalent_spelling_cancels_the_unique_joined_history_request() 
         Some(square),
         Event::Parted {
             channel: "#room{".into(),
-            line: "parted #room{".into(),
         },
     );
     assert_eq!(effects, [Effect::Parted(square)]);
@@ -757,7 +753,6 @@ fn part_after_history_completion_with_an_equivalent_spelling_stops_the_next_page
         Some(square),
         Event::Parted {
             channel: "#room{".into(),
-            line: "parted #room{".into(),
         },
     );
     assert_eq!(effects, [Effect::Parted(square)]);
@@ -892,10 +887,9 @@ fn joins_leaves_and_members() {
         apply(
             &mut state,
             A,
-            Event::MemberJoined {
-                channel: "#a".into(),
-                nickname: "eve".into(),
-            },
+            list_change(MemberChange::Joined {
+                nickname: "eve".into()
+            }),
         )
         .is_empty()
     );
@@ -909,20 +903,18 @@ fn joins_leaves_and_members() {
     let effects = apply(
         &mut state,
         A,
-        Event::MemberRenamed {
-            channel: "#a".into(),
+        list_change(MemberChange::Renamed {
             from: "eve".into(),
             to: "eva".into(),
-        },
+        }),
     );
     assert_eq!(effects, [Effect::MembersChanged(a)]);
     let effects = apply(
         &mut state,
         A,
-        Event::MemberLeft {
-            channel: "#a".into(),
+        list_change(MemberChange::Left {
             nickname: "bob".into(),
-        },
+        }),
     );
     assert_eq!(effects, [Effect::MembersChanged(a)]);
     let members: Vec<_> = state.conversation(a).unwrap().members.clone();
@@ -932,7 +924,6 @@ fn joins_leaves_and_members() {
         A,
         Event::Parted {
             channel: "#a".into(),
-            line: "parted #a".into(),
         },
     );
     assert_eq!(effects, [Effect::Parted(a)]);
@@ -941,7 +932,18 @@ fn joins_leaves_and_members() {
         state.conversation(a).unwrap().members_revision,
         joined_revision + 3
     );
-    assert_eq!(server_texts(&state).last().unwrap(), "parted #a");
+}
+
+/// A change to `#a`'s list that comes with a replayed activity, which logs
+/// nothing, so only the list change shows in the effects.
+fn list_change(change: MemberChange) -> Event {
+    Event::ChannelActivity {
+        channel: "#a".into(),
+        actor: "x".into(),
+        change: ActivityChange::Joined { mask: None },
+        members: vec![change],
+        meta: MessageMeta::with_provenance(Provenance::Replayed),
+    }
 }
 
 #[test]
@@ -1001,6 +1003,7 @@ fn channel_activity_is_logged_and_a_refused_join_is_shown() {
             channel: "#a".into(),
             actor: "bob".into(),
             change: ActivityChange::Joined { mask: None },
+            members: Vec::new(),
             meta: MessageMeta::live(),
         },
     );
@@ -1029,6 +1032,7 @@ fn channel_activity_is_logged_and_a_refused_join_is_shown() {
                 banned: false,
                 reason: "full".into(),
             },
+            members: Vec::new(),
             meta: MessageMeta::live(),
         },
     );
@@ -1255,6 +1259,7 @@ fn a_replayed_activity_is_shown_but_not_logged_again() {
         channel: "#a".into(),
         actor: "bob".into(),
         change: ActivityChange::Joined { mask: None },
+        members: Vec::new(),
         meta,
     };
     let live = apply(&mut state, A, activity(MessageMeta::live()));

@@ -206,10 +206,14 @@ ID を使う。どの場合も別のネットワークの同名会話には影�
 現在値の設定は同じ値を再適用しても結果が変わらない。例えば参加者一覧を受け取っても
 全員がいま参加したことにはならない。実際の参加は一つの事実として受け取り、
 メンバー管理、ログ、表示がそれぞれ利用する。入退室・改名・権限変更の事実は、ログ保存の設定や表示言語で内容を変えない。
-Adapter は当事者と変更内容（`app` の `ActivityChange`）を会話 ID とともに渡し、翻訳済みの文やログ行は入力に含めない
-（自分の PART も同じ）。表示文とログに残す行は `app` がその一つの事実から作り、ファイルへ書くかどうかは書き込む側のホストが決める。
-メンバー一覧を更新する `MemberJoined` などは、NAMES 中の入退室や権限保持の規則が IRC 側にあるため、Adapter が同じ IRC の出来事から
-別の構造化されたイベントとして続けて渡す。複数の表示先が同じ ID に適用しても、ホストが実行する記録は自分の適用の分だけである。
+Adapter は当事者と変更内容（`app` の `ActivityChange`）、およびそれが会話のメンバー一覧に起こした変更
+（`model` の `MemberChange`）を一つの `ChannelActivity` として会話 ID とともに渡し、翻訳済みの文やログ行は入力に含めない
+（自分の JOIN・PART・改名の状態更新も同じで、サーバータブの文はホストが別に作る）。
+表示文とログに残す行は `app` がその一つの事実から作り、メンバー一覧も同じ事実の `MemberChange` で更新する。
+NAMES 中の入退室、役割の保持、人数の上限といった一覧の規則は IRC 側（`irc-core` の `RosterTracker`）に残し、
+結果の差分だけを渡す（一覧に既にいる人の JOIN は差分なし、履歴は差分なし）。
+ファイルへ書くかどうかは書き込む側のホストが決める。複数のビューは一つの `AppState` を共有し、
+イベントは一度だけ適用されるので、ホストが実行する記録はビューの数に関わらず一度である。
 要求した履歴やサーバーからの再生は
 既存の `Provenance` で区別し、UI の初期同期と混同しない。
 IRC のヒストリーバッチ内の JOIN・PART・KICK・QUIT・NICK・MODE は過去の出来事であり、
@@ -225,7 +229,7 @@ IRC のヒストリーバッチ内の JOIN・PART・KICK・QUIT・NICK・MODE �
 | --- | --- |
 | `SigningIn`, `Online`, `Disconnected`, `SessionEnded` | `Connecting` を含む接続状態を届ける。接続終了の後始末や再接続はホストで一度だけ行う。 |
 | `Joined`, `Parted`, `JoinRefusedQuietly`, `Topic` | 参加状態、トピックと変更、要求結果を区別する。選択の移動やエラーの見せ方は要求元が決める。 |
-| `Members`, `MemberJoined`, `MemberLeft`, `MemberRenamed`, `MemberRole`, `NickChanged`, `UserNickChanged`, `UserQuit` | 一覧と変更を区別する。プロトコルの名前照合や役割の解釈は Adapter で行う。 |
+| `Members`, `NickChanged`, `UserNickChanged`, `UserQuit` | 一覧と変更を区別する。一覧の変更は `ChannelActivity` の `MemberChange` として届く。プロトコルの名前照合や役割の解釈は Adapter で行う。 |
 | `ChannelMessage`, `PrivateMessage`, `OwnPrivateMessage`, `ChannelActivity` | 会話 ID、発言者、内容または出来事を伝える。ログ保存設定で事実を変えない。翻訳と注目表示は各 UI が決め、OS 通知はホストが一度だけ判断・実行する。 |
 | `HistoryRequested`, `HistoryLine`, `HistoryEnded`, `HistoryAvailable`, `OlderHistoryEnded` | 会話単位の履歴と取得結果を伝える。上流の履歴取得能力とホストの保持範囲は別に扱う。 |
 | `OutgoingAccepted`, `OutgoingConfirmed`, `OutgoingFailed` | 送信要求と行の対応をホストで管理し、確定・失敗は同じ行に反映する。 |

@@ -14,7 +14,7 @@ use std::{
 };
 
 use cayenchat_model::{
-    ConversationId, ConversationKind, Member, NetworkId, Provenance, names::NameRule,
+    ConversationId, ConversationKind, Member, MemberChange, NetworkId, Provenance, names::NameRule,
 };
 
 use crate::{
@@ -72,7 +72,6 @@ pub enum Event {
     Joined {
         channel: String,
         replayed: bool,
-        line: String,
     },
     /// A join was refused and the host answers it itself: nothing is logged.
     JoinRefusedQuietly {
@@ -80,7 +79,6 @@ pub enum Event {
     },
     Parted {
         channel: String,
-        line: String,
     },
     /// Our own departure and its channel activity, kept atomic across servers.
     OwnParted {
@@ -96,7 +94,6 @@ pub enum Event {
     /// Our own nickname changed.
     NickChanged {
         nickname: String,
-        line: String,
     },
     ChannelMessage {
         channel: String,
@@ -113,11 +110,14 @@ pub enum Event {
     },
     /// `actor` did `change` in a channel. The words shown and the lines a
     /// log keeps are made from it ([`ActivityChange`]); a replayed one is
-    /// shown but not logged again.
+    /// shown but not logged again. `members` is how the same activity
+    /// changed the channel's member list, applied under the same
+    /// conversation; a replayed activity has none.
     ChannelActivity {
         channel: String,
         actor: String,
         change: ActivityChange,
+        members: Vec<MemberChange>,
         meta: MessageMeta,
     },
     /// Another user changed nickname; a private conversation with them notes
@@ -134,23 +134,6 @@ pub enum Event {
     Members {
         channel: String,
         members: Vec<Member>,
-    },
-    MemberJoined {
-        channel: String,
-        nickname: String,
-    },
-    MemberLeft {
-        channel: String,
-        nickname: String,
-    },
-    MemberRenamed {
-        channel: String,
-        from: String,
-        to: String,
-    },
-    MemberRole {
-        channel: String,
-        member: Member,
     },
     Topic {
         channel: String,
@@ -584,6 +567,27 @@ impl AppState {
         }
     }
 
+    fn member_change_for(
+        &mut self,
+        network: NetworkId,
+        id: ConversationId,
+        change: MemberChange,
+        effects: &mut Vec<Effect>,
+    ) {
+        match change {
+            MemberChange::Joined { nickname } => self.member_joined_for(network, id, &nickname),
+            MemberChange::Left { nickname } => {
+                self.member_left_for(network, id, &nickname);
+                effects.push(Effect::MembersChanged(id));
+            }
+            MemberChange::Renamed { from, to } => {
+                self.member_renamed_for(network, id, &from, &to);
+                effects.push(Effect::MembersChanged(id));
+            }
+            MemberChange::Role(member) => self.member_role_for(network, id, member),
+        }
+    }
+
     /// Apply an event to the adapter's destination on this network.
     pub fn apply(
         &mut self,
@@ -666,11 +670,7 @@ impl AppState {
                 }
                 self.append_server_message(network, line);
             }
-            Event::Joined {
-                channel,
-                replayed,
-                line,
-            } => {
+            Event::Joined { channel, replayed } => {
                 let folded = self.name_rule(network).fold(&channel);
                 self.session_mut(network).pending_joins.remove(&folded);
                 if let Some(id) = channel_id
@@ -679,17 +679,15 @@ impl AppState {
                 {
                     self.join_confirmed_for(network, &channel, Some(id), &mut effects);
                 }
-                self.append_server_message(network, line);
             }
             Event::JoinRefusedQuietly { channel } => {
                 self.join_refused(network, &channel);
             }
 
-            Event::Parted { line, .. } => {
+            Event::Parted { .. } => {
                 if let Some(id) = channel_id.filter(|id| self.parted_channel_for(network, *id)) {
                     effects.push(Effect::Parted(id));
                 }
-                self.append_server_message(network, line);
             }
             Event::OwnParted {
                 channel,
@@ -711,39 +709,25 @@ impl AppState {
                 channel,
                 actor,
                 change,
+                members,
                 meta,
-            } => self.channel_activity_for(
-                network,
-                channel_id,
-                (channel, actor, change, meta),
-                &mut effects,
-            ),
+            } => {
+                self.channel_activity_for(
+                    network,
+                    channel_id,
+                    (channel, actor, change, meta),
+                    &mut effects,
+                );
+                if let Some(id) = channel_id {
+                    for member in members {
+                        self.member_change_for(network, id, member, &mut effects);
+                    }
+                }
+            }
             Event::Members { members, .. } => {
                 if let Some(id) = channel_id {
                     self.set_members_for(network, id, members);
                     effects.push(Effect::MembersChanged(id));
-                }
-            }
-            Event::MemberJoined { nickname, .. } => {
-                if let Some(id) = channel_id {
-                    self.member_joined_for(network, id, &nickname);
-                }
-            }
-            Event::MemberLeft { nickname, .. } => {
-                if let Some(id) = channel_id {
-                    self.member_left_for(network, id, &nickname);
-                    effects.push(Effect::MembersChanged(id));
-                }
-            }
-            Event::MemberRenamed { from, to, .. } => {
-                if let Some(id) = channel_id {
-                    self.member_renamed_for(network, id, &from, &to);
-                    effects.push(Effect::MembersChanged(id));
-                }
-            }
-            Event::MemberRole { member, .. } => {
-                if let Some(id) = channel_id {
-                    self.member_role_for(network, id, member);
                 }
             }
             Event::Topic {
@@ -766,10 +750,7 @@ impl AppState {
                     }
                 }
             }
-            Event::NickChanged { nickname, line } => {
-                self.set_own_nickname(network, nickname);
-                self.append_server_message(network, line);
-            }
+            Event::NickChanged { nickname } => self.set_own_nickname(network, nickname),
 
             Event::ChannelMessage { channel, message } => match channel_id {
                 Some(id) => self.apply_channel_message_to(

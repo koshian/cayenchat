@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 use cayenchat_app::NetworkConfig;
-use cayenchat_model::names::NameRule;
+use cayenchat_model::{MemberChange, names::NameRule};
 fn dispatch(
     ids: &mut ConversationIds,
     state: &mut AppState,
@@ -36,7 +36,17 @@ fn join(channel: &str) -> app::Event {
     app::Event::Joined {
         channel: channel.into(),
         replayed: false,
-        line: format!("joined {channel}"),
+    }
+}
+
+/// A change to `channel`'s member list that comes with an activity.
+fn list_change(channel: &str, change: cayenchat_model::MemberChange) -> app::Event {
+    app::Event::ChannelActivity {
+        channel: channel.into(),
+        actor: "someone".into(),
+        change: cayenchat_app::ActivityChange::Joined { mask: None },
+        members: vec![change],
+        meta: cayenchat_app::MessageMeta::live(),
     }
 }
 
@@ -286,15 +296,19 @@ fn leaving_one_of_two_channels_keeps_the_selection_clean_in_the_other() {
                     .collect(),
             };
             let event = match update {
-                "left" => app::Event::MemberLeft {
-                    channel: stays.into(),
-                    nickname: chosen.clone(),
-                },
-                "renamed" => app::Event::MemberRenamed {
-                    channel: stays.into(),
-                    from: chosen.clone(),
-                    to: "renamed".into(),
-                },
+                "left" => list_change(
+                    stays,
+                    MemberChange::Left {
+                        nickname: chosen.clone(),
+                    },
+                ),
+                "renamed" => list_change(
+                    stays,
+                    MemberChange::Renamed {
+                        from: chosen.clone(),
+                        to: "renamed".into(),
+                    },
+                ),
                 _ => names(&["bob"]),
             };
             let effects = if update == "names-skipped" {
@@ -319,10 +333,12 @@ fn leaving_one_of_two_channels_keeps_the_selection_clean_in_the_other() {
                 &mut p.ids,
                 &mut p.state,
                 network,
-                app::Event::MemberJoined {
-                    channel: stays.into(),
-                    nickname: chosen.clone(),
-                },
+                list_change(
+                    stays,
+                    MemberChange::Joined {
+                        nickname: chosen.clone(),
+                    },
+                ),
             );
             let members = p.state.conversation(remaining).unwrap().members.clone();
             for member in &members {
@@ -350,6 +366,7 @@ fn own_part_activity_and_join_failure_go_to_the_resolved_channel() {
             channel: "#room[".into(),
             actor: "alice".into(),
             change: cayenchat_app::ActivityChange::Joined { mask: None },
+            members: Vec::new(),
             meta: cayenchat_app::MessageMeta::live(),
         },
     );
@@ -372,6 +389,7 @@ fn own_part_activity_and_join_failure_go_to_the_resolved_channel() {
                 banned: false,
                 reason: "full".into(),
             },
+            members: Vec::new(),
             meta: cayenchat_app::MessageMeta::live(),
         },
     );
@@ -407,7 +425,6 @@ fn self_kick_activity_uses_the_id_resolved_before_membership_ended() {
         network,
         app::Event::Parted {
             channel: "#room[".into(),
-            line: "kicked from #room[".into(),
         },
     );
     dispatch(
@@ -422,6 +439,7 @@ fn self_kick_activity_uses_the_id_resolved_before_membership_ended() {
                 reason: None,
                 own: true,
             },
+            members: Vec::new(),
             meta: cayenchat_app::MessageMeta::live(),
         },
     );
