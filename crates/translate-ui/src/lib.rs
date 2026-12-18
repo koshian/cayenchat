@@ -9,6 +9,7 @@ pub mod pair;
 pub mod panel;
 #[cfg(target_os = "windows")]
 pub mod process_mta;
+pub mod service;
 pub mod settings;
 pub mod state;
 

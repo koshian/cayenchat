@@ -22,7 +22,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::translation::DeviceStatus;
-use cayenchat_storage::{CredentialError, SecretKey, TranslationBackend};
+use cayenchat_storage::{CredentialError, SecretKey, TranslationBackend, TranslationDevice};
+use cayenchat_translate::daemon::{DeviceChoice, Update};
 use cayenchat_translate::download::{self, DownloadError, Phase, Progress};
 use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA, ModelStore};
 use cayenchat_translate::openai::{self, ServerUrlError};
@@ -51,6 +52,7 @@ type Install = Box<dyn FnOnce(&CancelToken) -> Result<(), DownloadError>>;
 use cayenchat_translate_ui::kit::{
     KeyControls, ServerRows, ServerState, key_controls, server_items,
 };
+use cayenchat_translate_ui::service::{self, Shared};
 use cayenchat_translate_ui::settings::{
     BackendChoice, ModelActionHandler, ModelRowLabels, ModelStatusTexts, ServerField,
     ServerKeyStatus, ServerSettings, model_status, size_text,
@@ -71,6 +73,9 @@ pub(crate) struct TranslationSettings {
     /// The last change of the `cayenslate` link failed (macOS).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) command_failed: bool,
+    /// The default model and the device, which the daemon keeps and
+    /// Cayenslate shows too (D131).
+    service: Shared,
 }
 
 fn slot(model: ModelId) -> usize {
@@ -91,6 +96,7 @@ impl TranslationSettings {
             consent_closing: None,
             consent_close_generation: 0,
             command_failed: false,
+            service: Shared::default(),
         }
     }
 
@@ -192,6 +198,39 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// Sends `update` (the default one only reads) to the daemon, which keeps
+    /// the default model and the device. With its answer the chat's own copy
+    /// of them in the settings follows, which the translations of this app
+    /// use.
+    fn ask_service(&mut self, update: Update, cx: &mut Context<Self>) {
+        let Some((client, _)) = translate_daemon::daemon() else {
+            return;
+        };
+        service::ask(
+            self,
+            client,
+            update,
+            |this| &mut this.translation.service,
+            |this, settings, cx| {
+                let experimental = &mut this.settings.values.experimental;
+                let model = model_setting(settings.model);
+                let device = match settings.device {
+                    DeviceChoice::Cpu => TranslationDevice::Cpu,
+                    DeviceChoice::Auto => TranslationDevice::Auto,
+                    DeviceChoice::Gpu => TranslationDevice::Gpu,
+                };
+                if experimental.translation_model != model
+                    || experimental.translation_device != device
+                {
+                    experimental.translation_model = model;
+                    experimental.translation_device = device;
+                    this.save_translation(cx);
+                }
+            },
+            cx,
+        );
+    }
+
     /// The switch only says whether to translate: it starts no download and
     /// stops none.
     pub(crate) fn toggle_translation(&mut self, cx: &mut Context<Self>) {
@@ -216,6 +255,16 @@ impl SettingsWindow {
         }
         experimental.translation_set_up = true;
         self.save_translation(cx);
+        if none_before {
+            // The daemon keeps the default; Cayenslate sees it too.
+            self.ask_service(
+                Update {
+                    model: Some(model),
+                    device: None,
+                },
+                cx,
+            );
+        }
         let _ = self
             .owner
             .update(cx, |owner, _, cx| owner.translation_model_changed(cx));
@@ -226,6 +275,11 @@ impl SettingsWindow {
     /// be lost or added outside this window. A model being downloaded is left
     /// to its download.
     pub(crate) fn sync_translation_models(&mut self, cx: &mut Context<Self>) {
+        // The default model and the device may have been changed in
+        // Cayenslate since.
+        if self.settings.values.experimental.translation_backend == TranslationBackend::Local {
+            self.ask_service(Update::default(), cx);
+        }
         let on_disk = models_on_disk();
         let mut appeared = false;
         for model in ModelId::ALL {
@@ -621,8 +675,30 @@ impl SettingsWindow {
     /// fallback to the CPU as soon as a translation has loaded the model.
     fn device_items(&self, this: &WeakEntity<Self>) -> Vec<SettingItem> {
         let i18n = &self.i18n;
-        let mut items =
-            self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATION_DEVICE, this);
+        // The default model and the device are the daemon's (D131): the
+        // same rows are in Cayenslate.
+        let mut items = service::items(
+            this,
+            service::Host {
+                shared: |this: &SettingsWindow| &this.translation.service,
+                change: SettingsWindow::ask_service,
+            },
+            service::Labels {
+                shared_note: i18n.text(Key::TranslationSharedNote),
+                model_title: i18n.text(Key::TranslationDefaultModel),
+                model_hint: i18n.text(Key::TranslationDefaultModelHint),
+                device_title: i18n.text(Key::TranslationDevice),
+                device_hint: i18n.text(Key::TranslationDeviceHint),
+                models: ModelId::ALL
+                    .map(|model| (model, model_name(i18n, model)))
+                    .to_vec(),
+                devices: [
+                    i18n.text(Key::TranslationDeviceCpu),
+                    i18n.text(Key::TranslationDeviceAuto),
+                    i18n.text(Key::TranslationDeviceGpu),
+                ],
+            },
+        );
         items.push(
             field_item(
                 this,
@@ -890,9 +966,6 @@ impl SettingsWindow {
         let mut table = |table| items.extend(self.kit_table(table, this));
         use crate::settings_items as tables;
         table(tables::EXPERIMENTAL_TRANSLATION);
-        if models {
-            table(tables::EXPERIMENTAL_TRANSLATION_MODEL);
-        }
         table(tables::EXPERIMENTAL_TRANSLATE_SEND);
         if models {
             table(tables::EXPERIMENTAL_TRANSLATE_SEND_MODEL);
@@ -1577,8 +1650,9 @@ mod tests {
             let weak = form.downgrade();
             form.read_with(cx, |form, _| form.device_items(&weak).len())
         };
-        // The choice and the device in use.
-        assert_eq!(rows(&form, cx), 2);
+        // The note that the settings are shared, the default model, the device
+        // and the device in use.
+        assert_eq!(rows(&form, cx), 4);
         crate::support::scroll_settings_to(cx, "translation-device-in-use-NotLoaded");
         assert!(
             cx.debug_bounds("translation-device-in-use-NotLoaded")

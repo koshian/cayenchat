@@ -96,6 +96,18 @@ were; one that is unreadable or holds an unknown value gives the default, item
 by item. The settings are not migrated from the clients' own: the daemon
 starts from the defaults.
 
+The settings rows (#1707) are one shared part (`translate-ui::service`) in the
+existing translation settings of both clients, with a note that they are the
+same in CayenChat and Cayenslate. A window reads the daemon when its tab or
+window opens, shows the last answer, and sends a change as the one item it
+names; the answer of the last of several requests in flight is the one shown.
+Each client's own copy of the model and the device in its settings file now
+only follows what the daemon said (what its own translations send until the
+next look); the daemon, not that copy, is what the rows show. The clients'
+translations still name the model and the device explicitly, so a change made
+in the other client reaches them at their next look, not at their next
+translation; moving them to the daemon's defaults is left for later.
+
 ## D003 — LimeChat as behavioral reference
 
 **Status:** Accepted

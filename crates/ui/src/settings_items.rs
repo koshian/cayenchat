@@ -19,8 +19,7 @@ use cayenchat_storage::{
     ChannelNumberModifier, DEFAULT_LINE_HEIGHT_PERCENT, LinuxDisplay, MAX_BACKGROUND_BLUR_RADIUS,
     MAX_LINE_HEIGHT_PERCENT, MIN_BACKGROUND_BLUR_RADIUS, MIN_LINE_HEIGHT_PERCENT, MIN_PANE_OPACITY,
     MIN_URL_TOOLTIP_OPACITY, NoticeKey, SendKey, Settings, TextKeyTheme, ThemeMode,
-    TranslateSendKey, TranslationBackend, TranslationDevice, TranslationModel, TranslationTarget,
-    UnreadLogPosition,
+    TranslateSendKey, TranslationBackend, TranslationModel, TranslationTarget, UnreadLogPosition,
 };
 use gpui::{prelude::*, *};
 
@@ -585,29 +584,6 @@ pub(crate) const EXPERIMENTAL_TRANSLATION_BACKEND: &[Item] = &[Item::select(
 )
 .hint(Key::TranslationBackendHint)];
 
-/// Where the local model runs (#1468): shown only for the local model and in
-/// a build with the engine. The device the model actually uses is its own row
-/// (`translation_settings`).
-pub(crate) const EXPERIMENTAL_TRANSLATION_DEVICE: &[Item] = &[Item::select(
-    "translation-device",
-    Key::TranslationDevice,
-    &[
-        option!(
-            Key::TranslationDeviceCpu,
-            experimental.translation_device = TranslationDevice::Cpu
-        ),
-        option!(
-            Key::TranslationDeviceAuto,
-            experimental.translation_device = TranslationDevice::Auto
-        ),
-        option!(
-            Key::TranslationDeviceGpu,
-            experimental.translation_device = TranslationDevice::Gpu
-        ),
-    ],
-)
-.hint(Key::TranslationDeviceHint)];
-
 /// The external server's address and model ID (#1390). Kept as typed
 /// (trimmed); whether the address can be used is said below them and
 /// checked again where it is used. The API key is its own widget
@@ -662,32 +638,6 @@ pub(crate) const EXPERIMENTAL_TRANSLATION: &[Item] = &[Item::select(
 )
 .hint(Key::TranslationTargetHint)
 .enabled_when(|s| s.experimental.translation)];
-
-/// The model that translates received messages (#1189), which the other two
-/// uses follow unless they name their own. Only for the local model.
-pub(crate) const EXPERIMENTAL_TRANSLATION_MODEL: &[Item] = &[Item::select(
-    "translation-default-model",
-    Key::TranslationDefaultModel,
-    &[
-        option!(
-            Key::TranslationModelName08b,
-            experimental.translation_model = TranslationModel::Plamo0_8b
-        ),
-        option!(
-            Key::TranslationModelName2b,
-            experimental.translation_model = TranslationModel::Plamo2b
-        ),
-        option!(
-            Key::TranslationModelName8b,
-            experimental.translation_model = TranslationModel::Plamo8b
-        ),
-        option!(
-            Key::TranslationModelName31b,
-            experimental.translation_model = TranslationModel::Plamo31b
-        ),
-    ],
-)
-.hint(Key::TranslationDefaultModelHint)];
 
 /// The default languages of "translate and send" (#1167), separate from the
 /// target of received messages. The dialog opens with them and its own
@@ -947,7 +897,6 @@ const TABLES: &[&[Item]] = &[
     EXPERIMENTAL_TRANSLATION_BACKEND,
     EXPERIMENTAL_TRANSLATION_SERVER,
     EXPERIMENTAL_TRANSLATION,
-    EXPERIMENTAL_TRANSLATION_MODEL,
     EXPERIMENTAL_TRANSLATE_SEND,
     EXPERIMENTAL_TRANSLATE_SEND_MODEL,
     EXPERIMENTAL_TRANSLATE_PANEL,
