@@ -25,6 +25,9 @@ cayenchat-ui-common.workspace = true
 cayenchat-storage = { path = "../storage" }
 gpui.workspace = true
 gpui_platform.workspace = true
+# The settings window is the GPUI Kit's `Settings`, as in CayenChat (#1689).
+gpui-component = { version = "=0.9.1", default-features = false }
+gpui-kit-assets = { version = "=0.9.1", default-features = false }
 futures-channel = "0.3"
 futures-util.workspace = true
 log = "0.4"
