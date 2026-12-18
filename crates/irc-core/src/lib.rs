@@ -3505,6 +3505,19 @@ impl Worker {
         )
     }
 
+    /// Drops the waiting lines addressed to `nickname`, which a nickname
+    /// change or QUIT just ended: the name may be taken by someone else, and
+    /// the lines were meant for the one who held it. Returns how many.
+    fn drop_paced_to(&mut self, nickname: &str) -> usize {
+        let mapping = self.isupport.casemapping;
+        let before = self.paced.len();
+        self.paced.retain(|line| {
+            !matches!(line, Outgoing::Message { target, .. }
+                if valid_nickname(target) && mapping.same(target, nickname))
+        });
+        before - self.paced.len()
+    }
+
     /// Queues pasted lines behind any still waiting and sends those due.
     async fn queue_lines(&mut self, lines: Vec<Outgoing>) -> Flow {
         if self.paced.len() + lines.len() > MAX_PACED_LINES {
@@ -4718,7 +4731,22 @@ impl Worker {
                     _ => {}
                 }
             }
+            let dropped = match &event {
+                Event::Roster(crate::RosterEvent::UserNickChanged { from: nick, .. })
+                | Event::Roster(crate::RosterEvent::UserQuit { nickname: nick, .. }) => {
+                    self.drop_paced_to(nick)
+                }
+                _ => 0,
+            };
             self.emit(event).await?;
+            if dropped > 0 {
+                self.emit(Event::Diagnostic(crate::DiagnosticEvent::ServerLine(
+                    format!(
+                        "{dropped} waiting line(s) not sent: the user left or changed nickname."
+                    ),
+                )))
+                .await?;
+            }
         }
         self.emit_all(account_events).await?;
         self.emit_all(mode_events).await?;

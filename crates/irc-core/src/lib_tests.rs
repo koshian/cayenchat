@@ -1057,6 +1057,60 @@ fn waiting_pasted_lines_are_dropped_when_the_link_ends() {
     assert_eq!(server.join().unwrap(), PACED_BURST);
 }
 
+/// Lines waiting for a user who changes nickname or quits are not sent: the
+/// name may be taken by someone else, and the lines were for its holder.
+#[test]
+fn waiting_pasted_lines_for_a_user_who_renamed_are_not_sent_to_the_new_holder() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (burst_seen, wait_burst) = std_mpsc::channel::<()>();
+    let (renamed_seen, wait_renamed) = std_mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let mut reader = registered_server(listener, b"");
+        let first = timed_privmsgs(&mut reader, PACED_BURST);
+        reader
+            .get_mut()
+            .write_all(b":bob!u@h NICK carol\r\n")
+            .unwrap();
+        burst_seen.send(()).unwrap();
+        wait_renamed.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut rest = Vec::new();
+        while reader.read_until(b'\n', &mut rest).unwrap() > 0 {}
+        let rest = String::from_utf8_lossy(&rest).into_owned();
+        assert!(!rest.contains("PRIVMSG"), "{rest:?}");
+        first.len()
+    });
+    let mut connection = alive_check_connection(port);
+    wait_for_event(&mut connection, "registration", |event| {
+        matches!(
+            event,
+            Event::Connection(crate::ConnectionEvent::Registered { .. })
+        )
+        .then_some(())
+    });
+    let lines: Vec<String> = (0..10).map(|n| format!("l{n}")).collect();
+    connection.send_lines("bob", &lines, false, true).unwrap();
+    wait_burst.recv_timeout(Duration::from_secs(5)).unwrap();
+    wait_for_event(&mut connection, "the rename", |event| {
+        matches!(
+            event,
+            Event::Roster(crate::RosterEvent::UserNickChanged { .. })
+        )
+        .then_some(())
+    });
+    wait_for_event(&mut connection, "the notice of dropped lines", |event| {
+        matches!(
+            event,
+            Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line))
+                if line.contains("not sent")
+        )
+        .then_some(())
+    });
+    renamed_seen.send(()).unwrap();
+    connection.disconnect().unwrap();
+    assert_eq!(server.join().unwrap(), PACED_BURST);
+}
+
 #[test]
 fn taken_events_can_be_awaited_until_the_worker_ends() {
     let (commands, _) = mpsc::channel(1);
