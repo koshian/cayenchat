@@ -347,6 +347,7 @@ jobs:
             mesa-vulkan-drivers \
             openbox \
             x11-apps \
+            x11-utils \
             xclip \
             xdotool \
             xvfb
