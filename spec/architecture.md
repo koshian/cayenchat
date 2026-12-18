@@ -778,6 +778,17 @@ window drops it if that selection is no longer current, then routes it through
 `app::Command::SendText`. Local and slash commands keep their existing handling
 in the window. Target selection remains an `app::Command` handled by the parent
 state. The input entity has no IRC or network dependency.
+`DraftInput` creates and subscribes to all draft editors through the same
+path at startup and when conversations are added. It also binds input from
+the log, member list and channel tree to the draft shown when the handler
+was registered (D040). The window chooses the panes and the selection.
+On X11, GPUI captures a weak input target for an editor at key press (D114).
+`PaneInput` checks that the same draft still belongs to the conversation.
+`TextInput` can use the original selection for a delayed edit while its
+content revision matches. Subsequent edits follow the live marked range or
+caret. A field that lost focus accepts late commits and ignores late
+preedit draws. XIM retains the target and protocol state without copying
+the draft.
 The two logs are views with their own state (#1507, `ui` `log_view.rs`):
 `ChannelLog` keeps the scroll positions, the text selection, the URL hover, the
 jump emphasis and the row caches, `CombinedLog` its list and rows. A change of

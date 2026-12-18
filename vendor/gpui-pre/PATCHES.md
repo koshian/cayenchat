@@ -23,6 +23,16 @@ on FreeBSD. They are also gated on `freebsd` here:
 
 Switch back when a `gpui-pre` release builds on FreeBSD.
 
+## Deferred text input (#1605)
+
+An input handler can supply an `InputTarget` for a delayed text service
+response. The editor supplies a weak callback. A proxy can validate its
+destination before each edit. The target distinguishes editor identity
+from focus changes, so a backend can apply text after focus moves without
+running an old shortcut on the new focus. If the focus changed since paint,
+refresh the handler before capturing the target, as ordinary key dispatch
+does. Other handlers opt out by default.
+
 ## Direct-input fields (#1081)
 
 `InputHandler::prefers_direct_input` / `EntityInputHandler::prefers_direct_input`
