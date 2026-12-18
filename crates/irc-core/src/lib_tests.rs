@@ -8768,6 +8768,20 @@ fn metadata_sync_stops_when_we_leave_or_are_kicked() {
 }
 
 #[test]
+fn metadata_sync_ignores_our_past_part_or_kick_in_history() {
+    let past = |line: &str| {
+        format!(":srv BATCH +H znc.in/playback #test\r\n@batch=H {line}:srv BATCH -H\r\n")
+    };
+    // Paired with the live cases above: only a live departure ends it.
+    assert!(sync_survives(Box::leak(
+        past(":alice!u@h PART #test\r\n").into_boxed_str()
+    )));
+    assert!(sync_survives(Box::leak(
+        past(":op!u@h KICK #test alice :out\r\n").into_boxed_str()
+    )));
+}
+
+#[test]
 fn input_too_long_and_unknown_error_replies_are_reported_and_kept_in_the_log() {
     let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
         let FakeServerIo { mut socket, reader } = io;
@@ -10332,6 +10346,323 @@ fn an_untrusted_certificate_is_refused_unless_verification_is_off() {
         ))
     );
     server.join().unwrap();
+}
+
+#[test]
+fn history_lines_do_not_change_current_accounts_or_avatars() {
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
+        let FakeServerIo {
+            mut socket,
+            reader: mut lines,
+        } = io;
+        assert_eq!(read_client_line(&mut lines), "CAP LS 302");
+        socket
+            .write_all(
+                b":srv CAP * LS :batch account-notify extended-join draft/metadata-2=max-subs=10 metadata-notify\r\n",
+            )
+            .unwrap();
+        let mut requested = Vec::new();
+        while !requested.iter().any(|line: &String| line == "CAP END") {
+            requested.push(read_client_line(&mut lines));
+            if requested
+                .last()
+                .is_some_and(|line| line.starts_with("CAP REQ"))
+            {
+                let caps = requested
+                    .last()
+                    .unwrap()
+                    .trim_start_matches("CAP REQ ")
+                    .to_owned();
+                socket
+                    .write_all(format!(":srv CAP * ACK :{caps}\r\n").as_bytes())
+                    .unwrap();
+            }
+        }
+        socket
+            .write_all(b":srv 001 alice :Welcome\r\n:srv 376 alice :End\r\n")
+            .unwrap();
+        assert_eq!(read_client_line(&mut lines), "METADATA * SUB avatar");
+        assert_eq!(read_client_line(&mut lines), "METADATA * GET avatar");
+        assert_eq!(read_client_line(&mut lines), "JOIN #test");
+        socket
+            .write_all(
+                b":srv 770 alice avatar\r\n\
+:alice!u@h JOIN #test\r\n\
+:bob!u@h JOIN #test bob-acct :Bob\r\n\
+:srv 353 alice = #test :alice bob\r\n\
+:srv 366 alice #test :End\r\n\
+:bob!u@h METADATA bob avatar * :https://example.com/bob.png\r\n\
+:srv BATCH +H znc.in/playback #test\r\n\
+@batch=H :bob!u@h NICK bobby\r\n\
+@batch=H :bob!u@h PART #test\r\n\
+@batch=H :alice!u@h PART #test\r\n\
+@batch=H :bob!u@h QUIT :old\r\n\
+:srv BATCH -H\r\n\
+:bob!u@h PRIVMSG #test :mid\r\n\
+:bob!u@h NICK robert\r\n\
+:robert!u@h PRIVMSG #test :end\r\n",
+            )
+            .unwrap();
+        let _ = read_client_line(&mut lines);
+    });
+    let options = Ircv3Options {
+        batch: true,
+        metadata: true,
+        accounts: true,
+        ..Ircv3Options::default()
+    };
+    let events = run_fixture(plain_config(port, options), |events| {
+        channel_messages(events).len() == 2
+    });
+    server.join().unwrap();
+    // The history (to bobby) and the live rename (to robert) differ, so each
+    // point shows which line moved the tracking.
+    let mid = events
+        .iter()
+        .position(|e| {
+            matches!(e, Event::Message(crate::MessageEvent::ChannelMessage { text, .. }) if text == "mid")
+        })
+        .unwrap();
+    let accounts = |events: &[Event]| -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Roster(crate::RosterEvent::UserAccount {
+                    nickname, account, ..
+                }) => Some(format!("{nickname} {}", account.as_deref().unwrap_or("-"))),
+                Event::Roster(crate::RosterEvent::UserAccountForgotten { nickname }) => {
+                    Some(format!("{nickname} gone"))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    // After the history: bob still has his account and picture.
+    assert_eq!(accounts(&events[..mid]), ["bob bob-acct"]);
+    assert_eq!(
+        avatar_events(&events[..mid]),
+        ["bob=https://example.com/bob.png"]
+    );
+    // After the live rename: both moved to robert, once.
+    assert_eq!(accounts(&events[mid..]), ["bob gone", "robert bob-acct"]);
+    assert_eq!(avatar_events(&events[mid..]), ["bob->robert"]);
+    // The membership the other trackers read moves once as well: the live
+    // NICK only, so a later live departure finds bob under the right nick.
+    let renamed = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                Event::Roster(crate::RosterEvent::ChannelActivity {
+                    kind: ChannelActivityKind::NickChanged { .. },
+                    members,
+                    ..
+                }) if !members.is_empty()
+            )
+        })
+        .count();
+    assert_eq!(renamed, 1);
+}
+
+/// Registers against a server that offers `offer`, plays `script`, answers
+/// each `WHO` with a plain reply, and returns every line the client sent
+/// within `window`. The connection then ends on a channel message.
+fn lines_sent_after(
+    offer: &'static str,
+    isupport: &'static str,
+    options: Ircv3Options,
+    script: impl Into<String>,
+    window: Duration,
+) -> Vec<String> {
+    let script: String = script.into();
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
+        let FakeServerIo {
+            mut socket,
+            reader: lines,
+        } = io;
+        let mut lines = lines;
+        register_with(&mut socket, &mut lines, offer, isupport);
+        socket.write_all(script.as_bytes()).unwrap();
+        // A socket read timeout is not reliable on every platform: read on
+        // another thread and wait on a channel.
+        socket.set_read_timeout(None).unwrap();
+        let (line_tx, line_rx) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut line = String::new();
+            while matches!(lines.read_line(&mut line), Ok(n) if n > 0) {
+                let _ = line_tx.send(line.trim_end().to_owned());
+                line.clear();
+            }
+        });
+        let deadline = Instant::now() + window;
+        let mut sent = Vec::new();
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(line) = line_rx.recv_timeout(left) else {
+                break;
+            };
+            if let Some(nick) = line.strip_prefix("WHO ").filter(|n| !n.contains(' ')) {
+                let reply = format!(
+                    ":srv 352 alice * ~{nick} host srv {nick} H :0 {nick}\r\n:srv 315 alice {nick} :End\r\n"
+                );
+                socket.write_all(reply.as_bytes()).unwrap();
+            }
+            // A channel query ends at once, so the next one may go out.
+            if let Some(target) = line.strip_prefix("WHO #") {
+                let channel = target.split(' ').next().unwrap();
+                let reply = format!(":srv 315 alice #{channel} :End\r\n");
+                socket.write_all(reply.as_bytes()).unwrap();
+            }
+            sent.push(line);
+        }
+        socket
+            .write_all(b":dave!u@h PRIVMSG #test :done\r\n")
+            .unwrap();
+        reader.join().unwrap();
+        sent
+    });
+    run_fixture(plain_config(port, options), |events| {
+        channel_messages(events)
+            .iter()
+            .any(|(text, _)| text == "done")
+    });
+    server.join().unwrap()
+}
+
+const PEER_SPEAKERS: &str = ":srv 353 alice = #test :alice tom bob\r\n\
+:srv 366 alice #test :End\r\n\
+:tom!u@h PRIVMSG #test :hi\r\n\
+:bob!u@h PRIVMSG #test :hi\r\n";
+
+/// Two speakers queue avatar lookups (tom first, bob after the pacing delay),
+/// then `after` arrives. Returns whether `WHO bob` was sent.
+fn peer_lookup_of_bob_after(after: &str) -> bool {
+    let options = Ircv3Options {
+        batch: true,
+        peer_avatars: true,
+        ..Ircv3Options::default()
+    };
+    lines_sent_after(
+        "batch",
+        "",
+        options,
+        format!("{PEER_SPEAKERS}{after}"),
+        Duration::from_millis(3500),
+    )
+    .iter()
+    .any(|line| line == "WHO bob")
+}
+
+#[test]
+fn a_peer_lookup_survives_history_and_ends_with_the_live_departure() {
+    // Control: nothing else happens, so bob is looked up.
+    assert!(peer_lookup_of_bob_after(""));
+    // A past rename of bob is not his rename now: he is still looked up.
+    assert!(peer_lookup_of_bob_after(
+        ":srv BATCH +H znc.in/playback #test\r\n\
+@batch=H :bob!u@h NICK bobby\r\n\
+:srv BATCH -H\r\n"
+    ));
+    // Our own past rename leaves us alice, so our live PART still cancels
+    // the lookup, as it does without any history.
+    assert!(!peer_lookup_of_bob_after(
+        ":srv BATCH +H znc.in/playback #test\r\n\
+@batch=H :alice!u@h NICK oldalice\r\n\
+:srv BATCH -H\r\n\
+:alice!u@h PART #test\r\n"
+    ));
+    assert!(!peer_lookup_of_bob_after(":alice!u@h PART #test\r\n"));
+}
+
+#[test]
+fn a_replayed_join_starts_no_account_query_but_a_live_one_does() {
+    let options = || Ircv3Options {
+        batch: true,
+        accounts: true,
+        ..Ircv3Options::default()
+    };
+    let query = |script: &'static str| {
+        lines_sent_after(
+            "batch account-notify extended-join",
+            "WHOX",
+            options(),
+            script,
+            Duration::from_millis(600),
+        )
+        .iter()
+        .any(|line| line.starts_with("WHO #old %tnar,"))
+    };
+    assert!(!query(
+        ":srv BATCH +H znc.in/playback #old\r\n\
+@batch=H :alice!u@h JOIN #old\r\n\
+:srv BATCH -H\r\n\
+:srv 353 alice = #old :alice bob\r\n\
+:srv 366 alice #old :End\r\n"
+    ));
+    assert!(query(
+        ":alice!u@h JOIN #old\r\n\
+:srv 353 alice = #old :alice bob\r\n\
+:srv 366 alice #old :End\r\n"
+    ));
+}
+
+#[test]
+fn history_nick_and_quit_keep_their_activity_without_changing_who_is_here() {
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
+        let FakeServerIo {
+            mut socket,
+            reader: mut lines,
+        } = io;
+        register_with(&mut socket, &mut lines, "batch", "CHANTYPES=#");
+        // History renames us and bob, and bob quits; then the live KICK
+        // of "alice" only counts as ours if we are still alice.
+        socket
+            .write_all(
+                b":srv 353 alice = #test :alice bob\r\n\
+:srv 366 alice #test :End\r\n\
+:srv BATCH +H znc.in/playback #test\r\n\
+@batch=H :alice!u@h NICK oldalice\r\n\
+@batch=H :bob!u@h NICK bobby\r\n\
+@batch=H :bob!u@h QUIT :old\r\n\
+:srv BATCH -H\r\n\
+:bob!u@h KICK #test alice\r\n",
+            )
+            .unwrap();
+        let _ = read_client_line(&mut lines);
+    });
+    let options = Ircv3Options {
+        batch: true,
+        ..Ircv3Options::default()
+    };
+    let events = run_fixture(plain_config(port, options), |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Channel(crate::ChannelEvent::Parted { .. })))
+    });
+    server.join().unwrap();
+    let kinds: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Roster(crate::RosterEvent::ChannelActivity {
+                kind: ChannelActivityKind::NickChanged { to },
+                ..
+            }) => Some(format!("nick->{to}")),
+            Event::Roster(crate::RosterEvent::ChannelActivity {
+                kind: ChannelActivityKind::Quit { .. },
+                ..
+            }) => Some("quit".to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, ["nick->oldalice", "nick->bobby", "quit"]);
+    // The past lines change nobody's membership or nick.
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        Event::Roster(crate::RosterEvent::ChannelActivity { members, .. })
+            if !members.is_empty()
+    ) || matches!(
+        e,
+        Event::Connection(crate::ConnectionEvent::NickChanged { .. })
+    )));
 }
 
 /// Lines held during an alive check for a user who then renames or quits are

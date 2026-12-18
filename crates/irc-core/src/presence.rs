@@ -238,7 +238,6 @@ impl PresenceIndex {
 
     /// The channels (as spelled when their membership was last replaced)
     /// holding `nickname`.
-    #[cfg(test)]
     pub(crate) fn channels_of(&self, nickname: &str) -> Vec<&str> {
         let mut channels: Vec<&str> = self
             .user(nickname)
