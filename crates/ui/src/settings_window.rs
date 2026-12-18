@@ -2632,8 +2632,20 @@ impl ChatWindow {
                 owner.auto_phrase = saved.experimental.auto_phrase;
                 cx.notify();
             }
-            if previous.experimental != saved.experimental {
+            let mut previous_without_webui = previous.experimental.clone();
+            previous_without_webui.webui_enabled = saved.experimental.webui_enabled;
+            previous_without_webui.webui_port = saved.experimental.webui_port;
+            previous_without_webui.webui_proxy_origins =
+                saved.experimental.webui_proxy_origins.clone();
+            if previous_without_webui != saved.experimental {
                 owner.apply_translation_settings(&saved.experimental, cx);
+            }
+            if previous.experimental.webui_enabled != saved.experimental.webui_enabled
+                || previous.experimental.webui_port != saved.experimental.webui_port
+                || previous.experimental.webui_proxy_origins
+                    != saved.experimental.webui_proxy_origins
+            {
+                owner.apply_webui_settings(&saved.experimental, cx);
             }
             if appearance_changed {
                 // The channel settings dialog previews and takes back looks

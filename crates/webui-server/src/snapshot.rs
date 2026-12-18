@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The body of `GET /api/snapshot`: the current values a subscriber of the
+//! common event stream (D128) is given when it subscribes.
+//!
+//! There is no snapshot model of the web server's own. [`capture`] opens a
+//! subscription on the host's state, takes the sync that opens its queue and
+//! closes it again, so the body is exactly what any second subscriber would
+//! start from, with the stream's own bounds and its rule that a conversation
+//! is delivered only with the network it belongs to. [`Capture::encode`]
+//! applies that sync to a [`Replica`] and writes its values as JSON.
+
+use std::{
+    io::{self, Write},
+    sync::Arc,
+};
+
+use cayenchat_app::{
+    AppState, ConnectionStatus,
+    stream::{
+        Item, MAX_DETAIL_CONVERSATIONS, MAX_SYNC_LINES, Replica, Scope, SubscriptionId, Value,
+    },
+};
+use cayenchat_model::{ConversationKind, NetworkId};
+use serde::Serialize;
+
+const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FIELD_BYTES: usize = 1_024;
+
+/// The sync of one subscription, taken on the thread that owns the state.
+/// It owns its data, so the JSON is written elsewhere.
+pub struct Capture {
+    subscription: SubscriptionId,
+    items: Vec<Item>,
+}
+
+/// Takes the current values from `state` through one short subscription.
+/// `label` gives the public name of a network: the stream's own name for it
+/// is the connection host, which must not leave the process. `None` when no
+/// subscription could be opened.
+pub fn capture(state: &mut AppState, label: impl Fn(NetworkId) -> String) -> Option<Capture> {
+    // The members and newest lines of the first conversations; a read-only
+    // body has no selection to prefer.
+    let scope = Scope {
+        detail: state
+            .conversations()
+            .iter()
+            .take(MAX_DETAIL_CONVERSATIONS)
+            .map(|conversation| conversation.id)
+            .collect(),
+        lines: MAX_SYNC_LINES,
+        ..Scope::default()
+    };
+    let subscription = state.subscribe(&scope)?;
+    let items = state.poll_subscription(subscription, usize::MAX);
+    state.unsubscribe(subscription);
+    let mut items = items?;
+    for item in &mut items {
+        if let Item::Value(Value::Network(info)) = item {
+            info.name = label(info.id);
+        }
+    }
+    Some(Capture {
+        subscription,
+        items,
+    })
+}
+
+impl Capture {
+    /// Encodes within the HTTP response size cap.
+    pub fn encode(self) -> Result<Arc<[u8]>, io::Error> {
+        let mut replica = Replica::default();
+        for item in self.items {
+            replica.feed(self.subscription, item);
+        }
+        if replica.is_syncing() {
+            return Err(io::Error::other("the sync did not finish"));
+        }
+        let mut writer = BoundedWriter(Vec::new());
+        serde_json::to_writer(&mut writer, &Snapshot::of(&replica))?;
+        Ok(writer.0.into())
+    }
+}
+
+#[derive(Serialize)]
+struct Snapshot {
+    networks: Vec<NetworkView>,
+    conversations: Vec<ConversationView>,
+    /// What the sync left out because of a limit. Not a complete picture
+    /// when any of these is not zero.
+    omitted: OmittedView,
+}
+
+#[derive(Serialize)]
+struct OmittedView {
+    networks: usize,
+    conversations: usize,
+    detail: usize,
+}
+
+#[derive(Serialize)]
+struct NetworkView {
+    id: u32,
+    name: String,
+    status: StatusView,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "state", content = "reason", rename_all = "snake_case")]
+enum StatusView {
+    Connecting,
+    SigningIn,
+    Online,
+    Disconnected(String),
+}
+
+#[derive(Serialize)]
+struct ConversationView {
+    id: u32,
+    network: u32,
+    kind: &'static str,
+    name: String,
+    joined: bool,
+    topic: String,
+    /// `null` for a conversation outside the sync's detail scope.
+    members: Option<Vec<String>>,
+    messages: Option<Vec<MessageView>>,
+}
+
+#[derive(Serialize)]
+struct MessageView {
+    time: String,
+    sender: String,
+    text: String,
+    activity: bool,
+    notice: bool,
+    action: bool,
+}
+
+impl Snapshot {
+    /// Copies display values only; credentials, paths, account metadata,
+    /// native state and protocol types have no representation here.
+    fn of(replica: &Replica) -> Self {
+        let omitted = replica.omitted();
+        Self {
+            networks: replica
+                .networks()
+                .map(|network| NetworkView {
+                    id: network.id.0,
+                    name: bounded(&network.name),
+                    status: match &network.status {
+                        ConnectionStatus::Connecting => StatusView::Connecting,
+                        ConnectionStatus::SigningIn => StatusView::SigningIn,
+                        ConnectionStatus::Online => StatusView::Online,
+                        ConnectionStatus::Disconnected(reason) => {
+                            StatusView::Disconnected(bounded(reason))
+                        }
+                    },
+                })
+                .collect(),
+            conversations: replica
+                .conversations()
+                .map(|conversation| ConversationView {
+                    id: conversation.id.0,
+                    network: conversation.network.0,
+                    kind: match &conversation.kind {
+                        ConversationKind::Channel => "channel",
+                        ConversationKind::Private { .. } => "private",
+                    },
+                    name: bounded(&conversation.name),
+                    joined: conversation.joined,
+                    topic: bounded(&conversation.topic),
+                    members: replica.members(conversation.id).map(|members| {
+                        members
+                            .iter()
+                            .map(|member| bounded(&member.label()))
+                            .collect()
+                    }),
+                    messages: replica.lines(conversation.id).map(|lines| {
+                        lines
+                            .iter()
+                            .map(|message| MessageView {
+                                time: message.time.to_string(),
+                                sender: bounded(&message.sender),
+                                text: bounded(&message.text),
+                                activity: message.activity,
+                                notice: message.notice,
+                                action: message.action,
+                            })
+                            .collect()
+                    }),
+                })
+                .collect(),
+            omitted: OmittedView {
+                networks: omitted.networks,
+                conversations: omitted.conversations,
+                detail: omitted.detail,
+            },
+        }
+    }
+}
+
+fn bounded(value: &str) -> String {
+    if value.len() <= MAX_FIELD_BYTES {
+        return value.to_owned();
+    }
+    let mut end = MAX_FIELD_BYTES - '…'.len_utf8();
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &value[..end])
+}
+
+struct BoundedWriter(Vec<u8>);
+
+impl Write for BoundedWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.0.len().saturating_add(bytes.len()) > MAX_SNAPSHOT_BYTES {
+            return Err(io::Error::other("snapshot exceeds the response size limit"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
