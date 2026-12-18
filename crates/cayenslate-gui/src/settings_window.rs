@@ -316,6 +316,14 @@ impl SettingsView {
             .flex_col()
             .items_end()
             .gap_1()
+            // A press outside the key's row ends the recording; the press
+            // still reaches what was clicked, so a search field keeps its
+            // edits (paste) instead of the key being recorded.
+            .when(self.recording.is_some(), |d| {
+                d.on_mouse_down_out(
+                    cx.listener(|this, _, _, cx| this.key_recorded(Recorded::Cancelled, cx)),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -1126,7 +1134,8 @@ impl Render for SettingsView {
         let this = cx.entity().downgrade();
         let i18n = self.i18n(cx);
         let mut pages = vec![self.translation_page(&this, &i18n, cx)];
-        if cfg!(any(target_os = "macos", target_os = "windows")) {
+        // The tests show the page on every system to click through it.
+        if cfg!(any(target_os = "macos", target_os = "windows", test)) {
             pages.push(self.other_apps_page(&this, &i18n, cx));
         }
         let theme = cx.theme();
@@ -1216,6 +1225,43 @@ mod tests {
         cx.update(|window, cx| window.focus(&other, cx));
         cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
         cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.recording.is_none()));
+    }
+
+    /// A real click on the search field while recording ends the recording
+    /// and still reaches the field, so Ctrl+V pastes there and the key stays.
+    #[gpui::test]
+    fn clicking_the_search_field_ends_recording_and_keeps_edits(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (view, cx) = cx
+            .add_window_view(|window, cx| SettingsView::new(WeakEntity::new_invalid(), window, cx));
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+        cx.run_until_parked();
+        // The second page of the sidebar is "Translate from other apps".
+        for y in [70., 90., 110., 130.] {
+            if cx.debug_bounds("copy-key-change").is_some() {
+                break;
+            }
+            cx.simulate_click(
+                gpui::point(gpui::px(85.), gpui::px(y)),
+                gpui::Modifiers::none(),
+            );
+            cx.run_until_parked();
+        }
+        let change = cx
+            .debug_bounds("copy-key-change")
+            .expect("the key's row is shown");
+        cx.simulate_click(change.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.recording.is_some()));
+        cx.simulate_click(
+            gpui::point(gpui::px(85.), gpui::px(24.)),
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.recording.is_none()));
+        cx.simulate_input("v");
         assert!(view.read_with(cx, |view, _| view.recording.is_none()));
     }
 
