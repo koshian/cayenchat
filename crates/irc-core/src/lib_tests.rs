@@ -9940,3 +9940,87 @@ fn an_untrusted_certificate_is_refused_unless_verification_is_off() {
     );
     server.join().unwrap();
 }
+
+#[test]
+fn history_lines_do_not_change_current_accounts_or_avatars() {
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
+        let FakeServerIo {
+            mut socket,
+            reader: mut lines,
+        } = io;
+        assert_eq!(read_client_line(&mut lines), "CAP LS 302");
+        socket
+            .write_all(
+                b":srv CAP * LS :batch account-notify extended-join draft/metadata-2=max-subs=10 metadata-notify\r\n",
+            )
+            .unwrap();
+        let mut requested = Vec::new();
+        while !requested.iter().any(|line: &String| line == "CAP END") {
+            requested.push(read_client_line(&mut lines));
+            if requested
+                .last()
+                .is_some_and(|line| line.starts_with("CAP REQ"))
+            {
+                let caps = requested
+                    .last()
+                    .unwrap()
+                    .trim_start_matches("CAP REQ ")
+                    .to_owned();
+                socket
+                    .write_all(format!(":srv CAP * ACK :{caps}\r\n").as_bytes())
+                    .unwrap();
+            }
+        }
+        socket
+            .write_all(b":srv 001 alice :Welcome\r\n:srv 376 alice :End\r\n")
+            .unwrap();
+        assert_eq!(read_client_line(&mut lines), "METADATA * SUB avatar");
+        assert_eq!(read_client_line(&mut lines), "METADATA * GET avatar");
+        assert_eq!(read_client_line(&mut lines), "JOIN #test");
+        socket
+            .write_all(
+                b":srv 770 alice avatar\r\n\
+:alice!u@h JOIN #test\r\n\
+:bob!u@h JOIN #test bob-acct :Bob\r\n\
+:srv 353 alice = #test :alice bob\r\n\
+:srv 366 alice #test :End\r\n\
+:bob!u@h METADATA bob avatar * :https://example.com/bob.png\r\n\
+:srv BATCH +H znc.in/playback #test\r\n\
+@batch=H :bob!u@h NICK bobby\r\n\
+@batch=H :bob!u@h PART #test\r\n\
+@batch=H :alice!u@h PART #test\r\n\
+@batch=H :bob!u@h QUIT :old\r\n\
+:srv BATCH -H\r\n\
+:bob!u@h NICK bobby\r\n\
+:bobby!u@h PRIVMSG #test :end\r\n",
+            )
+            .unwrap();
+        let _ = read_client_line(&mut lines);
+    });
+    let options = Ircv3Options {
+        batch: true,
+        metadata: true,
+        accounts: true,
+        ..Ircv3Options::default()
+    };
+    let events = run_fixture(plain_config(port, options), |events| {
+        channel_messages(events).len() == 1
+    });
+    server.join().unwrap();
+    // Only the live NICK moves the avatar; history does not.
+    assert_eq!(
+        avatar_events(&events),
+        ["bob=https://example.com/bob.png", "bob->bobby"]
+    );
+    // Likewise bob's account is forgotten once, by the live NICK.
+    let forgotten = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                Event::Roster(crate::RosterEvent::UserAccountForgotten { .. })
+            )
+        })
+        .count();
+    assert_eq!(forgotten, 1);
+}

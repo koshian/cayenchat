@@ -1919,6 +1919,11 @@ that already recognized history, follows them:
   live. Concurrent batches are independent, and untagged live lines between
   history lines stay live. Messages are classified one at a time as they
   arrive; nothing is buffered until a batch ends.
+- A line in a history batch describes the past, so it does not drive the
+  lifecycle of what we know about users now: account tracking, metadata
+  avatars and lookups, and peer avatars skip it (our past PART or KICK, or
+  someone's past NICK, QUIT or PART, must not forget or move the current
+  account or picture). Live lines update them as before.
 - References are compared exactly (they are case-sensitive). irc-proto
   1.1.0 upper-cases every batch type (`BatchSubCommand::CUSTOM`, and
   `NETSPLIT`/`NETJOIN` are matched case-insensitively), so the raw type is
