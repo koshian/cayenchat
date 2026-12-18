@@ -917,7 +917,7 @@ is AltGr) are ignored, leaving the defaults. Clashes between what the user
 changed and other actions or fixed shortcuts are logged at startup. A key is kept as GPUI reports it when pressed, which is not
 always as it is typed (see `cmd-{` above). `shortcuts::conflicts` lists keys
 that two actions, or an action and a fixed shortcut, would share, for the
-editing UI (#118). `ui::key_recorder::record` takes the next keystroke of the
+editing UI (#118). `ui_common::key_recorder::record` (shared with Cayenslate, #1691) takes the next keystroke of the
 application for itself (it reaches no shortcut and no text field) until its
 subscription is dropped: a usable combination is returned as kept in settings,
 Escape cancels (so Escape cannot be assigned), a bare character is refused, and
