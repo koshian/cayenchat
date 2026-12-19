@@ -85,6 +85,7 @@ mod tests {
             time: TimeOfDay::new(hour, minute),
             sequence: 0,
             timestamp: None,
+            ordered_at: Timestamp::from_millis(0),
             native_id: None,
             account: None,
             sender: sender.into(),

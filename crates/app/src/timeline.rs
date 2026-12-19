@@ -220,6 +220,7 @@ mod tests {
             time: TimeOfDay::new(0, 0),
             sequence: 0,
             timestamp: millis.map(Timestamp::from_millis),
+            ordered_at: Timestamp::from_millis(millis.unwrap_or(0)),
             native_id: native_id.and_then(NativeMessageId::new),
             account: None,
             sender: "alice".into(),

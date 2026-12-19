@@ -7,7 +7,7 @@ pub mod names;
 pub mod phrase;
 pub mod uri;
 
-use std::{borrow::Cow, ops::Range};
+use std::{borrow::Cow, num::NonZeroU64, ops::Range};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NetworkId(pub u32);
@@ -142,20 +142,24 @@ impl std::fmt::Display for TimeOfDay {
 
 /// When a message happened according to its source, as milliseconds since
 /// the Unix epoch (UTC). Only a source-supplied time is kept here (IRC:
-/// server-time); receipt times are not stored, so this can later serve as a
-/// history reference. Presentation uses [`TimeOfDay`] instead.
+/// server-time) in [`Message::timestamp`], so it can serve as a history
+/// reference. Presentation uses [`TimeOfDay`] instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Timestamp {
-    millis: u64,
+    /// One more than the milliseconds, so `Option<Timestamp>` takes no more
+    /// room than the number in every retained message.
+    millis: NonZeroU64,
 }
 
 impl Timestamp {
     pub fn from_millis(millis: u64) -> Self {
-        Self { millis }
+        Self {
+            millis: NonZeroU64::MIN.saturating_add(millis),
+        }
     }
 
     pub fn as_millis(self) -> u64 {
-        self.millis
+        self.millis.get() - 1
     }
 
     /// `None` for instants before 1970 or beyond the representable range.
@@ -165,7 +169,7 @@ impl Timestamp {
     }
 
     pub fn to_system_time(self) -> std::time::SystemTime {
-        std::time::UNIX_EPOCH + std::time::Duration::from_millis(self.millis)
+        std::time::UNIX_EPOCH + std::time::Duration::from_millis(self.as_millis())
     }
 }
 
@@ -297,6 +301,11 @@ pub struct Message {
     /// The source's own time for this message (IRC: server-time), when it
     /// supplied a valid one.
     pub timestamp: Option<Timestamp>,
+    /// The instant views that mix several conversations (the combined log)
+    /// order this line by, then by [`Message::sequence`]: the source's time
+    /// when it supplied one, but never later than the receipt time (a wrong
+    /// clock must not pin a line at the end), otherwise the receipt time.
+    pub ordered_at: Timestamp,
     /// The source's own identifier (IRC: `msgid`), when it supplied a
     /// usable one.
     pub native_id: Option<NativeMessageId>,

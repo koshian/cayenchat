@@ -1205,7 +1205,9 @@ impl Render for ChannelLog {
 /// The newest lines of every conversation but the selected one.
 pub(crate) struct CombinedLog {
     chat: WeakEntity<ChatWindow>,
-    pub(crate) list: LogList,
+    pub(crate) list: LogList<CombinedKey>,
+    /// The logs that are not in time order, sorted once per change.
+    orders: CombinedOrders,
     pub(crate) rows: Vec<CombinedRow>,
     /// What the rows were built from.
     source: Option<CombinedSource>,
@@ -1220,6 +1222,7 @@ impl CombinedLog {
         Self {
             chat: chat.downgrade(),
             list: LogList::new(),
+            orders: CombinedOrders::default(),
             rows: Vec::new(),
             source: None,
             drawn: None,
@@ -1250,10 +1253,15 @@ impl CombinedLog {
             return;
         }
         self.source = Some(source);
-        let lines = newest_lines(state.conversations(), source.selected, COMBINED_LOG_LIMIT);
+        let lines = newest_lines(
+            state.conversations(),
+            source.selected,
+            COMBINED_LOG_LIMIT,
+            &mut self.orders,
+        );
         let rows = combined_rows(lines, state.system_messages(), COMBINED_LOG_LIMIT);
-        let sequences: Vec<u64> = rows.iter().map(|(sequence, _)| *sequence).collect();
-        self.list.sync(0, &sequences);
+        let keys: Vec<CombinedKey> = rows.iter().map(|(key, _)| *key).collect();
+        self.list.sync(0, &keys);
         self.rows = rows.into_iter().map(|(_, row)| row).collect();
     }
 
@@ -1517,11 +1525,11 @@ fn combined_system_row(
 /// The layout it follows is the previous frame's, so one check after this
 /// frame redraws the view if the answer changed; `list` finds the log's list
 /// in it again.
-fn log_tail_filler<T: 'static>(
+fn log_tail_filler<T: 'static, K: Ord + Copy + 'static>(
     unfilled: Option<Pixels>,
     bg: Rgba,
     slice: Option<&channel_look::Slice>,
-    list: impl Fn(&T) -> Option<&LogList> + 'static,
+    list: impl Fn(&T) -> Option<&LogList<K>> + 'static,
     cx: &mut Context<T>,
 ) -> Option<Div> {
     if bg.a >= 1. {
@@ -1530,7 +1538,7 @@ fn log_tail_filler<T: 'static>(
     let view = cx.weak_entity();
     cx.defer(move |cx| {
         let _ = view.update(cx, |view, cx| {
-            if list(view).map(LogList::unfilled_from) != Some(unfilled) {
+            if list(view).map(|list| list.unfilled_from()) != Some(unfilled) {
                 cx.notify();
             }
         });

@@ -933,9 +933,23 @@ information panes. The left logs stack around the draft input; the right side
 stacks the member list over the channel tree. The combined log shows messages from conversations
 other than the selected one, with a direct jump to the source conversation. Its
 channel/server labels are single-line and ellipsize within their column. Channel
-messages have an application arrival sequence so the combined log shows
-the actual latest line last even when several channels receive messages within
-the same displayed minute. Channel activity (JOIN, PART, QUIT, NICK and MODE) shares
+messages have an application arrival sequence and an ordering instant
+(`Message::ordered_at`). The combined log, unlike each conversation's own log,
+is in time order: rows are sorted by `(ordered_at, sequence)`, so history that
+arrives late for one conversation stays above what others already said, and
+lines of the same instant keep arrival order. The newest 1,000 rows are chosen
+by the same order, over all other conversations and the system lines, so late
+history never pushes out newer lines. `ordered_at` is the full date and time:
+the source's `server-time` when there is one, but never later than the receipt
+time (a fast or wrong clock must not pin a line at the end); a line without a
+usable source time uses its receipt time. That covers untagged messages, our own
+unconfirmed lines, activity and system lines (they carry no source time), and
+also an untimed line inside requested history, which therefore appears where it
+was received, not beside its neighbours in the reply. Nothing is renumbered:
+the sequence stays the line's identity (jump, search, notified lines). A
+conversation log that is not already in this order is sorted once per change of
+that conversation (`CombinedOrders`), and the rows are a merge of the newest
+ends. Channel activity (JOIN, PART, QUIT, NICK and MODE) shares
 the channel arrival sequence, renders in English as a timestamped line without
 a nickname regardless of the UI language, does not mark the channel
 unread, and appears only in its channel's channel log, never in the combined
@@ -2083,8 +2097,10 @@ retains the full instant (`Message::timestamp`, milliseconds; see Timeline
 items). No timestamp strings are stored. Absent or invalid values, and
 connections that did not negotiate server-time, show the receipt time and
 retain no timestamp.
-The arrival sequence remains the ordering key; logs are never reordered by
-server time. Local echoes of our own messages keep local time, and an old
+The arrival sequence remains the ordering key of each conversation and server
+log; they are never reordered by server time (only the combined log, which mixes
+conversations, is in time order). Local echoes of our own messages keep local
+time, and an old
 timestamp neither suppresses notifications nor marks anything as history.
 Diagnostic elapsed times are unchanged. Bouncer backlog delivered as
 ordinary tagged lines, without a history batch, counts as live and can
@@ -2477,16 +2493,19 @@ protocol:
 
 - `sequence` (`u64`) is the application's identity for a message and its
   order key: unique for the run, never reused, assigned when the message is
-  added. Logs keep arrival order and are never re-sorted by timestamp;
-  `LogList`, the combined log, previews and avatar occupancy all key on
-  it. Ordinary messages count up from 2^62; older history pages, which go
+  added. Conversation and server logs keep arrival order and are never
+  re-sorted by timestamp; `LogList`, previews and avatar occupancy key on
+  it (the combined log's `LogList` keys on `(ordered_at, sequence)`). Ordinary messages count up from 2^62; older history pages, which go
   before everything a conversation holds, count down from it (see Channel
   history), so every log stays ascending without renumbering.
 - `time` (`TimeOfDay`) is presentation only: the source's time when there is
   one, otherwise the receipt time.
 - `timestamp` (`Option<model::Timestamp>`, milliseconds since the Unix epoch)
-  is the source's own time and nothing else; receipt times are not stored,
-  so it can serve as a history reference.
+  is the source's own time and nothing else, so it can serve as a history
+  reference.
+- `ordered_at` (`model::Timestamp`) is the combined log's ordering instant:
+  `timestamp` when there is one, never later than the receipt time, otherwise
+  the receipt time.
 - `native_id` (`Option<model::NativeMessageId>`) is the source's identifier,
   opaque and meaningful only within the backend and conversation it came
   from (IRC: `msgid`). It is never the application identity: many messages
@@ -2716,8 +2735,8 @@ searched for mentions and keywords by the same code as a live line
 (`ChatWindow::find_mentions`): its ranges become `Message::highlights`, and
 a line the notification rules call attention-worthy
 (`TimelineLine::attention`) is queued for the jump to notified lines under
-the sequence it was given, in order within its conversation. Requested history is
-left out of the combined log. A reply without a pending request
+the sequence it was given, in order within its conversation. The combined log
+shows requested history at its own time. A reply without a pending request
 is ignored and changes nothing: the request is dropped (with its held
 lines) when the network disconnects, is reset or removed, and the UI
 already drops events of an old connection generation. Limitation: a live
