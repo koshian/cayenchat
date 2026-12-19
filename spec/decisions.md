@@ -137,7 +137,10 @@ text stay in the GUIs. The first model installed on the machine becomes the
 daemon's default model when its download ends, decided once under the install
 lock whether or not a window watches; the GUIs read it back. The first
 setup's switch stays in CayenChat's settings and goes on only for a download
-that CayenChat itself asked for. Not done: moving the settings of an external server.
+that CayenChat itself asked for while no other model is installed (D106); its
+request ends when an accepted download is no longer running, however it ended,
+so a window drops a look that was on its way when a request was answered. Not
+done: moving the settings of an external server.
 
 The devices of both clients' translations are the daemon's (they use
 `Translator::daemon_defaults`, as the command lines do), and so is the model
