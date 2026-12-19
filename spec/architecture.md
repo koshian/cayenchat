@@ -198,6 +198,15 @@ state: only the subscription's queue is its cost. The live window of a
 conversation is not capped at 500 lines: that is the size of the first sync,
 and lines added since then stay in the values until the stream is reconnected.
 
+The WebUI runs in a browser on the same machine as the CayenChat desktop host;
+the host currently runs on macOS, Windows and Linux. A browser needs WebAssembly,
+WebGL2 and `EventSource` support, and must reach the host through the same origin.
+The checked browser path is Chrome for Testing 155 on Linux under Xvfb; other
+browser and OS combinations have not been validated. The WebUI does not send
+messages or IRC commands, expose settings, or run without the desktop host.
+Its browser selection and scroll position are local and do not control the
+desktop UI.
+
 ### Browser screen (#1386)
 
 `webui::BrowserChat` draws the desktop's four panes with GPUI: the selected
