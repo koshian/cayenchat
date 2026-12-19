@@ -380,8 +380,12 @@ fn another_process_downloading_keeps_the_files_in_place() {
     fs::write(store.partial_path(), b"12345").unwrap();
     // The lock another process (an older CayenChat, a daemon of another
     // endpoint) holds while it writes this model's files.
-    let lock = File::create(store.directory().join(format!("{}.lock", store.spec().file_name)))
-        .unwrap();
+    let lock = File::create(
+        store
+            .directory()
+            .join(format!("{}.lock", store.spec().file_name)),
+    )
+    .unwrap();
     lock.lock().unwrap();
     assert_eq!(client.remove_model(MODEL), Err(ModelError::InUse));
     assert!(store.path().exists() && store.partial_path().exists());

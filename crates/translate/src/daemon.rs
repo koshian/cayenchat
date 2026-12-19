@@ -255,10 +255,7 @@ impl Daemon {
         // A disconnected channel means the worker ended, which also dropped
         // the model.
         match limit {
-            Some(limit) => !matches!(
-                released.recv_timeout(limit),
-                Err(RecvTimeoutError::Timeout)
-            ),
+            Some(limit) => !matches!(released.recv_timeout(limit), Err(RecvTimeoutError::Timeout)),
             None => {
                 let _ = released.recv();
                 true
@@ -288,9 +285,9 @@ impl Service for Daemon {
                     text: models::statuses_to_text(&self.models.statuses()),
                 })
             }))),
-            [PROTOCOL, "fetch", model] => Ok(self.on_model(model, |this, model| {
-                this.models.fetch(model)
-            })),
+            [PROTOCOL, "fetch", model] => {
+                Ok(self.on_model(model, |this, model| this.models.fetch(model)))
+            }
             [PROTOCOL, "cancel", model] => Ok(self.on_model(model, |this, model| {
                 this.models.cancel(model);
                 Ok(())
@@ -747,10 +744,9 @@ impl Client {
                 Err(Called::Refused(reason))
             }
             Err(_) if cancel.is_cancelled() => Err(Error::Cancelled.into()),
-            Err(_) if watchdog.fired() => Err(Error::Engine(
-                "the translation daemon did not answer in time".into(),
-            )
-            .into()),
+            Err(_) if watchdog.fired() => {
+                Err(Error::Engine("the translation daemon did not answer in time".into()).into())
+            }
             Err(error) => {
                 starts.failed(epoch, Instant::now());
                 Err(Error::Engine(format!(
@@ -962,9 +958,7 @@ fn refusal(reason: Reason) -> Error {
         | Reason::Disabled
         | Reason::WorkerStart
         | Reason::InUse
-        | Reason::Storage => {
-            Error::Engine("the translation daemon could not translate".into())
-        }
+        | Reason::Storage => Error::Engine("the translation daemon could not translate".into()),
     }
 }
 
