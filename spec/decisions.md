@@ -126,6 +126,34 @@ shared window's missing-model note look at the model only when one is named;
 the switch, an external server's set-up and the daemon's presence are still
 checked.
 
+Stage 2 (#1694, the external server): the service holds the address, the model
+and the API key of the external OpenAI-compatible server (D116, D117), and does
+the sending. The address and model are in the same settings file, changed under
+the same lock (`server`; an address `check_server_url` refuses, or one with a
+control character, is `bad-input` and nothing of that change is applied). The
+key is in the credential store of the daemon under its own entry
+(`SecretKey::TranslationServiceKey`), together with the address it was saved for
+(`bind_translation_key`); `server-key save` accepts only the address the
+service holds at that moment, and the answers carry only `none`, `saved` or
+`other-url`, never the key. The store is the one the user chose in the client
+that starts the daemon (`--credentials`, `Client::with_credentials`); a
+daemon already running keeps its own. A saved server sends nothing. Each product
+saves the destination it allows in its own settings and names it in every
+request (`translate-server`, `Translator::daemon_server`); the daemon compares
+it, written one way (`openai::destination`), with the address it holds when the
+request arrives, and refuses (`server`, nothing sent) on no match, no model or
+no address. It takes the address, model and key together at that moment and
+keeps them for the request, so a change meanwhile does not redirect it and a
+key saved for another address is not sent. A failure of the local model never
+leads to the server, nor the reverse. Older per-product values are not read by
+the daemon: a client gives them to `decide_migration`, which keeps a server the
+service already has, moves a single (or identical) one and, when they differ,
+returns the choices for the user whatever the order the products started in;
+`Client::adopt_server` applies the chosen one with that product's key only if
+it was saved for that address. Older settings, keys and IRC credentials are
+left as they are. The settings rows of both clients and the products' own
+permission settings move to these calls in a following change.
+
 ## D003 — LimeChat as behavioral reference
 
 **Status:** Accepted
