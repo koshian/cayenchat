@@ -1,0 +1,597 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The external server of the service (D131): its settings, its key, and the
+//! destination each product allows. The servers here are test servers on the
+//! loopback address that count what reaches them; the keys are dummies.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+
+use std::fs;
+
+use cayenchat_storage::CredentialError;
+use cayenchat_storage::credentials::CredentialBackend;
+use serde_json::{Value, json};
+
+use super::*;
+
+/// What a test server received.
+#[derive(Clone, Debug)]
+struct Seen {
+    authorization: Option<String>,
+    model: String,
+    text: String,
+}
+
+/// A server that answers `<name>:<text in upper case>` and keeps what it was
+/// sent. While `hold` is set it waits before it answers.
+struct TestServer {
+    url: String,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    hold: Arc<AtomicBool>,
+}
+
+impl TestServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let hold = Arc::new(AtomicBool::new(false));
+        let (kept, held) = (seen.clone(), hold.clone());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (Ok(stream), kept, held) = (stream, kept.clone(), held.clone()) else {
+                    continue;
+                };
+                thread::spawn(move || answer(stream, &kept, &held));
+            }
+        });
+        Self { url, seen, hold }
+    }
+
+    fn requests(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+fn answer(mut stream: TcpStream, seen: &Mutex<Vec<Seen>>, hold: &AtomicBool) {
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 1024];
+    let (headers, body) = loop {
+        let count = stream.read(&mut buffer).unwrap_or(0);
+        if count == 0 {
+            return;
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+        let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let headers = String::from_utf8_lossy(&bytes[..end]).to_string();
+        let length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        if bytes.len() >= end + 4 + length {
+            break (headers, bytes[end + 4..end + 4 + length].to_vec());
+        }
+    };
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let authorization = headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("authorization")
+            .then(|| value.trim().to_owned())
+    });
+    let model = body["model"].as_str().unwrap().to_owned();
+    let text = body["messages"][0]["content"].as_str().unwrap().to_owned();
+    seen.lock().unwrap().push(Seen {
+        authorization,
+        model: model.clone(),
+        text: text.clone(),
+    });
+    while hold.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let reply = json!({
+        "model": model,
+        "choices": [{
+            "message": {"role": "assistant", "content": if text == "entities" { "A &amp; B".into() } else { format!("{model}:{}", text.to_uppercase()) }},
+            "finish_reason": "stop",
+        }],
+    })
+    .to_string();
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+        reply.len()
+    );
+}
+
+/// The dummy key of a test.
+const KEY: &str = "dummy-key-Zq7vK2xW9pLm";
+const OTHER_KEY: &str = "dummy-key-Hc6Bd3Ny8Rt4";
+
+const STORE: CredentialBackendKind = CredentialBackendKind::System;
+
+fn save(client: &Client, url: &str, key: &str) -> Result<ServerState, Error> {
+    let model = client.server()?.server.model;
+    client.apply_server(url, &model, Some((key, STORE)))
+}
+
+fn set(client: &Client, url: &str, model: &str) -> Result<ServerState, Error> {
+    client.apply_server(url, model, None)
+}
+
+fn ask_server(client: &Client, allowed: &str, text: &str) -> Result<String, Error> {
+    client.translate_server(&request(text), allowed, &CancelToken::new())
+}
+
+fn settings_file(running: &Running) -> String {
+    fs::read_to_string(running.models.join(settings::FILE)).unwrap_or_default()
+}
+
+fn saved_key(running: &Running) -> Option<String> {
+    CredentialStore::with_backend(running.credentials.clone())
+        .get(&SecretKey::TranslationServiceKey)
+        .unwrap()
+        .map(|secret| secret.expose().to_owned())
+}
+
+#[test]
+fn an_allowed_destination_is_translated_with_the_saved_key() {
+    let server = TestServer::start();
+    let running = run(upper(Arc::default()), KEPT);
+    let client = running.client();
+
+    assert_eq!(client.server().unwrap(), ServerState::default());
+    // Saving the server sends nothing.
+    let state = set(&client, &server.url, "m1").unwrap();
+    assert_eq!(state.server.url, server.url);
+    assert_eq!(state.key, KeyStatus::None);
+    let state = save(&client, &server.url, KEY).unwrap();
+    assert_eq!(state.key, KeyStatus::ForCurrentUrl);
+    assert!(server.requests().is_empty());
+
+    assert_eq!(
+        ask_server(&client, &server.url, "hello").unwrap(),
+        "m1:HELLO"
+    );
+    let seen = server.requests();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].authorization.as_deref(),
+        Some(&*format!("Bearer {KEY}"))
+    );
+    assert_eq!(
+        (seen[0].model.as_str(), seen[0].text.as_str()),
+        ("m1", "hello")
+    );
+    // The same destination, written another way, is the same.
+    let respelled = server.url.replace("http://", "HTTP://");
+    assert_eq!(
+        ask_server(&client, &respelled, "again").unwrap(),
+        "m1:AGAIN"
+    );
+}
+
+#[test]
+fn nothing_is_sent_without_the_products_permission() {
+    let server = TestServer::start();
+    let running = run(upper(Arc::default()), KEPT);
+    let client = running.client();
+    set(&client, &server.url, "m1").unwrap();
+    save(&client, &server.url, KEY).unwrap();
+
+    // One product allowed this destination; the other has allowed none, or
+    // another one.
+    assert_eq!(ask_server(&client, &server.url, "a").unwrap(), "m1:A");
+    for allowed in [
+        "",
+        "  ",
+        "http://127.0.0.1:9",
+        "not a url",
+        "https://other.example",
+    ] {
+        assert_eq!(
+            ask_server(&client, allowed, "b"),
+            Err(Error::Server),
+            "{allowed:?}"
+        );
+    }
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn another_product_changing_the_address_does_not_move_the_first_ones_text() {
+    let (first, second) = (TestServer::start(), TestServer::start());
+    let running = run(upper(Arc::default()), KEPT);
+    let chat = running.client();
+    let slate = running.client();
+    set(&chat, &first.url, "m1").unwrap();
+    save(&chat, &first.url, KEY).unwrap();
+    assert_eq!(ask_server(&chat, &first.url, "one").unwrap(), "m1:ONE");
+
+    // The other product points the service at its own server.
+    let state = set(&slate, &second.url, "m2").unwrap();
+    // The key stays bound to the old address and is not offered to the new.
+    assert_eq!(state.key, KeyStatus::ForOtherUrl);
+    assert_eq!(ask_server(&chat, &first.url, "two"), Err(Error::Server));
+    assert_eq!(first.requests().len(), 1);
+    assert!(second.requests().is_empty());
+
+    // The other product, which allowed the new address, translates there,
+    // without the key of the old one.
+    assert_eq!(
+        ask_server(&slate, &second.url, "three").unwrap(),
+        "m2:THREE"
+    );
+    assert_eq!(second.requests()[0].authorization, None);
+    assert_eq!(first.requests().len(), 1);
+    assert_eq!(saved_key(&running), Some(format!("{}/\n{KEY}", first.url)));
+}
+
+#[test]
+fn a_request_in_flight_keeps_its_destination_when_the_settings_change() {
+    let (first, second) = (TestServer::start(), TestServer::start());
+    let running = run(upper(Arc::default()), KEPT);
+    let client = Arc::new(running.client());
+    set(&client, &first.url, "m1").unwrap();
+    save(&client, &first.url, KEY).unwrap();
+    first.hold.store(true, Ordering::SeqCst);
+
+    let (asking, url) = (client.clone(), first.url.clone());
+    let pending = thread::spawn(move || ask_server(&asking, &url, "slow"));
+    until(|| !first.requests().is_empty());
+    // Changed while the server has the request.
+    let state = set(&client, &second.url, "m2").unwrap();
+    client.delete_server_key(state.server.key_revision).unwrap();
+    first.hold.store(false, Ordering::SeqCst);
+
+    assert_eq!(pending.join().unwrap().unwrap(), "m1:SLOW");
+    assert!(second.requests().is_empty());
+    assert_eq!(first.requests()[0].model, "m1");
+}
+
+#[test]
+fn a_key_is_replaced_and_deleted_and_never_read_back() {
+    let server = TestServer::start();
+    let running = run(upper(Arc::default()), KEPT);
+    let client = running.client();
+    set(&client, &server.url, "m1").unwrap();
+
+    let state = save(&client, &server.url, KEY).unwrap();
+    let state_text = format!("{state:?}");
+    let replaced = save(&client, &server.url, OTHER_KEY).unwrap();
+    ask_server(&client, &server.url, "x").unwrap();
+    client
+        .delete_server_key(replaced.server.key_revision)
+        .unwrap();
+    let after = client.server().unwrap();
+    assert_eq!(after.key, KeyStatus::None);
+    ask_server(&client, &server.url, "y").unwrap();
+
+    let seen = server.requests();
+    assert_eq!(
+        seen[0].authorization.as_deref(),
+        Some(&*format!("Bearer {OTHER_KEY}"))
+    );
+    assert_eq!(seen[1].authorization, None);
+    assert_eq!(saved_key(&running), None);
+    // Neither the answers nor the settings file ever held a key.
+    let file = settings_file(&running);
+    for key in [KEY, OTHER_KEY] {
+        assert!(!state_text.contains(key) && !file.contains(key));
+    }
+    assert!(file.contains(&server.url));
+}
+
+#[test]
+fn an_address_the_backend_refuses_is_not_kept() {
+    let running = run(upper(Arc::default()), KEPT);
+    let client = running.client();
+    set(&client, "https://a.example/v1", "m").unwrap();
+    for url in [
+        "http://remote.example",
+        "ftp://a.example",
+        "https://user:pass@a.example",
+        "https://a.example/?x=1",
+        "https://a.example\n/",
+        "https://a.example/a\tb",
+    ] {
+        assert_eq!(
+            set(&client, url, "changed"),
+            Err(Error::BadInput),
+            "{url:?}"
+        );
+    }
+    // Nothing of a refused change is applied, not even its model.
+    let state = client.server().unwrap();
+    assert_eq!(state.server.url, "https://a.example/v1");
+    assert_eq!(state.server.model, "m");
+    // An incomplete server does not replace the one the other product uses.
+    for (url, model) in [
+        ("https://b.example/v1", "a\nb"),
+        ("https://b.example/v1", "  "),
+        ("https://b.example/v1", ""),
+        ("", "m"),
+    ] {
+        assert_eq!(set(&client, url, model), Err(Error::BadInput));
+    }
+    assert_eq!(client.server().unwrap(), state);
+}
+
+#[test]
+fn a_server_without_an_address_or_model_gets_nothing() {
+    let server = TestServer::start();
+    let running = run(upper(Arc::default()), KEPT);
+    let client = running.client();
+    assert_eq!(ask_server(&client, &server.url, "x"), Err(Error::Server));
+    set(&client, "https://elsewhere.example", "m").unwrap();
+    assert_eq!(ask_server(&client, &server.url, "x"), Err(Error::Server));
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn the_local_model_failing_never_turns_to_the_server() {
+    let server = TestServer::start();
+    let failing = Translator::from_fn(|_, _| Err(Error::Engine("broken".into())));
+    let running = run(failing, KEPT);
+    let client = running.client();
+    set(&client, &server.url, "m1").unwrap();
+    save(&client, &server.url, KEY).unwrap();
+    assert!(ask(&client, "local").is_err());
+    assert!(
+        client
+            .translate_on_default_device(&request("local"), &CancelToken::new())
+            .is_err()
+    );
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn server_and_device_settings_do_not_undo_each_other() {
+    let server = TestServer::start();
+    let running = run(upper(Arc::default()), KEPT);
+    let client = running.client();
+    set(&client, &server.url, "m1").unwrap();
+    client
+        .change_settings(Update {
+            model: Some(ModelId::Plamo2b),
+            device: Some(DeviceChoice::Gpu),
+        })
+        .unwrap();
+    let state = set(&client, &server.url, "m2").unwrap();
+    assert_eq!(state.server.url, server.url);
+    assert_eq!(state.server.model, "m2");
+    let settings = client.settings().unwrap();
+    assert_eq!(
+        (settings.model, settings.device),
+        (ModelId::Plamo2b, DeviceChoice::Gpu)
+    );
+}
+
+#[test]
+fn the_key_stays_in_the_store_it_was_saved_in_whoever_starts_the_daemon() {
+    let server = TestServer::start();
+    let system = Arc::new(MemoryBackend::new(CredentialBackendKind::System));
+    let file = Arc::new(MemoryBackend::new(CredentialBackendKind::LocalFile));
+    let (one, two) = (system.clone(), file.clone());
+    let opener: OpenCredentials = Arc::new(move |kind| {
+        CredentialStore::with_backend(match kind {
+            CredentialBackendKind::System => one.clone(),
+            CredentialBackendKind::LocalFile => two.clone(),
+        })
+    });
+    let running = run_with(upper(Arc::default()), KEPT, system.clone(), opener);
+    let client = running.client();
+    let held = |backend: &Arc<MemoryBackend>| {
+        CredentialStore::with_backend(backend.clone())
+            .contains(&SecretKey::TranslationServiceKey)
+            .unwrap()
+    };
+    let apply = |key, store| {
+        client
+            .apply_server(&server.url, "m1", Some((key, store)))
+            .unwrap()
+    };
+
+    apply(KEY, CredentialBackendKind::LocalFile);
+    assert!(held(&file) && !held(&system));
+    // Read where it was saved.
+    ask_server(&client, &server.url, "x").unwrap();
+    assert_eq!(
+        server.requests()[0].authorization.as_deref(),
+        Some(&*format!("Bearer {KEY}"))
+    );
+    // Saved in the other store, the older one does not stay behind.
+    apply(OTHER_KEY, CredentialBackendKind::System);
+    assert!(held(&system) && !held(&file));
+    client
+        .delete_server_key(client.server().unwrap().server.key_revision)
+        .unwrap();
+    assert!(!held(&system) && !held(&file));
+    assert_eq!(client.server().unwrap().key, KeyStatus::None);
+}
+
+#[test]
+fn a_translator_for_the_server_uses_the_destination_its_product_allowed() {
+    let (first, second) = (TestServer::start(), TestServer::start());
+    let running = run(upper(Arc::default()), KEPT);
+    let client = Arc::new(running.client());
+    set(&client, &first.url, "m1").unwrap();
+    let translator = Translator::daemon_server(client.clone(), first.url.clone());
+    let translate = |text: &str| {
+        let (done, result) = mpsc::channel();
+        translator
+            .submit(request(text), CancelToken::new(), move |translated| {
+                let _ = done.send(translated);
+            })
+            .unwrap();
+        result.recv_timeout(Duration::from_secs(20)).unwrap()
+    };
+    assert_eq!(translate("a").unwrap(), "m1:A");
+    set(&client, &second.url, "m2").unwrap();
+    assert_eq!(translate("b"), Err(Error::Server));
+    assert_eq!(first.requests().len(), 1);
+    assert!(second.requests().is_empty());
+}
+
+#[test]
+fn external_answers_decode_character_references_once() {
+    let server = TestServer::start();
+    let running = run(upper(Arc::default()), KEPT);
+    let client = running.client();
+    set(&client, &server.url, "m1").unwrap();
+    assert_eq!(
+        ask_server(&client, &server.url, "entities").unwrap(),
+        "A & B"
+    );
+}
+
+#[test]
+fn disconnected_external_requests_keep_their_bounded_work_slots() {
+    let server = TestServer::start();
+    server.hold.store(true, Ordering::SeqCst);
+    let running = run(upper(Arc::default()), KEPT);
+    let client = Arc::new(running.client());
+    set(&client, &server.url, "m1").unwrap();
+
+    let cancels: Vec<_> = (0..MAX_SERVER_REQUESTS)
+        .map(|_| CancelToken::new())
+        .collect();
+    let workers: Vec<_> = cancels
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(index, cancel)| {
+            let client = client.clone();
+            let url = server.url.clone();
+            thread::spawn(move || {
+                client.translate_server(&request(&format!("held-{index}")), &url, &cancel)
+            })
+        })
+        .collect();
+    until(|| server.requests().len() == MAX_SERVER_REQUESTS);
+    for cancel in &cancels {
+        cancel.cancel();
+    }
+    for worker in workers {
+        assert_eq!(worker.join().unwrap(), Err(Error::Cancelled));
+    }
+    assert_eq!(
+        client.translate_server(&request("extra"), &server.url, &CancelToken::new()),
+        Err(Error::Busy)
+    );
+    assert_eq!(server.requests().len(), MAX_SERVER_REQUESTS);
+    server.hold.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn an_old_screen_does_not_delete_a_key_saved_since() {
+    let server = TestServer::start();
+    let running = run(upper(Arc::default()), KEPT);
+    let client = running.client();
+    let revision = |state: &ServerState| state.server.key_revision;
+    let refused = |shown: &ServerState| {
+        let before = saved_key(&running);
+        assert_eq!(
+            client.delete_server_key(revision(shown)),
+            Err(Error::Server)
+        );
+        assert_eq!(saved_key(&running), before);
+    };
+
+    // The same address: the status reads the same before and after.
+    set(&client, &server.url, "m").unwrap();
+    let shown = save(&client, &server.url, KEY).unwrap();
+    save(&client, &server.url, OTHER_KEY).unwrap();
+    refused(&shown);
+
+    // The key of another address, replaced by the key of a third one.
+    set(&client, "https://a.example/v1", "m").unwrap();
+    save(&client, "https://a.example/v1", KEY).unwrap();
+    let shown = set(&client, &server.url, "m").unwrap();
+    assert_eq!(shown.key, KeyStatus::ForOtherUrl);
+    set(&client, "https://c.example/v1", "m").unwrap();
+    save(&client, "https://c.example/v1", OTHER_KEY).unwrap();
+    set(&client, &server.url, "m").unwrap();
+    refused(&shown);
+
+    // A change that saves no key leaves the shown one deletable.
+    let shown = client.server().unwrap();
+    set(&client, &server.url, "another-model").unwrap();
+    client.delete_server_key(revision(&shown)).unwrap();
+    assert_eq!(saved_key(&running), None);
+}
+
+#[test]
+fn a_read_during_an_apply_waits_for_both_the_key_and_the_address() {
+    let running = run(upper(Arc::default()), KEPT);
+    let client = Arc::new(running.client());
+    set(&client, "https://a.example/v1", "m").unwrap();
+    let before = save(&client, "https://a.example/v1", KEY).unwrap();
+
+    // Holds the apply between storing the key and writing the address.
+    let file = fs::File::open(running.models.join("translation-service-v2.lock")).unwrap();
+    file.lock().unwrap();
+    let asking = client.clone();
+    let apply = thread::spawn(move || save(&asking, "https://b.example/v1", OTHER_KEY));
+    until(|| saved_key(&running).is_some_and(|key| key.ends_with(OTHER_KEY)));
+    let asking = client.clone();
+    let read = thread::spawn(move || asking.server());
+    thread::sleep(Duration::from_millis(300));
+    drop(file);
+
+    let after = apply.join().unwrap().unwrap();
+    let seen = read.join().unwrap().unwrap();
+    assert_eq!(after.server.url, "https://b.example/v1");
+    assert!(seen == before || seen == after, "{seen:?}");
+}
+
+#[test]
+fn a_key_saved_again_counts_as_another() {
+    let running = run(upper(Arc::default()), KEPT);
+    let client = running.client();
+    set(&client, "https://a.example/v1", "m").unwrap();
+    let first = save(&client, "https://a.example/v1", KEY).unwrap();
+    let second = save(&client, "https://a.example/v1", KEY).unwrap();
+    assert_ne!(first.server.key_revision, second.server.key_revision);
+}
+
+/// A store that refuses, as a locked keyring does.
+struct Refusing;
+
+impl CredentialBackend for Refusing {
+    fn kind(&self) -> CredentialBackendKind {
+        CredentialBackendKind::System
+    }
+
+    fn get(&self, _: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+        Err(CredentialError::Unavailable("locked".into()))
+    }
+
+    fn set(&self, _: &SecretKey, _: &Secret) -> Result<(), CredentialError> {
+        Err(CredentialError::Unavailable("locked".into()))
+    }
+
+    fn delete(&self, _: &SecretKey) -> Result<(), CredentialError> {
+        Err(CredentialError::Unavailable("locked".into()))
+    }
+}
+
+#[test]
+fn a_key_that_cannot_be_stored_leaves_the_server_as_it_was() {
+    let opener: OpenCredentials = Arc::new(|_| CredentialStore::with_backend(Arc::new(Refusing)));
+    let system = Arc::new(MemoryBackend::new(CredentialBackendKind::System));
+    let running = run_with(upper(Arc::default()), KEPT, system, opener);
+    let client = running.client();
+    set(&client, "https://a.example/v1", "m1").unwrap();
+    let before = client.server().unwrap();
+    assert_eq!(
+        client.apply_server("https://b.example/v1", "m2", Some((KEY, STORE))),
+        Err(Error::Server)
+    );
+    assert_eq!(client.server().unwrap(), before);
+}

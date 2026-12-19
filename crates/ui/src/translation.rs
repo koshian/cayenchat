@@ -14,13 +14,11 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
 
 use cayenchat_app::Selection;
 use cayenchat_model::{ConversationId, display};
 use cayenchat_storage::{
-    Experimental, Secret, SecretKey, TranslationBackend, TranslationDevice, TranslationModel,
-    TranslationTarget,
+    Experimental, TranslationBackend, TranslationDevice, TranslationModel, TranslationTarget,
 };
 use cayenchat_translate::daemon::{DeviceChoice, Update};
 #[cfg(not(test))]
@@ -59,50 +57,28 @@ pub(crate) const MAX_ENTRIES: usize = ReceivedTranslations::MAX_ENTRIES;
 #[cfg(test)]
 pub(crate) use cayenchat_translate_ui::Failure;
 
-/// The external server the settings name (#1390). The API key is not here:
-/// it is read from the credential store when a translator is made.
+/// The external server this app allows (#1390, D131). Its model and key are
+/// the translation service's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Server {
+    /// The applied address, not the one in the settings field.
     pub(crate) url: String,
-    pub(crate) model: String,
     usable: bool,
-    /// The address the saved API key was saved for, if one is saved.
-    key_url: Option<String>,
-}
-
-/// The address the saved API key of the settings is for, `None` without a
-/// saved key.
-pub(crate) fn key_url(settings: &Experimental) -> Option<String> {
-    settings
-        .translation_server_key_saved
-        .then(|| settings.translation_server_key_url.trim().to_owned())
 }
 
 impl Server {
     /// The server of the settings, `None` while the local model translates.
     pub(crate) fn of(settings: &Experimental) -> Option<Self> {
         (settings.translation_backend == TranslationBackend::External).then(|| {
-            let url = settings.translation_server_url.trim().to_owned();
-            let model = settings.translation_server_model.trim().to_owned();
-            let usable = !model.is_empty() && openai::check_server_url(&url).is_ok();
-            Self {
-                url,
-                model,
-                usable,
-                key_url: key_url(settings),
-            }
+            let url = settings.translation_server_allowed_url.trim().to_owned();
+            let usable = openai::check_server_url(&url).is_ok();
+            Self { url, usable }
         })
     }
 
-    /// Whether it can be asked: an address the backend accepts and a model.
+    /// Whether it can be asked: an applied address the backend accepts.
     pub(crate) fn is_set_up(&self) -> bool {
         self.usable
-    }
-
-    /// Whether the saved key goes to it: only to the address it was saved
-    /// for, never to one the address was changed to afterwards.
-    fn sends_key(&self) -> bool {
-        self.key_url.as_deref() == Some(self.url.as_str())
     }
 }
 
@@ -293,16 +269,6 @@ impl Translations {
         let in_use = translator.device_in_use();
         let fell_back = in_use.is_some_and(|(_, fell_back)| fell_back);
         DeviceStatus::of(self.device, in_use.map(|(device, _)| device), fell_back)
-    }
-
-    /// The API key of the server was saved (for the address `key_url`) or
-    /// deleted (`None`): the next request reads it again. What runs with the
-    /// old key is cancelled.
-    pub(crate) fn key_changed(&mut self, key_url: Option<String>) {
-        if let Some(server) = &mut self.server {
-            server.key_url = key_url;
-            self.translator = None;
-        }
     }
 
     /// The model the "translate and send" setting names, if any.
@@ -517,67 +483,20 @@ impl DeviceStatus {
 /// display gate, [`display::shown_line`]).
 const SHOWN_LIMIT: usize = 1000;
 
-// The binding of a saved API key to its address is shared with Cayenslate.
-pub(crate) use cayenchat_storage::{
-    bind_translation_key as bind_key, translation_key_for as key_for,
-};
-
 /// The translator of the backend the settings choose, for the app and
 /// `cayenslate` alike: `server`, or the shared daemon (D125) with the model
-/// files of this user. `None` without the daemon. `read_key` reads the saved
-/// API key of the server.
-pub(crate) fn backend_translator(
-    server: Option<&Server>,
-    read_key: impl Fn(&CancelToken) -> Result<Option<Secret>, Error> + Send + 'static,
-) -> Option<Translator> {
+/// files of this user. `None` without the daemon.
+pub(crate) fn backend_translator(server: Option<&Server>) -> Option<Translator> {
     match server {
-        Some(server) => Some(server_translator(server, read_key)),
+        Some(server) => {
+            if !server.is_set_up() {
+                return Some(Translator::from_fn(|_, _| Err(Error::Server)));
+            }
+            let (client, _) = translate_daemon::daemon()?;
+            Some(Translator::daemon_server(client, server.url.clone()))
+        }
         None => translate_daemon::translator(),
     }
-}
-
-/// Reads the saved API key through the app's store thread (D087).
-fn app_key_reader(cx: &App) -> impl Fn(&CancelToken) -> Result<Option<Secret>, Error> + use<> {
-    let reader = crate::secrets::Reader::new(cx);
-    move |cancel| {
-        let mut reading = reader.get(SecretKey::TranslationServerKey);
-        loop {
-            if cancel.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            match reading.try_recv() {
-                Ok(Some(Ok(secret))) => return Ok(secret),
-                // The read failed, or the store thread is gone.
-                Ok(Some(Err(_))) | Err(_) => return Err(Error::Server),
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            }
-        }
-    }
-}
-
-/// A translator for `server`. Without a key saved for its address, nothing
-/// is read from the store. With one, the key is read each time the worker
-/// connects, so a failed read is tried again with the next request, and it is
-/// sent only if it was saved for this address.
-fn server_translator(
-    server: &Server,
-    read_key: impl Fn(&CancelToken) -> Result<Option<Secret>, Error> + Send + 'static,
-) -> Translator {
-    let sends_key = server.sends_key();
-    let Server { url, model, .. } = server.clone();
-    if !sends_key {
-        return Translator::external(move |_| {
-            Ok(openai::OpenAiBackend::new(&url, model.clone(), None))
-        });
-    }
-    Translator::external(move |cancel| {
-        let secret = read_key(cancel)?;
-        let key = secret
-            .as_ref()
-            .and_then(|secret| key_for(secret, &url))
-            .map(str::to_owned);
-        Ok(openai::OpenAiBackend::new(&url, model.clone(), key))
-    })
 }
 
 impl ChatWindow {
@@ -585,7 +504,7 @@ impl ChatWindow {
     pub(crate) fn shared_translator(&mut self, cx: &mut Context<Self>) -> Option<Arc<Translator>> {
         let mut changes = None;
         let translator = self.translation.translator(|server| {
-            let translator = backend_translator(server, app_key_reader(cx))?;
+            let translator = backend_translator(server)?;
             // Whatever the use that loads, drops or falls back the model, the
             // settings window shows it: one notice from the worker instead
             // of one redraw per use.
@@ -696,18 +615,6 @@ impl ChatWindow {
         if gone {
             self.translate_dialog = None;
         }
-    }
-
-    /// The API key of the translation server was saved or deleted in the
-    /// settings window, which saved `settings` with the note of it (and the
-    /// address the key is for): the next request uses the new key.
-    pub(crate) fn translation_key_changed(
-        &mut self,
-        settings: &Experimental,
-        cx: &mut Context<Self>,
-    ) {
-        self.apply_translation_settings(settings, cx);
-        self.translation.key_changed(key_url(settings));
     }
 
     /// A model file was downloaded or deleted in the settings window.
@@ -963,42 +870,12 @@ impl ChatWindow {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: it would bring GPUI's `test` attribute in.
-    use super::{Failure, Key, MAX_ENTRIES, Pressed, Server, Translations, View};
+    use super::{Failure, Key, MAX_ENTRIES, Pressed, Translations, View};
     use cayenchat_model::ConversationId;
-    use cayenchat_storage::{Experimental, TranslationBackend};
     use cayenchat_translate::{CancelToken, Error};
 
     fn key(sequence: u64) -> Key {
         (ConversationId(1), sequence)
-    }
-
-    #[test]
-    fn a_saved_key_is_only_enabled_for_the_address_where_it_was_saved() {
-        let mut settings = Experimental {
-            translation_backend: TranslationBackend::External,
-            translation_server_url: "https://one.example/v1".into(),
-            translation_server_model: "model".into(),
-            translation_server_key_saved: true,
-            translation_server_key_url: "https://one.example/v1".into(),
-            ..Experimental::default()
-        };
-        assert!(Server::of(&settings).unwrap().sends_key());
-        settings.translation_server_url = "https://one.example:8443/v1".into();
-        assert!(!Server::of(&settings).unwrap().sends_key());
-    }
-
-    #[test]
-    fn the_stored_key_is_only_given_for_the_address_it_was_saved_with() {
-        let secret = super::bind_key("https://one.example/v1", "sk-one");
-        assert_eq!(
-            super::key_for(&secret, "https://one.example/v1"),
-            Some("sk-one")
-        );
-        assert_eq!(super::key_for(&secret, "https://two.example/v1"), None);
-        assert_eq!(super::key_for(&secret, "https://one.example"), None);
-        // A key stored without an address is never sent.
-        let bare = cayenchat_storage::Secret::new("sk-one");
-        assert_eq!(super::key_for(&bare, "https://one.example/v1"), None);
     }
 
     fn started(translations: &mut Translations, key: Key) -> CancelToken {
@@ -1180,9 +1057,7 @@ mod default_device_tests {
         crate::support::put_model(directory.path(), ModelId::default());
         crate::translate_daemon::set_daemon(Some((Arc::new(client), directory.path().into())));
         let mut translations = Translations::new();
-        let translator = translations
-            .translator(|server| backend_translator(server, |_| Ok(None)))
-            .unwrap();
+        let translator = translations.translator(backend_translator).unwrap();
         for device in [
             TranslationDevice::Cpu,
             TranslationDevice::Gpu,
