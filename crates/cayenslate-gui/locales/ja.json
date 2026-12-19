@@ -19,7 +19,12 @@
   "cayenslate_copy_helper_hint": "ほかのアプリでコピーした文章を、Cmd+C を2回（約0.5秒以内）、または下で決めたキーを押すとこのウィンドウで開きます。Cayenslate の実行中は小さなヘルパーが動きます。クリップボードが変わったときに Cmd が押されているかだけを見ます。入力監視やアクセシビリティの許可は不要で、文章は Cmd+C を2回押したとき（キーを決めた場合は、そのキーを押すたび）にだけ読みます（パスワード管理アプリなどが秘密と印を付けた文章は読みません）。何も保存・記録せず、文章は Cayenslate にだけ渡します。クリップボードを見るヘルパーは同時に1つだけです。旧版 CayenChat のヘルパーがすでに動いているときは、終了するまで、2回コピーすると CayenChat のウィンドウが開きます。",
   "cayenslate_copy_helper_hint_windows": "ほかのアプリでコピーした文章を、Ctrl+C を2回（約0.5秒以内）、または下で決めたキーを押すとこのウィンドウで開きます。Cayenslate の実行中は小さなヘルパーが動きます。コピーの直後に Ctrl と C が押されているかだけを見ます。入力監視やアクセシビリティの許可は不要で、文章は Ctrl+C を2回押したとき（キーを決めた場合は、そのキーを押すたび）にだけ読みます（パスワード管理アプリなどが秘密と印を付けた文章は読みません）。何も保存・記録せず、文章は Cayenslate にだけ渡します。クリップボードを見るヘルパーは同時に1つだけです。旧版 CayenChat のヘルパーがすでに動いているときは、終了するまで、2回コピーすると CayenChat のウィンドウが開きます。",
   "cayenslate_copy_helper_failed": "「ほかのアプリから翻訳」を開始できませんでした。ほかのプログラムがそのキーを使っているか、クリップボードを監視できません。別のキーを選ぶか、既定に戻すか、スイッチを入れ直してください。",
-  "translation_model_hint": "Preferred Networks の PLaMo 3 Translate（Q4_K_M）の4サイズです。Cayenslate には含まれず、使う間だけ1つずつ読み込みます。表示のサイズは取得するファイルの容量で、実行時に必要なメモリではありません。大きいモデルほど多くのメモリを使い、遅くなります。",
+  "cayenslate_copy_helper_background": "Cayenslate を起動していないときも有効にする",
+  "cayenslate_copy_helper_background_hint": "Cayenslate を閉じた後と、次回以降のログイン時も、小さなヘルパーだけが監視を続けます。コピー2回かキーを押すと Cayenslate を開きます。Cayenslate の削除や移動の前にはオフにしてください。",
+  "cayenslate_copy_helper_background_disabled": "システム設定でログイン時の実行がオフにされているため、Cayenslate の実行中だけ監視しています。「システム設定 > 一般 > ログイン項目と機能拡張」でオンにしてください。",
+  "cayenslate_copy_helper_background_disabled_windows": "Windows の設定でスタートアップがオフにされているため、Cayenslate の実行中だけ監視しています。「設定 > アプリ > スタートアップ」またはタスク マネージャーでオンにしてください。",
+  "cayenslate_copy_helper_background_failed": "ログイン時の登録を変更できませんでした: {error}",
+  "translation_model_hint":"Preferred Networks の PLaMo 3 Translate（Q4_K_M）の4サイズです。Cayenslate には含まれず、使う間だけ1つずつ読み込みます。表示のサイズは取得するファイルの容量で、実行時に必要なメモリではありません。大きいモデルほど多くのメモリを使い、遅くなります。",
   "translation_device_hint": "このコンピュータのモデルを動かす場所です。「自動」と「GPU」は、翻訳デーモンに GPU モジュールがあり、使える GPU があるときは GPU を使い、なければ CPU で動きます。変更は次の翻訳から反映されます。",
   "translation_error_unavailable": "Cayenslate の隣に翻訳デーモン（cayenslated）がないため、このコンピューター上のモデルは使えません。外部サーバーは使えます。",
   "translation_license_intro": "翻訳モデル {model}（{size}）は Hugging Face の {source} から取得します。Preferred Networks が PLaMo Community License Agreement の下で提供しており、Cayenslate には含まれません。取得すると、そのライセンスに同意したことになります。要点:"
