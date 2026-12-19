@@ -829,21 +829,7 @@ impl SettingsView {
                 SettingGroup::new().item(Self::note(this, feedback.clone(), false).keywords(terms)),
             );
         }
-        let page = kit::page(i18n.text("cayenslate_page_translation"), groups, cx);
-        // Where the key can be recorded (the other page exists), a key being
-        // recorded does not wait while this page is shown.
-        if !cfg!(any(target_os = "macos", target_os = "windows")) {
-            return page;
-        }
-        let follow = this.clone();
-        page.title_suffix(move |_, cx| {
-            let _ = follow.update(cx, |this, cx| {
-                if this.recording.take().is_some() {
-                    cx.notify();
-                }
-            });
-            div()
-        })
+        kit::page(i18n.text("cayenslate_page_translation"), groups, cx)
     }
 
     /// The default model, the device and the models to download.
@@ -1307,7 +1293,11 @@ mod tests {
         cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.recording.is_none()));
         // The click has been handled; now the paste reaches the field.
-        cx.simulate_keystrokes("ctrl-v");
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        });
         cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.recording.is_none()));
         // The pasted text narrowed the rows to none, so it is in the search
