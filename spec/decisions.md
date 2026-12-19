@@ -120,7 +120,11 @@ and only decides what is shown and whether an explicitly named model is usable.
 A following window is not translated again, and a model the user picked in it
 stays. A stale client copy never decides whether an unnamed request can use
 the daemon's current default; the daemon checks that model when it handles the
-translation.
+translation. This holds for each way in: CayenChat's socket requests, received
+messages, "translate and send" (its dialog is not closed for the copy) and the
+shared window's missing-model note look at the model only when one is named;
+the switch, an external server's set-up and the daemon's presence are still
+checked.
 
 ## D003 — LimeChat as behavioral reference
 

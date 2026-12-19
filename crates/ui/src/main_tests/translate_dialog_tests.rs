@@ -1946,6 +1946,57 @@ fn a_model_that_is_not_downloaded_is_refused_not_replaced(cx: &mut TestAppContex
     );
 }
 
+/// Cayenslate changed the shared default from the 8B to the 2B while this
+/// window was in the background: its copy still says 8B, which is not
+/// downloaded. A request that names no model goes to the daemon as it is; one
+/// that names the 8B is still refused (D131).
+#[gpui::test]
+fn a_stale_default_does_not_refuse_a_request_that_names_no_model(cx: &mut TestAppContext) {
+    use cayenchat_storage::TranslationModel as M;
+    use cayenchat_translate::ipc::{Command, Reason};
+    let models = Arc::default();
+    let (chat, cx) = open_chat_recording(
+        cx,
+        model_settings(M::Plamo8b, None, None),
+        Arc::default(),
+        Arc::clone(&models),
+    );
+    chat.update(cx, |chat, _| {
+        chat.translation
+            .force_installed([ModelId::Plamo2b].into_iter().collect());
+        assert!(chat.translation.ready());
+    });
+    for command in [
+        Command::Translate(ipc_request("a")),
+        Command::Panel(ipc_request("b")),
+    ] {
+        ipc_answer(&chat, command, cx).unwrap();
+    }
+    let panel = chat.read_with(cx, |chat, _| chat.translate_panel).unwrap();
+    settle_panel(panel, cx);
+    assert_eq!(recorded(&models), [None, None]);
+
+    let mut asked = ipc_request("c");
+    asked.model = Some(ModelId::Plamo8b);
+    for command in [Command::Translate(asked.clone()), Command::Panel(asked)] {
+        assert_eq!(ipc_answer(&chat, command, cx), Err(Reason::NoModel));
+    }
+    assert_eq!(recorded(&models), [None, None]);
+
+    // The panel does not say the model is missing, and an open "translate
+    // and send" dialog is not closed for the copy's sake.
+    panel
+        .read_with(cx, |panel, _| {
+            assert!(!panel.pair_for_test().chosen);
+        })
+        .unwrap();
+    chat.update(cx, |chat, cx| {
+        chat.translation_model_changed(cx);
+        assert!(chat.translation.usable(None));
+        assert!(!chat.translation.usable(Some(ModelId::Plamo8b)));
+    });
+}
+
 #[gpui::test]
 fn a_model_deleted_by_the_other_product_is_refused(cx: &mut TestAppContext) {
     use cayenchat_translate::ipc::{Command, Reason};
@@ -2019,7 +2070,7 @@ fn losing_a_model_ends_only_the_requests_that_use_it(cx: &mut TestAppContext) {
         assert!(!door.is_cancelled());
         assert!(chat.translation.has_translator());
         assert!(chat.translation.ready());
-        assert!(!chat.translation.usable(ModelId::Plamo2b));
+        assert!(!chat.translation.usable(Some(ModelId::Plamo2b)));
     });
 }
 

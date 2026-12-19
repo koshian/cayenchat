@@ -288,18 +288,21 @@ impl Translations {
     /// Whether the button and the menu item of a received message are
     /// offered: the switch is on and the model of received messages is there.
     pub(crate) fn ready(&self) -> bool {
-        self.usable(self.model)
+        self.usable(None)
     }
 
-    /// Whether `model` can translate now: the switch is on and the model is
+    /// Whether a translation can run now: the switch is on and the model is
     /// there (and this build can run it, see `refresh_translation_model`).
+    /// `None`: the request names no model, so the daemon picks its current
+    /// default and checks it; this copy of the settings may be stale (D131).
     /// With an external server, whatever the model: the switch is on and the
     /// server is set up.
-    pub(crate) fn usable(&self, model: ModelId) -> bool {
+    pub(crate) fn usable(&self, model: Option<ModelId>) -> bool {
         self.enabled
-            && match &self.server {
-                Some(server) => server.is_set_up(),
-                None => self.installed.contains(&model),
+            && match (&self.server, model) {
+                (Some(server), _) => server.is_set_up(),
+                (None, Some(model)) => self.installed.contains(&model),
+                (None, None) => translate_daemon::available(),
             }
     }
 
@@ -366,12 +369,16 @@ impl Translations {
 
     /// The settings name a model for `purpose` itself; otherwise its
     /// requests name none and the daemon's default applies (D131).
-    pub(crate) fn names_model(&self, purpose: Use) -> bool {
+    pub(crate) fn named_model(&self, purpose: Use) -> Option<ModelId> {
         match purpose {
-            Use::Received => false,
-            Use::Send => self.send_model.is_some(),
-            Use::Panel => self.panel_model.is_some(),
+            Use::Received => None,
+            Use::Send => self.send_model,
+            Use::Panel => self.panel_model,
         }
+    }
+
+    pub(crate) fn names_model(&self, purpose: Use) -> bool {
+        self.named_model(purpose).is_some()
     }
 
     /// The model the settings name for `purpose`.
@@ -797,7 +804,9 @@ impl ChatWindow {
         }
         // Turned off or its model gone: the dialog's translation is too.
         let gone = self.translate_dialog.as_ref().is_some_and(|dialog| {
-            !self.translation.usable(dialog.model()) || lost.contains(&dialog.model())
+            // Only a model the dialog names itself can be lost or missing.
+            let named = dialog.named_model();
+            !self.translation.usable(named) || named.is_some_and(|model| lost.contains(&model))
         });
         if gone {
             self.translate_dialog = None;

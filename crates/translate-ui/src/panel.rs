@@ -19,7 +19,9 @@ pub trait PanelHost: Sized + 'static {
     fn translator(&mut self, cx: &mut Context<Self>) -> Option<Arc<Translator>>;
     fn animation_ms(&self) -> u32;
     fn highlight_color(&self, cx: &App) -> Hsla;
-    fn model_usable(&self, model: ModelId) -> bool;
+    /// Whether a translation can run. `None`: no model is named, so the
+    /// daemon's default applies and is checked there (D131).
+    fn model_usable(&self, model: Option<ModelId>) -> bool;
     fn server_active(&self) -> bool;
     fn model_installed(&self, model: ModelId) -> bool;
     fn initial_model(&self) -> ModelId;
@@ -192,7 +194,7 @@ impl<H: PanelHost> Panel<H> {
     }
 
     fn missing_key(&self, cx: &App) -> Option<&'static str> {
-        let model = self.pair.model;
+        let model = self.pair.chosen.then_some(self.pair.model);
         let (ready, server) = self
             .host
             .read_with(cx, |host, _| {

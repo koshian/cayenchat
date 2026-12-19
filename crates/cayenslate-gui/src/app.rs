@@ -183,7 +183,7 @@ impl Cayenslate {
         // when it handles the translation.
         let model = request.model.or_else(|| self.chosen_panel_model(cx));
         if self.server_active() {
-            if !self.model_usable(self.settings.model()) {
+            if !self.model_usable(None) {
                 let _ = answer.send(Err(Reason::Server));
                 return;
             }
@@ -197,7 +197,7 @@ impl Cayenslate {
             } else if !self.model_installed(model) && there {
                 self.refresh_models(cx);
             }
-            if !self.model_usable(model) {
+            if !self.model_usable(Some(model)) {
                 let reason = if backend::daemon_program().is_some() {
                     Reason::NoModel
                 } else {
@@ -554,10 +554,13 @@ impl PanelHost for Cayenslate {
         cayenchat_ui_common::theme::current(cx).selected.into()
     }
 
-    fn model_usable(&self, model: ModelId) -> bool {
+    fn model_usable(&self, model: Option<ModelId>) -> bool {
         match self.server() {
             Some(server) => server.is_set_up(),
-            None => backend::daemon_program().is_some() && self.installed.contains(&model),
+            None => {
+                backend::daemon_program().is_some()
+                    && model.is_none_or(|model| self.installed.contains(&model))
+            }
         }
     }
 

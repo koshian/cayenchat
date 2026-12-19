@@ -18,16 +18,15 @@ use crate::{ChatWindow, theme};
 pub(crate) type TranslatePanel = Panel<ChatWindow>;
 
 impl ChatWindow {
-    /// The model a text from outside that names none is translated with: the
-    /// selection of the window it goes into, else the settings'.
-    pub(crate) fn translate_panel_model(&self, cx: &App) -> ModelId {
+    /// The model a text from outside that names none is translated with, if
+    /// one is named: the selection of the window it goes into, else the
+    /// settings' for the window. None: the daemon's current default (D131).
+    pub(crate) fn translate_panel_model(&self, cx: &App) -> Option<ModelId> {
         self.translate_panel
             .and_then(|handle| handle.read(cx).ok())
             .filter(|panel| !panel.holds_user_work(cx))
-            .map_or_else(
-                || self.translation.model_for(Use::Panel),
-                |panel| panel.pair.model,
-            )
+            .and_then(|panel| panel.pair.chosen.then_some(panel.pair.model))
+            .or_else(|| self.translation.named_model(Use::Panel))
     }
 
     pub(crate) fn open_translate_panel(&mut self, cx: &mut Context<Self>) {
@@ -65,7 +64,7 @@ impl PanelHost for ChatWindow {
     fn highlight_color(&self, cx: &App) -> Hsla {
         crate::settings_theme::accent(cx).unwrap_or_else(|| theme::current(cx).selected.into())
     }
-    fn model_usable(&self, model: ModelId) -> bool {
+    fn model_usable(&self, model: Option<ModelId>) -> bool {
         self.translation.usable(model)
     }
     fn server_active(&self) -> bool {
