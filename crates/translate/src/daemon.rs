@@ -721,7 +721,7 @@ impl Client {
         let deadline = Instant::now() + CALL_DEADLINE;
         // Declared after the stream: dropped (and ended) before it closes.
         let watchdog = Watchdog::start_cancellable(stream.as_ref(), deadline, Some(cancel.clone()))
-            .map_err(|error| Error::from(unreachable_daemon(&error)))?;
+            .map_err(|error| unreachable_daemon(&error))?;
         let result = ipc::send(stream.as_mut(), message);
         let mut starts = self.starts();
         match result {

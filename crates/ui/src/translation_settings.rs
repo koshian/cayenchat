@@ -346,7 +346,6 @@ impl SettingsWindow {
         }
         cx.notify();
         models::operate(
-            self,
             service,
             operation,
             model,

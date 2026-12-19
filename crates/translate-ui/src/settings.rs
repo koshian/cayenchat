@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Translation settings state shared by GPUI front ends.
 //!
-//! The host owns persistence, model files and credentials. This module keeps
-//! the state shown by shared translation settings independent of those host
-//! facilities.
+//! The host owns persistence and credentials; the model files are the daemon's
+//! (`models`). This module keeps the state shown by shared translation
+//! settings independent of those host facilities.
 
 use cayenchat_translate::{
     daemon::{Failure as DownloadFailure, ModelStatus, Work},

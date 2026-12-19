@@ -285,7 +285,6 @@ impl SettingsView {
         }
         cx.notify();
         models::operate(
-            self,
             service,
             operation,
             model,

@@ -139,7 +139,6 @@ fn watch<V: 'static>(this: &mut V, service: Arc<dyn Service>, host: Host<V>, cx:
 /// Sends `operation` for `model` on a thread of the executor, then calls
 /// `done` with the outcome and looks at the daemon again.
 pub fn operate<V: 'static>(
-    this: &mut V,
     service: Arc<dyn Service>,
     operation: Operation,
     model: ModelId,
@@ -147,7 +146,6 @@ pub fn operate<V: 'static>(
     done: fn(&mut V, Operation, ModelId, Result<(), ModelError>, &mut Context<V>),
     cx: &mut Context<V>,
 ) {
-    let _ = this;
     let sent = {
         let service = service.clone();
         cx.background_spawn(async move { service.operate(operation, model) })

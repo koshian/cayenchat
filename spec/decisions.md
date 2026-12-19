@@ -106,6 +106,32 @@ order the daemon made them and the last is the latest; a failed one leaves the
 answer before it. Switching to the local model reads again, since the rows are
 not read while an external server is chosen.
 
+Stage 2 (#1692, the model files): the daemon also gets, checks and removes
+the model files, so both products ask one place and neither touches the files.
+`models` answers one line per model (is the finished file there, bytes of a
+partial one, and the daemon's own work: `-`, `downloading`, `verifying` or
+`failed network|io|mismatch`), read from the directory each time, so a file
+made or removed by the other product, an older build or by hand is seen at
+once. `fetch <model>` (after the user agreed to the license in a GUI) starts
+`download::download` on a thread of the daemon and answers at once; a second
+`fetch` of a model being got joins it (one download, one progress), an
+interrupted or failed one is continued with a `Range` request, and the file
+gets its name (`Verified::install`) only while its request is still the
+model's work. `cancel` stops it and keeps the partial file; `remove` stops the
+download, has the engine let go of the model for every client (`release`, at
+most 60 s) and deletes the files with `ModelStore::remove`, so it refuses with
+`in-use` and removes nothing when the engine does not let go or another
+process (an older CayenChat, a daemon of another endpoint) holds the model's
+lock, and with `storage` when a file cannot be removed. While a model is being
+removed no other request starts on it. The daemon does not leave as idle while
+a download runs (the idle time starts when it ends). The GUIs keep none of
+this: `translate-ui::models` asks off the UI thread, looks at the answer when
+a tab or window opens, after each request of its own and every 500 ms while a
+download runs, and a download goes on in the daemon when a window closes. The
+consent and the license text stay in the GUIs; the first model obtained
+becoming the default and the first setup's switch stay in CayenChat's
+settings. Not done: moving the settings of an external server.
+
 The devices of both clients' translations are the daemon's (they use
 `Translator::daemon_defaults`, as the command lines do), and so is the model
 of a translation that names none: a window sends the model only when one was
