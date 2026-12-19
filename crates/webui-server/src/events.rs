@@ -26,12 +26,6 @@ const FEED_BATCHES: usize = 4;
 /// Frames waiting for the socket.
 const OUTPUT_FRAMES: usize = 2;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
-/// A peer that stops reading is given up after this long.
-const WRITE_TIMEOUT: Duration = if cfg!(test) {
-    Duration::from_millis(500)
-} else {
-    Duration::from_secs(30)
-};
 const KEEP_ALIVE: Duration = Duration::from_secs(20);
 /// What `EventSource` waits before it connects again.
 const RETRY_MS: u32 = 3_000;
@@ -69,8 +63,8 @@ impl EventFeed {
     }
 
     /// Hands over items, in order. `false` when the connection is gone.
-    /// A peer that stops reading ends its connection after
-    /// [`WRITE_TIMEOUT`], which fails a send that waits for it. This uses
+    /// A peer that stops reading loses its connection after the write
+    /// timeout, which fails a send that waits for it. This uses
     /// no timer, so the host may run it outside a Tokio runtime.
     pub async fn send(&self, batch: Batch) -> bool {
         self.batches.send(batch).await.is_ok()
@@ -125,9 +119,7 @@ pub fn event_channel() -> (EventClient, EventRequests) {
 impl EventClient {
     /// The body of a new stream, or `None` when all slots are taken or the
     /// host did not open a subscription in time.
-    /// `stalled` is signalled when the peer stops reading, for the
-    /// connection to be dropped.
-    pub(crate) async fn open(&self, stalled: Arc<Notify>) -> Option<EventBody> {
+    pub(crate) async fn open(&self) -> Option<EventBody> {
         let slot = self.slots.clone().try_acquire_owned().ok()?;
         let (batches, feed) = mpsc::channel(FEED_BATCHES);
         let (reply, response) = oneshot::channel();
@@ -148,7 +140,7 @@ impl EventClient {
             .ok()
             .filter(|opened| *opened)?;
         let (frames, body) = mpsc::channel(OUTPUT_FRAMES);
-        tokio::spawn(pump(feed, frames, stalled, slot));
+        tokio::spawn(pump(feed, frames, slot));
         Some(EventBody(body))
     }
 }
@@ -171,16 +163,10 @@ impl Body for EventBody {
     }
 }
 
-/// Queues a frame for the socket. A peer that does not read it within
-/// [`WRITE_TIMEOUT`] is cut off: the connection is told to drop.
-async fn write(frames: &mpsc::Sender<Bytes>, stalled: &Notify, bytes: Bytes) -> bool {
-    match tokio::time::timeout(WRITE_TIMEOUT, frames.send(bytes)).await {
-        Ok(sent) => sent.is_ok(),
-        Err(_) => {
-            stalled.notify_one();
-            false
-        }
-    }
+/// Queues a frame for the socket. A peer that stops reading ends its
+/// connection (`WriteDeadline`), which closes the queue and fails this.
+async fn write(frames: &mpsc::Sender<Bytes>, bytes: Bytes) -> bool {
+    frames.send(bytes).await.is_ok()
 }
 
 /// Applies the host's batches to a replica and writes each change of its
@@ -189,14 +175,13 @@ async fn write(frames: &mpsc::Sender<Bytes>, stalled: &Notify, bytes: Bytes) -> 
 async fn pump(
     mut feed: mpsc::Receiver<Batch>,
     frames: mpsc::Sender<Bytes>,
-    stalled: Arc<Notify>,
     _slot: OwnedSemaphorePermit,
 ) {
     let mut replica = Replica::default();
     let mut last: Option<Arc<[u8]>> = None;
     let mut keep_alive = tokio::time::interval(KEEP_ALIVE);
     keep_alive.tick().await;
-    if !write(&frames, &stalled, format!("retry: {RETRY_MS}\n\n").into()).await {
+    if !write(&frames, format!("retry: {RETRY_MS}\n\n").into()).await {
         return;
     }
     loop {
@@ -217,13 +202,13 @@ async fn pump(
                 frame.extend_from_slice(b"event: snapshot\ndata: ");
                 frame.extend_from_slice(&json);
                 frame.extend_from_slice(b"\n\n");
-                if !write(&frames, &stalled, frame.into()).await {
+                if !write(&frames, frame.into()).await {
                     return;
                 }
                 last = Some(json);
             }
             _ = keep_alive.tick() => {
-                if !write(&frames, &stalled, Bytes::from_static(b": keep-alive\n\n")).await {
+                if !write(&frames, Bytes::from_static(b": keep-alive\n\n")).await {
                     return;
                 }
             }

@@ -186,10 +186,12 @@ show a gap marker for it.
 Bounds and release: at most 4 live streams (the state allows 8
 subscriptions; the rest remain for snapshots), 4 batches and 2 frames queued
 between the parts, a peer that does not read for 30 s is dropped, with its
-connection (the stream tells the connection task, which closes the socket and
-frees its slot among the 16), and a stream has no total deadline (the 30 s
+connection. The deadline is on the socket itself (every connection's writes
+go through `WriteDeadline`, which fails a write blocked for 30 s), so it
+holds whatever the stream is doing, even when it has already ended (a cut-off
+or the size cap) while a large frame is still unsent; the socket closes and
+the slot among the 16 is freed. A stream has no total deadline (the 30 s
 limit stays for other requests). Whatever ends
-a connection (the browser closing it, a write stall, the size cap, the server
 stopping, a cut-off) ends the host's task, which calls `unsubscribe` and frees
 the queue. A WebUI connection never touches IRC sessions or the desktop's own
 state: only the subscription's queue is its cost. The live window of a

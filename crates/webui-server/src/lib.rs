@@ -2,6 +2,7 @@
 //! Local-only read API for the browser frontend: a snapshot and live
 //! updates of the common stream.
 
+mod deadline;
 mod events;
 mod origin;
 mod snapshot;
@@ -22,8 +23,10 @@ use hyper::{Request, Response, service::service_fn};
 use hyper_util::rt::TokioIo;
 use tokio::{
     net::TcpListener,
-    sync::{Notify, Semaphore, mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot},
 };
+
+use deadline::WriteDeadline;
 
 pub use events::{Batch, EventClient, EventFeed, EventOpen, EventRequests, event_channel};
 pub use origin::{Origin, parse_proxy_origins};
@@ -195,24 +198,17 @@ async fn accept_loop(
                     // Set once the connection carries a live stream, which
                     // has no deadline of its own (it ends with its peer).
                     let streaming = Arc::new(AtomicBool::new(false));
-                    // Signalled by the stream when its peer stops reading:
-                    // the socket write that hyper has under way never ends
-                    // by itself, so the connection is dropped instead.
-                    let stalled = Arc::new(Notify::new());
                     let service = service_fn({
                         let streaming = streaming.clone();
-                        let stalled = stalled.clone();
                         move |request| {
                             let snapshots = snapshots.clone();
                             let events = events.clone();
                             let allowed = allowed.clone();
                             let streaming = streaming.clone();
-                            let stalled = stalled.clone();
                             async move {
-                                let response = handle_request(
-                                    request, &snapshots, &events, &allowed, &stalled,
-                                )
-                                .await;
+                                let response =
+                                    handle_request(request, &snapshots, &events, &allowed)
+                                        .await;
                                 if response.headers().get(header::CONTENT_TYPE).is_some_and(
                                     |value| value == events::CONTENT_TYPE,
                                 ) {
@@ -226,17 +222,16 @@ async fn accept_loop(
                     builder
                         .timer(hyper_util::rt::TokioTimer::new())
                         .header_read_timeout(HEADER_READ_TIMEOUT);
-                    let connection = builder.serve_connection(TokioIo::new(stream), service);
+                    // A peer that stops reading fails the write (deadline),
+                    // so a stream ends with its peer or when it stalls.
+                    let connection = builder
+                        .serve_connection(TokioIo::new(WriteDeadline::new(stream)), service);
                     let mut connection = std::pin::pin!(connection);
                     tokio::select! {
                         _ = &mut connection => {}
-                        _ = stalled.notified() => {}
                         _ = tokio::time::sleep(CONNECTION_TIMEOUT) => {
                             if streaming.load(Ordering::Acquire) {
-                                tokio::select! {
-                                    _ = &mut connection => {}
-                                    _ = stalled.notified() => {}
-                                }
+                                let _ = connection.await;
                             }
                         }
                     }
@@ -285,7 +280,6 @@ async fn handle_request<B>(
     snapshots: &SnapshotClient,
     events: &EventClient,
     allowed: &[Origin],
-    stalled: &Arc<Notify>,
 ) -> Response<Body> {
     let (status, body) = if !from_allowed_origin(&request, allowed) {
         (StatusCode::FORBIDDEN, "forbidden".as_bytes().to_vec())
@@ -299,7 +293,7 @@ async fn handle_request<B>(
     {
         (StatusCode::NOT_FOUND, b"not found".to_vec())
     } else if request.uri().path() == EVENTS_PATH {
-        return match events.open(stalled.clone()).await {
+        return match events.open().await {
             Some(stream) => finish(
                 StatusCode::OK,
                 Some(events::CONTENT_TYPE),
@@ -434,7 +428,6 @@ mod tests {
                 client,
                 &event_channel().0,
                 &allowed(proxies),
-                &Default::default(),
             ))
     }
 
@@ -592,7 +585,6 @@ mod tests {
                     &client(state()),
                     &event_channel().0,
                     &allowed,
-                    &Default::default(),
                 ))
                 .status()
         };
