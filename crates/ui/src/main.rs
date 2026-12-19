@@ -58,7 +58,6 @@ mod input;
 mod input_history;
 mod irc_events;
 mod ircv3_settings;
-mod key_recorder;
 mod localization;
 mod log_list;
 mod log_search;
@@ -148,7 +147,7 @@ use cayenchat_storage::{
 };
 use cayenchat_translate_ui::pair as translate_pair;
 use cayenchat_ui_common::input::select_unit;
-use cayenchat_ui_common::{list_keys, splitter};
+use cayenchat_ui_common::{key_recorder, list_keys, splitter};
 use channel_groups::GroupMenu;
 use draft_input::DraftInput;
 use futures_util::StreamExt;

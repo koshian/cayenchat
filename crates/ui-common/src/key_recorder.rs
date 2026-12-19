@@ -9,9 +9,58 @@
 //! symbol key arrives as the shifted character with Shift cleared:
 //! Cmd+Shift+] is `cmd-}`).
 
-use gpui::{App, Context, Keystroke, Subscription, Window};
+use gpui::{App, Context, Keystroke, OperatingSystem, Subscription, Window};
 
-use crate::shortcuts::{types_text_on, usable_key_on};
+/// The system the keys are written for: GPUI spells the platform key `cmd`,
+/// `super` or `win` by it.
+pub const HOST_OS: OperatingSystem = if cfg!(target_os = "macos") {
+    OperatingSystem::Mac
+} else if cfg!(target_os = "windows") {
+    OperatingSystem::Windows
+} else {
+    OperatingSystem::Linux
+};
+
+/// Whether pressing `keystroke` is how a character is typed on that system:
+/// Option+letter on macOS (`å`, `ø`) and Ctrl+Alt+letter on Windows, where it
+/// is AltGr. A shortcut on it would be matched before the character reaches
+/// the draft and take that character away. `macos` and `windows` say which
+/// system's rules apply.
+pub fn types_text_on(keystroke: &Keystroke, macos: bool, windows: bool) -> bool {
+    let modifiers = &keystroke.modifiers;
+    let one_character = keystroke.key.chars().count() == 1;
+    one_character
+        && !modifiers.platform
+        && ((macos && modifiers.alt && !modifiers.control)
+            || (windows && modifiers.alt && modifiers.control))
+}
+
+/// A key a user may give an action, or `None`, for the given systems. One
+/// keystroke (no chords), parsed as GPUI parses a binding, carrying a modifier
+/// or being a function key: a bare letter would take the characters out of the
+/// draft, and a modifier on its own is not a key. A combination that types a
+/// character ([`types_text_on`]) is not usable either.
+pub fn usable_key_on(key: &str, macos: bool, windows: bool) -> Option<Keystroke> {
+    if key.is_empty() || key.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let keystroke = Keystroke::parse_with_os(key, HOST_OS).ok()?;
+    if types_text_on(&keystroke, macos, windows) {
+        return None;
+    }
+    let modifier_alone = matches!(
+        keystroke.key.as_str(),
+        "" | "shift" | "control" | "alt" | "platform" | "function"
+    );
+    let modifiers = &keystroke.modifiers;
+    let carries_modifier =
+        modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+    let function_key = keystroke
+        .key
+        .strip_prefix('f')
+        .is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()));
+    (!modifier_alone && (carries_modifier || function_key)).then_some(keystroke)
+}
 
 /// What a pressed key comes to while recording.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,7 +99,7 @@ pub fn captured(keystroke: &Keystroke, macos: bool, windows: bool) -> Option<Rec
     if types_text_on(keystroke, macos, windows) {
         return Some(Recorded::Rejected(Rejection::TypesText));
     }
-    let key = keystroke.unparse(crate::shortcuts::HOST_OS);
+    let key = keystroke.unparse(HOST_OS);
     Some(match usable_key_on(&key, macos, windows) {
         Some(_) => Recorded::Key(key),
         None => Recorded::Rejected(Rejection::NeedsModifier),
@@ -87,7 +136,7 @@ pub fn record<V: 'static>(
 /// which is right whatever the layout; guessing which key it is on would be
 /// wrong on layouts that place symbols differently (JIS, for one).
 pub fn describe(key: &str) -> String {
-    let Ok(keystroke) = Keystroke::parse_with_os(key, crate::shortcuts::HOST_OS) else {
+    let Ok(keystroke) = Keystroke::parse_with_os(key, HOST_OS) else {
         return key.to_owned();
     };
     let modifiers = &keystroke.modifiers;
@@ -163,7 +212,7 @@ mod tests {
     /// A key as a real press delivers it: a plain character comes with its
     /// text (without it, the IME would be taken to be composing).
     fn press(source: &str) -> Keystroke {
-        Keystroke::parse_with_os(source, crate::shortcuts::HOST_OS)
+        Keystroke::parse_with_os(source, HOST_OS)
             .unwrap()
             .with_simulated_ime()
     }
@@ -180,9 +229,7 @@ mod tests {
         // `unparse` makes of the keystroke.
         assert_eq!(
             captured_anywhere(&press("cmd-}")),
-            Some(Recorded::Key(
-                press("cmd-}").unparse(crate::shortcuts::HOST_OS)
-            ))
+            Some(Recorded::Key(press("cmd-}").unparse(HOST_OS)))
         );
         // Spelled another way, it is kept in the canonical order.
         assert_eq!(
@@ -208,9 +255,7 @@ mod tests {
         // With a modifier Escape is just a key (and usable).
         assert_eq!(
             captured_anywhere(&press("cmd-escape")),
-            Some(Recorded::Key(
-                press("cmd-escape").unparse(crate::shortcuts::HOST_OS)
-            ))
+            Some(Recorded::Key(press("cmd-escape").unparse(HOST_OS)))
         );
         for bare in ["a", "shift-a", "1", "home", "space"] {
             assert_eq!(
@@ -302,6 +347,8 @@ mod tests {
         assert_eq!(describe(""), describe(""));
     }
 
+    gpui::actions!(probe, [Probed]);
+
     struct Probe {
         recorded: Vec<Recorded>,
         shortcut_fired: usize,
@@ -316,7 +363,7 @@ mod tests {
                 .size_full()
                 .key_context("Probe")
                 .track_focus(&self.focus)
-                .on_action(cx.listener(|this, _: &crate::ToggleDebug, _, _| {
+                .on_action(cx.listener(|this, _: &Probed, _, _| {
                     this.shortcut_fired += 1;
                 }))
                 .child("recorder")
@@ -330,11 +377,7 @@ mod tests {
         use gpui::KeyBinding;
 
         cx.update(|cx| {
-            cx.bind_keys([KeyBinding::new(
-                "ctrl-alt-pageup",
-                crate::ToggleDebug,
-                Some("Probe"),
-            )]);
+            cx.bind_keys([KeyBinding::new("ctrl-alt-pageup", Probed, Some("Probe"))]);
         });
         let (probe, cx) = cx.add_window_view(|window, cx| {
             let focus = cx.focus_handle();

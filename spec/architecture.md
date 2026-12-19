@@ -135,8 +135,7 @@ are limited to the HTTP response format and are not presentation state.
 Because the response's display time is a `HH:MM` string, the browser parses it
 while loading the snapshot and includes it in a conversation-keyed cache of
 safe GPUI display lines. It formats those bounded initial lines once; later
-frames reuse the cache and build only visible list rows. It caps the rendered
-member labels at 100 and reports the remaining count.
+frames reuse the cache and build only visible list rows.
 
 ### Live WebUI updates (#1572)
 
@@ -198,6 +197,29 @@ the queue. A WebUI connection never touches IRC sessions or the desktop's own
 state: only the subscription's queue is its cost. The live window of a
 conversation is not capped at 500 lines: that is the size of the first sync,
 and lines added since then stay in the values until the stream is reconnected.
+
+### Browser screen (#1386)
+
+`webui::BrowserChat` draws the desktop's four panes with GPUI: the selected
+conversation's log (with its server, status and topic) over an input pane on
+the left, and the member list over the channel tree on the right. It is
+read-only: the input pane only says that nothing can be sent. The tree is
+`AppState::display_tree` (each server with its status, then its conversations;
+the host's channel groups are not in the snapshot), and the pane boundaries are
+`ui-common::splitter`. The member list is a virtual list of all members, under
+their count; a conversation whose details were not sent gets no count, so it
+does not read as having no members. The
+desktop's pane views stay in `ui`, which depends on GPUI Kit and cannot be
+built for wasm32.
+
+The selected conversation, scroll positions and pane sizes live only in the
+browser; nothing is sent back, so they and the desktop's selection never move
+each other. Servers cannot be selected (the snapshot has no server log).
+
+`cayenchat-webui`'s screen tests build the view natively in GPUI's test window
+from what a real `webui-server` listener answers over HTTP for a host
+`AppState`, and check the four panes (also in small windows), switching by
+click and the independence of the two selections.
 
 Verify the transport allowlist, bounds and exclusion of host and protocol
 data at the boundary. Serving, Host/Origin validation and authentication
@@ -1024,7 +1046,7 @@ is AltGr) are ignored, leaving the defaults. Clashes between what the user
 changed and other actions or fixed shortcuts are logged at startup. A key is kept as GPUI reports it when pressed, which is not
 always as it is typed (see `cmd-{` above). `shortcuts::conflicts` lists keys
 that two actions, or an action and a fixed shortcut, would share, for the
-editing UI (#118). `ui::key_recorder::record` takes the next keystroke of the
+editing UI (#118). `ui_common::key_recorder::record` (shared with Cayenslate, #1691) takes the next keystroke of the
 application for itself (it reaches no shortcut and no text field) until its
 subscription is dropped: a usable combination is returned as kept in settings,
 Escape cancels (so Escape cannot be assigned), a bare character is refused, and

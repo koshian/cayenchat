@@ -44,6 +44,11 @@ pub struct Settings {
     /// macOS and Windows). Off by default, as in CayenChat: copying twice
     /// opens the window with the text only when the user has asked for it.
     pub copy_helper: bool,
+    /// The key that replaces the double copy, in the form GPUI reports a
+    /// key (`ctrl-shift-t`); `None` is the double copy. A value the system
+    /// cannot register is read as the double copy where the helper starts
+    /// (`copy_helper::effective_key`).
+    pub copy_helper_key: Option<String>,
 }
 
 impl Default for Settings {
@@ -61,6 +66,7 @@ impl Default for Settings {
             server_key_url: String::new(),
             credential_backend: CredentialBackendKind::default(),
             copy_helper: false,
+            copy_helper_key: None,
         }
     }
 }
