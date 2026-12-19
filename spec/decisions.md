@@ -77,8 +77,10 @@ replaces the settings and clipboard ownership rules of D125 and D129 in stages.
 The final migration (#1693) removes CayenChat's general translation panel,
 copy-helper startup, related settings and inter-product panel handoff. CayenChat
 keeps received-message translation, translate-and-send and its standard CLI;
-`cayenchat translate --panel` reports `cayenslate --panel` without forwarding
-the input. Old CayenChat copy settings are ignored. See
+`cayenchat translate --panel` reports how to run the standalone Cayenslate
+executable with `--panel` without reading or forwarding the input. The
+`cayenslate` compatibility link made by CayenChat remains for standard input
+translation and cannot open the panel. Old CayenChat copy settings are ignored. See
 [`spec/translation-service.md`](translation-service.md).
 The panel and copy-helper behavior described in the earlier D098, D102 and
 D129 stages is historical and superseded by this final migration.

@@ -226,9 +226,8 @@ impl Translations {
         }
     }
 
-    /// Whether the experimental translation is switched on, whether or not
-    /// the model is there (the translation window is offered then, and says
-    /// what is missing).
+    /// Whether experimental translation is switched on, regardless of
+    /// whether the model is available yet.
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
     }

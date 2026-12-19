@@ -43,12 +43,18 @@ language of the text detected.
 
 Without --model the translation uses the default model of the translation
 service, which Cayenslate's settings share, and runs on its device. To open the
-translation panel, install Cayenslate and use `cayenslate --panel`.
-翻訳パネルを開く場合は、Cayenslate をインストールして `cayenslate --panel`
-を使ってください。CayenChat は入力を転送しません。
+translation panel, use the standalone Cayenslate command `cayenslate --panel`.
+Do not use a `cayenslate` compatibility link made by CayenChat; it still runs
+CayenChat and cannot open the panel. If that old link shadows the standalone
+command, run Cayenslate by its full path or remove the link after checking its
+target.
+翻訳パネルを開くには、独立版 Cayenslate の `cayenslate --panel` を
+使ってください。CayenChat の互換リンク `cayenslate` は CayenChat を起動するため、
+パネルを開けません。古いリンクが独立版より先に見つかる場合は、リンク先を
+確認して削除するか、Cayenslate をフルパスで起動してください。
 ";
 
-const PANEL_MIGRATION: &str = "CayenChat no longer supports --panel; install Cayenslate and use `cayenslate --panel`. CayenChat does not forward the input. / CayenChat の --panel は廃止されました。Cayenslate をインストールし、`cayenslate --panel` を使ってください。入力は転送しません。";
+const PANEL_MIGRATION: &str = "CayenChat no longer supports --panel; use `cayenslate --panel` from standalone Cayenslate. Do not use a CayenChat compatibility link named `cayenslate`; it cannot open the panel. If that old link shadows the standalone command, run Cayenslate by its full path or remove the link after checking its target. CayenChat does not forward the input. / CayenChat の --panel は廃止されました。独立版 Cayenslate の `cayenslate --panel` を使ってください。`cayenslate` という CayenChat の互換リンクではパネルを開けません。古いリンクが独立版より先に見つかる場合は、リンク先を確認して削除するか、Cayenslate をフルパスで起動してください。入力は転送しません。";
 
 /// The saved settings, or why they cannot be read.
 fn saved_settings() -> Result<Settings, String> {
@@ -106,7 +112,7 @@ fn translate_by(settings: &Settings, request: Request) -> Result<String, String>
         .map_err(|error| error.to_string())
 }
 
-/// Runs the shared command with CayenChat's settings, translator and IPC path.
+/// Runs the shared command with CayenChat's settings, translator and panel migration.
 pub fn main(args: &[OsString]) -> i32 {
     #[cfg(windows)]
     attach_console();
@@ -118,7 +124,8 @@ pub fn main(args: &[OsString]) -> i32 {
         |request| translate_by(settings.as_ref()?, request),
         Host {
             help: HELP,
-            open_panel: |_| Err(PANEL_MIGRATION.into()),
+            panel_migration: Some(PANEL_MIGRATION),
+            open_panel: |_| unreachable!("CayenChat has no translation panel"),
         },
         &mut std::io::stdin().lock(),
         &mut std::io::stdout().lock(),

@@ -79,6 +79,7 @@ fn main() -> ExitCode {
         |request| translate_by(settings.as_ref()?, request),
         Host {
             help: HELP,
+            panel_migration: None,
             open_panel: |request: Request| {
                 let path = cayenchat_storage::cayenslate_ipc_path()?;
                 panel::open_panel(&path, &request, panel::start_window, panel::start_wait())

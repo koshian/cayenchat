@@ -47,7 +47,8 @@ fn invoke(list: &[&str], socket: &Socket, stdin: &[u8]) -> (i32, String, String)
         },
         Host {
             help: HELP,
-            open_panel: |_| Err(PANEL_MIGRATION.into()),
+            panel_migration: Some(PANEL_MIGRATION),
+            open_panel: |_| unreachable!("CayenChat has no translation panel"),
         },
         &mut &stdin[..],
         &mut out,
@@ -174,10 +175,10 @@ fn a_model_that_is_not_downloaded_is_an_error_not_another_model() {
 #[test]
 fn panel_shows_the_migration_path_without_forwarding_the_text() {
     let socket = socket(Ok(String::new()));
-    let (status, out, err) = invoke(&["--panel"], &socket, b"a\nb\r\n");
+    let (status, out, err) = invoke(&["--panel"], &socket, b"");
     assert_eq!((status, out.as_str()), (EXIT_FAILURE, ""));
-    assert!(err.contains("install Cayenslate"), "{err}");
-    assert!(err.contains("cayenslate --panel"), "{err}");
+    assert!(err.contains("standalone Cayenslate"), "{err}");
+    assert!(err.contains("compatibility link"), "{err}");
     assert!(socket.fake.seen.lock().unwrap().is_empty());
 }
 

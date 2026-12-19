@@ -58,8 +58,7 @@ struct Options {
     /// `Some(None)` is `--from auto`.
     from: Option<Option<Language>>,
     to: Option<Language>,
-    /// `None`: the default model of CayenChat's settings, or with `--panel`
-    /// the one of its translation window.
+    /// `None`: the default model of the host's settings.
     model: Option<ModelId>,
     panel: bool,
 }
@@ -135,6 +134,9 @@ pub struct Defaults {
 /// Host-provided behavior that must not be guessed by the shared command.
 pub struct Host<'a, OpenPanel> {
     pub help: &'a str,
+    /// A host may replace its removed panel command before language or input
+    /// processing (for example, with migration instructions).
+    pub panel_migration: Option<&'a str>,
     pub open_panel: OpenPanel,
 }
 
@@ -201,6 +203,11 @@ pub fn run(
             return EXIT_USAGE;
         }
     };
+    if options.panel
+        && let Some(message) = host.panel_migration
+    {
+        return fail(err, EXIT_FAILURE, message);
+    }
     let (from, to) = options.languages(defaults());
     if from == Some(to) {
         return fail(
