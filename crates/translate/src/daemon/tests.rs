@@ -47,13 +47,17 @@ struct Running {
 }
 
 fn run(translator: Translator, idle: Duration) -> Running {
+    run_from(translator, idle, Source::official())
+}
+
+fn run_from(translator: Translator, idle: Duration, source: Source) -> Running {
     let directory = tempdir();
     let endpoint = endpoint(directory.path());
     let models = directory.path().join("models");
     let (done, ended) = mpsc::channel();
     let (at, kept) = (endpoint.clone(), models.clone());
     thread::spawn(move || {
-        let _ = done.send(serve(&at, translator, &kept, idle));
+        let _ = done.send(serve_from(&at, translator, &kept, idle, source));
     });
     let deadline = Instant::now() + Duration::from_secs(20);
     // Until it listens. The idle time starts over after this connection.
@@ -116,6 +120,8 @@ fn upper(seen: Arc<Seen>) -> Translator {
         Ok(request.text.to_uppercase())
     })
 }
+
+mod models;
 
 fn until(mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -839,6 +845,7 @@ fn requests_at_the_same_time_try_the_gpu_again_only_once() {
             retry_gpu: Vec::new(),
         }),
         store,
+        models: Arc::new(Models::new(directory.path().to_owned(), Source::official())),
     };
     let choose = |device| {
         daemon

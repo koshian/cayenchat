@@ -13,7 +13,14 @@ use cayenchat_translate::{ModelId, Translator};
 #[cfg(not(test))]
 pub(crate) use installed::{available, daemon};
 #[cfg(test)]
-pub(crate) use testing::{available, daemon, set_available, set_daemon, set_release_results};
+pub(crate) use testing::{available, daemon, models, set_available, set_daemon, set_models};
+
+/// The daemon's end of the model files (D131): it gets, checks and removes
+/// them. `None` without a daemon.
+#[cfg(not(test))]
+pub(crate) fn models() -> Option<Arc<dyn cayenchat_translate_ui::models::Service>> {
+    daemon().map(|(client, _)| client as Arc<dyn cayenchat_translate_ui::models::Service>)
+}
 
 /// The daemon's client and the directory of the models it reads.
 pub(crate) type Daemon = (Arc<Client>, PathBuf);
@@ -31,12 +38,6 @@ pub(crate) fn translator() -> Option<Translator> {
 /// daemon `done` runs at once. When the thread cannot be started `done` is
 /// dropped uncalled, and the model was not let go.
 pub(crate) fn release(model: ModelId, done: impl FnOnce(bool) + Send + 'static) {
-    #[cfg(test)]
-    if let Some(released) = testing::release_result(model) {
-        done(released);
-        return;
-    }
-
     let Some((client, _)) = daemon() else {
         done(true);
         return;
@@ -111,19 +112,29 @@ mod installed {
 #[cfg(test)]
 mod testing {
     use std::cell::{Cell, RefCell};
-    use std::collections::{HashMap, VecDeque};
+    use std::sync::Arc;
+
+    use cayenchat_translate_ui::models::Service;
 
     use super::Daemon;
-    use cayenchat_translate::ModelId;
 
     thread_local! {
+        static MODELS: RefCell<Option<Arc<dyn Service>>> = const { RefCell::new(None) };
         static AVAILABLE: Cell<bool> = const { Cell::new(true) };
         static DAEMON: RefCell<Option<Daemon>> = const { RefCell::new(None) };
-        static RELEASE_RESULTS: RefCell<HashMap<ModelId, VecDeque<bool>>> = RefCell::default();
     }
 
     pub(crate) fn available() -> bool {
         AVAILABLE.get()
+    }
+
+    /// The stand-in for the daemon's model files in the running test.
+    pub(crate) fn models() -> Option<Arc<dyn Service>> {
+        MODELS.with_borrow(Clone::clone)
+    }
+
+    pub(crate) fn set_models(models: Option<Arc<dyn Service>>) {
+        MODELS.set(models);
     }
 
     pub(crate) fn set_available(available: bool) {
@@ -136,27 +147,5 @@ mod testing {
 
     pub(crate) fn set_daemon(daemon: Option<Daemon>) {
         DAEMON.set(daemon);
-    }
-
-    /// Supplies the next results of releasing `model` in a test.
-    pub(crate) fn set_release_results(model: ModelId, results: Vec<bool>) {
-        RELEASE_RESULTS.with_borrow_mut(|all| {
-            if results.is_empty() {
-                all.remove(&model);
-            } else {
-                all.insert(model, results.into());
-            }
-        });
-    }
-
-    pub(super) fn release_result(model: ModelId) -> Option<bool> {
-        RELEASE_RESULTS.with_borrow_mut(|all| {
-            let results = all.get_mut(&model)?;
-            let result = results.pop_front();
-            if results.is_empty() {
-                all.remove(&model);
-            }
-            result
-        })
     }
 }

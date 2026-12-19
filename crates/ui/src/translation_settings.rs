@@ -10,25 +10,25 @@
 //! models alone: only the uses of that model wait for it, and the default
 //! model can always be chosen again (#1189).
 //!
-//! Which files are there is read again when the tab is shown, when the window
-//! is activated and when a download is verified. A downloaded file gets its
-//! name only where its result is applied to the settings, so a window closed
-//! (or the app quit) before that leaves the partial file and changes nothing.
+//! The daemon gets, verifies and removes the files (D131): this window asks it
+//! and shows what it says, which is read again when the tab is shown, when the
+//! window is activated, after each request and while a download runs. A
+//! download goes on in the daemon when the window closes (or the app quits),
+//! and the other product sees it too.
 
 use std::cell::Cell;
-use std::future::Future;
-use std::path::PathBuf;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
 use crate::translation::{DeviceStatus, device_setting};
 use cayenchat_storage::{CredentialError, SecretKey, TranslationBackend};
-use cayenchat_translate::daemon::Update;
-use cayenchat_translate::download::{self, DownloadError, Phase, Progress};
-use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA, ModelStore};
+use cayenchat_translate::ModelId;
+use cayenchat_translate::daemon::{Failure, ModelError, ModelStatus, Update};
+use cayenchat_translate::download::{Phase, Progress};
+use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA};
 use cayenchat_translate::openai::{self, ServerUrlError};
-use cayenchat_translate::{CancelToken, ModelId};
-use futures_util::StreamExt;
+use cayenchat_translate_ui::models::{self, Follow, Operation};
 use gpui::{prelude::*, *};
 use gpui_component::setting::{NumberFieldOptions, SettingField, SettingItem};
 
@@ -39,15 +39,11 @@ use crate::{
     settings_kit::{EnglishSearch as _, element_item, field_item},
     settings_theme::{self, switch_field},
     translate_daemon,
-    translation::{model_id, model_key, model_setting, models_on_disk, partial_model_on_disk},
+    translation::{model_id, model_key, model_setting, models_on_disk},
 };
 
 /// How long the question takes to fade in and to fold away.
 const CONSENT_FADE_MS: u64 = 150;
-
-/// Gives a verified download its file name ([`download::Verified::install`]);
-/// boxed so that tests can stand in for one.
-type Install = Box<dyn FnOnce(&CancelToken) -> Result<(), DownloadError>>;
 
 use cayenchat_translate_ui::kit::{
     KeyControls, ServerRows, ServerState, key_controls, server_items,
@@ -76,6 +72,12 @@ pub(crate) struct TranslationSettings {
     /// The default model and the device, which the daemon keeps and
     /// Cayenslate shows too (D131).
     service: Shared,
+    /// How this window looks at the daemon's models.
+    following: Follow,
+    /// Models this window asked the daemon to get, with the number of the
+    /// download once the daemon answered it: only the install by that
+    /// download can turn the switch on (#1232), not one begun after it ended.
+    asked: HashMap<ModelId, Option<u64>>,
 }
 
 fn slot(model: ModelId) -> usize {
@@ -89,14 +91,16 @@ impl TranslationSettings {
     pub(crate) fn new() -> Self {
         let on_disk = models_on_disk();
         Self {
-            entries: ModelId::ALL
-                .map(|model| Entry::new(on_disk.contains(&model), partial_model_on_disk(model))),
+            // What is partial comes with the daemon's first answer.
+            entries: ModelId::ALL.map(|model| Entry::new(on_disk.contains(&model), false)),
             consent: None,
             consent_bounds: Rc::default(),
             consent_closing: None,
             consent_close_generation: 0,
             command_failed: false,
             service: Shared::default(),
+            following: Follow::default(),
+            asked: HashMap::new(),
         }
     }
 
@@ -111,38 +115,24 @@ impl TranslationSettings {
     fn any_installed(&self) -> bool {
         self.entries.iter().any(|entry| entry.installed)
     }
+}
 
-    fn cancel_downloads(&self) {
-        for entry in &self.entries {
-            entry.cancel_download();
-        }
+/// The words for a download that failed.
+fn failure_key(failure: Failure) -> Key {
+    match failure {
+        Failure::Network => Key::TranslationModelNetwork,
+        Failure::Io => Key::TranslationModelIo,
+        Failure::Mismatch => Key::TranslationModelMismatch,
     }
 }
 
-impl Drop for TranslationSettings {
-    /// Closing the settings window stops the downloads (the partial files
-    /// stay and are continued next time).
-    fn drop(&mut self) {
-        self.cancel_downloads();
+/// The words for a request about a model that the daemon did not carry out.
+fn refusal_key(error: &ModelError) -> Key {
+    match error {
+        ModelError::InUse => Key::TranslationModelInUse,
+        ModelError::Storage => Key::TranslationModelIo,
+        ModelError::Daemon(_) => Key::TranslationModelNoDaemon,
     }
-}
-
-// Stands in for the model directory in a test that needs files in it.
-#[cfg(test)]
-thread_local! {
-    static TEST_DIRECTORY: std::cell::RefCell<Option<PathBuf>> = Default::default();
-}
-
-fn directory() -> Option<PathBuf> {
-    #[cfg(test)]
-    if let Some(directory) = TEST_DIRECTORY.with_borrow(Clone::clone) {
-        return Some(directory);
-    }
-    cayenchat_storage::translation_model_directory().ok()
-}
-
-fn store(model: ModelId) -> Option<ModelStore> {
-    directory().map(|directory| ModelStore::for_model(directory, model))
 }
 
 /// What keeps the external server of `settings` from being used, if
@@ -236,78 +226,179 @@ impl SettingsWindow {
         self.save_translation(cx);
     }
 
-    /// The file of `model` has just been downloaded, verified and named. When
-    /// no model could be used before it, it becomes the default (the chosen
-    /// one is not there), and on the first setup ever the switch goes on
-    /// (#1232).
-    fn model_obtained(&mut self, model: ModelId, none_before: bool, cx: &mut Context<Self>) {
+    /// The file of `model` has just been downloaded, verified and named. The
+    /// daemon makes the first model on the machine its default, which is read
+    /// back here.
+    fn model_obtained(&mut self, model: ModelId, cx: &mut Context<Self>) {
         self.translation.entry_mut(model).installed = true;
-        let experimental = &mut self.settings.values.experimental;
-        if none_before {
-            experimental.translation_model = model_setting(model);
-            if !experimental.translation_set_up {
-                experimental.translation = true;
-            }
-        }
-        experimental.translation_set_up = true;
-        self.save_translation(cx);
-        if none_before {
-            // The daemon keeps the default; Cayenslate sees it too.
-            self.ask_service(
-                Update {
-                    model: Some(model),
-                    device: None,
-                },
-                cx,
-            );
-        }
+        self.ask_service(Update::default(), cx);
         let _ = self
             .owner
             .update(cx, |owner, _, cx| owner.translation_model_changed(cx));
         cx.notify();
     }
 
-    /// Reads again which model files, finished or partial, are there: they can
-    /// be lost or added outside this window. A model being downloaded is left
-    /// to its download.
+    /// Asks the daemon again which model files, finished or partial, are
+    /// there and what it is downloading: they can be lost, added or started
+    /// outside this window (in Cayenslate). The answer comes later.
     pub(crate) fn sync_translation_models(&mut self, cx: &mut Context<Self>) {
         // The default model and the device may have been changed in
         // Cayenslate since.
         if self.settings.values.experimental.translation_backend == TranslationBackend::Local {
             self.ask_service(Update::default(), cx);
         }
-        let on_disk = models_on_disk();
-        let mut appeared = false;
-        for model in ModelId::ALL {
-            let entry = self.translation.entry_mut(model);
-            if matches!(entry.state, Model::Downloading { .. }) {
-                continue;
+        if let Some(service) = translate_daemon::models() {
+            models::refresh(self, service, Self::models_host(), cx);
+        }
+    }
+
+    fn models_host() -> models::Host<Self> {
+        models::Host {
+            follow: |this| &mut this.translation.following,
+            apply: Self::models_answered,
+        }
+    }
+
+    /// What the daemon says of the models. A model that was being downloaded,
+    /// or that a download of this window installed, has just been obtained;
+    /// one that was there and is not has been removed. The first of this
+    /// window's installs ever turns the switch on unless another model was
+    /// there (D106). Returns whether a download is running.
+    fn models_answered(&mut self, statuses: Vec<ModelStatus>, cx: &mut Context<Self>) -> bool {
+        let (mut obtained, mut mine) = (Vec::new(), Vec::new());
+        let (mut removed, mut appeared) = (Vec::new(), false);
+        for status in &statuses {
+            let i18n = &self.i18n;
+            let asked = self.translation.asked.get(&status.model);
+            let is_mine = status.installed_by.is_some() && asked == Some(&status.installed_by);
+            let entry = self.translation.entry_mut(status.model);
+            let (was_downloading, was_installed) = (entry.is_downloading(), entry.installed);
+            entry.apply(status, &|failure| i18n.text(failure_key(failure)));
+            if is_mine {
+                mine.push(status.model);
             }
-            let there = on_disk.contains(&model);
-            if entry.installed != there {
-                if there {
-                    entry.installed = true;
-                    entry.state = Model::Idle;
-                    appeared = true;
-                } else {
-                    self.model_removed(model, cx);
-                }
-                cx.notify();
-            }
-            // A partial file comes and goes without the finished one changing.
-            let partial = partial_model_on_disk(model);
-            let entry = self.translation.entry_mut(model);
-            if entry.partial != partial {
-                entry.partial = partial;
-                cx.notify();
+            match (was_installed, entry.installed) {
+                (false, true) if was_downloading || is_mine => obtained.push(status.model),
+                (false, true) => appeared = true,
+                (true, false) => removed.push(status.model),
+                // Seen installed a look before the daemon named who did it.
+                _ if is_mine => obtained.push(status.model),
+                _ => {}
             }
         }
-        if appeared {
-            // The window may be in the middle of being drawn for its tab.
-            let owner = self.owner;
-            cx.defer(move |cx| {
-                let _ = owner.update(cx, |owner, _, cx| owner.translation_model_changed(cx));
-            });
+        if !removed.is_empty() {
+            self.models_removed(cx);
+        }
+        // A model that was there besides those this window has just got.
+        let other_installed = ModelId::ALL
+            .into_iter()
+            .any(|model| self.translation.entry(model).installed && !mine.contains(&model));
+        if !mine.is_empty() {
+            let experimental = &mut self.settings.values.experimental;
+            if !experimental.translation_set_up && !other_installed {
+                experimental.translation = true;
+            }
+            experimental.translation_set_up = true;
+            self.save_translation(cx);
+        }
+        for &model in &obtained {
+            self.model_obtained(model, cx);
+        }
+        for model in mine {
+            self.translation.asked.remove(&model);
+        }
+        if obtained.is_empty() && appeared {
+            let _ = self
+                .owner
+                .update(cx, |owner, _, cx| owner.translation_model_changed(cx));
+        }
+        self.translation.entries.iter().any(Entry::is_downloading)
+    }
+
+    /// Asks the daemon to get, stop getting or delete `model`. What it does
+    /// shows at the next look, which follows at once.
+    fn ask_model(&mut self, operation: Operation, model: ModelId, cx: &mut Context<Self>) {
+        let entry = self.translation.entry_mut(model);
+        if entry.removing || (operation != Operation::Cancel && entry.is_downloading()) {
+            return;
+        }
+        let Some(service) = translate_daemon::models() else {
+            let text = self.i18n.text(Key::TranslationModelNoDaemon);
+            self.translation.entry_mut(model).state = Model::RemovalFailed(text);
+            cx.notify();
+            return;
+        };
+        match operation {
+            Operation::Fetch => {
+                // Shown at once; the daemon's answer corrects it.
+                entry.state = Model::Downloading {
+                    progress: Progress {
+                        phase: Phase::Downloading,
+                        done: 0,
+                        total: model.spec().bytes,
+                    },
+                };
+                self.translation.asked.insert(model, None);
+            }
+            Operation::Cancel => {
+                self.translation.asked.remove(&model);
+            }
+            Operation::Remove => {
+                entry.removing = true;
+                // What this window translates with the model stops first; the
+                // daemon lets go of it for every client before it deletes it
+                // (#1189, #1201).
+                let _ = self
+                    .owner
+                    .update(cx, |owner, _, _| owner.translation.stop_using(model));
+            }
+        }
+        cx.notify();
+        models::operate(
+            self,
+            service,
+            operation,
+            model,
+            Self::models_host(),
+            Self::model_asked,
+            cx,
+        );
+    }
+
+    /// The daemon answered a request of this window.
+    fn model_asked(
+        &mut self,
+        operation: Operation,
+        model: ModelId,
+        result: Result<Option<u64>, ModelError>,
+        _cx: &mut Context<Self>,
+    ) {
+        let failed = result
+            .as_ref()
+            .err()
+            .map(|error| self.i18n.text(refusal_key(error)));
+        if operation == Operation::Fetch {
+            match result {
+                Ok(Some(job)) => {
+                    self.translation
+                        .asked
+                        .entry(model)
+                        .and_modify(|asked| *asked = Some(job));
+                }
+                // Refused, or there already: no download of this window.
+                _ => drop(self.translation.asked.remove(&model)),
+            }
+        }
+        let entry = self.translation.entry_mut(model);
+        if operation == Operation::Remove {
+            entry.removing = false;
+        }
+        // The files and the work are as the next look shows them.
+        match failed {
+            Some(text) => entry.state = Model::RemovalFailed(text),
+            // What was refused before is settled.
+            None if operation != Operation::Fetch => entry.state = Model::Idle,
+            None => {}
         }
     }
 
@@ -364,208 +455,14 @@ impl SettingsWindow {
         }
         self.translation.consent = None;
         self.fold_translation_license(model, cx);
-        self.start_model_download(model, cx);
+        self.ask_model(Operation::Fetch, model, cx);
     }
 
-    fn start_model_download(&mut self, model: ModelId, cx: &mut Context<Self>) {
-        let Some(store) = store(model) else {
-            self.translation.entry_mut(model).state =
-                Model::Failed(self.i18n.text(Key::TranslationModelNoDirectory));
-            cx.notify();
-            return;
-        };
-        if matches!(
-            self.translation.entry(model).state,
-            Model::Downloading { .. }
-        ) {
-            return;
-        }
-        let cancel = CancelToken::new();
-        self.translation.entry_mut(model).state = Model::Downloading {
-            progress: Progress {
-                phase: Phase::Downloading,
-                done: store.partial_bytes(),
-                total: store.spec().bytes,
-            },
-            cancel: cancel.clone(),
-        };
-        cx.notify();
-        let (progress_tx, mut progress_rx) = futures_channel::mpsc::unbounded();
-        let token = cancel.clone();
-        let download = cx.background_executor().spawn(async move {
-            download::download(&store, &token, &mut |progress| {
-                let _ = progress_tx.unbounded_send(progress);
-            })
-        });
-        let work = async move {
-            download
-                .await
-                .map(|verified| Box::new(move |cancel: &_| verified.install(cancel)) as Install)
-        };
-        let progress_for = cancel.clone();
-        cx.spawn(async move |this, cx| {
-            // Ends when the download returns and drops its sender.
-            while let Some(progress) = progress_rx.next().await {
-                let updated = this.update(cx, |this, cx| {
-                    // Only the download of this request is shown.
-                    if let Model::Downloading {
-                        progress: shown,
-                        cancel: current,
-                    } = &mut this.translation.entry_mut(model).state
-                        && current.same(&progress_for)
-                    {
-                        *shown = progress;
-                        cx.notify();
-                    }
-                });
-                if updated.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-        self.follow_download(model, cancel, work, cx);
-    }
-
-    /// Applies the result of a download. With this window gone, a verified
-    /// file is dropped without its name.
-    fn follow_download(
-        &mut self,
-        model: ModelId,
-        token: CancelToken,
-        work: impl Future<Output = Result<Install, DownloadError>> + 'static,
-        cx: &mut Context<Self>,
-    ) {
-        cx.spawn(async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                this.model_download_finished(model, &token, result, cx)
-            });
-        })
-        .detach();
-    }
-
-    fn model_download_finished(
-        &mut self,
-        model: ModelId,
-        token: &CancelToken,
-        result: Result<Install, DownloadError>,
-        cx: &mut Context<Self>,
-    ) {
-        // A download that was cancelled and started again is not this one.
-        let current = matches!(
-            &self.translation.entry(model).state,
-            Model::Downloading { cancel, .. } if cancel.same(token)
-        );
-        if !current {
-            return;
-        }
-        let result = result.and_then(|install| {
-            // Which other models can be used now, before this one gets its
-            // name: they can have been lost while it was downloaded.
-            self.sync_translation_models(cx);
-            let none_before = !self.translation.any_installed();
-            install(token)?;
-            Ok(none_before)
-        });
-        match result {
-            Ok(none_before) => {
-                self.translation.entry_mut(model).state = Model::Idle;
-                self.model_obtained(model, none_before, cx);
-                return;
-            }
-            Err(DownloadError::Cancelled) => {
-                // What was fetched stays and is continued, or deleted.
-                let entry = self.translation.entry_mut(model);
-                entry.state = Model::Idle;
-                entry.partial = true;
-            }
-            Err(error) => {
-                self.translation.entry_mut(model).partial = true;
-                log::warn!("translation model download failed: {error}");
-                let text = match error {
-                    DownloadError::Mismatch => self.i18n.text(Key::TranslationModelMismatch),
-                    DownloadError::Io(_) => self.i18n.text(Key::TranslationModelIo),
-                    _ => self.i18n.text(Key::TranslationModelNetwork),
-                };
-                self.translation.entry_mut(model).state = Model::Failed(text);
-            }
-        }
-        let _ = self
-            .owner
-            .update(cx, |owner, _, cx| owner.translation_model_changed(cx));
-        cx.notify();
-    }
-
-    fn remove_translation_model(&mut self, model: ModelId, cx: &mut Context<Self>) {
-        let entry = self.translation.entry_mut(model);
-        if entry.removing || matches!(entry.state, Model::Downloading { .. }) {
-            return;
-        }
-        entry.removing = true;
-        // What uses the model stops and the loaded one is dropped first, so
-        // the file is not in use when it goes (#1189). The thread drops it
-        // later, and Windows cannot delete a mapped file, so the file goes
-        // once the thread says it is done (#1201).
-        let (released_tx, released_rx) = futures_channel::oneshot::channel::<bool>();
-        let _ = self.owner.update(cx, |owner, _, _| {
-            owner.translation.release_then(model, move |released| {
-                let _ = released_tx.send(released);
-            })
-        });
-        cx.spawn(async move |this, cx| {
-            // An Err means nobody asked the daemon.
-            let released = released_rx.await.unwrap_or(false);
-            let _ = this.update(cx, |this, cx| {
-                this.remove_released_model(model, released, cx)
-            });
-        })
-        .detach();
-    }
-
-    fn remove_released_model(&mut self, model: ModelId, released: bool, cx: &mut Context<Self>) {
-        self.translation.entry_mut(model).removing = false;
-        // A download started while the release was pending owns the files.
-        if matches!(
-            self.translation.entry(model).state,
-            Model::Downloading { .. }
-        ) {
-            return;
-        }
-        // The daemon may still hold the file: it stays, and can be removed
-        // again.
-        if !released {
-            let text = self.i18n.text(Key::TranslationModelInUse);
-            self.translation.entry_mut(model).state = Model::RemovalFailed(text);
-            cx.notify();
-            return;
-        }
-        if let Some(store) = store(model)
-            && let Err(error) = store.remove()
-        {
-            log::warn!("translation model removal failed: {error}");
-            let key = if error.kind() == std::io::ErrorKind::WouldBlock {
-                Key::TranslationModelBusy
-            } else {
-                Key::TranslationModelIo
-            };
-            self.translation.entry_mut(model).state = Model::RemovalFailed(self.i18n.text(key));
-            cx.notify();
-            return;
-        }
-        self.model_removed(model, cx);
-    }
-
-    /// The file of `model` is gone.
-    fn model_removed(&mut self, model: ModelId, cx: &mut Context<Self>) {
-        let entry = self.translation.entry_mut(model);
-        let was_installed = entry.installed;
-        entry.installed = false;
-        entry.partial = false;
-        entry.state = Model::Idle;
+    /// A model's file is gone (its entry already says so).
+    fn models_removed(&mut self, cx: &mut Context<Self>) {
         // A model was here, so the setup is over even for settings saved
         // before this was recorded: getting one again keeps the switch.
-        if was_installed && !self.settings.values.experimental.translation_set_up {
+        if !self.settings.values.experimental.translation_set_up {
             self.settings.values.experimental.translation_set_up = true;
             self.save_translation(cx);
         }
@@ -1268,15 +1165,14 @@ impl SettingsWindow {
                 remove: i18n.text(Key::TranslationModelRemove).into(),
                 retry: i18n.text(Key::TranslationModelRetry).into(),
                 download: i18n.text(Key::TranslationModelDownload).into(),
-                cancel_action: Box::new(cx.listener(move |this, _, _, cx| {
-                    this.translation.entry(model).cancel_download();
-                    cx.notify();
-                })),
+                cancel_action: Box::new(
+                    cx.listener(move |this, _, _, cx| this.ask_model(Operation::Cancel, model, cx)),
+                ),
                 remove_action: Box::new(
-                    cx.listener(move |this, _, _, cx| this.remove_translation_model(model, cx)),
+                    cx.listener(move |this, _, _, cx| this.ask_model(Operation::Remove, model, cx)),
                 ),
                 retry_action: Box::new(
-                    cx.listener(move |this, _, _, cx| this.start_model_download(model, cx)),
+                    cx.listener(move |this, _, _, cx| this.ask_model(Operation::Fetch, model, cx)),
                 ),
                 download_action: Box::new(
                     cx.listener(move |this, _, _, cx| this.ask_model_license(model, cx)),
@@ -1304,16 +1200,169 @@ fn settings_model_button(
 
 #[cfg(test)]
 mod tests {
-    use super::{Install, Model, ModelId};
-    use crate::{
-        SettingsWindow,
-        settings_file::TestFile,
-        translation::{put_test_model, put_test_partial},
-    };
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use super::{Model, ModelId, slot};
+    use crate::{SettingsWindow, settings_file::TestFile, translation::put_test_model};
     use cayenchat_storage::TranslationModel as M;
     use cayenchat_translate::CancelToken;
-    use cayenchat_translate::download::{DownloadError, Phase, Progress};
+    use cayenchat_translate::Error;
+    use cayenchat_translate::daemon::{Failure, ModelError, ModelStatus, Work};
+    use cayenchat_translate::download::{Phase, Progress};
+    use cayenchat_translate_ui::models::{Operation, Service};
     use gpui::{Context, Entity, TestAppContext, VisualTestContext};
+
+    /// The daemon's model files, as far as a window can tell: what it says
+    /// of each model, the requests it was sent, and what it answers them
+    /// (success unless a refusal is queued). A request that succeeds does
+    /// what the daemon would.
+    #[derive(Default)]
+    struct FakeModels {
+        statuses: Mutex<Vec<ModelStatus>>,
+        sent: Mutex<Vec<(Operation, ModelId)>>,
+        refusals: Mutex<VecDeque<ModelError>>,
+        looks: Mutex<usize>,
+        /// The number of the last download started.
+        jobs: Mutex<u64>,
+    }
+
+    impl FakeModels {
+        fn new() -> Arc<Self> {
+            let fake = Self::default();
+            *fake.statuses.lock().unwrap() = ModelId::ALL
+                .map(|model| ModelStatus {
+                    model,
+                    installed: false,
+                    partial: 0,
+                    installed_by: None,
+                    work: Work::Idle,
+                })
+                .to_vec();
+            Arc::new(fake)
+        }
+
+        fn say(&self, model: ModelId, installed: bool, partial: u64, work: Work) {
+            self.statuses.lock().unwrap()[slot(model)] = ModelStatus {
+                model,
+                installed,
+                partial,
+                installed_by: None,
+                work,
+            };
+        }
+
+        /// The last download started puts the file of `model` there.
+        fn install(&self, model: ModelId) {
+            put_test_model(model, true);
+            self.say(model, true, 0, Work::Idle);
+            self.statuses.lock().unwrap()[slot(model)].installed_by =
+                Some(*self.jobs.lock().unwrap());
+        }
+
+        fn sent(&self) -> Vec<(Operation, ModelId)> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    impl Service for FakeModels {
+        fn models(&self) -> Result<Vec<ModelStatus>, Error> {
+            *self.looks.lock().unwrap() += 1;
+            Ok(self.statuses.lock().unwrap().clone())
+        }
+
+        fn operate(&self, operation: Operation, model: ModelId) -> Result<Option<u64>, ModelError> {
+            self.sent.lock().unwrap().push((operation, model));
+            if let Some(refusal) = self.refusals.lock().unwrap().pop_front() {
+                return Err(refusal);
+            }
+            let partial = self.statuses.lock().unwrap()[slot(model)].partial;
+            match operation {
+                Operation::Fetch => self.say(
+                    model,
+                    false,
+                    partial,
+                    Work::Downloading(Progress {
+                        phase: Phase::Downloading,
+                        done: partial,
+                        total: 10,
+                    }),
+                ),
+                Operation::Cancel => self.say(model, false, partial.max(1), Work::Idle),
+                Operation::Remove => self.say(model, false, 0, Work::Idle),
+            }
+            if operation != Operation::Fetch {
+                return Ok(None);
+            }
+            let mut jobs = self.jobs.lock().unwrap();
+            *jobs += 1;
+            Ok(Some(*jobs))
+        }
+    }
+
+    /// Makes the windows of this test ask `fake` for the models.
+    fn with_models(fake: &Arc<FakeModels>) {
+        crate::translate_daemon::set_models(Some(fake.clone()));
+    }
+
+    /// What the daemon says of every model, as this window shows them now.
+    fn statuses(form: &SettingsWindow) -> Vec<ModelStatus> {
+        ModelId::ALL
+            .map(|model| {
+                let entry = form.translation.entry(model);
+                ModelStatus {
+                    model,
+                    installed: entry.installed,
+                    partial: u64::from(entry.partial),
+                    installed_by: None,
+                    work: match &entry.state {
+                        Model::Downloading { progress } => Work::Downloading(*progress),
+                        _ => Work::Idle,
+                    },
+                }
+            })
+            .to_vec()
+    }
+
+    /// The daemon says this of `model` (and the rest as it was).
+    fn said(
+        form: &mut SettingsWindow,
+        model: ModelId,
+        installed: bool,
+        partial: u64,
+        work: Work,
+        cx: &mut Context<SettingsWindow>,
+    ) {
+        said_by(form, model, installed, partial, None, work, cx);
+    }
+
+    fn said_by(
+        form: &mut SettingsWindow,
+        model: ModelId,
+        installed: bool,
+        partial: u64,
+        installed_by: Option<u64>,
+        work: Work,
+        cx: &mut Context<SettingsWindow>,
+    ) {
+        let mut all = statuses(form);
+        all[slot(model)] = ModelStatus {
+            model,
+            installed,
+            installed_by,
+            partial,
+            work,
+        };
+        form.models_answered(all, cx);
+    }
+
+    fn progress() -> Work {
+        Work::Downloading(Progress {
+            phase: Phase::Downloading,
+            done: 1,
+            total: 2,
+        })
+    }
 
     fn open(
         cx: &mut TestAppContext,
@@ -1354,41 +1403,43 @@ mod tests {
         (form, cx)
     }
 
-    fn downloading(form: &mut SettingsWindow, model: ModelId) -> cayenchat_translate::CancelToken {
-        let token = CancelToken::new();
-        form.translation.entry_mut(model).state = Model::Downloading {
-            progress: Progress {
-                phase: Phase::Downloading,
-                done: 1,
-                total: 2,
-            },
-            cancel: token.clone(),
-        };
-        token
+    /// A download this window asked for, as the daemon reports it.
+    fn downloading(form: &mut SettingsWindow, model: ModelId, cx: &mut Context<SettingsWindow>) {
+        form.translation.asked.insert(model, Some(1));
+        let partial = u64::from(form.translation.entry(model).partial);
+        said(form, model, false, partial, progress(), cx);
     }
 
-    /// Stands in for a verified download: naming it puts the file there.
-    fn verified(model: ModelId) -> Install {
-        Box::new(move |_| {
-            put_test_model(model, true);
-            Ok(())
-        })
+    /// How a download ended, as the daemon tells it.
+    enum Ended {
+        Installed,
+        Failed(Failure),
+        /// Cancelled: what was fetched stays.
+        Stopped,
     }
 
     fn finish(
         form: &mut SettingsWindow,
         model: ModelId,
-        result: Result<(), DownloadError>,
+        ended: Ended,
         cx: &mut Context<SettingsWindow>,
     ) {
-        let token = downloading(form, model);
-        form.model_download_finished(model, &token, result.map(|()| verified(model)), cx);
+        downloading(form, model, cx);
+        match ended {
+            Ended::Installed => {
+                // The daemon named the file: it is on this test's disk.
+                put_test_model(model, true);
+                said_by(form, model, true, 0, Some(1), Work::Idle, cx);
+            }
+            Ended::Failed(failure) => said(form, model, false, 1, Work::Failed(failure), cx),
+            Ended::Stopped => said(form, model, false, 1, Work::Idle, cx),
+        }
     }
 
     /// Takes the file of `model` away and tells the form.
     fn remove(form: &mut SettingsWindow, model: ModelId, cx: &mut Context<SettingsWindow>) {
         put_test_model(model, false);
-        form.model_removed(model, cx);
+        said(form, model, false, 0, Work::Idle, cx);
     }
 
     #[gpui::test]
@@ -1396,26 +1447,34 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         use crate::settings_window::SettingsTab;
+        let fake = FakeModels::new();
+        with_models(&fake);
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        fake.say(ModelId::Plamo0_8b, true, 0, Work::Idle);
         form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
+        cx.run_until_parked();
+        // Another process removed it.
+        fake.say(ModelId::Plamo0_8b, false, 0, Work::Idle);
         put_test_model(ModelId::Plamo0_8b, false);
+        form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
+        cx.run_until_parked();
         form.update(cx, |form, cx| {
-            form.show_tab(SettingsTab::Experimental, cx);
             assert!(!form.translation.any_installed());
             // It was there, so the off is kept for the next one.
             assert!(form.settings.values.experimental.translation_set_up);
-            finish(form, ModelId::Plamo2b, Ok(()), cx);
-            assert_eq!(choice(form), (false, M::Plamo2b));
+            finish(form, ModelId::Plamo2b, Ended::Installed, cx);
+            assert_eq!(choice(form), (false, M::Plamo0_8b));
         });
-        put_test_model(ModelId::Plamo8b, true);
-        form.update(cx, |form, cx| {
-            let token = downloading(form, ModelId::Plamo31b);
-            put_test_model(ModelId::Plamo31b, true);
-            form.sync_translation_models(cx);
+        // Another product got a model, and is getting another.
+        fake.say(ModelId::Plamo8b, true, 0, Work::Idle);
+        fake.say(ModelId::Plamo31b, false, 5, progress());
+        form.update(cx, |form, cx| form.sync_translation_models(cx));
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
             assert!(form.translation.entry(ModelId::Plamo8b).installed);
-            // The download under way reports for itself.
-            assert!(!form.translation.entry(ModelId::Plamo31b).installed);
-            assert!(!token.is_cancelled());
+            // The download under way is shown as one.
+            let entry = form.translation.entry(ModelId::Plamo31b);
+            assert!(entry.is_downloading() && !entry.installed && entry.partial);
         });
     }
 
@@ -1424,15 +1483,51 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         use crate::settings_window::SettingsTab;
+        let fake = FakeModels::new();
+        with_models(&fake);
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
         for there in [true, false] {
-            put_test_partial(ModelId::Plamo2b, there);
+            fake.say(ModelId::Plamo2b, false, u64::from(there), Work::Idle);
             form.update(cx, |form, cx| {
                 form.show_tab(SettingsTab::Connection, cx);
                 form.show_tab(SettingsTab::Experimental, cx);
+            });
+            cx.run_until_parked();
+            form.read_with(cx, |form, _| {
                 assert_eq!(form.translation.entry(ModelId::Plamo2b).partial, there);
             });
         }
+    }
+
+    /// The daemon's download goes on without a request: the window looks
+    /// again after a moment while one runs, and stops looking when none does.
+    #[gpui::test]
+    fn the_window_keeps_looking_while_a_download_runs(cx: &mut TestAppContext) {
+        use crate::settings_window::SettingsTab;
+        use std::time::Duration;
+        let fake = FakeModels::new();
+        with_models(&fake);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        fake.say(ModelId::Plamo2b, false, 1, progress());
+        let looks = || *fake.looks.lock().unwrap();
+        form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
+        cx.run_until_parked();
+        let first = looks();
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        assert!(looks() > first, "no look while the download runs");
+        // The download ended in the daemon: the window sees it and stops.
+        put_test_model(ModelId::Plamo2b, true);
+        fake.say(ModelId::Plamo2b, true, 0, Work::Idle);
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
+            assert!(form.translation.entry(ModelId::Plamo2b).installed);
+        });
+        let done = looks();
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(looks(), done, "kept looking with nothing running");
     }
 
     #[gpui::test]
@@ -1453,69 +1548,42 @@ mod tests {
         assert!(experimental.translation_set_up && !experimental.translation);
     }
 
-    /// The file is verified, then the settings window goes (also on a quit)
-    /// before the result arrives.
+    /// The daemon installs the file itself, so a window that goes (also on a
+    /// quit) leaves the download to it: nothing is cancelled, and the next
+    /// window or the other product sees the model.
     #[gpui::test]
-    fn a_download_verified_after_the_window_closed_is_not_installed(cx: &mut TestAppContext) {
-        crate::support::install_test_globals(cx);
-        let settings = crate::settings_with_channels("#a");
-        let _file = TestFile::with(&settings);
-        let owner = cx.add_window({
-            let settings = settings.clone();
-            move |window, cx| crate::ChatWindow::with_settings(settings, None, window, cx)
-        });
-        let window =
-            cx.add_window(move |window, cx| SettingsWindow::new(owner, settings, window, cx));
-        cx.run_until_parked();
-        let (send, result) = futures_channel::oneshot::channel::<()>();
-        window
-            .update(cx, |form, window, cx| {
-                let token = downloading(form, ModelId::Plamo2b);
-                let work = async move {
-                    result.await.expect("sent");
-                    Ok(verified(ModelId::Plamo2b))
-                };
-                form.follow_download(ModelId::Plamo2b, token, work, cx);
-                window.remove_window();
-            })
-            .unwrap();
-        cx.run_until_parked();
-        send.send(()).expect("still followed");
-        cx.run_until_parked();
-        assert!(crate::translation::models_on_disk().is_empty());
-        let saved = crate::settings_file::load().unwrap().unwrap().experimental;
-        assert!(!saved.translation && !saved.translation_set_up);
-    }
-
-    #[gpui::test]
-    fn a_model_lost_during_a_download_leaves_the_new_one_the_default(cx: &mut TestAppContext) {
+    fn closing_the_window_leaves_the_download_to_the_daemon(cx: &mut TestAppContext) {
+        let fake = FakeModels::new();
+        with_models(&fake);
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
         form.update(cx, |form, cx| {
-            let token = downloading(form, ModelId::Plamo2b);
-            // Nothing has told the window yet.
-            put_test_model(ModelId::Plamo0_8b, false);
-            form.model_download_finished(
-                ModelId::Plamo2b,
-                &token,
-                Ok(verified(ModelId::Plamo2b)),
-                cx,
-            );
-            assert!(!form.translation.entry(ModelId::Plamo0_8b).installed);
-            assert_eq!(choice(form), (false, M::Plamo2b));
+            form.ask_model_license(ModelId::Plamo2b, cx);
+            form.accept_translation_license(ModelId::Plamo2b, cx);
         });
+        cx.run_until_parked();
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+        assert_eq!(fake.sent(), [(Operation::Fetch, ModelId::Plamo2b)]);
     }
 
     #[gpui::test]
-    fn of_two_first_downloads_the_one_applied_first_is_adopted(cx: &mut TestAppContext) {
-        let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
+    fn a_model_lost_during_a_download_is_seen_with_the_new_one(cx: &mut TestAppContext) {
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
         form.update(cx, |form, cx| {
-            let first = downloading(form, ModelId::Plamo8b);
-            let second = downloading(form, ModelId::Plamo2b);
-            // Both are verified; neither is there before its result is applied.
-            let (a, b) = (verified(ModelId::Plamo8b), verified(ModelId::Plamo2b));
-            form.model_download_finished(ModelId::Plamo8b, &first, Ok(a), cx);
-            form.model_download_finished(ModelId::Plamo2b, &second, Ok(b), cx);
-            assert_eq!(choice(form), (true, M::Plamo8b));
+            downloading(form, ModelId::Plamo2b, cx);
+            // One look tells both: the old model is gone and the new one is
+            // there.
+            put_test_model(ModelId::Plamo0_8b, false);
+            put_test_model(ModelId::Plamo2b, true);
+            let mut all = statuses(form);
+            all[slot(ModelId::Plamo0_8b)].installed = false;
+            all[slot(ModelId::Plamo2b)].installed = true;
+            all[slot(ModelId::Plamo2b)].work = Work::Idle;
+            form.models_answered(all, cx);
+            assert!(!form.translation.entry(ModelId::Plamo0_8b).installed);
+            assert!(form.translation.entry(ModelId::Plamo2b).installed);
+            // The default is the daemon's to keep, not this window's.
+            assert_eq!(choice(form), (false, M::Plamo0_8b));
         });
     }
 
@@ -1525,26 +1593,114 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_first_model_obtained_becomes_the_default_and_turns_the_switch_on(
-        cx: &mut TestAppContext,
-    ) {
+    fn the_first_model_obtained_here_turns_the_switch_on(cx: &mut TestAppContext) {
         let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
         form.update(cx, |form, cx| {
             // A failure or a cancellation changes nothing.
-            finish(form, ModelId::Plamo8b, Err(DownloadError::Mismatch), cx);
-            finish(form, ModelId::Plamo2b, Err(DownloadError::Cancelled), cx);
+            finish(form, ModelId::Plamo8b, Ended::Failed(Failure::Mismatch), cx);
+            finish(form, ModelId::Plamo2b, Ended::Stopped, cx);
             assert_eq!(choice(form), (false, M::Plamo0_8b));
             assert!(!form.settings.values.experimental.translation_set_up);
             assert!(!form.translation.any_installed());
-            finish(form, ModelId::Plamo8b, Ok(()), cx);
-            assert_eq!(choice(form), (true, M::Plamo8b));
-            // A second model changes neither.
-            finish(form, ModelId::Plamo2b, Ok(()), cx);
-            assert_eq!(choice(form), (true, M::Plamo8b));
+            finish(form, ModelId::Plamo8b, Ended::Installed, cx);
+            // The default model is the daemon's, which sets it itself.
+            assert_eq!(choice(form), (true, M::Plamo0_8b));
+            // A second model changes nothing.
+            finish(form, ModelId::Plamo2b, Ended::Installed, cx);
+            assert_eq!(choice(form), (true, M::Plamo0_8b));
             // Nor does it after the user switched off.
             form.toggle_translation(cx);
-            finish(form, ModelId::Plamo31b, Ok(()), cx);
-            assert_eq!(choice(form), (false, M::Plamo8b));
+            finish(form, ModelId::Plamo31b, Ended::Installed, cx);
+            assert_eq!(choice(form), (false, M::Plamo0_8b));
+        });
+    }
+
+    /// A download that Cayenslate started and this window only watched, or
+    /// one that ended with the window closed, does not decide this
+    /// product's switch.
+    #[gpui::test]
+    fn a_model_obtained_by_the_other_product_leaves_the_switch_alone(cx: &mut TestAppContext) {
+        let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
+        form.update(cx, |form, cx| {
+            said(form, ModelId::Plamo2b, false, 0, progress(), cx);
+            put_test_model(ModelId::Plamo2b, true);
+            said(form, ModelId::Plamo2b, true, 0, Work::Idle, cx);
+            assert!(form.translation.entry(ModelId::Plamo2b).installed);
+            assert_eq!(choice(form), (false, M::Plamo0_8b));
+            assert!(!form.settings.values.experimental.translation_set_up);
+        });
+    }
+
+    /// Asks for `model` as the user does, and lets the daemon answer.
+    fn ask_for(form: &Entity<SettingsWindow>, model: ModelId, cx: &mut VisualTestContext) {
+        form.update(cx, |form, cx| {
+            form.ask_model_license(model, cx);
+            form.accept_translation_license(model, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// The window looks at the daemon again.
+    fn look(form: &Entity<SettingsWindow>, cx: &mut VisualTestContext) {
+        form.update(cx, |form, cx| form.sync_translation_models(cx));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_download_stopped_elsewhere_is_no_longer_this_windows(cx: &mut TestAppContext) {
+        let fake = FakeModels::new();
+        with_models(&fake);
+        let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
+        ask_for(&form, ModelId::Plamo2b, cx);
+        // Cayenslate stops it and gets the same model itself at once: no look
+        // of this window falls between the two.
+        fake.operate(Operation::Cancel, ModelId::Plamo2b).unwrap();
+        fake.operate(Operation::Fetch, ModelId::Plamo2b).unwrap();
+        look(&form, cx);
+        fake.install(ModelId::Plamo2b);
+        look(&form, cx);
+        form.read_with(cx, |form, _| {
+            assert!(form.translation.entry(ModelId::Plamo2b).installed);
+            assert_eq!(choice(form), (false, M::Plamo0_8b));
+            assert!(!form.settings.values.experimental.translation_set_up);
+        });
+    }
+
+    #[gpui::test]
+    fn another_model_got_here_leaves_the_switch_alone(cx: &mut TestAppContext) {
+        let fake = FakeModels::new();
+        with_models(&fake);
+        let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
+        // Cayenslate got the first one.
+        put_test_model(ModelId::Plamo8b, true);
+        fake.say(ModelId::Plamo8b, true, 0, Work::Idle);
+        look(&form, cx);
+        ask_for(&form, ModelId::Plamo2b, cx);
+        fake.install(ModelId::Plamo2b);
+        look(&form, cx);
+        form.read_with(cx, |form, _| {
+            assert_eq!(choice(form), (false, M::Plamo0_8b));
+            assert!(form.settings.values.experimental.translation_set_up);
+        });
+    }
+
+    #[gpui::test]
+    fn the_first_model_asked_for_here_turns_the_switch_on(cx: &mut TestAppContext) {
+        let fake = FakeModels::new();
+        with_models(&fake);
+        let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
+        ask_for(&form, ModelId::Plamo2b, cx);
+        // A look may see the file before the daemon names who installed it.
+        put_test_model(ModelId::Plamo2b, true);
+        fake.say(ModelId::Plamo2b, true, 0, Work::Idle);
+        look(&form, cx);
+        form.read_with(cx, |form, _| {
+            assert_eq!(choice(form), (false, M::Plamo0_8b))
+        });
+        fake.install(ModelId::Plamo2b);
+        look(&form, cx);
+        form.read_with(cx, |form, _| {
+            assert_eq!(choice(form), (true, M::Plamo0_8b));
         });
     }
 
@@ -1552,17 +1708,17 @@ mod tests {
     fn an_off_stays_off_when_a_model_is_obtained_again(cx: &mut TestAppContext) {
         let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
         form.update(cx, |form, cx| {
-            finish(form, ModelId::Plamo8b, Ok(()), cx);
+            finish(form, ModelId::Plamo8b, Ended::Installed, cx);
             form.toggle_translation(cx);
             remove(form, ModelId::Plamo8b, cx);
-            // The default is gone with the rest: the obtained one replaces it.
-            finish(form, ModelId::Plamo2b, Ok(()), cx);
-            assert_eq!(choice(form), (false, M::Plamo2b));
+            // The default model is the daemon's to replace.
+            finish(form, ModelId::Plamo2b, Ended::Installed, cx);
+            assert_eq!(choice(form), (false, M::Plamo0_8b));
         });
         // A default that is not there stays chosen while another model works.
         form.update(cx, |form, cx| {
             form.settings.values.experimental.translation_model = M::Plamo31b;
-            finish(form, ModelId::Plamo8b, Ok(()), cx);
+            finish(form, ModelId::Plamo8b, Ended::Installed, cx);
             assert_eq!(choice(form), (false, M::Plamo31b));
         });
     }
@@ -1575,38 +1731,43 @@ mod tests {
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
         form.update(cx, |form, cx| {
             remove(form, ModelId::Plamo0_8b, cx);
-            finish(form, ModelId::Plamo0_8b, Ok(()), cx);
+            finish(form, ModelId::Plamo0_8b, Ended::Installed, cx);
             assert_eq!(choice(form), (false, M::Plamo0_8b));
         });
-        // On with no model: it stays on, and the obtained model serves it.
+        // On with no model: it stays on.
         let (form, cx) = open_without_models(cx, M::Plamo8b, true);
         form.update(cx, |form, cx| {
-            finish(form, ModelId::Plamo0_8b, Ok(()), cx);
-            assert_eq!(choice(form), (true, M::Plamo0_8b));
+            finish(form, ModelId::Plamo0_8b, Ended::Installed, cx);
+            assert_eq!(choice(form), (true, M::Plamo8b));
         });
         // Deleting only the partial file of a failed download records nothing.
         let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
         form.update(cx, |form, cx| {
-            finish(form, ModelId::Plamo2b, Err(DownloadError::Mismatch), cx);
-            form.model_removed(ModelId::Plamo2b, cx);
-            finish(form, ModelId::Plamo2b, Ok(()), cx);
-            assert_eq!(choice(form), (true, M::Plamo2b));
+            finish(form, ModelId::Plamo2b, Ended::Failed(Failure::Mismatch), cx);
+            remove(form, ModelId::Plamo2b, cx);
+            finish(form, ModelId::Plamo2b, Ended::Installed, cx);
+            assert_eq!(choice(form), (true, M::Plamo0_8b));
         });
     }
 
     #[gpui::test]
     fn the_switch_neither_asks_nor_stops_a_download(cx: &mut TestAppContext) {
         // The default is not there but another model is.
+        let fake = FakeModels::new();
+        with_models(&fake);
         let (form, cx) = open(cx, M::Plamo8b, None, None, false);
         form.update(cx, |form, cx| {
-            let token = downloading(form, ModelId::Plamo8b);
+            downloading(form, ModelId::Plamo8b, cx);
             form.toggle_translation(cx);
             assert!(form.settings.values.experimental.translation);
             form.toggle_translation(cx);
             assert!(!form.settings.values.experimental.translation);
             assert!(form.translation.consent.is_none());
-            assert!(!token.is_cancelled());
+            assert!(form.translation.entry(ModelId::Plamo8b).is_downloading());
         });
+        cx.run_until_parked();
+        // Nothing was asked of the daemon.
+        assert_eq!(fake.sent(), []);
     }
 
     #[gpui::test]
@@ -1624,7 +1785,11 @@ mod tests {
         let without = 7;
         assert_eq!(rows(&form, cx), without);
         crate::support::scroll_settings_to(cx, "translation-needs-model");
-        form.update(cx, |form, cx| finish(form, ModelId::Plamo2b, Ok(()), cx));
+        form.update(cx, |form, cx| {
+            // The daemon makes the first model its default; this is the copy.
+            form.settings.values.experimental.translation_model = M::Plamo2b;
+            finish(form, ModelId::Plamo2b, Ended::Installed, cx)
+        });
         cx.run_until_parked();
         assert!(cx.debug_bounds("translation-needs-model").is_none());
         // Off keeps them shown.
@@ -1750,23 +1915,70 @@ mod tests {
 
     #[gpui::test]
     fn accepting_starts_the_download_of_that_models_row_only(cx: &mut TestAppContext) {
+        let fake = FakeModels::new();
+        with_models(&fake);
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
         form.update(cx, |form, cx| {
             form.ask_model_license(ModelId::Plamo2b, cx);
             let consent = form.translation.consent.expect("asked");
+            // Nothing is asked of the daemon before the answer.
+            assert_eq!(fake.sent(), []);
             form.accept_translation_license(consent, cx);
-            // Cancelled before the worker runs: it stops at its first check,
-            // so no request is sent and no file is written.
-            match &form.translation.entry(ModelId::Plamo2b).state {
-                Model::Downloading { cancel, .. } => cancel.cancel(),
-                _ => panic!("the accepted model is downloading"),
-            }
+            assert!(form.translation.entry(ModelId::Plamo2b).is_downloading());
         });
+        cx.run_until_parked();
+        assert_eq!(fake.sent(), [(Operation::Fetch, ModelId::Plamo2b)]);
         form.read_with(cx, |form, _| {
             assert!(form.translation.consent.is_none());
+            // What the daemon says of it: the progress it makes.
+            assert!(form.translation.entry(ModelId::Plamo2b).is_downloading());
             for model in ModelId::ALL.into_iter().filter(|m| *m != ModelId::Plamo2b) {
                 assert!(matches!(form.translation.entry(model).state, Model::Idle));
             }
+        });
+    }
+
+    /// The cancel button asks the daemon to stop; what was fetched stays.
+    #[gpui::test]
+    fn cancelling_a_download_asks_the_daemon_and_keeps_the_partial_file(cx: &mut TestAppContext) {
+        let fake = FakeModels::new();
+        with_models(&fake);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        fake.say(ModelId::Plamo8b, false, 5, progress());
+        form.update(cx, |form, cx| form.sync_translation_models(cx));
+        cx.run_until_parked();
+        form.update(cx, |form, cx| {
+            form.ask_model(Operation::Cancel, ModelId::Plamo8b, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(fake.sent(), [(Operation::Cancel, ModelId::Plamo8b)]);
+        form.read_with(cx, |form, _| {
+            let entry = form.translation.entry(ModelId::Plamo8b);
+            assert!(matches!(entry.state, Model::Idle));
+            assert!(entry.partial && !entry.installed);
+        });
+    }
+
+    /// A download that cannot even be started shows why, and can be asked
+    /// for again.
+    #[gpui::test]
+    fn a_download_the_daemon_cannot_start_says_so(cx: &mut TestAppContext) {
+        let fake = FakeModels::new();
+        with_models(&fake);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        fake.refusals
+            .lock()
+            .unwrap()
+            .push_back(ModelError::Daemon(Error::Engine("down".into())));
+        form.update(cx, |form, cx| {
+            form.ask_model(Operation::Fetch, ModelId::Plamo2b, cx);
+        });
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
+            let entry = form.translation.entry(ModelId::Plamo2b);
+            assert!(matches!(entry.state, Model::RemovalFailed(_)));
+            // The download button is back.
+            assert!(entry.actions().download);
         });
     }
 
@@ -1787,8 +1999,9 @@ mod tests {
     fn deleting_a_model_that_is_not_the_default_keeps_the_switch(cx: &mut TestAppContext) {
         let (form, cx) = open(cx, M::Plamo0_8b, None, Some(M::Plamo2b), true);
         form.update(cx, |form, cx| {
-            form.translation.entry_mut(ModelId::Plamo2b).installed = true;
-            form.model_removed(ModelId::Plamo2b, cx);
+            put_test_model(ModelId::Plamo2b, true);
+            said(form, ModelId::Plamo2b, true, 0, Work::Idle, cx);
+            remove(form, ModelId::Plamo2b, cx);
         });
         form.read_with(cx, |form, _| {
             assert!(!form.translation.entry(ModelId::Plamo2b).installed);
@@ -1799,7 +2012,7 @@ mod tests {
         });
         // Not even the default's removal turns the switch off: the default
         // can be chosen again and the other models keep working (#1189).
-        form.update(cx, |form, cx| form.model_removed(ModelId::Plamo0_8b, cx));
+        form.update(cx, |form, cx| remove(form, ModelId::Plamo0_8b, cx));
         form.read_with(cx, |form, _| {
             assert!(form.settings.values.experimental.translation);
         });
@@ -1812,7 +2025,7 @@ mod tests {
         // The switch is off: the model's own button still works.
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
         form.update(cx, |form, cx| {
-            finish(form, ModelId::Plamo8b, Err(DownloadError::Cancelled), cx);
+            finish(form, ModelId::Plamo8b, Ended::Stopped, cx);
         });
         form.read_with(cx, |form, _| {
             let entry = form.translation.entry(ModelId::Plamo8b);
@@ -1827,32 +2040,25 @@ mod tests {
     fn a_refused_removal_does_not_skip_the_license(cx: &mut TestAppContext) {
         use crate::settings_window::SettingsTab;
         use gpui::Modifiers;
+        let fake = FakeModels::new();
+        with_models(&fake);
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
         let model = ModelId::Plamo2b;
-        let directory = std::env::current_exe()
-            .unwrap()
-            .with_file_name(format!("removal-test-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        super::TEST_DIRECTORY.set(Some(directory.clone()));
-        let file = model.spec().file_name;
-        let partial = directory.join(format!("{file}.part"));
-        std::fs::write(&partial, b"part").unwrap();
-        // A lock this process's downloads do not know of, as another's is.
-        let lock = std::fs::File::create(directory.join(format!("{file}.lock"))).unwrap();
-        lock.try_lock().unwrap();
+        // Another process is downloading it: the daemon keeps the files.
+        fake.say(model, false, 4, Work::Idle);
+        fake.refusals.lock().unwrap().push_back(ModelError::InUse);
         form.update(cx, |form, cx| {
-            form.translation.entry_mut(model).partial = true;
             form.show_tab(SettingsTab::Experimental, cx);
-            form.remove_translation_model(model, cx);
         });
         cx.run_until_parked();
+        form.update(cx, |form, cx| form.ask_model(Operation::Remove, model, cx));
+        cx.run_until_parked();
         form.read_with(cx, |form, _| {
-            assert!(matches!(
-                form.translation.entry(model).state,
-                Model::RemovalFailed(_)
-            ));
+            let entry = form.translation.entry(model);
+            assert!(matches!(entry.state, Model::RemovalFailed(_)));
+            // Nothing was removed, and the window still says so.
+            assert!(entry.partial && !entry.removing);
         });
-        assert!(partial.exists());
         crate::support::scroll_settings_to(cx, "translation-model-download-2b");
         let button = cx.debug_bounds("translation-model-download-2b").unwrap();
         cx.simulate_click(button.center(), Modifiers::default());
@@ -1865,57 +2071,49 @@ mod tests {
             ));
         });
         // The removal can be tried again once the other one is done.
-        drop(lock);
-        form.update(cx, |form, cx| form.remove_translation_model(model, cx));
+        form.update(cx, |form, cx| form.ask_model(Operation::Remove, model, cx));
         cx.run_until_parked();
-        assert!(!partial.exists());
-        super::TEST_DIRECTORY.set(None);
-        std::fs::remove_dir_all(directory).unwrap();
+        form.read_with(cx, |form, _| {
+            let entry = form.translation.entry(model);
+            assert!(matches!(entry.state, Model::Idle));
+            assert!(!entry.partial);
+        });
+        assert_eq!(fake.sent(), [(Operation::Remove, model); 2]);
     }
 
-    /// A daemon that does not let go of the model (here too busy to be
-    /// asked) keeps the file, which can be removed again later.
+    /// A daemon that does not let go of the model keeps the file, which can
+    /// be removed again later; pressed again while it waits, nothing more is
+    /// asked.
     #[gpui::test]
     fn a_model_the_daemon_did_not_let_go_is_not_removed(cx: &mut TestAppContext) {
+        let fake = FakeModels::new();
+        with_models(&fake);
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
-        cx.executor().allow_parking();
         let model = ModelId::Plamo2b;
-        let directory = crate::support::tempdir().unwrap();
-        super::TEST_DIRECTORY.set(Some(directory.path().to_owned()));
-        let partial = directory
-            .path()
-            .join(format!("{}.part", model.spec().file_name));
-        std::fs::write(&partial, b"part").unwrap();
-        crate::translate_daemon::set_release_results(model, vec![false, true]);
-        let remove = |cx: &mut VisualTestContext| {
-            form.update(cx, |form, cx| {
-                form.translation.entry_mut(model).partial = true;
-                form.remove_translation_model(model, cx);
-                assert!(form.translation.entry(model).removing);
-                // Pressed again while it waits: nothing more is asked.
-                form.remove_translation_model(model, cx);
-            });
-            for _ in 0..2000 {
-                cx.run_until_parked();
-                if !form.read_with(cx, |form, _| form.translation.entry(model).removing) {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            panic!("the removal did not end");
-        };
-        remove(cx);
-        form.read_with(cx, |form, _| {
-            assert!(matches!(
-                form.translation.entry(model).state,
-                Model::RemovalFailed(_)
-            ));
+        fake.say(model, true, 0, Work::Idle);
+        put_test_model(model, true);
+        fake.refusals.lock().unwrap().push_back(ModelError::InUse);
+        form.update(cx, |form, cx| {
+            form.sync_translation_models(cx);
         });
-        assert!(partial.exists());
-        remove(cx);
-        assert!(!partial.exists());
-        crate::translate_daemon::set_release_results(model, vec![]);
-        super::TEST_DIRECTORY.set(None);
+        cx.run_until_parked();
+        form.update(cx, |form, cx| {
+            form.ask_model(Operation::Remove, model, cx);
+            assert!(form.translation.entry(model).removing);
+            form.ask_model(Operation::Remove, model, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(fake.sent(), [(Operation::Remove, model)]);
+        form.read_with(cx, |form, _| {
+            let entry = form.translation.entry(model);
+            assert!(matches!(entry.state, Model::RemovalFailed(_)));
+            assert!(entry.installed && !entry.removing);
+        });
+        form.update(cx, |form, cx| form.ask_model(Operation::Remove, model, cx));
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
+            assert!(!form.translation.entry(model).installed);
+        });
     }
 
     #[gpui::test]

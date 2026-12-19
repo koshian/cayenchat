@@ -163,6 +163,9 @@ struct Counts {
     listeners: usize,
     /// Connections ever counted, so a short one is not missed by a waiter.
     entered: u64,
+    /// Background work that outlives its connection (a model download): the
+    /// server is not idle while any runs.
+    work: usize,
 }
 
 impl Active {
@@ -207,13 +210,21 @@ impl Active {
         state.connections == 0 && state.listeners == 0
     }
 
-    /// Waits until no connection has been served for `idle`.
+    /// Counts background work until the guard is dropped. Ending it counts
+    /// as activity, so the idle time starts over after it.
+    fn begin_work(self: &Arc<Self>) -> Held {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).work += 1;
+        Held(self.clone())
+    }
+
+    /// Waits until no connection has been served for `idle`, with no work
+    /// running either.
     fn wait_quiet(&self, idle: Duration) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             state = self
                 .ended
-                .wait_while(state, |state| state.connections > 0)
+                .wait_while(state, |state| state.connections > 0 || state.work > 0)
                 .unwrap_or_else(|e| e.into_inner());
             let seen = state.entered;
             let (next, _) = self
@@ -227,14 +238,39 @@ impl Active {
         }
     }
 
-    /// Waits, without a limit of its own, until every connection has ended.
+    /// Waits, without a limit of its own, until every connection has ended
+    /// and the work they started is done.
     fn wait_served(&self) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         drop(
             self.ended
-                .wait_while(state, |state| state.connections > 0)
+                .wait_while(state, |state| state.connections > 0 || state.work > 0)
                 .unwrap_or_else(|e| e.into_inner()),
         );
+    }
+}
+
+/// Background work of a server that keeps it from leaving as idle.
+pub(crate) struct Held(Arc<Active>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.work -= 1;
+        state.entered += 1;
+        drop(state);
+        self.0.ended.notify_all();
+    }
+}
+
+/// Starts background work of a server (see [`Held`]). Cloned out of it, so
+/// the service that is handed to the server can start work.
+#[derive(Clone)]
+pub(crate) struct Busy(Arc<Active>);
+
+impl Busy {
+    pub(crate) fn begin(&self) -> Held {
+        self.0.begin_work()
     }
 }
 
@@ -341,6 +377,11 @@ pub enum Reason {
     Server,
     /// The daemon could not start its worker, so it did not take the request.
     WorkerStart,
+    /// A model's files are in use: another process is downloading it, or the
+    /// engine did not let go of it. Nothing was removed.
+    InUse,
+    /// A model file could not be written or removed.
+    Storage,
 }
 
 impl Reason {
@@ -357,6 +398,8 @@ impl Reason {
             Reason::ModelDamaged => "model-damaged",
             Reason::Server => "server",
             Reason::WorkerStart => "worker-start",
+            Reason::InUse => "in-use",
+            Reason::Storage => "storage",
         }
     }
 
@@ -373,6 +416,8 @@ impl Reason {
             Reason::ModelDamaged,
             Reason::Server,
             Reason::WorkerStart,
+            Reason::InUse,
+            Reason::Storage,
         ]
         .into_iter()
         .find(|reason| reason.code() == code)
@@ -395,6 +440,8 @@ impl Reason {
                 "the translation server is not set up, could not be reached or refused the request; check the translation settings of CayenChat"
             }
             Reason::WorkerStart => "the translation worker could not start",
+            Reason::InUse => "the translation model is in use; nothing was removed",
+            Reason::Storage => "the translation model file could not be written or removed",
             Reason::Engine => {
                 "the translation failed (if the model could not be loaded, for example for lack of memory, choose a smaller one)"
             }
@@ -615,6 +662,11 @@ impl Server {
         self.join_accepting();
         self.active.wait_served();
         unload();
+    }
+
+    /// Where background work is counted against this server's idle time.
+    pub(crate) fn busy(&self) -> Busy {
+        Busy(self.active.clone())
     }
 
     /// Wakes the accept thread until it has ended, for at most [`RELEASE_WAIT`].

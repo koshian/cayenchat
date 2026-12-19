@@ -160,36 +160,9 @@ pub(crate) fn models_on_disk() -> HashSet<ModelId> {
         .collect()
 }
 
-/// Whether a partial file of `model` is there.
-#[cfg(not(test))]
-pub(crate) fn partial_model_on_disk(model: ModelId) -> bool {
-    cayenchat_storage::translation_model_directory()
-        .is_ok_and(|directory| ModelStore::for_model(directory, model).partial_bytes() > 0)
-}
-
 #[cfg(test)]
 thread_local! {
     static TEST_MODELS: std::cell::RefCell<HashSet<ModelId>> = Default::default();
-    static TEST_PARTIALS: std::cell::RefCell<HashSet<ModelId>> = Default::default();
-}
-
-/// The partial files "on disk" for the running test.
-#[cfg(test)]
-pub(crate) fn partial_model_on_disk(model: ModelId) -> bool {
-    TEST_PARTIALS.with_borrow(|models| models.contains(&model))
-}
-
-/// Puts the partial file of `model` there, or takes it away, for the running
-/// test.
-#[cfg(test)]
-pub(crate) fn put_test_partial(model: ModelId, there: bool) {
-    TEST_PARTIALS.with_borrow_mut(|models| {
-        if there {
-            models.insert(model);
-        } else {
-            models.remove(&model);
-        }
-    });
 }
 
 /// A test never looks at the user's models: these are the ones "on disk" for
@@ -486,10 +459,16 @@ impl Translations {
     /// (#1201), with false when it could not be made to
     /// ([`translate_daemon::release`]).
     pub(crate) fn release_then(&self, model: ModelId, done: impl FnOnce(bool) + Send + 'static) {
+        self.stop_using(model);
+        translate_daemon::release(model, done);
+    }
+
+    /// What this app has queued for `model` stops. The daemon lets go of the
+    /// model itself when it is asked to remove it (D131).
+    pub(crate) fn stop_using(&self, model: ModelId) {
         if let Some(translator) = &self.translator {
             translator.release(model);
         }
-        translate_daemon::release(model, done);
     }
 
     fn clear(&mut self) -> Vec<Key> {

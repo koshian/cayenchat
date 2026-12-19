@@ -544,8 +544,8 @@ per partial file among all processes, through a file lock beside it: a download
 started while a cancelled one is still waiting for the server, or another
 process's is running, waits for it, and a removal does not touch another
 process's download, #1195, #1534; a verified file gets its name only from
-`download::Verified::install`, which the caller runs where it applies the
-result, #1232), and
+`download::Verified::install`, which the daemon runs while the download is
+still the model's work, D131 stage 2, #1692), and
 `Translator`, one background thread with a bounded queue that loads the model
 for the first request and drops it when idle. The llama.cpp engine is behind
 the `llama` feature (`cayenslated`'s feature of that name); without it
@@ -575,7 +575,10 @@ and operation callbacks to the reusable `translate-ui::settings` views. A host m
 its own text inputs and key controls while using the same shared server
 settings section. Shared settings presentation state and views must not depend
 on `storage`, IRC, chat UI, upload or credentials. A host supplies settings
-snapshots and handles model file operations, persistence and API-key access.
+snapshots, persistence and API-key access; the model files are the daemon's
+(`daemon::Client::models`, `fetch_model`, `cancel_model`, `remove_model`,
+reached through `translate-ui::models`), so no GUI downloads, checks or
+deletes one.
 `translate-cli` contains only argument parsing, bounded standard input/output,
 and terminal-safe output. It depends on `model` and `translate`; each host
 supplies language defaults, translation, help text and panel behavior, as well
