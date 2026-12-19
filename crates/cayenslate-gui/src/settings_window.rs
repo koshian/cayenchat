@@ -24,6 +24,7 @@ use cayenchat_translate_ui::settings::{
 };
 use cayenchat_ui_common::input::TextInput;
 use cayenchat_ui_common::key_recorder::{self, Recorded, Rejection};
+use cayenchat_ui_common::login_item::Status;
 use cayenchat_ui_common::theme;
 use cayenslate::{Settings, backend};
 use gpui::{prelude::*, *};
@@ -218,15 +219,27 @@ impl SettingsView {
             app,
         };
         view.reading_service(cx);
+        view.rechecking_copy_helper(cx);
         // Coming back to the window: the other product may have got or
         // removed a model, or changed the default, while it was in the back.
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.reading_service(cx);
+                this.rechecking_copy_helper(cx);
             }
         })
         .detach();
+        // The system's answer about the login registration comes later.
+        if let Some(app) = view.app.upgrade() {
+            cx.observe(&app, |_, _, cx| cx.notify()).detach();
+        }
         view
+    }
+
+    /// The login registration may have been turned off or on in the system's
+    /// settings since the last look.
+    fn rechecking_copy_helper(&mut self, cx: &mut Context<Self>) {
+        let _ = self.app.update(cx, |app, cx| app.recheck_copy_helper(cx));
     }
 
     /// Reads the daemon's settings and models, which the other product may
@@ -980,10 +993,19 @@ impl SettingsView {
             },
             move |on, cx| {
                 let _ = write.update(cx, |this, cx| {
-                    this.change(false, |settings| settings.copy_helper = on, cx)
+                    this.change(
+                        false,
+                        |settings| {
+                            settings.copy_helper = on;
+                            // Asked for again when the helper is on again.
+                            settings.copy_helper_background &= on;
+                        },
+                        cx,
+                    )
                 });
             },
         );
+        let background = self.background_item(this, i18n, cx);
         let key = kit::wide_field_item(
             this,
             i18n.text("copy_key"),
@@ -996,9 +1018,53 @@ impl SettingsView {
         );
         kit::page(
             i18n.text("cayenslate_page_other_apps"),
-            vec![SettingGroup::new().item(item).item(key)],
+            vec![SettingGroup::new().item(item).item(background).item(key)],
             cx,
         )
+    }
+
+    /// The switch that keeps the helper watching while Cayenslate is not
+    /// running (#1695), with what the system says of its registration.
+    fn background_item(&self, this: &WeakEntity<Self>, i18n: &Text, cx: &App) -> SettingItem {
+        let (read, write) = (this.clone(), this.clone());
+        let registration = self
+            .app
+            .read_with(cx, |app, _| app.registration.clone())
+            .ok()
+            .flatten();
+        let mut hint = i18n.text("cayenslate_copy_helper_background_hint");
+        let note = match registration {
+            Some(Ok(Status::DisabledByUser)) => Some(i18n.text(if cfg!(target_os = "windows") {
+                "cayenslate_copy_helper_background_disabled_windows"
+            } else {
+                "cayenslate_copy_helper_background_disabled"
+            })),
+            Some(Err(error)) => Some(i18n.format(
+                "cayenslate_copy_helper_background_failed",
+                &[("error", &error)],
+            )),
+            _ => None,
+        };
+        if let Some(note) = note {
+            hint = format!("{hint} {note}");
+        }
+        kit::switch_item(
+            i18n.text("cayenslate_copy_helper_background"),
+            hint,
+            move |cx| {
+                read.read_with(cx, |this, cx| {
+                    let settings = this.settings(cx);
+                    settings.copy_helper && settings.copy_helper_background
+                })
+                .unwrap_or(false)
+            },
+            move |on, cx| {
+                let _ = write.update(cx, |this, cx| {
+                    this.change(false, |settings| settings.copy_helper_background = on, cx)
+                });
+            },
+        )
+        .disabled(!self.settings(cx).copy_helper)
     }
 
     /// One model's state and the buttons that fit it.

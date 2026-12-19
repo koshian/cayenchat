@@ -37,6 +37,8 @@ fn the_copy_helper_is_off_with_the_double_copy_until_chosen() {
     let loaded = load_from(&path).unwrap();
     assert!(loaded.copy_helper);
     assert_eq!(loaded.copy_helper_key, None);
+    // An old switch never registers anything at login (#1695).
+    assert!(!loaded.copy_helper_background);
 
     let mut settings = loaded;
     settings.copy_helper_key = Some("ctrl-shift-t".into());

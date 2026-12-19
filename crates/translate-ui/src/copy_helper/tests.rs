@@ -468,3 +468,17 @@ fn a_lock_that_cannot_be_opened_gives_no_watch() {
     std::fs::create_dir(&path).unwrap();
     assert!(take_the_watch(&path, Duration::from_millis(10)).is_err());
 }
+
+/// A background helper that ends is collected, not left a zombie.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_ended_background_helper_is_collected() {
+    let mut command = Command::new("sh");
+    command.args(["-c", "exit 0"]);
+    let collected = spawn_detached(command).expect("sh starts");
+    let started = Instant::now();
+    while !collected.is_finished() {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

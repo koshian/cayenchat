@@ -6,6 +6,7 @@
 //! itself when a translation needs it (D125).
 
 mod app;
+mod background;
 mod ipc;
 mod settings_window;
 mod text;
@@ -35,7 +36,12 @@ fn main() {
         .first()
         .is_some_and(|argument| argument == "copy-helper")
     {
-        std::process::exit(cayenchat_translate_ui::copy_helper::main(&arguments[1..]));
+        // In the background (#1695), also as the login registration starts it.
+        std::process::exit(if arguments[1..] == [background::RESIDENT_ARG] {
+            background::run_resident(&background::Os)
+        } else {
+            cayenchat_translate_ui::copy_helper::main(&arguments[1..])
+        });
     }
     let mut settings = false;
     for argument in &arguments {

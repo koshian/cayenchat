@@ -450,6 +450,38 @@ jobs:
           </plist>
           EOF_PLIST
 
+          # The background copy helper's launch agent (#1695). The window
+          # registers it with SMAppService when the user asks; its file name
+          # is the one in crates/cayenslate-gui/src/background.rs.
+          AGENT="$APP/Contents/Library/LaunchAgents/com.cayenchat.cayenslate.copy-helper.plist"
+          mkdir -p "$(dirname "$AGENT")"
+          cat > "$AGENT" <<EOF_AGENT
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>Label</key>
+            <string>${IDENTIFIER}.copy-helper</string>
+            <key>BundleProgram</key>
+            <string>Contents/MacOS/cayenslate-gui</string>
+            <key>ProgramArguments</key>
+            <array>
+              <string>cayenslate-gui</string>
+              <string>copy-helper</string>
+              <string>--resident</string>
+            </array>
+            <key>RunAtLoad</key>
+            <true/>
+            <!-- A window the helper opened stays when the helper ends. -->
+            <key>AbandonProcessGroup</key>
+            <true/>
+            <key>LimitLoadToSessionType</key>
+            <string>Aqua</string>
+          </dict>
+          </plist>
+          EOF_AGENT
+          plutil -lint "$AGENT"
+
           plutil -lint "$APP/Contents/Info.plist"
           for KEY in CFBundleShortVersionString CFBundleVersion; do
             VALUE="$(/usr/libexec/PlistBuddy -c "Print :$KEY" "$APP/Contents/Info.plist")"
