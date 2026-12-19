@@ -7039,3 +7039,16 @@ Decided:
   server (D125 shares the implementation). GitHub's generated notes of a
   Cayenslate release list all pull requests between its tags, CayenChat's
   too; edit the body.
+
+## D135 — Headless daemon beside the desktop app (#1721)
+
+`cayenchatd` is a separate MPL-2.0 binary (`crates/headless`), not an option of
+`cayenchat`: the desktop binary links GPUI and the system's display libraries,
+which a NAS or VPS should not need. It shares the settings, credential store
+and log files with the desktop app and adds no settings of its own; only the
+directory of the WebUI files is a command line option. It never writes the
+settings. It serves the WebUI files itself so that the supported setup needs no
+separate web server, still on loopback only and without authentication; SSH
+forwarding or an authenticating HTTPS reverse proxy is how it is reached from
+elsewhere. It is distributed for Linux x86_64 as its own archive, built on
+Ubuntu 22.04 to keep the glibc requirement low. It is not an IRC bouncer.

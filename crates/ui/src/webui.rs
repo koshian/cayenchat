@@ -2,21 +2,14 @@
 //! The WebUI HTTP service of the host (#1570): the one path that starts,
 //! replaces and stops it from the settings, and answers its requests.
 
+use cayenchat_runtime::host::public_name;
 use cayenchat_storage::Experimental;
-use std::time::Duration;
-
-use cayenchat_model::NetworkId;
 use cayenchat_webui_server::{
-    Batch, EventRequests, Server, SnapshotRequests, capture, event_channel, parse_proxy_origins,
-    poll, subscribe,
+    Batch, EventRequests, Server, SnapshotRequests, UPDATE_INTERVAL, capture, poll, subscribe,
 };
 use gpui::{AppContext as _, Context, Task};
 
 use crate::ChatWindow;
-
-/// Live updates are batched: what arrives within this time of the first
-/// change goes out together.
-const UPDATE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The listener the settings ask for and how it fares. Settings and the
 /// listener's own failure both end up in [`WebuiService::status`].
@@ -68,14 +61,8 @@ impl WebuiService {
         settings: &Experimental,
         cx: &mut Context<ChatWindow>,
     ) -> Result<(), String> {
-        if settings.webui_port == 0 {
-            return Err("HTTP port must be between 1 and 65535".into());
-        }
-        let proxy_origins = parse_proxy_origins(&settings.webui_proxy_origins)?;
-        let (client, requests) = cayenchat_webui_server::snapshot_channel();
-        let (events, event_requests) = event_channel();
-        let mut server = Server::bind(settings.webui_port, client, events, proxy_origins)
-            .map_err(|error| error.to_string())?;
+        let (mut server, requests, event_requests) =
+            Server::start(settings.webui_port, &settings.webui_proxy_origins, None)?;
         if let Some(failure) = server.take_failure_receiver() {
             let generation = self.generation;
             self.tasks.push(cx.spawn(async move |chat, cx| {
@@ -138,22 +125,6 @@ fn serve_requests(mut requests: SnapshotRequests, cx: &mut Context<ChatWindow>) 
             let _ = reply.send(snapshot);
         }
     })
-}
-
-/// The stream names a network by its connection host; the public name is the
-/// profile's display name, or a generic one.
-fn public_name(
-    sessions: &std::collections::HashMap<NetworkId, crate::ServerSession>,
-    saved: &cayenchat_storage::Settings,
-    id: NetworkId,
-) -> String {
-    sessions
-        .get(&id)
-        .and_then(|session| saved.profile(&session.profile_id))
-        .map(|profile| profile.display_name.trim())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("Network")
-        .to_owned()
 }
 
 /// Gives each `GET /api/events` connection a subscription (D128) of its own.

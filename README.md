@@ -82,6 +82,10 @@ Where the chooser cannot be opened, a dialog to type the path opens instead. A b
 - **Avatars through Tiarra, or on ISO-2022-JP servers (peer avatars).** KVIrc's mark for "has an avatar" cannot survive ISO-2022-JP, so on those servers CayenChat adds an invisible mark (control codes that other clients do not display) to the start of the real name instead, from the next connection. There is no switch for it. CayenChat clients that see the mark ask you for your avatar; KVIrc does not recognize it.
   Through a bouncer (Tiarra, soju and so on), on a server of any encoding, the mark CayenChat adds (KVIrc's on UTF-8 and similar, the invisible one on ISO-2022-JP) does not reach the server, because the bouncer sends its own real name for that network. Write a mark that fits the network's encoding in the bouncer's real name for it. See [Bouncer setup](https://github.com/koshian/cayenchat/wiki/Bouncer-setup) on the wiki for how. See [D025](spec/decisions.md) and [D057](spec/decisions.md).
 
+## Headless operation
+
+`cayenchatd` runs CayenChat without a desktop, keeps the conversation logs and serves the read-only WebUI (for a NAS or VPS). See [Headless operation](HEADLESS.md).
+
 ## Conversation logs
 
 Saving conversations to files is off by default. In the Application settings, turn on channel conversations and, separately, private conversations (they are written to your disk too), and choose the folder (by default `CayenChat/logs` in your data directory). CayenChat appends one UTF-8 text file per conversation and day, `<folder>/<server>/channels/<channel>/<date>.log` and `<folder>/<server>/private/<nick>/<date>.log`, each line being `time`, `kind` (`msg`, `action`, `notice`, `join`, `part`, `quit`, `nick`, `kick`, `topic`, `mode`), `nick` and `text` separated by tabs. Of mode changes only operator and voice changes (`+o nick`) are saved; keys, bans and other modes are not. Passwords, the server log and history fetched from the server are never saved. Turning a log off stops writing and keeps the files. The format is specified in [D044](spec/decisions.md).

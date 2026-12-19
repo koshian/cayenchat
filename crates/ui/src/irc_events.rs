@@ -546,7 +546,7 @@ impl cayenchat_runtime::events::HistoryContext for ChatWindow {
     }
 
     fn gap_note(&self) -> String {
-        HISTORY_GAP_NOTE.to_owned()
+        cayenchat_runtime::events::HISTORY_GAP_NOTE.to_owned()
     }
 }
 

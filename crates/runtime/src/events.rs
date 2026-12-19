@@ -419,6 +419,42 @@ pub fn translate_message_event(
     }
 }
 
+/// Shown where a reconnect recovered only the most recent missed lines of a
+/// channel; like other channel activity, in English.
+pub const HISTORY_GAP_NOTE: &str = "Some messages sent while disconnected are not shown.";
+
+/// A requested history line as a timeline item. `action` is the text of a
+/// `/me`; what was found in the line and whether it asks for attention are
+/// the host's to say.
+pub fn history_timeline_line(
+    message: cayenchat_irc_core::HistoryMessage,
+    action: Option<String>,
+    highlights: Vec<std::ops::Range<usize>>,
+    attention: bool,
+) -> cayenchat_app::timeline::TimelineLine {
+    let meta = MessageMeta {
+        highlights,
+        ..message_meta(
+            message.server_time,
+            message.msgid.as_deref(),
+            message.account.as_deref(),
+            Provenance::Replayed,
+        )
+    };
+    cayenchat_app::timeline::TimelineLine {
+        attention,
+        action: action.is_some(),
+        text: match action {
+            Some(action) => action,
+            None if message.notice => format!("[NOTICE] {}", message.text),
+            None => message.text,
+        },
+        sender: message.sender,
+        notice: message.notice,
+        meta,
+    }
+}
+
 pub fn event_provenance(replayed: bool) -> Provenance {
     if replayed {
         Provenance::Replayed

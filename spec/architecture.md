@@ -23,7 +23,7 @@ The exact crate boundaries may evolve as implementation experience accumulates.
 ### License boundary (D042)
 
 The GPUI-free crates (`model`, `irc-core`, `storage`, `media`, `upload`, `translate`,
-`translate-cli`, `cayenslate`, `cayenslated`, `app`) are MPL-2.0; `ui`, `ui-common`, `translate-ui`, `cayenslate-gui` and
+`translate-cli`, `cayenslate`, `cayenslated`, `app`, `runtime`, `webui-server`, `headless`) are MPL-2.0; `ui`, `ui-common`, `translate-ui`, `cayenslate-gui` and
 `webui` are GPL-3.0-only. Each
 crate states its own
 `license` in `Cargo.toml` and core crates carry a `LICENSE` notice in their
@@ -102,6 +102,33 @@ runtime from the profile and credential store. The desktop's GPUI driver keeps
 dialogs, wording, timers and presentation effects, and uses these runtime
 operations rather than implementing a second connection/configuration/logging
 path.
+
+### Headless host (#1721)
+
+`headless` (binary `cayenchatd`) is the second host: the desktop's work without
+a window or a person. One task owns `AppState` and takes, one at a time, the
+bounded event batches of the IRC workers, lifecycle timers and WebUI requests.
+It connects the profiles marked to connect on startup with the desktop's
+settings and credential store, which it only reads, once, at startup; the
+passwords stay in the connection configuration it reconnects with. What needs a
+person is reported on standard error and not done: a missing SASL secret or a
+refusal is not retried, and a taken nickname gets a suffix instead of a dialog.
+It persists the log effects through `logs::ConversationLogs`, finds no mentions,
+shows no notifications, avatars or WHOIS, and does not share an avatar with
+peers. SIGTERM, SIGINT and SIGHUP (Ctrl+C elsewhere) send QUIT, log our
+leaving and finish the queued records.
+
+What both hosts do alike is in `runtime::host`: the configured networks, the
+startup profiles, a network's public name, the history a reconnect resumes,
+rosters superseded within a batch and quitting. The WebUI settings start the
+listener through `webui_server::Server::start`.
+
+The daemon hands `webui-server` the browser screen's files (`index.html` and
+the wasm-bindgen output under `pkg/`), read once. Only those fixed paths exist,
+under the same Host/Origin and GET-only rules as the API, and their connections
+close after the response. The desktop passes none and serves the API alone.
+`scripts/headless/package.sh` builds the daemon and those files into the
+distributed layout; `HEADLESS.md` is the user's guide.
 
 ### Local read-only WebUI HTTP service (#1570)
 
@@ -217,11 +244,13 @@ conversation is not capped at 500 lines: that is the size of the first sync,
 and lines added since then stay in the values until the stream is reconnected.
 
 The WebUI runs in a browser on the same machine as the CayenChat desktop host;
-the host currently runs on macOS, Windows and Linux. A browser needs WebAssembly,
+the desktop host runs on macOS, Windows and Linux, and the headless one is
+distributed for Linux. A browser needs WebAssembly,
 WebGL2 and `EventSource` support, and must reach the host through the same origin.
 The checked browser path is Chrome for Testing 155 on Linux under Xvfb; other
-browser and OS combinations have not been validated. The WebUI does not send
-messages or IRC commands, expose settings, or run without the desktop host.
+browser and OS combinations have not been validated. The host may also be the
+headless daemon above. The WebUI does not send
+messages or IRC commands or expose settings.
 Its browser selection and scroll position are local and do not control the
 desktop UI.
 

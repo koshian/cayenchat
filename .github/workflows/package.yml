@@ -281,6 +281,77 @@ jobs:
           path: ${{ env.PACKAGE }}.deb
           if-no-files-found: error
 
+  # The headless daemon with the WebUI it serves (HEADLESS.md), an archive of
+  # its own: a NAS or VPS needs none of the desktop app's libraries. Built on
+  # the oldest supported Ubuntu so that its glibc requirement stays low.
+  # There is no isolated one: who asks for `isolated` must not get a program
+  # that reads their own settings and passwords.
+  headless-linux-x86_64:
+    name: Package headless Linux x86_64
+    if: (inputs.platform == 'all' || inputs.platform == 'linux-x86_64') && !inputs.isolated
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Check out requested ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      # A Test Build may package a ref from before the daemon: nothing to do.
+      - name: Name the package
+        shell: bash
+        run: |
+          [ -f scripts/headless/package.sh ] || exit 0
+          if [ "$TEST" = true ]; then
+            echo "PACKAGE=cayenchat-test-$(git rev-parse --short=7 HEAD)-headless-linux-x86_64" >> "$GITHUB_ENV"
+          else
+            echo "PACKAGE=${PREFIX}-headless-linux-x86_64" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install Rust with wasm32 target
+        if: env.PACKAGE != ''
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      # Both pinned: wasm-bindgen must match the lockfile, and cargo-about
+      # writes the distributed notices.
+      - name: Install wasm-bindgen and cargo-about
+        if: env.PACKAGE != ''
+        run: |
+          set -euo pipefail
+          version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)
+          cargo install wasm-bindgen-cli --version "$version" --locked
+          cargo install cargo-about --version 0.9.2 --locked --features cli
+
+      - name: Build and package
+        if: env.PACKAGE != ''
+        run: |
+          set -euo pipefail
+          scripts/headless/package.sh "target/headless/$PACKAGE" "$BUILD_PROFILE"
+          cargo about generate --locked --workspace about.hbs -o "target/headless/$PACKAGE/THIRD_PARTY_LICENSES.html"
+          tar -czf "$PACKAGE.tar.gz" -C target/headless "$PACKAGE"
+          "target/headless/$PACKAGE/cayenchatd" --version
+
+      - name: Upload package
+        if: inputs.test && env.PACKAGE != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.PACKAGE }}.tar.gz
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload package
+        if: ${{ !inputs.test && env.PACKAGE != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: headless-linux-x86_64
+          path: ${{ env.PACKAGE }}.tar.gz
+          if-no-files-found: error
+
   windows-x86_64:
     name: Package Windows x86_64
     if: inputs.platform == 'all' || inputs.platform == 'windows-x86_64'

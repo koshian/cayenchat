@@ -11,6 +11,7 @@ members = [
   "crates/cayenslated",
   "crates/app",
   "crates/runtime",
+  "crates/headless",
   "crates/ui-common",
   "crates/translate-ui",
   "crates/cayenslate-gui",
