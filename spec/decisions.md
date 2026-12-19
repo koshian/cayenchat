@@ -141,7 +141,8 @@ that CayenChat itself asked for while no other model is installed (D106).
 `fetch` answers the number of the download (the running one when it joins it,
 nothing when the model is there; numbers start from the daemon's start time),
 and `models` names it once that download installed the file and the default
-model is saved. A window takes only that number as its own, so a download
+model is saved, until the file is seen to be gone (removed by the daemon or
+another process). A window takes only that number as its own, so a download
 that was stopped and begun again elsewhere between two looks is not. Not
 done: moving the settings of an external server.
 

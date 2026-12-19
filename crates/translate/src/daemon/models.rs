@@ -75,7 +75,8 @@ pub struct ModelStatus {
     /// Bytes of an interrupted download that a new one continues.
     pub partial: u64,
     /// The number [`Client::fetch_model`](super::Client::fetch_model)
-    /// answered for the download of this daemon that installed the file.
+    /// answered for the download of this daemon that installed the file,
+    /// until that file is seen to be gone.
     pub installed_by: Option<u64>,
     pub work: Work,
 }
@@ -222,13 +223,25 @@ struct Jobs {
     entries: HashMap<ModelId, Entry>,
     /// Models whose files are being removed: nothing else starts on them.
     removing: HashSet<ModelId>,
-    /// The last download that installed each model.
+    /// The download that installed each model's file; see
+    /// [`Jobs::installed`].
     installed_by: HashMap<ModelId, u64>,
 }
 
 impl Jobs {
     fn is_current(&self, model: ModelId, id: u64) -> bool {
         self.entries.get(&model).is_some_and(|entry| entry.id == id)
+    }
+
+    /// Whether the finished file of `model` is there. When it is not, the
+    /// number of the download that installed it is forgotten, so that a file
+    /// put there later is not taken for that download's.
+    fn installed(&mut self, model: ModelId, store: &ModelStore) -> bool {
+        let installed = store.is_installed();
+        if !installed {
+            self.installed_by.remove(&model);
+        }
+        installed
     }
 
     /// Ends the work of `model`, if any, so that it applies nothing.
@@ -282,17 +295,17 @@ impl Models {
 
     /// Every model, read from the directory and the daemon's own work.
     pub(super) fn statuses(&self) -> Vec<ModelStatus> {
-        let jobs = self.jobs();
+        let mut jobs = self.jobs();
         ModelId::ALL
             .into_iter()
             .map(|model| {
                 let store = self.store(model);
-                let installed = store.is_installed();
+                let installed = jobs.installed(model, &store);
                 ModelStatus {
                     model,
                     installed,
                     partial: store.partial_bytes(),
-                    installed_by: jobs.installed_by.get(&model).copied().filter(|_| installed),
+                    installed_by: jobs.installed_by.get(&model).copied(),
                     work: jobs.entries.get(&model).map_or(Work::Idle, |e| e.work),
                 }
             })
@@ -318,7 +331,7 @@ impl Models {
         {
             return Ok(Some(*id));
         }
-        if store.is_installed() {
+        if jobs.installed(model, &store) {
             return Ok(None);
         }
         let id = jobs.next;
@@ -470,7 +483,12 @@ impl Models {
         } else {
             Err(Reason::InUse)
         };
-        self.jobs().removing.remove(&model);
+        let mut jobs = self.jobs();
+        jobs.removing.remove(&model);
+        // Forgets the number if the file went; a failed removal that left
+        // the file keeps it.
+        jobs.installed(model, &self.store(model));
+        drop(jobs);
         result
     }
 }

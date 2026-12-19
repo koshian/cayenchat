@@ -311,6 +311,43 @@ fn a_cancelled_download_keeps_what_it_got_and_is_resumed() {
 }
 
 #[test]
+fn a_download_s_number_goes_with_the_file_it_installed() {
+    let gate = Arc::new(Gate::default());
+    gate.open();
+    let daemon = serving(&gate, KEPT);
+    let client = daemon.client();
+    let store = store(&daemon);
+    let get = || {
+        let job = client.fetch_model(MODEL).unwrap();
+        until(|| status(&client).installed_by == job);
+    };
+    // Removed by the daemon, and put back before anything looked.
+    get();
+    client.remove_model(MODEL).unwrap();
+    install_by_hand(&store);
+    assert_eq!(status(&client).installed_by, None);
+    // Removed by another process, seen, and put back.
+    fs::remove_file(store.path()).unwrap();
+    get();
+    fs::remove_file(store.path()).unwrap();
+    assert!(!installed(&client));
+    install_by_hand(&store);
+    assert_eq!(status(&client).installed_by, None);
+    // Removed by another process and got again: the file that shows up
+    // meanwhile is not the earlier download's.
+    fs::remove_file(store.path()).unwrap();
+    get();
+    fs::remove_file(store.path()).unwrap();
+    gate.open.store(false, Ordering::SeqCst);
+    client.fetch_model(MODEL).unwrap();
+    install_by_hand(&store);
+    let meanwhile = status(&client);
+    assert!(meanwhile.installed);
+    assert_eq!(meanwhile.installed_by, None);
+    client.cancel_model(MODEL).unwrap();
+}
+
+#[test]
 fn what_another_process_does_to_the_files_is_seen_without_a_restart() {
     let gate = Arc::new(Gate::default());
     let daemon = serving(&gate, KEPT);
