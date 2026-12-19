@@ -141,9 +141,14 @@ key is in the credential store of the daemon under its own entry
 store is the one chosen in the client that saves the key (`server-apply
 <system|local-file>`); the daemon notes it in the settings file and reads and
 deletes there, so which product started the daemon changes nothing. With no
-key saved no store is opened. `server-key delete` names the address and the key
-state the client shows and is refused when the service has another of either, so
-an old screen does not delete a key saved since it showed another address's.
+key saved no store is opened. The daemon counts the keys it saves
+(`revision` in the answers, kept in the settings file); `server-key delete`
+names the one the client was shown and is refused once another has been saved,
+so an old screen does not delete a newer key, while a change of the address or
+model alone refuses nothing. `server` reads the settings and the key state
+under the lock that `server-apply` holds, so it never answers half of a change.
+Both products write the address and model into their sentences through
+`cayenchat_model::display::shown_line` (`service::shown_server`).
 
 A saved server sends nothing. Each product keeps the destination it allows in
 its own settings, written only by a successful apply (CayenChat's

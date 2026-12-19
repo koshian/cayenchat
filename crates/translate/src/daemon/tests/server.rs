@@ -245,12 +245,8 @@ fn a_request_in_flight_keeps_its_destination_when_the_settings_change() {
     let pending = thread::spawn(move || ask_server(&asking, &url, "slow"));
     until(|| !first.requests().is_empty());
     // Changed while the server has the request.
-    set(&client, &second.url, "m2").unwrap();
-    assert!(
-        client
-            .delete_server_key(&first.url, KeyStatus::ForCurrentUrl)
-            .is_err()
-    );
+    let state = set(&client, &second.url, "m2").unwrap();
+    client.delete_server_key(state.server.key_revision).unwrap();
     first.hold.store(false, Ordering::SeqCst);
 
     assert_eq!(pending.join().unwrap().unwrap(), "m1:SLOW");
@@ -267,20 +263,14 @@ fn a_key_is_replaced_and_deleted_and_never_read_back() {
 
     let state = save(&client, &server.url, KEY).unwrap();
     let state_text = format!("{state:?}");
-    save(&client, &server.url, OTHER_KEY).unwrap();
+    let replaced = save(&client, &server.url, OTHER_KEY).unwrap();
     ask_server(&client, &server.url, "x").unwrap();
     client
-        .delete_server_key(&server.url, KeyStatus::ForCurrentUrl)
+        .delete_server_key(replaced.server.key_revision)
         .unwrap();
     let after = client.server().unwrap();
     assert_eq!(after.key, KeyStatus::None);
     ask_server(&client, &server.url, "y").unwrap();
-    // A stale screen cannot delete a key saved for another current address.
-    assert!(
-        client
-            .delete_server_key("https://stale.example/v1", KeyStatus::None)
-            .is_err()
-    );
 
     let seen = server.requests();
     assert_eq!(
@@ -419,7 +409,7 @@ fn the_key_stays_in_the_store_it_was_saved_in_whoever_starts_the_daemon() {
     apply(OTHER_KEY, CredentialBackendKind::System);
     assert!(held(&system) && !held(&file));
     client
-        .delete_server_key(&server.url, KeyStatus::ForCurrentUrl)
+        .delete_server_key(client.server().unwrap().server.key_revision)
         .unwrap();
     assert!(!held(&system) && !held(&file));
     assert_eq!(client.server().unwrap().key, KeyStatus::None);
@@ -503,18 +493,71 @@ fn an_old_screen_does_not_delete_a_key_saved_since() {
     let server = TestServer::start();
     let running = run(upper(Arc::default()), KEPT);
     let client = running.client();
+    let revision = |state: &ServerState| state.server.key_revision;
+    let refused = |shown: &ServerState| {
+        let before = saved_key(&running);
+        assert_eq!(
+            client.delete_server_key(revision(shown)),
+            Err(Error::Server)
+        );
+        assert_eq!(saved_key(&running), before);
+    };
+
+    // The same address: the status reads the same before and after.
+    set(&client, &server.url, "m").unwrap();
+    let shown = save(&client, &server.url, KEY).unwrap();
+    save(&client, &server.url, OTHER_KEY).unwrap();
+    refused(&shown);
+
+    // The key of another address, replaced by the key of a third one.
     set(&client, "https://a.example/v1", "m").unwrap();
     save(&client, "https://a.example/v1", KEY).unwrap();
-    // The screen shows the key of another address.
-    let seen = set(&client, &server.url, "m").unwrap();
-    assert_eq!(seen.key, KeyStatus::ForOtherUrl);
-    // The other product saves a key for the address shown.
-    save(&client, &server.url, OTHER_KEY).unwrap();
-    assert_eq!(
-        client.delete_server_key(&server.url, seen.key),
-        Err(Error::Server)
-    );
-    assert_eq!(client.server().unwrap().key, KeyStatus::ForCurrentUrl);
+    let shown = set(&client, &server.url, "m").unwrap();
+    assert_eq!(shown.key, KeyStatus::ForOtherUrl);
+    set(&client, "https://c.example/v1", "m").unwrap();
+    save(&client, "https://c.example/v1", OTHER_KEY).unwrap();
+    set(&client, &server.url, "m").unwrap();
+    refused(&shown);
+
+    // A change that saves no key leaves the shown one deletable.
+    let shown = client.server().unwrap();
+    set(&client, &server.url, "another-model").unwrap();
+    client.delete_server_key(revision(&shown)).unwrap();
+    assert_eq!(saved_key(&running), None);
+}
+
+#[test]
+fn a_read_during_an_apply_waits_for_both_the_key_and_the_address() {
+    let running = run(upper(Arc::default()), KEPT);
+    let client = Arc::new(running.client());
+    set(&client, "https://a.example/v1", "m").unwrap();
+    let before = save(&client, "https://a.example/v1", KEY).unwrap();
+
+    // Holds the apply between storing the key and writing the address.
+    let file = fs::File::open(running.models.join("translation-service-v2.lock")).unwrap();
+    file.lock().unwrap();
+    let asking = client.clone();
+    let apply = thread::spawn(move || save(&asking, "https://b.example/v1", OTHER_KEY));
+    until(|| saved_key(&running).is_some_and(|key| key.ends_with(OTHER_KEY)));
+    let asking = client.clone();
+    let read = thread::spawn(move || asking.server());
+    thread::sleep(Duration::from_millis(300));
+    drop(file);
+
+    let after = apply.join().unwrap().unwrap();
+    let seen = read.join().unwrap().unwrap();
+    assert_eq!(after.server.url, "https://b.example/v1");
+    assert!(seen == before || seen == after, "{seen:?}");
+}
+
+#[test]
+fn a_key_saved_again_counts_as_another() {
+    let running = run(upper(Arc::default()), KEPT);
+    let client = running.client();
+    set(&client, "https://a.example/v1", "m").unwrap();
+    let first = save(&client, "https://a.example/v1", KEY).unwrap();
+    let second = save(&client, "https://a.example/v1", KEY).unwrap();
+    assert_ne!(first.server.key_revision, second.server.key_revision);
 }
 
 /// A store that refuses, as a locked keyring does.

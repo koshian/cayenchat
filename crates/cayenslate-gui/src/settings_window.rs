@@ -505,16 +505,15 @@ impl SettingsView {
     }
 
     fn delete_key(&mut self, cx: &mut Context<Self>) {
-        // The address shown as the service's: a key for another one, saved
-        // meanwhile by the other product, is not deleted. The service checks
-        // that what this window shows is still so.
+        // The key this window was shown: one saved since, such as by the
+        // other product, is not deleted.
         let (Some(state), Some((client, _))) = (self.server.state(), backend::daemon()) else {
             return;
         };
-        let (url, seen) = (state.server.url.clone(), state.key);
+        let revision = state.server.key_revision;
         service::server_request(
             client,
-            move |client| client.delete_server_key(&url, seen),
+            move |client| client.delete_server_key(revision),
             |this: &mut Self, result, cx| {
                 let i18n = this.i18n(cx);
                 this.feedback = Some(i18n.text(match result {
@@ -743,13 +742,13 @@ impl SettingsView {
         let shared_status = match &self.server {
             ServerView::Reading => i18n.text("translation_server_reading"),
             ServerView::Failed => i18n.text("translation_server_unreadable"),
-            ServerView::Read(state) if state.server.url.is_empty() => {
-                i18n.text("translation_server_shared_status_none")
-            }
-            ServerView::Read(state) => i18n.format(
-                "translation_server_shared_status",
-                &[("url", &state.server.url), ("model", &state.server.model)],
-            ),
+            ServerView::Read(state) => match service::shown_server(state) {
+                Some([url, model]) => i18n.format(
+                    "translation_server_shared_status",
+                    &[("url", &url), ("model", &model)],
+                ),
+                None => i18n.text("translation_server_shared_status_none"),
+            },
         };
         // Said of the key only once the service has answered.
         let key_unavailable = i18n.text(match self.server {

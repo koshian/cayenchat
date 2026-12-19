@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use cayenchat_model::display::shown_line;
 use cayenchat_translate::daemon::{Client, DeviceChoice, KeyStatus, ServerState, Settings, Update};
 use cayenchat_translate::{Error, ModelId};
 use gpui::{App, AppContext as _, Context, SharedString};
@@ -30,6 +31,15 @@ pub fn server_request<V: 'static>(
         let _ = weak.update(cx, |this, cx| done(this, result, cx));
     })
     .detach();
+}
+
+/// The service's address and model as a sentence shows them; `None` when no
+/// server is set. The other product wrote them, so a bidirectional control in
+/// one must not turn the sentence around. Requests use the values themselves.
+pub fn shown_server(state: &ServerState) -> Option<[String; 2]> {
+    let server = &state.server;
+    (!server.url.is_empty())
+        .then(|| [&server.url, &server.model].map(|value| shown_line(value, None)))
 }
 
 /// What a window knows of the service's external server: an answer not read
@@ -345,6 +355,18 @@ mod tests {
         assert_eq!(shared.settle(Err(Error::Unavailable)), (None, None));
         assert_eq!(shared.value(), Some(gpu()));
         assert!(shared.idle());
+    }
+
+    #[test]
+    fn the_shared_server_cannot_turn_the_sentence_around() {
+        let mut state = ServerState::default();
+        assert_eq!(shown_server(&state), None);
+        state.server.url = "http://127.0.0.1/\u{202e}abc".into();
+        state.server.model = "m\u{2067}123".into();
+        assert_eq!(
+            shown_server(&state),
+            Some(["http://127.0.0.1/\u{200b}abc".into(), "m\u{200b}123".into()])
+        );
     }
 }
 

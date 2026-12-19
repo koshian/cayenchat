@@ -11,7 +11,7 @@
 //! cayenslated/2 settings <model|-> <cpu|auto|gpu|->\n
 //! cayenslated/2 server
 //! cayenslated/2 server-apply <system|local-file|-> <bytes>\n<url>\n<model>\n<key>
-//! cayenslated/2 server-key delete <key state shown> <bytes>\n<url shown>
+//! cayenslated/2 server-key delete <key revision shown>\n
 //! cayenslated/2 translate-server <source|-> <target|-> <bytes>\n<allowed url>\n<text>
 //! ok <bytes>[ <cpu|gpu|cpu-fallback>]\n<text>
 //! err <reason> <bytes>\n<message>
@@ -31,9 +31,10 @@
 //! `server-apply` changes the address (checked as D116/D117 do) and the model
 //! and, with a store named, saves the API key in it, bound to that address,
 //! all or nothing. The daemon notes the store beside the settings and reads
-//! and deletes there, whoever started it. `server-key delete` is refused
-//! unless the address and the key state the client shows are still so. All
-//! three answer `url=…\nmodel=…\nkey=<none|saved|other-url|unavailable>\n`,
+//! and deletes there, whoever started it. Each saved key gets the next
+//! revision, and `server-key delete` is refused unless the one the client was
+//! shown is still the saved one. All three answer
+//! `url=…\nmodel=…\nkey=<none|saved|other-url|unavailable>\nrevision=<n>\n`,
 //! never the key. `translate-server` carries the address the product allowed; the
 //! daemon sends only when it is the address it holds when the request
 //! arrives, takes the model and key together then, and keeps them for that
@@ -270,9 +271,15 @@ impl Daemon {
         }
     }
 
+    /// Held while the external server's settings and key are read or
+    /// changed: the two are in two places, and belong together.
+    fn hold_server(&self) -> MutexGuard<'_, ()> {
+        self.server.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The server and whether a key is saved for it. A store that cannot be
     /// read is said so, not taken for one without a key.
-    fn server_state(&self) -> ServerState {
+    fn server_state(&self, _held: &MutexGuard<'_, ()>) -> ServerState {
         let server = self.store.load_server();
         let key = match self.saved_key(&server) {
             Ok(Some(secret)) => key_status(&secret, &server.url),
@@ -306,7 +313,7 @@ impl Daemon {
         key: Option<(&str, CredentialBackendKind)>,
     ) -> Result<ServerState, Reason> {
         let (url, model) = settings::checked_server(url, model).ok_or(Reason::BadInput)?;
-        let _held = self.server.lock().unwrap_or_else(|e| e.into_inner());
+        let held = self.hold_server();
         let before = self.store.load_server().key_store;
         if let Some((key, kind)) = key {
             if key.is_empty() || key.contains(['\n', '\r']) {
@@ -329,26 +336,25 @@ impl Daemon {
         if let Some(before) = before.filter(|before| kind.is_some_and(|kind| kind != *before)) {
             let _ = (self.credentials)(before).delete(&SecretKey::TranslationServiceKey);
         }
-        Ok(self.server_state())
+        Ok(self.server_state(&held))
     }
 
-    /// Deletes the key, for a client whose view has the address and the key
-    /// state the service has now: an out of date screen does not delete a key
-    /// it did not show, such as one saved for this address since it showed
-    /// the key of another.
-    fn delete_key(&self, expected_url: &str, seen: KeyStatus) -> Result<ServerState, Reason> {
-        let _held = self.server.lock().unwrap_or_else(|e| e.into_inner());
-        let state = self.server_state();
-        if expected_url != state.server.url || seen != state.key {
+    /// Deletes the key, for a client that was shown the one saved now
+    /// (`key_revision`): an out of date screen does not delete a key saved
+    /// since it was read, whichever address either is for.
+    fn delete_key(&self, shown: u64) -> Result<ServerState, Reason> {
+        let held = self.hold_server();
+        let server = self.store.load_server();
+        if shown != server.key_revision {
             return Err(Reason::Server);
         }
-        if let Some(kind) = state.server.key_store {
+        if let Some(kind) = server.key_store {
             (self.credentials)(kind)
                 .delete(&SecretKey::TranslationServiceKey)
                 .map_err(|_| Reason::Server)?;
             self.store.forget_key_store().map_err(|_| Reason::Engine)?;
         }
-        Ok(self.server_state())
+        Ok(self.server_state(&held))
     }
 
     /// Translates with the external server (D131), if `allowed` is where the
@@ -367,7 +373,7 @@ impl Daemon {
         }
         let slot = ServerRequestGuard(self.server_requests.clone());
         let (destination, model, key) = {
-            let _held = self.server.lock().unwrap_or_else(|e| e.into_inner());
+            let _held = self.hold_server();
             let server = self.store.load_server();
             if server.model.is_empty() {
                 return Err(Reason::Server);
@@ -483,7 +489,7 @@ impl Service for Daemon {
                 },
             ),
             [PROTOCOL, "server"] => Ok(Ok(Box::new(move |_: &Peer| {
-                Ok(server_answer(self.server_state()))
+                Ok(server_answer(self.server_state(&self.hold_server())))
             }))),
             [PROTOCOL, "server-apply", store, length] => {
                 let Some(body) = read_body(stream, length, MAX_SERVER_BODY)? else {
@@ -506,17 +512,12 @@ impl Service for Daemon {
                     self.apply_server(&url, &model, key).map(server_answer)
                 })))
             }
-            [PROTOCOL, "server-key", "delete", seen, length] => {
-                let Some(url) = read_body(stream, length, MAX_URL_BYTES)? else {
-                    return Ok(Err(Reason::BadInput));
-                };
-                let Some(seen) = KeyStatus::from_code(seen) else {
-                    return Ok(Err(Reason::BadInput));
-                };
-                Ok(Ok(Box::new(move |_: &Peer| {
-                    self.delete_key(&url, seen).map(server_answer)
-                })))
-            }
+            [PROTOCOL, "server-key", "delete", revision] => Ok(match revision.parse() {
+                Ok(revision) => Ok(Box::new(move |_: &Peer| {
+                    self.delete_key(revision).map(server_answer)
+                })),
+                Err(_) => Err(Reason::BadInput),
+            }),
             [PROTOCOL, "translate-server", source, target, length] => {
                 let (Ok(source), Ok(target)) =
                     (ipc::language_field(source), ipc::language_field(target))
@@ -920,20 +921,11 @@ impl Client {
         self.server_exchange(&message)
     }
 
-    /// Deletes the saved key, if `url` and `seen` are still the address and
-    /// the key state the service has (otherwise [`Error::Server`]).
-    pub fn delete_server_key(&self, url: &str, seen: KeyStatus) -> Result<ServerState, Error> {
-        if url.contains(['\n', '\r']) || url.len() > MAX_URL_BYTES {
-            return Err(Error::BadInput);
-        }
-        let mut message = format!(
-            "{PROTOCOL} server-key delete {} {}\n",
-            seen.code(),
-            url.len()
-        )
-        .into_bytes();
-        message.extend_from_slice(url.as_bytes());
-        self.server_exchange(&message)
+    /// Deletes the saved key, if it is still the one of `revision`
+    /// ([`ServerSettings::key_revision`] of the state shown); otherwise
+    /// [`Error::Server`].
+    pub fn delete_server_key(&self, revision: u64) -> Result<ServerState, Error> {
+        self.server_exchange(format!("{PROTOCOL} server-key delete {revision}\n").as_bytes())
     }
 
     fn server_exchange(&self, message: &[u8]) -> Result<ServerState, Error> {

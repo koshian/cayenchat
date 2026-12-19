@@ -769,13 +769,13 @@ impl SettingsWindow {
             let text = match &server {
                 ServerView::Reading => this.i18n.text(Key::TranslationServerReading),
                 ServerView::Failed => this.i18n.text(Key::TranslationServerUnreadable),
-                ServerView::Read(state) if state.server.url.is_empty() => {
-                    this.i18n.text(Key::TranslationServerSharedStatusNone)
-                }
-                ServerView::Read(state) => this.i18n.format(
-                    Key::TranslationServerSharedStatus,
-                    &[("url", &state.server.url), ("model", &state.server.model)],
-                ),
+                ServerView::Read(state) => match service::shown_server(state) {
+                    Some([url, model]) => this.i18n.format(
+                        Key::TranslationServerSharedStatus,
+                        &[("url", &url), ("model", &model)],
+                    ),
+                    None => this.i18n.text(Key::TranslationServerSharedStatusNone),
+                },
             };
             div()
                 .debug_selector(|| "translation-server-shared-status".into())
@@ -976,12 +976,12 @@ impl SettingsWindow {
         let Some((client, _)) = translate_daemon::daemon() else {
             return;
         };
-        // What this window shows, which the service checks is still so.
-        let Some((url, seen)) = self
+        // The key this window was shown: one saved since is not deleted.
+        let Some(revision) = self
             .translation
             .server
             .state()
-            .map(|state| (state.server.url.clone(), state.key))
+            .map(|state| state.server.key_revision)
         else {
             self.feedback = Some(self.i18n.text(Key::TranslationServerApplyFailed));
             cx.notify();
@@ -989,7 +989,7 @@ impl SettingsWindow {
         };
         service::server_request(
             client,
-            move |client| client.delete_server_key(&url, seen),
+            move |client| client.delete_server_key(revision),
             |this, result, cx| {
                 let said = match result {
                     Ok(state) => {

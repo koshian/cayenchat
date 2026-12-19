@@ -91,6 +91,9 @@ pub struct ServerSettings {
     /// The credential store the saved key is in; `None` without a key. The
     /// daemon's own note: it is not in the answer to a client.
     pub(super) key_store: Option<CredentialBackendKind>,
+    /// Counts the keys saved, so that a client can name the one it was
+    /// shown when it deletes it. It says nothing about the key itself.
+    pub key_revision: u64,
 }
 
 /// The address and model of an apply, trimmed; `None` unless both are there
@@ -122,10 +125,11 @@ impl ServerSettings {
     /// way in).
     pub(super) fn to_text(&self, key: KeyStatus) -> String {
         format!(
-            "url={}\nmodel={}\nkey={}\n",
+            "url={}\nmodel={}\nkey={}\nrevision={}\n",
             self.url,
             self.model,
-            key.code()
+            key.code(),
+            self.key_revision
         )
     }
 }
@@ -177,12 +181,13 @@ pub struct ServerState {
 
 impl ServerState {
     pub(super) fn from_text(text: &str) -> Option<Self> {
-        let (mut url, mut model, mut key) = (None, None, None);
+        let (mut url, mut model, mut key, mut revision) = (None, None, None, None);
         for line in text.lines() {
             match line.split_once('=')? {
                 ("url", value) => url = Some(value.to_owned()),
                 ("model", value) => model = Some(value.to_owned()),
                 ("key", value) => key = Some(KeyStatus::from_code(value)?),
+                ("revision", value) => revision = Some(value.parse().ok()?),
                 _ => return None,
             }
         }
@@ -191,6 +196,7 @@ impl ServerState {
                 url: url?,
                 model: model?,
                 key_store: None,
+                key_revision: revision?,
             },
             key: key?,
         })
@@ -295,6 +301,10 @@ impl Store {
             server.model = model.to_owned();
         }
         server.key_store = text("server_key_store").and_then(super::store_from_code);
+        server.key_revision = map
+            .get("server_key_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
         (settings, server)
     }
 
@@ -310,8 +320,8 @@ impl Store {
     }
 
     /// Makes `url` and `model` (see [`checked_server`]) the server's, in one
-    /// write with the store a key was just saved in; `None` leaves the note
-    /// of an earlier key as it is.
+    /// write with the store a key was just saved in, which counts that key;
+    /// `None` leaves the note of an earlier key as it is.
     pub(super) fn set_server(
         &self,
         url: String,
@@ -319,11 +329,14 @@ impl Store {
         key_store: Option<CredentialBackendKind>,
     ) -> io::Result<()> {
         self.modify(|settings, server| {
-            let key_store = key_store.or(server.key_store);
+            let key_revision = server
+                .key_revision
+                .wrapping_add(u64::from(key_store.is_some()));
             let server = ServerSettings {
                 url,
                 model,
-                key_store,
+                key_store: key_store.or(server.key_store),
+                key_revision,
             };
             (settings, server)
         })
@@ -374,6 +387,7 @@ impl Store {
             "server_url": server.url,
             "server_model": server.model,
             "server_key_store": server.key_store.map(super::store_code),
+            "server_key_revision": server.key_revision,
         })
         .to_string();
         let partial = self.path.with_extension("json.part");
