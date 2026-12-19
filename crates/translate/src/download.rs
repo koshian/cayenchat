@@ -132,7 +132,7 @@ pub fn download(
     download_from(&store.spec().url(), true, store, cancel, progress)
 }
 
-fn download_from(
+pub(crate) fn download_from(
     url: &str,
     https_only: bool,
     store: &ModelStore,

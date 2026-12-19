@@ -8,13 +8,14 @@
 use std::rc::Rc;
 
 use cayenchat_storage::{CredentialStore, SecretKey, TranslationBackend, bind_translation_key};
-use cayenchat_translate::daemon::Update;
-use cayenchat_translate::download::{self, DownloadError, Phase, Progress};
-use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA, ModelStore};
+use cayenchat_translate::ModelId;
+use cayenchat_translate::daemon::{Failure, ModelError, ModelStatus, Update};
+use cayenchat_translate::download::{Phase, Progress};
+use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA};
 use cayenchat_translate::openai::{self, ServerUrlError};
-use cayenchat_translate::{CancelToken, ModelId};
 use cayenchat_translate_ui::copy_helper;
 use cayenchat_translate_ui::kit::{self, KeyControls, ServerRows, ServerState};
+use cayenchat_translate_ui::models::{self, Follow, Operation};
 use cayenchat_translate_ui::service::{self, Shared};
 use cayenchat_translate_ui::settings::{
     ModelActionHandler, ModelEntry, ModelRowLabels, ModelState, ModelStatusTexts, ServerField,
@@ -24,7 +25,6 @@ use cayenchat_ui_common::input::TextInput;
 use cayenchat_ui_common::key_recorder::{self, Recorded, Rejection};
 use cayenchat_ui_common::theme;
 use cayenslate::{Settings, backend};
-use futures_util::StreamExt;
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme as _,
@@ -51,6 +51,10 @@ pub struct SettingsView {
     /// The default model and the device, which the daemon keeps and
     /// CayenChat shows too (D131).
     service: Shared,
+    /// How this window looks at the daemon's models, which it gets, checks
+    /// and removes (D131): a download goes on in the daemon when this window
+    /// closes.
+    following: Follow,
     /// The window's own focus, so Tab has somewhere to start from.
     focus: FocusHandle,
     _activation: Subscription,
@@ -70,14 +74,6 @@ const HELPER_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
 gpui::actions!(cayenslate_settings, [FocusNext, FocusPrevious]);
 
-impl Drop for SettingsView {
-    /// Closing the settings window stops the downloads: nothing would apply
-    /// their result then. The partial files stay and are continued next time.
-    fn drop(&mut self) {
-        self.cancel_downloads();
-    }
-}
-
 fn slot(model: ModelId) -> usize {
     ModelId::ALL
         .iter()
@@ -85,12 +81,22 @@ fn slot(model: ModelId) -> usize {
         .unwrap_or_default()
 }
 
-fn directory() -> Option<std::path::PathBuf> {
-    cayenchat_storage::translation_model_directory().ok()
+/// The words for a download that failed.
+fn failure_key(failure: Failure) -> &'static str {
+    match failure {
+        Failure::Network => "translation_model_network",
+        Failure::Io => "translation_model_io",
+        Failure::Mismatch => "translation_model_mismatch",
+    }
 }
 
-fn store(model: ModelId) -> Option<ModelStore> {
-    directory().map(|directory| ModelStore::for_model(directory, model))
+/// The words for a request about a model that the daemon did not carry out.
+fn refusal_key(error: &ModelError) -> &'static str {
+    match error {
+        ModelError::InUse => "translation_model_in_use",
+        ModelError::Storage => "translation_model_io",
+        ModelError::Daemon(_) => "translation_model_no_daemon",
+    }
 }
 
 fn model_name(i18n: &Text, model: ModelId) -> String {
@@ -145,12 +151,8 @@ impl SettingsView {
         let (settings, installed) = app
             .read_with(cx, |app, _| (app.settings.clone(), app.installed().clone()))
             .unwrap_or_default();
-        let entries = ModelId::ALL.map(|model| {
-            ModelEntry::new(
-                installed.contains(&model),
-                store(model).is_some_and(|store| store.partial_bytes() > 0),
-            )
-        });
+        // The daemon's answer, asked for below, tells what is partial.
+        let entries = ModelId::ALL.map(|model| ModelEntry::new(installed.contains(&model), false));
         let i18n = Text::new();
         let field = |placeholder: &str, value: &str, secret: bool, cx: &mut Context<Self>| {
             cx.new(|cx| kit::settings_field(placeholder, value, secret, cx))
@@ -181,7 +183,7 @@ impl SettingsView {
                 cx.notify();
             }
         });
-        Self {
+        let mut view = Self {
             _activation: activation,
             entries,
             consent: None,
@@ -207,17 +209,45 @@ impl SettingsView {
             ),
             feedback: None,
             service: Shared::default(),
+            following: Follow::default(),
             focus,
             app,
-        }
-        .reading_service(cx)
+        };
+        view.reading_service(cx);
+        // Coming back to the window: the other product may have got or
+        // removed a model, or changed the default, while it was in the back.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.reading_service(cx);
+            }
+        })
+        .detach();
+        view
     }
 
-    /// Reads the daemon's settings, which the other product may have changed
-    /// since this one last looked.
-    fn reading_service(mut self, cx: &mut Context<Self>) -> Self {
+    /// Reads the daemon's settings and models, which the other product may
+    /// have changed since this one last looked.
+    fn reading_service(&mut self, cx: &mut Context<Self>) {
         self.ask_service(Update::default(), cx);
-        self
+        self.look_at_models(cx);
+    }
+
+    fn models_host() -> models::Host<Self> {
+        models::Host {
+            follow: |this| &mut this.following,
+            apply: Self::models_answered,
+        }
+    }
+
+    /// The daemon that gets, checks and removes the model files.
+    fn model_service() -> Option<std::sync::Arc<dyn models::Service>> {
+        backend::daemon().map(|(client, _)| client as std::sync::Arc<dyn models::Service>)
+    }
+
+    fn look_at_models(&mut self, cx: &mut Context<Self>) {
+        if let Some(service) = Self::model_service() {
+            models::refresh(self, service, Self::models_host(), cx);
+        }
     }
 
     /// Sends `update` to the daemon and, with its answer, the app's own copy
@@ -414,185 +444,100 @@ impl SettingsView {
 
     fn accept_license(&mut self, model: ModelId, cx: &mut Context<Self>) {
         self.consent = None;
-        self.start_download(model, cx);
+        self.ask_model(Operation::Fetch, model, cx);
     }
 
-    fn start_download(&mut self, model: ModelId, cx: &mut Context<Self>) {
+    /// Asks the daemon to get, stop getting or delete `model`. What it does
+    /// shows at the next look, which follows at once.
+    fn ask_model(&mut self, operation: Operation, model: ModelId, cx: &mut Context<Self>) {
         let i18n = self.i18n(cx);
-        let Some(store) = store(model) else {
-            self.entries[slot(model)].state =
-                ModelState::Failed(i18n.text("translation_model_no_directory"));
+        let entry = &mut self.entries[slot(model)];
+        if entry.removing || (operation != Operation::Cancel && entry.is_downloading()) {
+            return;
+        }
+        let Some(service) = Self::model_service() else {
+            entry.state = ModelState::RemovalFailed(i18n.text("translation_model_no_daemon"));
             cx.notify();
             return;
         };
-        if self.entries[slot(model)].is_downloading() {
-            return;
-        }
-        let cancel = CancelToken::new();
-        self.entries[slot(model)].state = ModelState::Downloading {
-            progress: Progress {
-                phase: Phase::Downloading,
-                done: store.partial_bytes(),
-                total: store.spec().bytes,
-            },
-            cancel: cancel.clone(),
-        };
-        cx.notify();
-        let (progress_tx, mut progress_rx) = futures_channel::mpsc::unbounded();
-        let token = cancel.clone();
-        let download = cx.background_executor().spawn(async move {
-            download::download(&store, &token, &mut |progress| {
-                let _ = progress_tx.unbounded_send(progress);
-            })
-        });
-        let shown = cancel.clone();
-        cx.spawn(async move |this, cx| {
-            // Ends when the download returns and drops its sender.
-            while let Some(progress) = progress_rx.next().await {
-                let updated = this.update(cx, |this, cx| {
-                    // Only the download of this request is shown.
-                    if let ModelState::Downloading {
-                        progress: current,
-                        cancel,
-                    } = &mut this.entries[slot(model)].state
-                        && cancel.same(&shown)
-                    {
-                        *current = progress;
-                        cx.notify();
-                    }
-                });
-                if updated.is_err() {
-                    break;
-                }
+        match operation {
+            Operation::Fetch => {
+                // Shown at once; the daemon's answer corrects it.
+                entry.state = ModelState::Downloading {
+                    progress: Progress {
+                        phase: Phase::Downloading,
+                        done: 0,
+                        total: model.spec().bytes,
+                    },
+                };
             }
-        })
-        .detach();
-        cx.spawn(async move |this, cx| {
-            let result = download.await;
-            let _ = this.update(cx, |this, cx| {
-                this.download_finished(model, &cancel, result, cx)
-            });
-        })
-        .detach();
+            Operation::Remove => entry.removing = true,
+            Operation::Cancel => {}
+        }
+        cx.notify();
+        models::operate(
+            self,
+            service,
+            operation,
+            model,
+            Self::models_host(),
+            Self::model_asked,
+            cx,
+        );
     }
 
-    fn download_finished(
+    /// The daemon answered a request of this window.
+    fn model_asked(
         &mut self,
+        operation: Operation,
         model: ModelId,
-        token: &CancelToken,
-        result: Result<download::Verified, DownloadError>,
+        result: Result<Option<u64>, ModelError>,
         cx: &mut Context<Self>,
     ) {
-        // A download that was cancelled and started again is not this one.
-        let current = matches!(
-            &self.entries[slot(model)].state,
-            ModelState::Downloading { cancel, .. } if cancel.same(token)
-        );
-        if !current {
-            return;
-        }
         let i18n = self.i18n(cx);
-        // The verified file gets its name only here, where the result is
-        // applied.
-        match result.and_then(|verified| verified.install(token)) {
-            Ok(()) => {
-                let entry = &mut self.entries[slot(model)];
-                entry.state = ModelState::Idle;
-                entry.installed = true;
-                entry.partial = false;
-                // The first model obtained is the one to use.
-                let none_before = self
-                    .app
-                    .read_with(cx, |app, _| app.installed().is_empty())
-                    .unwrap_or(false);
-                let _ = self.app.update(cx, |app, cx| app.refresh_models(cx));
-                if none_before {
-                    // The daemon keeps the default; CayenChat sees it too.
-                    self.ask_service(
-                        Update {
-                            model: Some(model),
-                            device: None,
-                        },
-                        cx,
-                    );
-                }
-            }
-            Err(DownloadError::Cancelled) => {
-                // What was fetched stays and is continued, or deleted.
-                let entry = &mut self.entries[slot(model)];
-                entry.state = ModelState::Idle;
-                entry.partial = true;
-            }
-            Err(error) => {
-                let entry = &mut self.entries[slot(model)];
-                entry.partial = true;
-                log::warn!("translation model download failed: {error}");
-                let key = match error {
-                    DownloadError::Mismatch => "translation_model_mismatch",
-                    DownloadError::Io(_) => "translation_model_io",
-                    _ => "translation_model_network",
-                };
-                entry.state = ModelState::Failed(i18n.text(key));
-            }
+        let entry = &mut self.entries[slot(model)];
+        if operation == Operation::Remove {
+            entry.removing = false;
         }
-        cx.notify();
+        // The files and the work are as the next look shows them.
+        match result {
+            Err(error) => entry.state = ModelState::RemovalFailed(i18n.text(refusal_key(&error))),
+            // What was refused before is settled.
+            Ok(_) if operation != Operation::Fetch => entry.state = ModelState::Idle,
+            Ok(_) => {}
+        }
     }
 
-    fn remove_model(&mut self, model: ModelId, cx: &mut Context<Self>) {
-        let entry = &mut self.entries[slot(model)];
-        if entry.removing || entry.is_downloading() {
-            return;
-        }
-        entry.removing = true;
-        // The daemon lets go of the model first, so that the file is not in
-        // use when it goes (#1189); Windows cannot delete a mapped file.
-        let released = cx.background_executor().spawn(async move {
-            match backend::daemon() {
-                Some((client, _)) => client.release(model).is_ok(),
-                None => true,
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            let released = released.await;
-            let _ = this.update(cx, |this, cx| this.model_released(model, released, cx));
-        })
-        .detach();
-    }
-
-    fn model_released(&mut self, model: ModelId, released: bool, cx: &mut Context<Self>) {
+    /// What the daemon says of the models: the files, and the work of a
+    /// download this or the other product asked for. Returns whether one runs.
+    fn models_answered(&mut self, statuses: Vec<ModelStatus>, cx: &mut Context<Self>) -> bool {
         let i18n = self.i18n(cx);
-        self.entries[slot(model)].removing = false;
-        // A download started meanwhile owns the files.
-        if self.entries[slot(model)].is_downloading() {
-            return;
+        let (mut obtained, mut lost, mut changed) = (Vec::new(), Vec::new(), false);
+        for status in &statuses {
+            let entry = &mut self.entries[slot(status.model)];
+            let (was_downloading, was_installed) = (entry.is_downloading(), entry.installed);
+            entry.apply(status, &|failure| i18n.text(failure_key(failure)));
+            if was_downloading && entry.installed && !was_installed {
+                obtained.push(status.model);
+            }
+            if was_installed && !entry.installed {
+                lost.push(status.model);
+            }
+            changed |= was_installed != entry.installed;
         }
-        // The daemon may still hold the file: it stays, and can be removed
-        // again.
-        if !released {
-            self.entries[slot(model)].state =
-                ModelState::RemovalFailed(i18n.text("translation_model_in_use"));
-            cx.notify();
-            return;
+        if changed {
+            let _ = self.app.update(cx, |app, cx| app.refresh_models(cx));
         }
-        if let Some(store) = store(model)
-            && let Err(error) = store.remove()
-        {
-            log::warn!("translation model removal failed: {error}");
-            let key = if error.kind() == std::io::ErrorKind::WouldBlock {
-                "translation_model_busy"
-            } else {
-                "translation_model_io"
-            };
-            self.entries[slot(model)].state = ModelState::RemovalFailed(i18n.text(key));
-            cx.notify();
-            return;
+        // What translates with a model that is gone stops.
+        for model in lost {
+            self.model_changed(model, cx);
         }
-        let entry = &mut self.entries[slot(model)];
-        entry.installed = false;
-        entry.partial = false;
-        entry.state = ModelState::Idle;
-        self.model_changed(model, cx);
-        cx.notify();
+        // The daemon made the first model on the machine its default, whoever
+        // was watching; the app's own copy is read back from it.
+        if !obtained.is_empty() {
+            self.ask_service(Update::default(), cx);
+        }
+        self.entries.iter().any(ModelEntry::is_downloading)
     }
 
     // ----- the external server -----
@@ -693,15 +638,6 @@ impl SettingsView {
             });
         })
         .detach();
-    }
-
-    /// Stops every download; what was fetched stays and is continued later.
-    fn cancel_downloads(&self) {
-        for entry in &self.entries {
-            if let ModelState::Downloading { cancel, .. } = &entry.state {
-                cancel.cancel();
-            }
-        }
     }
 
     // ----- drawing -----
@@ -1059,15 +995,14 @@ impl SettingsView {
                 remove: i18n.text("translation_model_remove").into(),
                 retry: i18n.text("translation_model_retry").into(),
                 download: i18n.text("translation_model_download").into(),
-                cancel_action: Box::new(cx.listener(move |this, _, _, cx| {
-                    this.entries[slot(model)].cancel_download();
-                    cx.notify();
-                })),
+                cancel_action: Box::new(
+                    cx.listener(move |this, _, _, cx| this.ask_model(Operation::Cancel, model, cx)),
+                ),
                 remove_action: Box::new(
-                    cx.listener(move |this, _, _, cx| this.remove_model(model, cx)),
+                    cx.listener(move |this, _, _, cx| this.ask_model(Operation::Remove, model, cx)),
                 ),
                 retry_action: Box::new(
-                    cx.listener(move |this, _, _, cx| this.start_download(model, cx)),
+                    cx.listener(move |this, _, _, cx| this.ask_model(Operation::Fetch, model, cx)),
                 ),
                 download_action: Box::new(
                     cx.listener(move |this, _, _, cx| this.ask_license(model, cx)),

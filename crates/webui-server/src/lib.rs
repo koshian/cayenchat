@@ -472,7 +472,11 @@ mod tests {
         );
         for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
             assert_eq!(
-                status(request(method, ENDPOINT, None, SNAPSHOT_PATH), &[]),
+                status(request(method.clone(), ENDPOINT, None, SNAPSHOT_PATH), &[]),
+                StatusCode::METHOD_NOT_ALLOWED
+            );
+            assert_eq!(
+                status(request(method, ENDPOINT, None, EVENTS_PATH), &[]),
                 StatusCode::METHOD_NOT_ALLOWED
             );
         }

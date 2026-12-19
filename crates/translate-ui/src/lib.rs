@@ -5,6 +5,7 @@ pub mod copy_helper;
 pub mod dialog;
 pub mod effect;
 pub mod kit;
+pub mod models;
 pub mod pair;
 pub mod panel;
 #[cfg(target_os = "windows")]
