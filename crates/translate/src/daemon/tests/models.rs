@@ -339,9 +339,14 @@ fn a_download_s_number_goes_with_the_file_it_installed() {
     get();
     fs::remove_file(store.path()).unwrap();
     gate.open.store(false, Ordering::SeqCst);
+    let requests = gate.requests.load(Ordering::SeqCst);
     client.fetch_model(MODEL).unwrap();
+    // Only once the server is asked: a file put there earlier would be found
+    // by the download, which would finish with it.
+    until(|| gate.requests.load(Ordering::SeqCst) > requests);
     install_by_hand(&store);
     let meanwhile = status(&client);
+    assert!(matches!(meanwhile.work, Work::Downloading(_)));
     assert!(meanwhile.installed);
     assert_eq!(meanwhile.installed_by, None);
     client.cancel_model(MODEL).unwrap();
