@@ -18,7 +18,7 @@ gpui = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # The login `Run` key (#153, #1695).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Login items and launch agents (#153, #1695).

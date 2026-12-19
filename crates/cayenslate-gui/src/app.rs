@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cayenchat_translate::daemon::{Settings as DaemonSettings, Update};
@@ -49,10 +50,11 @@ pub struct Cayenslate {
     last_panel_request: Option<Instant>,
     door: CancelToken,
     _listening: Option<Listening>,
-    /// The copy-twice helper: whether it was started for the background, and
-    /// the process (`None`: it could not be started). `None` while it is off
-    /// or its login registration is being made.
-    copy_helper: Option<(bool, Option<copy_helper::Helper>)>,
+    /// The copy-twice helper tied to this program, while the watch is on
+    /// (`Some(None)`: it could not be started).
+    copy_helper: Option<Option<copy_helper::Helper>>,
+    /// The background helper this program started (#1695), which outlives it.
+    resident: Option<JoinHandle<()>>,
     /// What `copy_helper` is for, as the settings asked.
     copy_helper_want: Option<Want>,
     /// The login registration as the system last answered (#1695).
@@ -116,6 +118,7 @@ impl Cayenslate {
             door: CancelToken::new(),
             _listening: None,
             copy_helper: None,
+            resident: None,
             copy_helper_want: None,
             registration: None,
             system: Arc::new(background::Os),
@@ -150,6 +153,7 @@ impl Cayenslate {
             door: CancelToken::new(),
             _listening: None,
             copy_helper: None,
+            resident: None,
             copy_helper_want: None,
             registration: None,
             system: Arc::new(background::fake::Fake::default()),
@@ -176,13 +180,15 @@ impl Cayenslate {
 
     fn apply_copy_helper(&mut self, cx: &mut Context<Self>) {
         self.copy_helper = None;
+        // A background helper for what was asked before ends by itself.
+        self.resident = None;
         self.registration = None;
-        // A helper tied to the window, or none, is so at once; one for the
-        // background waits for the system's answer. With unreadable settings
-        // there is no registration and nothing a background helper could read.
-        if !self.wants_background() || self.unreadable.is_some() {
-            self.start_copy_helper(false);
-        }
+        // At once, and whatever becomes of the background one, which waits
+        // for the system's answer.
+        self.copy_helper = self
+            .copy_helper_want
+            .as_ref()
+            .map(|want| self.system.start(want));
         self.register_copy_helper(cx);
     }
 
@@ -199,16 +205,9 @@ impl Cayenslate {
             .is_some_and(|want| want.background)
     }
 
-    fn start_copy_helper(&mut self, background: bool) {
-        self.copy_helper = self.copy_helper_want.clone().map(|mut want| {
-            want.background = background;
-            (background, self.system.start(&want))
-        });
-    }
-
     /// Brings the login registration to what the settings ask, off the UI
-    /// thread, then starts the background helper: only when the system says
-    /// the registration is on, else one tied to the window.
+    /// thread, then starts the background helper, only when the system says
+    /// the registration is on.
     fn register_copy_helper(&mut self, cx: &mut Context<Self>) {
         // Settings that cannot be read say nothing about the registration.
         if self.unreadable.is_some() {
@@ -233,15 +232,11 @@ impl Cayenslate {
                 if this.registration_generation != generation {
                     return;
                 }
-                if this.wants_background() {
-                    let background = result == Ok(Status::Enabled);
-                    if this
-                        .copy_helper
-                        .as_ref()
-                        .is_none_or(|(running, _)| *running != background)
-                    {
-                        this.start_copy_helper(background);
-                    }
+                if this.wants_background()
+                    && result == Ok(Status::Enabled)
+                    && this.resident.as_ref().is_none_or(JoinHandle::is_finished)
+                {
+                    this.resident = this.system.start_resident();
                 }
                 this.registration = Some(result);
                 cx.notify();
@@ -256,7 +251,7 @@ impl Cayenslate {
     pub fn copy_helper_failed(&mut self) -> bool {
         self.copy_helper
             .as_mut()
-            .is_some_and(|(_, helper)| helper.as_mut().is_none_or(|helper| helper.has_failed()))
+            .is_some_and(|helper| helper.as_mut().is_none_or(|helper| helper.has_ended()))
     }
 
     /// Opens the door `cayenslate --panel` knocks on.
@@ -768,28 +763,49 @@ mod background_tests {
         cx.run_until_parked();
     }
 
-    fn started(fake: &Fake) -> Vec<bool> {
+    /// How many helpers were started: tied to the window, and background.
+    fn started(fake: &Fake) -> (usize, usize) {
         let state = fake.state.lock().unwrap();
-        state.started.iter().map(|want| want.background).collect()
+        (state.started.len(), state.residents.len())
     }
 
     #[gpui::test]
-    fn the_switches_register_and_start_the_matching_helper(cx: &mut gpui::TestAppContext) {
+    fn the_switches_register_and_start_the_matching_helpers(cx: &mut gpui::TestAppContext) {
         let (app, fake) = app(cx);
         switch(&app, true, false, cx);
         assert!(!fake.state.lock().unwrap().registered);
+        assert_eq!(started(&fake), (1, 0));
+        // The window keeps a helper of its own beside the background one, so
+        // one that ends (turned off in the system, say) is covered with no
+        // settings window open.
         switch(&app, true, true, cx);
         assert!(fake.state.lock().unwrap().registered);
-        // An unrelated change starts nothing again.
+        assert_eq!(started(&fake), (2, 1));
+        // An unrelated change starts nothing again, nor does another look.
         switch(&app, true, true, cx);
-        // Looking again at the system keeps the helper that fits.
         app.update(cx, |app, cx| app.recheck_copy_helper(cx));
         cx.run_until_parked();
-        assert_eq!(started(&fake), [false, true]);
+        assert_eq!(started(&fake), (2, 1));
         switch(&app, true, false, cx);
         assert!(!fake.state.lock().unwrap().registered);
         switch(&app, false, false, cx);
-        assert_eq!(started(&fake), [false, true, false]);
+        assert_eq!(started(&fake), (3, 1));
+        assert!(app.read_with(cx, |app, _| app.copy_helper.is_none()));
+    }
+
+    #[gpui::test]
+    fn an_ended_background_helper_is_started_again(cx: &mut gpui::TestAppContext) {
+        let (app, fake) = app(cx);
+        switch(&app, true, true, cx);
+        fake.state.lock().unwrap().residents[0].send(()).unwrap();
+        app.read_with(cx, |app, _| {
+            while !app.resident.as_ref().unwrap().is_finished() {
+                std::thread::yield_now();
+            }
+        });
+        app.update(cx, |app, cx| app.recheck_copy_helper(cx));
+        cx.run_until_parked();
+        assert_eq!(started(&fake), (1, 2));
     }
 
     #[gpui::test]
@@ -801,7 +817,7 @@ mod background_tests {
             app.read_with(cx, |app, _| app.registration.clone()),
             Some(Err("refused".into()))
         );
-        assert_eq!(started(&fake), [false]);
+        assert_eq!(started(&fake), (1, 0));
 
         // Turned off in the system: left so, until the user turns it on there.
         {
@@ -813,11 +829,11 @@ mod background_tests {
         app.update(cx, |app, cx| app.recheck_copy_helper(cx));
         cx.run_until_parked();
         assert_eq!(fake.state.lock().unwrap().registrations, 0);
-        assert_eq!(started(&fake), [false]);
+        assert_eq!(started(&fake), (1, 0));
         fake.state.lock().unwrap().disabled_by_user = false;
         app.update(cx, |app, cx| app.recheck_copy_helper(cx));
         cx.run_until_parked();
-        assert_eq!(started(&fake), [false, true]);
+        assert_eq!(started(&fake), (1, 1));
     }
 
     /// Off and on again before the system answered: the last wish is made.
@@ -833,6 +849,6 @@ mod background_tests {
         });
         cx.run_until_parked();
         assert!(fake.state.lock().unwrap().registered);
-        assert_eq!(started(&fake).last(), Some(&true));
+        assert_eq!(started(&fake).1, 1);
     }
 }

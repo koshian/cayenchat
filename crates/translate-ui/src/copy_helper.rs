@@ -10,10 +10,11 @@
 //! It runs in one of two ways. Tied to the window ([`Helper::start`]), it ends
 //! with the window, hands the text to the window's socket only and does
 //! nothing when nobody listens. In the background (#1695,
-//! [`Helper::detached`]), it outlives the window: its program decides when it
-//! ends and how the text reaches the window ([`run`]). The text goes to
-//! Cayenslate only, never to another program, whose settings (a server of its
-//! own) the user has not allowed for this.
+//! [`spawn_detached`]), it outlives the window: its program decides when it
+//! ends and how the text reaches the window ([`run`]). Both may run; the one
+//! holding the watch serves, and the other takes over when it goes. The text
+//! goes to Cayenslate only, never to another program, whose settings (a server
+//! of its own) the user has not allowed for this.
 //!
 //! A double copy is two copies within [`INTERVAL`]. A change of the clipboard
 //! counts only with the keys of a copy down: it also changes without the user
@@ -46,6 +47,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cayenchat_translate::{MAX_INPUT_BYTES, Request, ipc};
@@ -350,46 +352,39 @@ pub fn effective_key(key: Option<&str>) -> Option<&str> {
     key.filter(|key| Hotkey::parse(key).is_some())
 }
 
-/// A helper this program started. Dropping it ends a helper tied to the
-/// window and leaves one in the background running.
+/// Starts `command` as a helper that outlives this program. It is collected
+/// when it ends, so none is left as a zombie; the answered thread is finished
+/// from then on. `None` when it could not be started.
+pub fn spawn_detached(mut command: Command) -> Option<JoinHandle<()>> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // A group of its own: a signal to the window's terminal is not for it.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    match command.spawn() {
+        Ok(mut child) => Some(std::thread::spawn(move || {
+            let _ = child.wait();
+        })),
+        Err(error) => {
+            log::warn!("could not start the background copy helper: {error}");
+            None
+        }
+    }
+}
+
+/// A helper tied to the program that started it. Dropping it ends it.
 pub struct Helper {
     child: Child,
-    background: bool,
 }
 
 impl Helper {
-    /// Whether the helper gave up: it could not take the key or the clipboard
-    /// (another program has the key) and says nothing else. A helper waiting
-    /// for the watch of another one is still running; one in the background
-    /// also ends successfully when another one of it is already there.
-    pub fn has_failed(&mut self) -> bool {
-        match self.child.try_wait() {
-            Ok(None) => false,
-            Ok(Some(status)) => !(self.background && status.success()),
-            Err(_) => true,
-        }
-    }
-
-    /// Starts `command` as a helper that outlives this program.
-    pub fn detached(mut command: Command) -> Option<Self> {
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // A group of its own: a signal to the window's terminal is not for it.
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        Self::spawn(command, true)
-    }
-
-    fn spawn(mut command: Command, background: bool) -> Option<Self> {
-        match command.spawn() {
-            Ok(child) => Some(Self { child, background }),
-            Err(error) => {
-                log::warn!("could not start the copy helper: {error}");
-                None
-            }
-        }
+    /// Whether the helper has ended by itself: it could not take the key or
+    /// the clipboard (another program has the key) and says nothing else. A
+    /// helper waiting for the watch of another one is still running.
+    pub fn has_ended(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
     }
 
     /// Starts the helper where this system has one, to hand the text of a
@@ -410,22 +405,27 @@ impl Helper {
         if let Some(key) = key {
             command.arg(KEY).arg(key);
         }
-        command
+        match command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        Self::spawn(command, false)
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => Some(Self { child }),
+            Err(error) => {
+                log::warn!("could not start the copy helper: {error}");
+                None
+            }
+        }
     }
 }
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        if !self.background {
-            // Its standard input closes with the child handle, which also ends
-            // it; the kill is for a helper that is not reading it.
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        // Its standard input closes with the child handle, which also ends it;
+        // the kill is for a helper that is not reading it.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

@@ -4,11 +4,14 @@
 //!
 //! The settings file says what is wanted ([`wanted`]) and the system's login
 //! registration whether it may stay in the background ([`reconcile`]). The
-//! window starts the helper; a background one (`copy-helper --resident`, also
-//! what the login registration starts) reads the same two and ends itself
-//! when they no longer ask for it, or ask for another key.
+//! window always starts a helper tied to it while the watch is on, and starts
+//! a background one too (`copy-helper --resident`, also what the login
+//! registration starts) when that is registered. The background one reads the
+//! same two and ends itself when they no longer ask for it, or ask for another
+//! key; the window's then takes the watch over, so the window need not notice.
 
 use std::process::Command;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use cayenchat_translate_ui::copy_helper::{self, Helper};
@@ -43,8 +46,11 @@ pub trait System: Send + Sync {
     /// user turned off in the system's settings turned off.
     fn register(&self) -> Result<(), String>;
     fn unregister(&self) -> Result<(), String>;
-    /// Starts the helper; `None` when it could not be started.
+    /// Starts the helper tied to the window; `None` when it could not be
+    /// started.
     fn start(&self, want: &Want) -> Option<Helper>;
+    /// Starts the background helper; the thread is finished once it ended.
+    fn start_resident(&self) -> Option<JoinHandle<()>>;
 }
 
 /// Makes the login registration what is `wanted` and answers its state after
@@ -73,6 +79,11 @@ fn resident_key(settings: &Settings, system: &dyn System) -> Option<Option<Strin
     let want = wanted(settings).filter(|want| want.background)?;
     // A state that cannot be read ends nothing.
     (system.status() != Ok(Status::DisabledByUser)).then_some(want.key)
+}
+
+/// Whether a background helper waiting for `key` is still what is asked for.
+fn still_wanted(settings: &Settings, system: &dyn System, key: &Option<String>) -> bool {
+    resident_key(settings, system).as_ref() == Some(key)
 }
 
 /// How often a background helper looks whether it is still wanted.
@@ -114,13 +125,18 @@ pub fn run_resident(system: &'static dyn System) -> i32 {
             std::thread::sleep(LOOK_EVERY);
             // A file that cannot be read for a moment changes nothing.
             if let Ok(settings) = settings::load()
-                && resident_key(&settings, system).as_ref() != Some(&watched)
+                && !still_wanted(&settings, system, &watched)
             {
                 std::process::exit(0);
             }
         }
     });
     copy_helper::run(&watch, key.as_deref(), |text| {
+        // Looked at again for each text: one turned off or given another key
+        // since the last look delivers nothing.
+        if !settings::load().is_ok_and(|settings| still_wanted(&settings, system, &key)) {
+            return;
+        }
         // The road of `cayenslate --panel`: the window is started when it is
         // not running, and a text it refuses is not sent anywhere else.
         let _ = panel::open_panel(
@@ -152,10 +168,14 @@ impl System for Os {
         if !cfg!(any(target_os = "macos", target_os = "windows")) || cfg!(test) {
             return None;
         }
-        if !want.background {
-            let door = cayenchat_storage::cayenslate_ipc_path().ok()?;
-            let lock = cayenchat_storage::copy_helper_lock_path().ok()?;
-            return Helper::start(&door, &lock, want.key.as_deref());
+        let door = cayenchat_storage::cayenslate_ipc_path().ok()?;
+        let lock = cayenchat_storage::copy_helper_lock_path().ok()?;
+        Helper::start(&door, &lock, want.key.as_deref())
+    }
+
+    fn start_resident(&self) -> Option<JoinHandle<()>> {
+        if !cfg!(any(target_os = "macos", target_os = "windows")) || cfg!(test) {
+            return None;
         }
         let mut command = Command::new(std::env::current_exe().ok()?);
         command.args(["copy-helper", RESIDENT_ARG]);
@@ -166,7 +186,7 @@ impl System for Os {
             "CAYENCHAT_TEST_DIR",
             cayenchat_storage::test_build_directory().ok()?,
         );
-        Helper::detached(command)
+        copy_helper::spawn_detached(command)
     }
 }
 
@@ -176,7 +196,7 @@ impl System for Os {
 #[cfg(target_os = "macos")]
 mod platform {
     use cayenchat_ui_common::login_item::{Status, service};
-    use objc2::rc::Retained;
+    use objc2::rc::{Retained, autoreleasepool};
     use objc2_foundation::NSString;
     use objc2_service_management::SMAppService;
 
@@ -188,7 +208,9 @@ mod platform {
     }
 
     pub fn status() -> Result<Status, String> {
-        Ok(service::status(&agent()))
+        // Asked every second by a background helper, which has no run loop
+        // to drain a pool.
+        Ok(autoreleasepool(|_| service::status(&agent())))
     }
 
     pub fn register() -> Result<(), String> {
@@ -256,6 +278,7 @@ mod platform {
 #[cfg(test)]
 pub mod fake {
     use std::sync::Mutex;
+    use std::sync::mpsc::{Sender, channel};
 
     use super::*;
 
@@ -271,8 +294,10 @@ pub mod fake {
         pub disabled_by_user: bool,
         pub refuse: bool,
         pub registrations: usize,
-        /// The helpers asked for.
+        /// The helpers tied to the window asked for.
         pub started: Vec<Want>,
+        /// The background helpers started; dropping or sending on one ends it.
+        pub residents: Vec<Sender<()>>,
     }
 
     impl System for Fake {
@@ -303,6 +328,14 @@ pub mod fake {
         fn start(&self, want: &Want) -> Option<Helper> {
             self.state.lock().unwrap().started.push(want.clone());
             None
+        }
+
+        fn start_resident(&self) -> Option<JoinHandle<()>> {
+            let (end, ended) = channel();
+            self.state.lock().unwrap().residents.push(end);
+            Some(std::thread::spawn(move || {
+                let _ = ended.recv();
+            }))
         }
     }
 }
@@ -343,6 +376,18 @@ mod tests {
         fake.register().unwrap();
         fake.state.lock().unwrap().disabled_by_user = true;
         assert_eq!(resident_key(&settings, &fake), None);
+    }
+
+    #[test]
+    fn a_background_helper_delivers_only_what_is_still_asked_for() {
+        let fake = Fake::default();
+        let key = None;
+        assert!(still_wanted(&settings(true, true), &fake, &key));
+        assert!(!still_wanted(&settings(false, true), &fake, &key));
+        assert!(!still_wanted(&settings(true, false), &fake, &key));
+        let mut other = settings(true, true);
+        other.copy_helper_key = Some("f9".into());
+        assert!(!still_wanted(&other, &fake, &key));
     }
 
     #[test]

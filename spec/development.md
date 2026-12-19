@@ -685,11 +685,14 @@ it on while Cayenslate is not running", and check:
    open and text being edited, the edit is kept.
 2. Log out and in: only `cayenslate-gui copy-helper --resident` runs (no
    window, no `cayenslated`), and copying twice still works.
-3. Change the key, then turn each switch off: one helper with the new key
-   remains, then none, and the registration is gone.
+3. With Cayenslate open (a second helper of its own waits beside the
+   background one), change the key, turn off "Keep it on", then the watch:
+   one `--resident` helper with the new key, then none and no registration,
+   then no helper at all.
 4. Turn the registration off in the system (macOS: System Settings > General >
-   Login Items & Extensions; Windows: Task Manager, Startup apps): the
-   settings window says so, the helper ends with the window, and Cayenslate
+   Login Items & Extensions; Windows: Task Manager, Startup apps), with the
+   settings window closed: copying twice still works while Cayenslate is open
+   and not after it is closed. The settings window says so, and Cayenslate
    does not turn it on again.
 
 The registration is the launch agent

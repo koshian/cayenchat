@@ -7079,12 +7079,18 @@ watching while Cayenslate is not running, only when the user turns it on.
 - **One process follows the settings.** The background helper
   (`copy-helper --resident`) reads the settings file and the system's
   registration every second and ends itself when they no longer ask for it or
-  ask for another key. The window never has to find or kill it; it only
-  registers, unregisters and starts one. A lock of its own keeps one of them.
+  ask for another key; it reads them again before it hands a text on. The
+  window never has to find or kill it. A lock of its own keeps one of them.
   Cost, accepted: a small file and the registration are read once a second
   while it runs.
-- **The window starts it at once**, also on macOS, where the agent's
-  registration starts one too; the lock makes the second one wait and end.
+- **The window keeps its own helper too**, whether or not a background one
+  runs. The watch lock lets one of them serve, and the window's takes over
+  when the background one ends (turned off in the system, say), so the window
+  need not track whether it is alive. Cost, accepted: a second idle process
+  while the window is open.
+- **The window starts the background one at once**, also on macOS, where the
+  agent's registration starts one too; the lock makes the second one wait and
+  end.
 - **macOS uses a launch agent** in the bundle (`SMAppService`), not the app's
   login item: the login item would start the window.
 - **A registration the user turned off** in the system's settings is left as it
