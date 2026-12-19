@@ -1146,6 +1146,8 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "gpui-pre-web",
+ "serde",
+ "serde_json",
  "wasm-bindgen",
 ]
 

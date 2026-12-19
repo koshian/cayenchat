@@ -125,23 +125,43 @@ WebAssembly showcase はこれらの CayenChat での動作保証ではない。
 2. #1597: model/app表示モデルと表示ロジックを必要最小限に整理し、Desktop UIで共通型を実際に使う。初期化は `AppState::with_networks`、更新は adapter event から `AppState::apply` と desktop描画箇所まで追い、型のlayout / messageサイズと desktop の再描画・ログ経路を既存基準と比較する。
 3. #1598: WebUIをdesktopと同じ表示型および共有表示ロジックで描画し、その初期表示とイベント更新の利用箇所をコードとテストで示す。GPUI の single-threaded browser entry は wasm 向けに別 crate に置き、Web backend の描画も確認する。model/app の wasm check だけを WebUI 実装完了の証拠としない。
 
-### #1598 の browser entry
+### #1571 の初期snapshot表示 (#1598 の browser entry)
 
-`crates/webui` は共有 `AppState` を初期化し、`Conversation.messages` の `Message` と
-`app::ConnectionStatus` を GPUI view で表示する。2 秒後の `Online` / message サンプル
-イベントは同じ `AppState::apply` 経路で適用され、状態表示を更新して同じ conversation
-log に行を追加する。sender と本文は desktop log と同じ
-`model::display::neutralize_bidi` gate を描画時に通す。browser entry は host connection、
-profile、credentials を持たず、初期値や `AppState` を serialize しない。
+`crates/webui` は同一 origin の `/api/snapshot` を受け取り、ホストから届いた ID と
+初期表示値を共有 `AppState` / model に復元してから GPUI view を開く。接続状態、会話名、
+topic、members、messages を desktop と同じ model 型で読む。snapshot の各ログ行のdisplay
+timeだけは HTTP形式にある文字列のため、取り込み時に `TimeOfDay` として解釈し、WebUIの
+会話IDごとの描画行に含める。描画行はログ本体の複製ではなく、GPUI表示用に安全化・整形した
+キャッシュである。members表示は最大100件に制限し、残りの件数を示す。channel名、
+member labelは描画時に、senderとmessage本文はキャッシュ作成時にそれぞれ
+`model::display::shown_line` を通す。本文は先に `model::display::strip_formatting` を通す。
+browser entry は host connection、
+profile、credentials を持たず、`AppState` を serialize しない。更新イベントの購読と再同期は
+後続 part に残す。
 
 desktop の Kit/native-theme 依存は使わず、GPUI 0.3.12 の single-threaded Web backend を
 選ぶ。`gpui-pre-web` multithreaded feature を無効にして stable wasm target で build する。
 標準の UI family `.SystemUIFont` に対応する IBM Plex Sans をアセットとして登録する。
-loader は静的な開発用 HTML で、HTTP server / transport はこの issue の対象外。
-初期状態と event update の一致は `cayenchat-webui` のテストで確認する。
+loader は静的な HTML で、同一 origin の `/api/snapshot` を取得してから
+`start(snapshot)` に渡す。HTTP server / transport はこの issue の対象外。
+WebUI はHTTP応答のデシリアライズ専用型から、ホストが割り当てた network / conversation ID、
+接続状態、会話、メンバー、ログを既存の `AppState` / `model` に取り込んで描画する。
+この型は transport schema であり、別の表示モデルではない。会話選択IDはWebUIの操作状態として
+保持し、snapshotに含まれる全会話を一覧から切り替える。初期選択がない場合も個人会話を含む
+最初の会話を選ぶ。メンバー欄は高さを制限して独立スクロールし、ログ領域を確保する。
+`members` または `messages` が省略された会話は詳細未取得と表示し、空の詳細として扱わない。
+snapshot全体の省略数も表示する。snapshot取得失敗・不正な本文は画面に一般的な読み込み失敗を
+表示する。ログ本文とsenderは上記の共通display gateを通す。
+初期snapshotのログは最大保持行数内で受信時に一度だけ安全化・整形し、会話IDごとの不変な
+描画行として保持する。再描画ではその共有参照を仮想リストへ渡し、可視行のみ要素化する。
+WebUIは接続設定・資格情報・host接続を持たず、
+初期値や `AppState` 全体をserializeしない。HTTP境界の有効化・認可・安全性は #1570 に残す。
+初期snapshotの取り込みは `cayenchat-webui` のテストで確認する。リアルタイム更新は後続part。
 
 開発時の描画確認は次で再現できる。`wasm-bindgen-cli` は lockfile の `wasm-bindgen`
 と同じ 0.2.128 を使う。生成物は worktree の一時領域に置き、静的ページを配信する。
+ページと `/api/snapshot` は同一 origin から配信する必要がある。静的ファイルだけを置く
+場合は、API path を #1570 の loopback endpoint に転送する reverse proxy を使う。
 
 ```sh
 cargo test -p cayenchat-webui --locked
@@ -153,9 +173,66 @@ wasm-bindgen --target web --out-dir target/tmp/webui-site/pkg \
 python3 -m http.server 8765 --directory target/tmp/webui-site
 ```
 
-Chromium headless の WebGL2 / SwiftShader で canvas に初期行と2秒後の追加行が描かれる。
+Chromium headless の WebGL2 / SwiftShader で canvas に初期 snapshot の行が描かれる。
 WebGPU が使えない環境では WebGL2 fallback を選ぶ。スクロール、resize、日本語 IME 等の
-ブラウザ固有動作は次の #1592 の確認結果を参照する。
+ブラウザ固有動作は次の #1592 の確認結果を参照する。#1592 の2秒後の追加行は当時の
+browser entry のデモ更新であり、現在の初期snapshot経路には含めない。
+
+#### #1571 の検証結果 (2026-12-19)
+
+- `cargo fmt --all` を実行し、`cargo test -p cayenchat-webui --locked` の3件が成功した。
+  snapshot値を既存 `AppState` に入れ、ホストのID、status、topic、members、messages と
+  表示時刻が保持されることをテストする。
+- `cargo build --target wasm32-unknown-unknown -p cayenchat-webui --lib --locked` が成功した。
+- wasm-bindgen 0.2.128 で生成した browser entry を Chrome for Testing 155.0.8059.84 の
+  headless WebGL2 / SwiftShader で起動した。同一originのローカルHTTP fixtureからsnapshotを
+  取得し、接続状態 `Connected`、`#cayenchat`、`@alice` / `bob`、日本語の初期ログと
+  snapshot時刻 `12:34` の描画を確認した。API fixtureを使ったブラウザ確認であり、実アプリの
+  WebUI server 起動・配信設定のE2E確認ではない。
+
+#### #1711 初回レビュー指摘への対応 (2026-12-19)
+
+- 初期snapshotの全会話を選べる行を追加し、表示中の会話IDをWebUIの状態として保持する。
+  初期選択はchannelに限らず先頭の会話とし、個人会話だけのsnapshotでもログを表示する。
+- メンバー欄を画面高の1/4（最大96 px）の独立スクロール領域にし、snapshot全体の省略数と、
+  詳細が省略された会話の未取得状態を表示する。ログ行はsnapshot読込時に一度だけ安全化し、
+  再描画時は会話ごとの共有キャッシュから可視行を渡す。
+- `cargo test -p cayenchat-webui --locked` の4件、WebUIのclippy、wasm buildが成功した。
+  複数channel、個人会話のみ、詳細省略を回帰テストに追加した。ブラウザの小画面・多人数確認は
+  640×400と640×260の画面で、多人数fixtureのログ行が残ることを確認した。Xvfb上のChromeで
+  `#beta` をクリックし、選択状態・メンバー・ログの切替も確認した。実アプリHTTP server /
+  reverse proxyのE2Eは未実施。
+
+#### #1711 2回目レビュー指摘への対応 (2026-12-19)
+
+- IME確認欄をviewportの360 px境界だけで表示すると、会話一覧とメンバー欄を加えた高さが
+  ログ領域を押しつぶしていた。ログに40 pxを確保し、外側余白、見出し、会話選択、メンバー欄、
+  省略表示、IME欄とgapを含む高さが足りる場合だけIME確認欄を表示する。小さいviewportでは
+  余分な固定欄を隠し、220 px未満では見出し・会話名・接続状態を一行にする。
+- 多人数fixtureを使い、Chrome for Testing 155.0.8059.84 / Xvfbで380×165、380×359 / 360 / 361、
+  640×360、640×260、640×400の実viewportとcanvas寸法を照合した。すべての寸法で初期ログ1行が
+  見え、IME確認欄は640×400で表示、640×360以下で非表示になった。380×165では一行見出しと
+  メンバー欄の後にログが残ることを確認した。少人数fixtureでも380×165と640×260を確認した。
+- 実アプリHTTP server / reverse proxyを結合したE2Eは今回の確認に含めていない。
+
+#### #1711 レイアウトの簡素化 (2026-12-19)
+
+上の2回目・#1592 の IME 確認欄、360 px / 220 px の境界、固定高さの足し算は、その時点の
+検証記録として残す。現在の閲覧画面にはどれも存在しない。
+
+- **製品要件**: 初期snapshotの会話を選び、ログを読めること。見出し、接続状態、会話一覧、
+  メンバー、省略案内は高さの上限が viewport の半分のスクロール領域 (`info`) にまとめ、
+  ログは残りの高さを使う。省略案内もこの領域のスクロールで読める。画面サイズごとの
+  条件、固定の最小サイズ、折り返しの手計算は持たない。IME確認欄は閲覧画面から外した。
+  入力対応は今回の範囲外。
+- **検証条件（要件ではない）**: Chrome 154 / Xvfb で CDP の実 viewport (CSS px) を
+  設定し、多人数・省略案内あり (101人) と少人数 (ログ30行) の fixture を、Desktop の
+  初期ウィンドウ 960×600、小さい表示 640×360、最小ウィンドウ 320×240、参考の極端な縮小
+  380×165 で確認した。各寸法で `innerWidth/innerHeight` が指定値に一致した。
+- いずれの寸法でも初期ログが見えた。`info` 上の wheel でメンバーと省略案内まで、
+  ログ上の wheel でログ行まで到達できた。960×600 から縮小し再拡大した後も `#beta` の
+  クリックで会話を切り替えられた。380×165 でも同じ結果で、全項目の同時表示は求めない。
+- 実アプリHTTP server / reverse proxyを結合したE2Eは今回の確認に含めていない。
 
 ## 5. #1592 のブラウザ検証 (2026-12-16)
 
@@ -268,7 +345,7 @@ Firefox の全画面 screenshot や kiosk の画面寸法だけでは page viewp
 - Firefox の実 viewport で resize、wheel、行末を確認済み。確認欄の境界 359 / 360 / 361 px でも
   上下 wheel で初期行と更新行を読めることを確認した。Firefox の IME composition と確定、
   他のブラウザ・OS・IME、他 OS の日本語 font fallback は未検証。高さ 360 px 未満では IME
-  確認欄を隠し、ログ一覧が利用可能な高さを優先する。高さ 140 px 未満では見出し、チャンネル名、
+  確認欄を隠し、ログ一覧が利用可能な高さを優先する。高さ 220 px 未満では見出し、チャンネル名、
   接続状態を一行に並べる。Chrome for Testing 155.0.8059.84 では実 viewport 380×110 px で
   初期行を表示し、wheel 操作で更新行を読めることを確認した。
 

@@ -127,6 +127,18 @@ host supplies initial values on subscription and handles resynchronization
 on that same stream. The existing backend events and `AppState::apply`
 describe the current implementation. D128 specifies the migration target.
 
+The browser loader requests this endpoint from the same origin before starting
+the GPUI view. The WebUI maps the response's host-assigned network and
+conversation IDs, connection status, conversation details, members and lines
+into the existing `AppState` / model types. It owns no live subscription or
+resynchronization; that is a later step. The WebUI's deserialization structs
+are limited to the HTTP response format and are not presentation state.
+Because the response's display time is a `HH:MM` string, the browser parses it
+while loading the snapshot and includes it in a conversation-keyed cache of
+safe GPUI display lines. It formats those bounded initial lines once; later
+frames reuse the cache and build only visible list rows. It caps the rendered
+member labels at 100 and reports the remaining count.
+
 Verify the transport allowlist, bounds and exclusion of host and protocol
 data at the boundary. Serving, Host/Origin validation and authentication
 remain separate from the presentation model. The desktop UI
@@ -721,6 +733,7 @@ goes through its gate; a change that cannot should say why.
 | Accessible names of the auto-join list's checkboxes (typed or imported channel names) | `model::display::shown_line(name, Some(100))` where the name is built (#1237) | Done |
 | Dialogs, desktop notifications, window title | `model::display::os_title` / `os_body` (bidirectional and other controls, IRC formatting, length): every `Window::prompt` and `set_window_title` goes through `ui::os_text`, notifications through `Notifier::show`; Linux notification markup is also escaped there. Clippy enforces the gates: `clippy.toml` disallows `Window::prompt`, `Window::set_window_title` and `Notification::show`, and only `os_text.rs` and `notifier.rs` allow them | Done (#558) |
 | One line of untrusted text drawn in the app | `model::display::shown_line(text, limit)`: controls become spaces, bidirectional controls U+200B, optional cut ending in `…`. Used by the rows below and by `ctcp::plain` (after `strip_formatting`) for the server log | Done (#1038) |
+| WebUI snapshot log lines | `BrowserChat::render_conversation_lines` applies `strip_formatting` then `shown_line` once when snapshot data enters the GPUI display cache; channel/member/sender labels use `shown_line` with a length bound | Done (#1571) |
 | Settings import and result dialogs | Imported server values and result lines (including refusal errors) are sanitized and bounded when drawn (`settings_transfer`, through `shown_line`) | Done (#552, #691) |
 | Avatar settings status and feedback lines (server `FAIL METADATA`, upload service errors) | `ircv3_settings::feedback_line` (`shown_line`) on the failure text in `outcome_text` and where `avatar_feedback` is drawn; `upload::http::display_message` is `shown_line` with a limit | Done (#714) |
 | Theme names (`.cayentheme` files, the theme library index) drawn on the Appearance tab | `storage::theme_file::clean_theme_name` on import and in `library_list` (an empty name drops the entry); `model::display::neutralize_bidi` where the name is drawn (#962) | Done |
