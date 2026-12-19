@@ -4,13 +4,14 @@ Source: https://github.com/koshian/cayenchat
 
 Files: usr/lib/cayenslate/cayenslate-gui
 Copyright: 2026 Sugano `Koshian' Yoshihisa(E)
-License: GPL-3.0-only AND MPL-2.0 AND Apache-2.0 AND MIT
+License: GPL-3.0-only AND MPL-2.0 AND Apache-2.0 AND MIT AND ISC
  The window combines the GPL-3.0-only front end (crates/cayenslate-gui),
  the MPL-2.0 core crates it uses (model, translate, storage, cayenslate),
  GPUI and other dependencies under their own licenses.
  .
  The license texts are installed in this directory: LICENSE (GPL-3.0-only)
- and licenses/ (MPL-2.0, Apache-2.0 for GPUI, MIT for llama.cpp).
+ and licenses/ (MPL-2.0, Apache-2.0 for GPUI, MIT for llama.cpp, ISC for the
+ Lucide glyph in the app icon).
  THIRD_PARTY_NOTICES.md lists the third-party software and which file holds
  its license.
 
@@ -33,6 +34,16 @@ Copyright: 2026 Sugano `Koshian' Yoshihisa(E)
 License: GPL-3.0-only
  See LICENSE in this directory. On Debian systems the text is also in
  /usr/share/common-licenses/GPL-3.
+
+Files: usr/share/icons/hicolor/scalable/apps/cayenslate.svg
+Copyright: 2026 Sugano `Koshian' Yoshihisa(E)
+ Lucide Icons and Contributors
+License: GPL-3.0-only AND ISC
+ The translation glyph is Lucide's "languages" icon (ISC). See LICENSE and
+ licenses/LUCIDE-ISC.txt in this directory.
+
+License: ISC
+ See licenses/LUCIDE-ISC.txt in this directory.
 
 License: MPL-2.0
  See licenses/MPL-2.0.txt in this directory.
