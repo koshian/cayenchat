@@ -11,7 +11,6 @@ fn view_menu_label(toolbar_shown: bool) -> String {
         false,
         toolbar_shown,
         false,
-        false,
         &Localizer::new(Language::English),
     );
     menus
@@ -40,7 +39,6 @@ fn the_view_menu_offers_the_menu_bar_apart_from_the_toolbar() {
             false,
             toolbar_shown,
             menu_bar_hidden,
-            false,
             &Localizer::new(Language::English),
         );
         menus
@@ -454,7 +452,7 @@ fn double_clicking_a_server_leaves_one_waiting_to_retry_alone(cx: &mut TestAppCo
 #[test]
 fn the_view_menu_offers_to_write_or_stop_writing_the_connection_diagnostics() {
     let label = |on| {
-        app_menus(on, true, false, false, &Localizer::new(Language::English))
+        app_menus(on, true, false, &Localizer::new(Language::English))
             .iter()
             .flat_map(|menu| &menu.items)
             .find_map(|item| match item {

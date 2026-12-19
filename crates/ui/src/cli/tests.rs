@@ -2,8 +2,7 @@
 use super::*;
 use cayenchat_storage::{TranslationBackend, TranslationDevice, TranslationModel};
 use cayenchat_translate::daemon::{DeviceChoice, Update};
-use cayenchat_translate::ipc::{ClientError, Command, Handler, Peer, Reason, Server};
-use std::path::PathBuf;
+use cayenchat_translate::ipc::{ClientError, Command, Reason};
 use std::sync::{Arc, Mutex};
 
 fn args(list: &[&str]) -> Vec<OsString> {
@@ -20,41 +19,16 @@ struct Fake {
     answer: Result<String, Reason>,
 }
 
-impl Handler for Fake {
-    fn handle(&self, command: Command, _: &Peer) -> Result<String, Reason> {
-        self.seen.lock().unwrap().push(command);
-        self.answer.clone()
-    }
-}
-
 struct Socket {
-    /// Dropped first: the server closes its socket in the directory.
-    _server: Option<Server>,
-    _directory: tempfile::TempDir,
-    path: PathBuf,
     fake: Arc<Fake>,
 }
 
-fn socket(answer: Result<String, Reason>, listening: bool) -> Socket {
-    let directory = crate::support::tempdir().unwrap();
-    #[cfg(unix)]
-    let path = directory.path().join("ipc").join("translate.sock");
-    #[cfg(windows)]
-    let path = PathBuf::from(format!(
-        r"\\.\pipe\cayenchat-cli-test-{}",
-        directory.path().file_name().unwrap().to_string_lossy()
-    ));
+fn socket(answer: Result<String, Reason>) -> Socket {
     let fake = Arc::new(Fake {
         seen: Mutex::default(),
         answer,
     });
-    let server = listening.then(|| Server::start(&path, fake.clone()).unwrap());
-    Socket {
-        _directory: directory,
-        path,
-        _server: server,
-        fake,
-    }
+    Socket { fake }
 }
 
 /// Runs the command: the status, what it printed and what it complained of.
@@ -73,9 +47,7 @@ fn invoke(list: &[&str], socket: &Socket, stdin: &[u8]) -> (i32, String, String)
         },
         Host {
             help: HELP,
-            open_panel: |request| {
-                ipc::open_panel(&socket.path, &request).map_err(|error| error.to_string())
-            },
+            open_panel: |_| Err(PANEL_MIGRATION.into()),
         },
         &mut &stdin[..],
         &mut out,
@@ -90,7 +62,7 @@ fn invoke(list: &[&str], socket: &Socket, stdin: &[u8]) -> (i32, String, String)
 
 #[test]
 fn stdin_to_stdout_with_the_settings_languages() {
-    let socket = socket(Ok("Hello".into()), true);
+    let socket = socket(Ok("Hello".into()));
     let (status, out, err) = invoke(&[], &socket, "こんにちは\n".as_bytes());
     assert_eq!((status, out.as_str(), err.as_str()), (0, "Hello\n", ""));
     assert_eq!(
@@ -106,7 +78,7 @@ fn stdin_to_stdout_with_the_settings_languages() {
 
 #[test]
 fn options_name_the_languages() {
-    let socket = socket(Ok("x".into()), true);
+    let socket = socket(Ok("x".into()));
     let cases: [(&[&str], Option<Language>, Language); 5] = [
         (
             &["--from", "en", "--to", "de"],
@@ -138,32 +110,26 @@ fn options_name_the_languages() {
 }
 
 #[test]
-fn the_model_option_names_the_model_for_both_operations() {
-    let socket = socket(Ok("x".into()), true);
+fn the_model_option_names_the_model_for_translation() {
+    let socket = socket(Ok("x".into()));
     for (list, model) in [
         (&["--model", "2b"][..], ModelId::Plamo2b),
         (&["-m", "31B"], ModelId::Plamo31b),
-        (&["--model=8b", "--panel"], ModelId::Plamo8b),
-        (&["--panel", "-m", "0.8b"], ModelId::Plamo0_8b),
     ] {
         socket.fake.seen.lock().unwrap().clear();
         let (status, _, err) = invoke(list, &socket, b"text");
         assert_eq!(status, 0, "{list:?}: {err}");
         let seen = socket.fake.seen.lock().unwrap().clone();
-        let [Command::Translate(request) | Command::Panel(request)] = &seen[..] else {
+        let [Command::Translate(request)] = &seen[..] else {
             panic!("{list:?}: {seen:?}");
         };
         assert_eq!(request.model, Some(model), "{list:?}");
-        assert_eq!(
-            matches!(seen[0], Command::Panel(_)),
-            list.contains(&"--panel")
-        );
     }
 }
 
 #[test]
 fn an_unknown_model_is_a_usage_error_and_sends_nothing() {
-    let socket = socket(Ok("x".into()), true);
+    let socket = socket(Ok("x".into()));
     for list in [&["--model", "4b"][..], &["--model"], &["-m", ""]] {
         let (status, out, err) = invoke(list, &socket, b"text");
         assert_eq!((status, out.as_str()), (2, ""), "{list:?}");
@@ -174,7 +140,7 @@ fn an_unknown_model_is_a_usage_error_and_sends_nothing() {
 
 #[test]
 fn an_argument_line_break_stays_inside_one_diagnostic_line() {
-    let socket = socket(Ok("x".into()), true);
+    let socket = socket(Ok("x".into()));
     let (status, out, err) = invoke(&["--to", "xx\n別の診断行"], &socket, b"text");
     assert_eq!((status, out.as_str()), (EXIT_USAGE, ""));
     assert!(
@@ -189,7 +155,7 @@ fn an_argument_line_break_stays_inside_one_diagnostic_line() {
 
 #[test]
 fn an_invalid_language_is_cleaned_for_the_terminal() {
-    let socket = socket(Ok("x".into()), true);
+    let socket = socket(Ok("x".into()));
     let (status, out, err) = invoke(&["--to", "x\u{202e}"], &socket, b"text");
     assert_eq!((status, out.as_str()), (EXIT_USAGE, ""));
     assert!(err.contains("unknown language \"x\u{200b}\""), "{err:?}");
@@ -199,26 +165,20 @@ fn an_invalid_language_is_cleaned_for_the_terminal() {
 
 #[test]
 fn a_model_that_is_not_downloaded_is_an_error_not_another_model() {
-    let socket = socket(Err(Reason::NoModel), true);
+    let socket = socket(Err(Reason::NoModel));
     let (status, out, err) = invoke(&["--model", "8b"], &socket, b"text");
     assert_eq!((status, out.as_str()), (1, ""));
     assert!(err.contains("model is not downloaded"), "{err}");
 }
 
 #[test]
-fn panel_prints_nothing_and_asks_for_the_window() {
-    let socket = socket(Ok(String::new()), true);
+fn panel_shows_the_migration_path_without_forwarding_the_text() {
+    let socket = socket(Ok(String::new()));
     let (status, out, err) = invoke(&["--panel"], &socket, b"a\nb\r\n");
-    assert_eq!((status, out.as_str(), err.as_str()), (0, "", ""));
-    assert_eq!(
-        *socket.fake.seen.lock().unwrap(),
-        [Command::Panel(Request {
-            text: "a\nb".into(),
-            source: Some(Language::Japanese),
-            target: Some(Language::English),
-            model: None,
-        })]
-    );
+    assert_eq!((status, out.as_str()), (EXIT_FAILURE, ""));
+    assert!(err.contains("install Cayenslate"), "{err}");
+    assert!(err.contains("cayenslate --panel"), "{err}");
+    assert!(socket.fake.seen.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -239,7 +199,7 @@ fn the_name_and_the_subcommand_run_the_same_command() {
     assert_eq!(rest(&["cayenchat", "--autostart", "translate"]), None);
 
     // Whichever way it was called, the same input gives the same output.
-    let socket = socket(Ok("Hello".into()), true);
+    let socket = socket(Ok("Hello".into()));
     for list in [rest(&["cayenslate"]), rest(&["cayenchat", "translate"])] {
         let (status, out, _) = invoke_with(&list.unwrap(), &socket, "こんにちは".as_bytes());
         assert_eq!((status, out.as_str()), (0, "Hello\n"));
@@ -252,12 +212,13 @@ fn invoke_with(list: &[OsString], socket: &Socket, stdin: &[u8]) -> (i32, String
 }
 
 #[test]
-fn a_panel_without_the_app_says_why_and_fails() {
-    let socket = socket(Ok("x".into()), false);
+fn panel_migration_advice_does_not_require_cayenslate_or_send_input() {
+    let socket = socket(Ok("x".into()));
     let (status, out, err) = invoke(&["--panel"], &socket, b"text");
     assert_eq!((status, out.as_str()), (EXIT_FAILURE, ""));
-    assert!(err.contains("not running"), "{err}");
-    // A translation does not go to the app.
+    assert!(err.contains("cayenslate --panel"), "{err}");
+    assert!(socket.fake.seen.lock().unwrap().is_empty());
+    // A normal translation still works without Cayenslate running.
     let (status, out, _) = invoke(&[], &socket, b"text");
     assert_eq!((status, out.as_str()), (0, "x\n"));
 }
@@ -336,7 +297,7 @@ fn a_refusal_is_reported_not_swallowed() {
         (Reason::Busy, "waiting"),
         (Reason::RateLimited, "try again"),
     ] {
-        let socket = socket(Err(reason), true);
+        let socket = socket(Err(reason));
         let (status, out, err) = invoke(&[], &socket, b"text");
         assert_eq!((status, out.as_str()), (EXIT_FAILURE, ""), "{reason:?}");
         assert!(err.contains(words), "{reason:?}: {err}");
@@ -345,7 +306,7 @@ fn a_refusal_is_reported_not_swallowed() {
 
 #[test]
 fn bad_input_is_refused_before_the_app_is_asked() {
-    let socket = socket(Ok("x".into()), true);
+    let socket = socket(Ok("x".into()));
     for stdin in [&b""[..], b"  \n", &[0xff, 0xfe][..]] {
         let (status, out, err) = invoke(&[], &socket, stdin);
         assert_eq!((status, out.as_str()), (EXIT_FAILURE, ""));
@@ -370,15 +331,16 @@ fn bad_input_is_refused_before_the_app_is_asked() {
 
 #[test]
 fn help_goes_to_stdout() {
-    let socket = socket(Ok("x".into()), false);
+    let socket = socket(Ok("x".into()));
     let (status, out, err) = invoke(&["--help"], &socket, b"");
     assert_eq!((status, err.as_str()), (0, ""));
-    assert!(out.starts_with("Usage: cayenslate"));
+    assert!(out.starts_with("Usage: cayenchat translate"));
+    assert!(out.contains("cayenslate --panel"));
 }
 
 #[test]
 fn the_answer_is_cleaned_for_the_terminal() {
-    let socket = socket(Ok("a\u{1b}[31mred\u{202e}x\nb".into()), true);
+    let socket = socket(Ok("a\u{1b}[31mred\u{202e}x\nb".into()));
     let (status, out, _) = invoke(&[], &socket, b"text");
     assert_eq!((status, out.as_str()), (0, "a[31mred\u{200b}x\nb\n"));
 }

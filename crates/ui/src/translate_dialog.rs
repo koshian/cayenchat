@@ -17,7 +17,6 @@ use gpui::{prelude::*, *};
 
 use crate::localization::Key;
 use crate::translate_pair::{self, Host, TranslatePair};
-use crate::translation::Use;
 use crate::{
     ChatWindow, FocusNextField, FocusPreviousField, Selection, TranslateAndSend, button_order,
     dialog, input::TextInput, theme,
@@ -117,12 +116,8 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let model = self.translation.model_for(Use::Send);
-        if !self
-            .translation
-            .usable(self.translation.named_model(Use::Send))
-            || self.dialog_open()
-        {
+        let model = self.translation.send_model();
+        if !self.translation.usable(self.translation.named_send_model()) || self.dialog_open() {
             return;
         }
         let selection = self.state.selection();
@@ -156,7 +151,7 @@ impl ChatWindow {
                 from,
                 into,
                 model,
-                self.translation.names_model(Use::Send),
+                self.translation.names_send_model(),
                 cx,
             ),
             cancel: cx.focus_handle().tab_stop(true),
