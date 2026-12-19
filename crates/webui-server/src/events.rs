@@ -27,7 +27,11 @@ const FEED_BATCHES: usize = 4;
 const OUTPUT_FRAMES: usize = 2;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// A peer that stops reading is given up after this long.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(30)
+};
 const KEEP_ALIVE: Duration = Duration::from_secs(20);
 /// What `EventSource` waits before it connects again.
 const RETRY_MS: u32 = 3_000;
@@ -64,13 +68,12 @@ impl EventFeed {
         }
     }
 
-    /// Hands over items, in order. `false` when the connection is gone or
-    /// takes them too slowly to be waited for.
+    /// Hands over items, in order. `false` when the connection is gone.
+    /// A peer that stops reading ends its connection after
+    /// [`WRITE_TIMEOUT`], which fails a send that waits for it. This uses
+    /// no timer, so the host may run it outside a Tokio runtime.
     pub async fn send(&self, batch: Batch) -> bool {
-        matches!(
-            tokio::time::timeout(WRITE_TIMEOUT, self.batches.send(batch)).await,
-            Ok(Ok(()))
-        )
+        self.batches.send(batch).await.is_ok()
     }
 }
 
@@ -122,7 +125,9 @@ pub fn event_channel() -> (EventClient, EventRequests) {
 impl EventClient {
     /// The body of a new stream, or `None` when all slots are taken or the
     /// host did not open a subscription in time.
-    pub(crate) async fn open(&self) -> Option<EventBody> {
+    /// `stalled` is signalled when the peer stops reading, for the
+    /// connection to be dropped.
+    pub(crate) async fn open(&self, stalled: Arc<Notify>) -> Option<EventBody> {
         let slot = self.slots.clone().try_acquire_owned().ok()?;
         let (batches, feed) = mpsc::channel(FEED_BATCHES);
         let (reply, response) = oneshot::channel();
@@ -143,7 +148,7 @@ impl EventClient {
             .ok()
             .filter(|opened| *opened)?;
         let (frames, body) = mpsc::channel(OUTPUT_FRAMES);
-        tokio::spawn(pump(feed, frames, slot));
+        tokio::spawn(pump(feed, frames, stalled, slot));
         Some(EventBody(body))
     }
 }
@@ -166,11 +171,16 @@ impl Body for EventBody {
     }
 }
 
-async fn write(frames: &mpsc::Sender<Bytes>, bytes: Bytes) -> bool {
-    matches!(
-        tokio::time::timeout(WRITE_TIMEOUT, frames.send(bytes)).await,
-        Ok(Ok(()))
-    )
+/// Queues a frame for the socket. A peer that does not read it within
+/// [`WRITE_TIMEOUT`] is cut off: the connection is told to drop.
+async fn write(frames: &mpsc::Sender<Bytes>, stalled: &Notify, bytes: Bytes) -> bool {
+    match tokio::time::timeout(WRITE_TIMEOUT, frames.send(bytes)).await {
+        Ok(sent) => sent.is_ok(),
+        Err(_) => {
+            stalled.notify_one();
+            false
+        }
+    }
 }
 
 /// Applies the host's batches to a replica and writes each change of its
@@ -179,13 +189,14 @@ async fn write(frames: &mpsc::Sender<Bytes>, bytes: Bytes) -> bool {
 async fn pump(
     mut feed: mpsc::Receiver<Batch>,
     frames: mpsc::Sender<Bytes>,
+    stalled: Arc<Notify>,
     _slot: OwnedSemaphorePermit,
 ) {
     let mut replica = Replica::default();
     let mut last: Option<Arc<[u8]>> = None;
     let mut keep_alive = tokio::time::interval(KEEP_ALIVE);
     keep_alive.tick().await;
-    if !write(&frames, format!("retry: {RETRY_MS}\n\n").into()).await {
+    if !write(&frames, &stalled, format!("retry: {RETRY_MS}\n\n").into()).await {
         return;
     }
     loop {
@@ -206,13 +217,13 @@ async fn pump(
                 frame.extend_from_slice(b"event: snapshot\ndata: ");
                 frame.extend_from_slice(&json);
                 frame.extend_from_slice(b"\n\n");
-                if !write(&frames, frame.into()).await {
+                if !write(&frames, &stalled, frame.into()).await {
                     return;
                 }
                 last = Some(json);
             }
             _ = keep_alive.tick() => {
-                if !write(&frames, Bytes::from_static(b": keep-alive\n\n")).await {
+                if !write(&frames, &stalled, Bytes::from_static(b": keep-alive\n\n")).await {
                     return;
                 }
             }
@@ -540,6 +551,157 @@ mod tests {
             json["conversations"][0]["topic"],
             format!("topic {MAX_QUEUED_CHANGES}")
         );
+    }
+
+    #[test]
+    fn the_host_needs_no_tokio_runtime_to_hand_over_items() {
+        let id = subscribe(&mut state()).unwrap();
+        let (batches, mut received) = mpsc::channel(1);
+        let feed = EventFeed {
+            batches,
+            news: Arc::new(Notify::new()),
+        };
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        (feed.waker())();
+        assert_eq!(
+            std::pin::pin!(feed.news()).poll(&mut context),
+            Poll::Ready(true)
+        );
+        let batch = Batch {
+            subscription: id,
+            items: Vec::new(),
+        };
+        assert_eq!(
+            std::pin::pin!(feed.send(batch)).poll(&mut context),
+            Poll::Ready(true)
+        );
+        assert!(received.try_recv().is_ok());
+        drop(received);
+        let batch = Batch {
+            subscription: id,
+            items: Vec::new(),
+        };
+        assert_eq!(
+            std::pin::pin!(feed.send(batch)).poll(&mut context),
+            Poll::Ready(false)
+        );
+    }
+
+    #[test]
+    fn a_conversation_that_appears_later_is_delivered_with_its_members_and_lines() {
+        let (host, server) = server(state());
+        let mut stream = Stream::connect(&server);
+        stream.next().unwrap();
+        host.run(|state| {
+            state.joined_channel(NETWORK, "#late");
+            state.set_members(
+                NETWORK,
+                "#late",
+                vec![cayenchat_model::Member::plain("bob")],
+            );
+            state.append_channel_message(
+                NETWORK,
+                "#late",
+                "bob",
+                "first",
+                Kind::Message,
+                Provenance::Live,
+            );
+        });
+        let late_lines = |json: &serde_json::Value| {
+            json["conversations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|conversation| conversation["name"] == "#late")
+                .and_then(|conversation| conversation["messages"].as_array().cloned())
+                .unwrap_or_default()
+        };
+        let mut json = stream.next().unwrap();
+        while late_lines(&json).is_empty() {
+            json = stream.next().unwrap();
+        }
+        let late = json["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|conversation| conversation["name"] == "#late")
+            .unwrap();
+        assert_eq!(late["name"], "#late");
+        assert_eq!(late["members"][0], "bob");
+        assert_eq!(late["messages"].as_array().unwrap().len(), 1);
+        host.run(|state| {
+            state.append_channel_message(
+                NETWORK,
+                "#late",
+                "bob",
+                "second",
+                Kind::Message,
+                Provenance::Live,
+            );
+        });
+        while late_lines(&json).len() < 2 {
+            json = stream.next().unwrap();
+        }
+        let lines = late_lines(&json);
+        let texts: Vec<_> = lines
+            .iter()
+            .map(|message| message["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts, ["first", "second"]);
+    }
+
+    #[test]
+    fn a_peer_that_stops_reading_does_not_keep_its_connection_slot() {
+        let (host, server) = server(state());
+        // More stalled peers than the server has connection slots (16),
+        // a few live streams at a time. Each is given up after the write
+        // timeout; if their sockets stayed open they would hold every slot.
+        let mut stalled = Vec::new();
+        for _ in 0..4 {
+            let round: Vec<_> = (0..MAX_STREAMS)
+                .map(|_| {
+                    // The slot of an earlier round may still be closing.
+                    for _ in 0..100 {
+                        let mut stream = Stream::connect(&server);
+                        if stream.next().is_some() {
+                            return stream;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    panic!("no live stream was given");
+                })
+                .collect();
+            // Large changes that nobody reads fill every buffer on the way.
+            let line = "x".repeat(1_000);
+            for _ in 0..40 {
+                let line = line.clone();
+                host.run(move |state| {
+                    for _ in 0..200 {
+                        say(state, &line);
+                    }
+                });
+                thread::sleep(Duration::from_millis(20));
+            }
+            wait_until(|| host.open.load(Ordering::SeqCst) == 0);
+            stalled.extend(round);
+        }
+        // A request is still answered (the test host serves no snapshots,
+        // so with a free slot it is a 503, and with none the connection is
+        // closed unanswered).
+        let mut stream = TcpStream::connect(server.address()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            stream,
+            "GET /api/snapshot HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            server.address()
+        )
+        .unwrap();
+        let mut response = String::new();
+        let _ = std::io::Read::read_to_string(&mut stream, &mut response);
+        assert!(response.starts_with("HTTP/1.1 503"), "{response:?}");
     }
 
     #[test]
