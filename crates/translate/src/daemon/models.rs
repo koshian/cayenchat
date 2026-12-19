@@ -27,6 +27,8 @@ use crate::ipc::{Busy, Reason};
 use crate::model::{ModelSpec, ModelStore};
 use crate::{Error, ModelId};
 
+use super::settings::{self, Update};
+
 /// Why a download did not finish (a cancelled one is not a failure).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -325,7 +327,26 @@ impl Models {
         Ok(())
     }
 
+    /// Runs `act` unless the files of `model` are being removed, which
+    /// nothing may start on: the removal begins under the same lock, so what
+    /// `act` queues is there before the engine is told to let go of the model
+    /// (and is cancelled with it), or is refused.
+    pub(super) fn unless_removing<T>(
+        &self,
+        model: ModelId,
+        act: impl FnOnce() -> Result<T, Reason>,
+    ) -> Result<T, Reason> {
+        let jobs = self.jobs();
+        if jobs.removing.contains(&model) {
+            return Err(Reason::NoModel);
+        }
+        let done = act();
+        drop(jobs);
+        done
+    }
+
     fn run(&self, model: ModelId, id: u64, store: &ModelStore, cancel: &CancelToken) {
+        let mut first = false;
         let result = (self.source.fetch)(store, cancel, &mut |progress| {
             if let Some(entry) = self.jobs().entries.get_mut(&model)
                 && entry.id == id
@@ -342,9 +363,27 @@ impl Models {
                 return Err(DownloadError::Cancelled);
             }
             let installed = verified.install(cancel);
+            // The first model on this machine becomes the default, for both
+            // products and whether or not a window watches. Decided here,
+            // one install at a time, so that models finishing together
+            // do not both think they are first.
+            first = installed.is_ok()
+                && ModelId::ALL
+                    .into_iter()
+                    .filter(|other| *other != model)
+                    .all(|other| !self.store(other).is_installed());
             drop(jobs);
             installed
         });
+        if first {
+            let settings = settings::Store::in_directory(&self.directory);
+            if let Err(error) = settings.update(Update {
+                model: Some(model),
+                device: None,
+            }) {
+                log::warn!("translation default model not saved: {error}");
+            }
+        }
         let mut jobs = self.jobs();
         if !jobs.is_current(model, id) {
             return;

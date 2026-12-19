@@ -9,8 +9,11 @@
 //! event to wait for, and is the only thing polled). The calls block, so they
 //! run on the executor's threads; the window never waits for them.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+
+use futures_channel::oneshot;
 
 use cayenchat_translate::daemon::{Client, ModelError, ModelStatus};
 use cayenchat_translate::{Error, ModelId};
@@ -59,6 +62,10 @@ pub struct Follow {
     again: bool,
     /// A timer for the next look of a running download is set.
     waiting: bool,
+    /// Per model, when the last request of this window to the daemon is over:
+    /// the next one waits for it, so they reach the daemon in the order they
+    /// were made (a stop right after a start must not get there first).
+    last_request: HashMap<ModelId, oneshot::Receiver<()>>,
 }
 
 /// The host's end: where its window keeps [`Follow`] and what it does with the
@@ -136,9 +143,11 @@ fn watch<V: 'static>(this: &mut V, service: Arc<dyn Service>, host: Host<V>, cx:
     .detach();
 }
 
-/// Sends `operation` for `model` on a thread of the executor, then calls
-/// `done` with the outcome and looks at the daemon again.
+/// Sends `operation` for `model` on a thread of the executor, after this
+/// window's earlier requests for the model, then calls `done` with the outcome
+/// and looks at the daemon again.
 pub fn operate<V: 'static>(
+    this: &mut V,
     service: Arc<dyn Service>,
     operation: Operation,
     model: ModelId,
@@ -146,12 +155,19 @@ pub fn operate<V: 'static>(
     done: fn(&mut V, Operation, ModelId, Result<(), ModelError>, &mut Context<V>),
     cx: &mut Context<V>,
 ) {
-    let sent = {
-        let service = service.clone();
-        cx.background_spawn(async move { service.operate(operation, model) })
-    };
+    let (over, next) = oneshot::channel();
+    let before = (host.follow)(this).last_request.insert(model, next);
     cx.spawn(async move |this, cx| {
-        let result = sent.await;
+        if let Some(before) = before {
+            // Ends when that request is over, answered or not.
+            let _ = before.await;
+        }
+        let result = {
+            let service = service.clone();
+            cx.background_spawn(async move { service.operate(operation, model) })
+                .await
+        };
+        drop(over);
         if let Err(error) = &result {
             log::warn!("translation model {operation:?} {}: {error}", model.code());
         }
@@ -162,4 +178,78 @@ pub fn operate<V: 'static>(
         });
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use gpui::{TestAppContext, Window};
+
+    use super::*;
+
+    /// A daemon that records what reaches it, in order.
+    struct Slow {
+        sent: Mutex<Vec<(Operation, ModelId)>>,
+    }
+
+    impl Service for Slow {
+        fn models(&self) -> Result<Vec<ModelStatus>, Error> {
+            Ok(Vec::new())
+        }
+
+        fn operate(&self, operation: Operation, model: ModelId) -> Result<(), ModelError> {
+            self.sent.lock().unwrap().push((operation, model));
+            Ok(())
+        }
+    }
+
+    struct View {
+        follow: Follow,
+    }
+
+    impl gpui::Render for View {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            gpui::div()
+        }
+    }
+
+    fn host() -> Host<View> {
+        Host {
+            follow: |view| &mut view.follow,
+            apply: |_, _, _| false,
+        }
+    }
+
+    #[gpui::test(iterations = 40)]
+    fn a_stop_right_after_a_start_does_not_get_there_first(cx: &mut TestAppContext) {
+        let service = Arc::new(Slow {
+            sent: Mutex::default(),
+        });
+        let (view, cx) = cx.add_window_view(|_: &mut Window, _| View {
+            follow: Follow::default(),
+        });
+        let first = ModelId::ALL[0];
+        view.update(cx, |view, cx| {
+            for (operation, model) in [(Operation::Fetch, first), (Operation::Cancel, first)] {
+                operate(
+                    view,
+                    service.clone(),
+                    operation,
+                    model,
+                    host(),
+                    |_, _, _, _, _| {},
+                    cx,
+                );
+            }
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let sent = service.sent.lock().unwrap().clone();
+        let position = |wanted| sent.iter().position(|sent| *sent == wanted).unwrap();
+        assert!(
+            position((Operation::Fetch, first)) < position((Operation::Cancel, first)),
+            "{sent:?}"
+        );
+    }
 }

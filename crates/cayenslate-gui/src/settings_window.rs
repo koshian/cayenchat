@@ -137,7 +137,7 @@ impl SettingsView {
         let field = |placeholder: &str, value: &str, secret: bool, cx: &mut Context<Self>| {
             cx.new(|cx| kit::settings_field(placeholder, value, secret, cx))
         };
-        Self {
+        let mut view = Self {
             entries,
             consent: None,
             url: field(
@@ -163,16 +163,24 @@ impl SettingsView {
             following: Follow::default(),
             focus,
             app,
-        }
-        .reading_service(cx)
+        };
+        view.reading_service(cx);
+        // Coming back to the window: the other product may have got or
+        // removed a model, or changed the default, while it was in the back.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.reading_service(cx);
+            }
+        })
+        .detach();
+        view
     }
 
     /// Reads the daemon's settings and models, which the other product may
     /// have changed since this one last looked.
-    fn reading_service(mut self, cx: &mut Context<Self>) -> Self {
+    fn reading_service(&mut self, cx: &mut Context<Self>) {
         self.ask_service(Update::default(), cx);
         self.look_at_models(cx);
-        self
     }
 
     fn models_host() -> models::Host<Self> {
@@ -285,6 +293,7 @@ impl SettingsView {
         }
         cx.notify();
         models::operate(
+            self,
             service,
             operation,
             model,
@@ -307,9 +316,12 @@ impl SettingsView {
         if operation == Operation::Remove {
             entry.removing = false;
         }
-        if let Err(error) = result {
-            // The files and the work are as the next look shows them.
-            entry.state = ModelState::RemovalFailed(i18n.text(refusal_key(&error)));
+        // The files and the work are as the next look shows them.
+        match result {
+            Err(error) => entry.state = ModelState::RemovalFailed(i18n.text(refusal_key(&error))),
+            // What was refused before is settled.
+            Ok(()) if operation != Operation::Fetch => entry.state = ModelState::Idle,
+            Ok(()) => {}
         }
     }
 
@@ -337,21 +349,10 @@ impl SettingsView {
         for model in lost {
             self.model_changed(model, cx);
         }
-        // The first model obtained, when none was there, is the one to use.
-        // The daemon keeps the default; CayenChat sees it too.
-        let none_before = !self
-            .entries
-            .iter()
-            .enumerate()
-            .any(|(at, entry)| entry.installed && !obtained.contains(&ModelId::ALL[at]));
-        if let Some(&model) = obtained.first().filter(|_| none_before) {
-            self.ask_service(
-                Update {
-                    model: Some(model),
-                    device: None,
-                },
-                cx,
-            );
+        // The daemon made the first model on the machine its default, whoever
+        // was watching; the app's own copy is read back from it.
+        if !obtained.is_empty() {
+            self.ask_service(Update::default(), cx);
         }
         self.entries.iter().any(ModelEntry::is_downloading)
     }

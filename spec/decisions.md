@@ -123,14 +123,21 @@ most 60 s) and deletes the files with `ModelStore::remove`, so it refuses with
 `in-use` and removes nothing when the engine does not let go or another
 process (an older CayenChat, a daemon of another endpoint) holds the model's
 lock, and with `storage` when a file cannot be removed. While a model is being
-removed no other request starts on it. The daemon does not leave as idle while
+removed no other request starts on it: not a `fetch`, a second `remove` or a
+translation with it (refused as `no-model`), so the worker cannot load it again
+between its release and the deletion. The daemon does not leave as idle while
 a download runs (the idle time starts when it ends). The GUIs keep none of
 this: `translate-ui::models` asks off the UI thread, looks at the answer when
 a tab or window opens, after each request of its own and every 500 ms while a
-download runs, and a download goes on in the daemon when a window closes. The
-consent and the license text stay in the GUIs; the first model obtained
-becoming the default and the first setup's switch stay in CayenChat's
-settings. Not done: moving the settings of an external server.
+download runs, and a download goes on in the daemon when a window closes. A
+window's requests for one model reach the daemon in the order it made them (a
+stop right after a start is not lost), and Cayenslate's settings window looks
+again when it becomes active, as CayenChat's does. The consent and the license
+text stay in the GUIs. The first model installed on the machine becomes the
+daemon's default model when its download ends, decided once under the install
+lock whether or not a window watches; the GUIs read it back. The first
+setup's switch stays in CayenChat's settings and goes on only for a download
+that CayenChat itself asked for. Not done: moving the settings of an external server.
 
 The devices of both clients' translations are the daemon's (they use
 `Translator::daemon_defaults`, as the command lines do), and so is the model

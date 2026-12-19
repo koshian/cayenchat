@@ -481,3 +481,64 @@ fn a_model_that_is_not_named_is_refused() {
         );
     }
 }
+
+#[test]
+fn the_first_model_installed_becomes_the_default_whoever_watches() {
+    let gate = Arc::new(Gate::default());
+    gate.open();
+    let daemon = serving(&gate, KEPT);
+    let client = daemon.client();
+    // Not the built-in default, so the change shows.
+    let first = ModelId::ALL
+        .into_iter()
+        .find(|model| *model != ModelId::default())
+        .unwrap();
+    let second = ModelId::default();
+    assert_ne!(client.settings().unwrap().model, first);
+    client.fetch_model(first).unwrap();
+    until(|| client.settings().unwrap().model == first);
+    // A second one does not take it over.
+    client.fetch_model(second).unwrap();
+    until(|| {
+        client
+            .models()
+            .unwrap()
+            .iter()
+            .filter(|s| s.installed)
+            .count()
+            == 2
+    });
+    assert_eq!(client.settings().unwrap().model, first);
+}
+
+#[test]
+fn nothing_translates_with_a_model_while_its_files_are_being_removed() {
+    let open = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(Seen::default());
+    let gate = Arc::new(Gate::default());
+    let daemon = run_from(
+        gated(open.clone(), seen.clone()),
+        KEPT,
+        source_of(serve_model(gate), good_spec),
+    );
+    let client = daemon.client();
+    let store = store(&daemon);
+    install_by_hand(&store);
+    let waiting = {
+        let client = daemon.client();
+        thread::spawn(move || ask(&client, "wait"))
+    };
+    until(|| seen.waiting.load(Ordering::SeqCst) == 1);
+    let removal = {
+        let client = daemon.client();
+        thread::spawn(move || client.remove_model(MODEL))
+    };
+    // The removal waits for the engine to let go of the model.
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(ask(&client, "again"), Err(Error::NoModel));
+    assert!(store.path().exists());
+    open.store(true, Ordering::SeqCst);
+    let _ = waiting.join().unwrap();
+    removal.join().unwrap().unwrap();
+    assert!(!store.path().exists());
+}

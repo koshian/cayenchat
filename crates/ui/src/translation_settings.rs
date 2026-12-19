@@ -73,6 +73,10 @@ pub(crate) struct TranslationSettings {
     service: Shared,
     /// How this window looks at the daemon's models.
     following: Follow,
+    /// Models this window asked the daemon to get and has not seen end: only
+    /// those turn the switch on when they are there (#1232), not a download
+    /// that Cayenslate started and this window happened to watch.
+    asked: Vec<ModelId>,
 }
 
 fn slot(model: ModelId) -> usize {
@@ -95,6 +99,7 @@ impl TranslationSettings {
             command_failed: false,
             service: Shared::default(),
             following: Follow::default(),
+            asked: Vec::new(),
         }
     }
 
@@ -220,31 +225,22 @@ impl SettingsWindow {
         self.save_translation(cx);
     }
 
-    /// The file of `model` has just been downloaded, verified and named. When
-    /// no model could be used before it, it becomes the default (the chosen
-    /// one is not there), and on the first setup ever the switch goes on
-    /// (#1232).
-    fn model_obtained(&mut self, model: ModelId, none_before: bool, cx: &mut Context<Self>) {
+    /// The file of `model` has just been downloaded, verified and named. The
+    /// daemon makes the first model on the machine its default, which is read
+    /// back here; the switch goes on the first time ever only when this
+    /// window asked for the download (#1232).
+    fn model_obtained(&mut self, model: ModelId, asked_here: bool, cx: &mut Context<Self>) {
         self.translation.entry_mut(model).installed = true;
         let experimental = &mut self.settings.values.experimental;
-        if none_before {
-            experimental.translation_model = model_setting(model);
+        if asked_here {
             if !experimental.translation_set_up {
                 experimental.translation = true;
             }
+            experimental.translation_set_up = true;
+            self.save_translation(cx);
         }
-        experimental.translation_set_up = true;
-        self.save_translation(cx);
-        if none_before {
-            // The daemon keeps the default; Cayenslate sees it too.
-            self.ask_service(
-                Update {
-                    model: Some(model),
-                    device: None,
-                },
-                cx,
-            );
-        }
+        // The daemon's default, which this download may have set.
+        self.ask_service(Update::default(), cx);
         let _ = self
             .owner
             .update(cx, |owner, _, cx| owner.translation_model_changed(cx));
@@ -292,15 +288,15 @@ impl SettingsWindow {
         if !removed.is_empty() {
             self.models_removed(cx);
         }
-        // Which other models can be used, once what was lost is known: the
-        // first model obtained, when none was, becomes the default.
-        let mut none_before = !ModelId::ALL
-            .into_iter()
-            .any(|model| self.translation.entry(model).installed && !obtained.contains(&model));
         for &model in &obtained {
-            self.model_obtained(model, none_before, cx);
-            none_before = false;
+            let asked_here = self.translation.asked.contains(&model);
+            self.model_obtained(model, asked_here, cx);
         }
+        // What this window asked for has come to an end, or failed.
+        let entries = &self.translation.entries;
+        self.translation.asked.retain(|&model| {
+            !obtained.contains(&model) && !matches!(entries[slot(model)].state, Model::Failed(_))
+        });
         if obtained.is_empty() && appeared {
             let _ = self
                 .owner
@@ -332,7 +328,11 @@ impl SettingsWindow {
                         total: model.spec().bytes,
                     },
                 };
+                if !self.translation.asked.contains(&model) {
+                    self.translation.asked.push(model);
+                }
             }
+            Operation::Cancel => self.translation.asked.retain(|&asked| asked != model),
             Operation::Remove => {
                 entry.removing = true;
                 // What this window translates with the model stops first; the
@@ -342,10 +342,10 @@ impl SettingsWindow {
                     .owner
                     .update(cx, |owner, _, _| owner.translation.stop_using(model));
             }
-            Operation::Cancel => {}
         }
         cx.notify();
         models::operate(
+            self,
             service,
             operation,
             model,
@@ -367,6 +367,9 @@ impl SettingsWindow {
             .as_ref()
             .err()
             .map(|error| self.i18n.text(refusal_key(error)));
+        if failed.is_some() && operation == Operation::Fetch {
+            self.translation.asked.retain(|&asked| asked != model);
+        }
         let entry = self.translation.entry_mut(model);
         if operation == Operation::Remove {
             entry.removing = false;
@@ -1350,7 +1353,9 @@ mod tests {
         (form, cx)
     }
 
+    /// A download this window asked for, as the daemon reports it.
     fn downloading(form: &mut SettingsWindow, model: ModelId, cx: &mut Context<SettingsWindow>) {
+        form.translation.asked.push(model);
         let partial = u64::from(form.translation.entry(model).partial);
         said(form, model, false, partial, progress(), cx);
     }
@@ -1408,7 +1413,7 @@ mod tests {
             // It was there, so the off is kept for the next one.
             assert!(form.settings.values.experimental.translation_set_up);
             finish(form, ModelId::Plamo2b, Ended::Installed, cx);
-            assert_eq!(choice(form), (false, M::Plamo2b));
+            assert_eq!(choice(form), (false, M::Plamo0_8b));
         });
         // Another product got a model, and is getting another.
         fake.say(ModelId::Plamo8b, true, 0, Work::Idle);
@@ -1512,7 +1517,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_model_lost_during_a_download_leaves_the_new_one_the_default(cx: &mut TestAppContext) {
+    fn a_model_lost_during_a_download_is_seen_with_the_new_one(cx: &mut TestAppContext) {
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
         form.update(cx, |form, cx| {
             downloading(form, ModelId::Plamo2b, cx);
@@ -1526,27 +1531,9 @@ mod tests {
             all[slot(ModelId::Plamo2b)].work = Work::Idle;
             form.models_answered(all, cx);
             assert!(!form.translation.entry(ModelId::Plamo0_8b).installed);
-            assert_eq!(choice(form), (false, M::Plamo2b));
-        });
-    }
-
-    #[gpui::test]
-    fn of_two_first_downloads_obtained_at_once_the_first_in_the_list_is_adopted(
-        cx: &mut TestAppContext,
-    ) {
-        let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
-        form.update(cx, |form, cx| {
-            downloading(form, ModelId::Plamo8b, cx);
-            downloading(form, ModelId::Plamo2b, cx);
-            put_test_model(ModelId::Plamo8b, true);
-            put_test_model(ModelId::Plamo2b, true);
-            let mut all = statuses(form);
-            for model in [ModelId::Plamo8b, ModelId::Plamo2b] {
-                all[slot(model)].installed = true;
-                all[slot(model)].work = Work::Idle;
-            }
-            form.models_answered(all, cx);
-            assert_eq!(choice(form), (true, M::Plamo2b));
+            assert!(form.translation.entry(ModelId::Plamo2b).installed);
+            // The default is the daemon's to keep, not this window's.
+            assert_eq!(choice(form), (false, M::Plamo0_8b));
         });
     }
 
@@ -1556,9 +1543,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_first_model_obtained_becomes_the_default_and_turns_the_switch_on(
-        cx: &mut TestAppContext,
-    ) {
+    fn the_first_model_obtained_here_turns_the_switch_on(cx: &mut TestAppContext) {
         let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
         form.update(cx, |form, cx| {
             // A failure or a cancellation changes nothing.
@@ -1568,14 +1553,31 @@ mod tests {
             assert!(!form.settings.values.experimental.translation_set_up);
             assert!(!form.translation.any_installed());
             finish(form, ModelId::Plamo8b, Ended::Installed, cx);
-            assert_eq!(choice(form), (true, M::Plamo8b));
-            // A second model changes neither.
+            // The default model is the daemon's, which sets it itself.
+            assert_eq!(choice(form), (true, M::Plamo0_8b));
+            // A second model changes nothing.
             finish(form, ModelId::Plamo2b, Ended::Installed, cx);
-            assert_eq!(choice(form), (true, M::Plamo8b));
+            assert_eq!(choice(form), (true, M::Plamo0_8b));
             // Nor does it after the user switched off.
             form.toggle_translation(cx);
             finish(form, ModelId::Plamo31b, Ended::Installed, cx);
-            assert_eq!(choice(form), (false, M::Plamo8b));
+            assert_eq!(choice(form), (false, M::Plamo0_8b));
+        });
+    }
+
+    /// A download that Cayenslate started and this window only watched, or
+    /// one that ended with the window closed, does not decide this
+    /// product's switch.
+    #[gpui::test]
+    fn a_model_obtained_by_the_other_product_leaves_the_switch_alone(cx: &mut TestAppContext) {
+        let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
+        form.update(cx, |form, cx| {
+            said(form, ModelId::Plamo2b, false, 0, progress(), cx);
+            put_test_model(ModelId::Plamo2b, true);
+            said(form, ModelId::Plamo2b, true, 0, Work::Idle, cx);
+            assert!(form.translation.entry(ModelId::Plamo2b).installed);
+            assert_eq!(choice(form), (false, M::Plamo0_8b));
+            assert!(!form.settings.values.experimental.translation_set_up);
         });
     }
 
@@ -1586,9 +1588,9 @@ mod tests {
             finish(form, ModelId::Plamo8b, Ended::Installed, cx);
             form.toggle_translation(cx);
             remove(form, ModelId::Plamo8b, cx);
-            // The default is gone with the rest: the obtained one replaces it.
+            // The default model is the daemon's to replace.
             finish(form, ModelId::Plamo2b, Ended::Installed, cx);
-            assert_eq!(choice(form), (false, M::Plamo2b));
+            assert_eq!(choice(form), (false, M::Plamo0_8b));
         });
         // A default that is not there stays chosen while another model works.
         form.update(cx, |form, cx| {
@@ -1609,11 +1611,11 @@ mod tests {
             finish(form, ModelId::Plamo0_8b, Ended::Installed, cx);
             assert_eq!(choice(form), (false, M::Plamo0_8b));
         });
-        // On with no model: it stays on, and the obtained model serves it.
+        // On with no model: it stays on.
         let (form, cx) = open_without_models(cx, M::Plamo8b, true);
         form.update(cx, |form, cx| {
             finish(form, ModelId::Plamo0_8b, Ended::Installed, cx);
-            assert_eq!(choice(form), (true, M::Plamo0_8b));
+            assert_eq!(choice(form), (true, M::Plamo8b));
         });
         // Deleting only the partial file of a failed download records nothing.
         let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
@@ -1621,7 +1623,7 @@ mod tests {
             finish(form, ModelId::Plamo2b, Ended::Failed(Failure::Mismatch), cx);
             remove(form, ModelId::Plamo2b, cx);
             finish(form, ModelId::Plamo2b, Ended::Installed, cx);
-            assert_eq!(choice(form), (true, M::Plamo2b));
+            assert_eq!(choice(form), (true, M::Plamo0_8b));
         });
     }
 
@@ -1661,6 +1663,8 @@ mod tests {
         assert_eq!(rows(&form, cx), without);
         crate::support::scroll_settings_to(cx, "translation-needs-model");
         form.update(cx, |form, cx| {
+            // The daemon makes the first model its default; this is the copy.
+            form.settings.values.experimental.translation_model = M::Plamo2b;
             finish(form, ModelId::Plamo2b, Ended::Installed, cx)
         });
         cx.run_until_parked();

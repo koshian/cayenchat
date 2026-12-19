@@ -184,22 +184,26 @@ impl Daemon {
                     (device, due, due)
                 }
             };
-            self.translator
-                .submit_on(
-                    device,
-                    retry_gpu,
-                    request,
-                    cancel.clone(),
-                    move |translated| {
-                        // On the worker, before it can load another model.
-                        let ran = translator.upgrade().and_then(|t| t.device_in_use());
-                        let _ = done.send((translated, ran));
-                    },
-                )
-                .map_err(|error| match error {
-                    Error::Engine(_) => Reason::WorkerStart,
-                    error => Reason::from(&error),
-                })?;
+            // Not while the model's files are being removed: the worker must
+            // not load it again between its release and the deletion.
+            self.models.unless_removing(model, || {
+                self.translator
+                    .submit_on(
+                        device,
+                        retry_gpu,
+                        request,
+                        cancel.clone(),
+                        move |translated| {
+                            // On the worker, before it can load another model.
+                            let ran = translator.upgrade().and_then(|t| t.device_in_use());
+                            let _ = done.send((translated, ran));
+                        },
+                    )
+                    .map_err(|error| match error {
+                        Error::Engine(_) => Reason::WorkerStart,
+                        error => Reason::from(&error),
+                    })
+            })?;
             if due {
                 seen.retry_gpu.retain(|m| *m != model);
             }
