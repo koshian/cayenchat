@@ -7045,10 +7045,13 @@ Decided:
   "updating" is installing a newer package (the `.deb` upgrades in place; a
   zip or app is replaced as a whole). WinGet, `scripts/winget` and the
   README's links name CayenChat's `v*` tags only.
-- **Accepted limitations.** Cayenslate has no icon of its own, no About window
-  and no version display yet (D126): the packages carry no icon and the window
-  shows none, so Windows and Linux show a generic icon; macOS also has no
-  Cayenslate-specific icon. The licenses are only in the package (`LICENSE`,
+- **App icon (#1728).** `assets/icons/cayenslate.svg` is the canonical art:
+  CayenChat's background and cap with a text card carrying Lucide's `languages`
+  glyph (ISC, `THIRD_PARTY_NOTICES.md`). It is embedded in the Windows exe of
+  the window, bundled in `Cayenslate.app`, installed in hicolor by the `.deb`,
+  and set on the window on X11.
+- **Accepted limitations.** Cayenslate has no About window and no version
+  display yet (D126). The licenses are only in the package (`LICENSE`,
   `THIRD_PARTY_*`, `licenses/`). Linux and Windows use the CPU, macOS uses
   Metal, and separate GPU backend modules are not shipped. The
   shared engine still sends `User-Agent: CayenChat/<version>` to an external
