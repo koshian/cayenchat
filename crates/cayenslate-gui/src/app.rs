@@ -13,6 +13,7 @@ use cayenchat_translate::model::ModelStore;
 use cayenchat_translate::{CancelToken, ModelId, Request, Translator};
 use cayenchat_translate_ui::service::{self, Shared};
 use cayenchat_translate_ui::{PanelHost, TextCatalog, TextKey, copy_helper, panel::Panel};
+use cayenchat_ui_common::key_recorder;
 use cayenchat_ui_common::theme::UiTheme;
 use cayenslate::{Server, Settings, backend, settings};
 use futures_util::StreamExt;
@@ -51,6 +52,9 @@ pub struct Cayenslate {
     _listening: Option<Listening>,
     /// The copy-twice helper, while its setting is on.
     copy_helper: Option<copy_helper::Helper>,
+    /// What `copy_helper` was started for: `None` off, `Some(None)` the
+    /// double copy, `Some(Some(key))` that key.
+    copy_helper_want: Option<Option<String>>,
     /// What this app knows of the daemon's default model and device (D131).
     service: Shared,
 }
@@ -71,6 +75,16 @@ pub fn models_on_disk() -> HashSet<ModelId> {
         .into_iter()
         .filter(|&model| ModelStore::for_model(&directory, model).is_installed())
         .collect()
+}
+
+/// The saved key when it is one the recorder would have accepted and the
+/// system can register; else `None`, the double copy. A settings file is
+/// edited by hand, so the recorder's own rules apply again here.
+pub(crate) fn usable_saved_key(key: Option<&str>) -> Option<&str> {
+    copy_helper::effective_key(key).filter(|key| {
+        key_recorder::usable_key_on(key, cfg!(target_os = "macos"), cfg!(target_os = "windows"))
+            .is_some()
+    })
 }
 
 impl Cayenslate {
@@ -94,6 +108,7 @@ impl Cayenslate {
             door: CancelToken::new(),
             _listening: None,
             copy_helper: None,
+            copy_helper_want: None,
             service: Shared::default(),
         };
         this.listen(cx);
@@ -101,18 +116,68 @@ impl Cayenslate {
         this
     }
 
+    /// An application for tests: no door, no helper, and settings that are
+    /// never written (they count as unreadable), so a test cannot touch the
+    /// user's file.
+    #[cfg(test)]
+    pub fn for_test(settings: Settings) -> Self {
+        Self {
+            settings,
+            unreadable: Some("test".into()),
+            i18n: Text::new(),
+            translator: None,
+            installed: HashSet::new(),
+            panel: None,
+            panels_aside: Vec::new(),
+            settings_window: None,
+            last_panel_request: None,
+            key_busy: false,
+            quit_pending: false,
+            door: CancelToken::new(),
+            _listening: None,
+            copy_helper: None,
+            copy_helper_want: None,
+            service: Shared::default(),
+        }
+    }
+
     /// Runs the copy-twice helper while the setting is on (macOS and
     /// Windows). It hands the text to this program's own door only
     /// (`copy_helper::take_the_watch` makes one helper watch at a time).
     fn sync_copy_helper(&mut self) {
-        if !self.settings.copy_helper {
-            self.copy_helper = None;
-        } else if self.copy_helper.is_none() {
+        let want = self
+            .settings
+            .copy_helper
+            .then(|| usable_saved_key(self.settings.copy_helper_key.as_deref()).map(str::to_owned));
+        // Only a change of the switch or of the key starts a helper (again):
+        // one that ended on its own is not started over by an unrelated
+        // setting, and a running one is never doubled.
+        if want == self.copy_helper_want {
+            return;
+        }
+        self.copy_helper = None;
+        if let Some(key) = &want {
             self.copy_helper = cayenchat_storage::cayenslate_ipc_path()
                 .ok()
                 .zip(cayenchat_storage::copy_helper_lock_path().ok())
-                .and_then(|(door, lock)| copy_helper::Helper::start(&door, &lock, None));
+                .and_then(|(door, lock)| copy_helper::Helper::start(&door, &lock, key.as_deref()));
         }
+        self.copy_helper_want = want;
+    }
+
+    /// Whether the helper that the settings ask for is not running: it could
+    /// not be started, or it ended (the key is taken by another program).
+    /// Looks at the process, so the settings window asks again from time to
+    /// time.
+    pub fn copy_helper_failed(&mut self) -> bool {
+        if self
+            .copy_helper
+            .as_mut()
+            .is_some_and(|helper| helper.has_ended())
+        {
+            self.copy_helper = None;
+        }
+        self.copy_helper_want.is_some() && self.copy_helper.is_none()
     }
 
     /// Opens the door `cayenslate --panel` knocks on.
@@ -611,5 +676,21 @@ impl PanelHost for Cayenslate {
         _cx: &App,
     ) -> AnyElement {
         content
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usable_saved_key;
+
+    /// A hand-edited key gets the recorder's rules: a bare letter or a
+    /// modifier alone is the double copy, a shortcut or function key is kept.
+    #[test]
+    fn a_saved_key_follows_the_recorders_rules() {
+        assert_eq!(usable_saved_key(None), None);
+        assert_eq!(usable_saved_key(Some("a")), None);
+        assert_eq!(usable_saved_key(Some("shift-a")), None);
+        assert_eq!(usable_saved_key(Some("ctrl-shift-t")), Some("ctrl-shift-t"));
+        assert_eq!(usable_saved_key(Some("f9")), Some("f9"));
     }
 }

@@ -6842,7 +6842,7 @@ uses. Everything else is each product's own. Decided:
   starts it from its own executable (`cayenchat copy-helper`,
   `cayenslate-gui copy-helper`) while its own copy-twice setting is on
   (`experimental.copy_helper`; Cayenslate's `copy_helper`, off by default,
-  macOS and Windows only, double copy only). The helper is told its product's
+  macOS and Windows only; its `copy_helper_key` (#1691) replaces the double copy with one hotkey, recorded with the shared `key_recorder`, and the settings window shows when the helper ended by itself, e.g. the key is taken, as not running). The helper is told its product's
   door and hands the text to that door and no other: CayenChat's setting
   never sends text to Cayenslate, whose server may be an external one the
   user has not allowed for this, nor the reverse. Neither product's refusal

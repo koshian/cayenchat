@@ -339,6 +339,13 @@ impl Helper {
         self.key.as_deref()
     }
 
+    /// Whether the helper has ended by itself: it could not take the key or
+    /// the clipboard (another program has the key) and says nothing else. A
+    /// helper waiting for the watch of another one is still running.
+    pub fn has_ended(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+
     /// Starts the helper where this system has one, to hand the text of a
     /// double copy to the program whose socket is `door`; `lock` is the file
     /// the helpers of all the products share ([`take_the_watch`]). `key` is
