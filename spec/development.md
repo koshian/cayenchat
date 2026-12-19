@@ -423,8 +423,7 @@ desktop file and `/usr/share/cayenchat/locales`), so they cannot coexist:
 silently overwriting it (`dpkg -i` just fails). `isolated=true` builds with
 the `test-build` feature, so the reporter's own settings and passwords are
 not used (suffix `-isolated`). The headless archive has no isolated variant
-and is left out of such a run; to try it without the reporter's settings,
-start the regular Test Build with another `HOME` (and `XDG_*` unset).
+and is left out of such a run.
 `heic_test=true` also gives, for each selected Windows platform,
 `cayenchat-test-<short SHA>-<platform>-heic-test.zip`: the UI test program of
 that ref, since the CI runners cannot read a real HEIC (D109). On a Windows
