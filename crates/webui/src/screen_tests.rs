@@ -145,6 +145,37 @@ fn small_windows_keep_all_four_panes(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn members_that_were_not_sent_are_not_counted_as_none(cx: &mut TestAppContext) {
+    // The snapshot carries the details of the first 16 conversations only.
+    let network = NetworkId(7);
+    let channels: Vec<String> = (1..=17).map(|n| format!("#room{n}")).collect();
+    let ids = channels
+        .iter()
+        .zip(1..)
+        .map(|(name, id)| (network, name.clone(), ConversationId(id)))
+        .collect();
+    let mut host = AppState::with_networks_and_ids(
+        vec![NetworkConfig {
+            id: network,
+            name: "irc.example".into(),
+            channels,
+            name_rule: Default::default(),
+        }],
+        ids,
+    );
+    let body = get_snapshot(&mut host);
+    let (chat, cx) = cx.add_window_view(|_, _| BrowserChat::from_json(&body));
+    for (id, heading) in [(1, "Members: 0"), (17, "Members")] {
+        chat.update(cx, |chat, cx| {
+            assert!(chat.select_conversation(ConversationId(id)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        chat.read_with(cx, |chat, _| assert_eq!(chat.members_heading(), heading));
+    }
+}
+
+#[gpui::test]
 fn an_unreadable_snapshot_still_draws_the_panes(cx: &mut TestAppContext) {
     let (chat, cx) = cx.add_window_view(|_, _| BrowserChat::from_json(""));
     cx.run_until_parked();

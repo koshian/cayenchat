@@ -135,8 +135,7 @@ are limited to the HTTP response format and are not presentation state.
 Because the response's display time is a `HH:MM` string, the browser parses it
 while loading the snapshot and includes it in a conversation-keyed cache of
 safe GPUI display lines. It formats those bounded initial lines once; later
-frames reuse the cache and build only visible list rows. It caps the rendered
-member labels at 100 and reports the remaining count.
+frames reuse the cache and build only visible list rows.
 
 ### Live WebUI updates (#1572)
 
@@ -207,7 +206,9 @@ the left, and the member list over the channel tree on the right. It is
 read-only: the input pane only says that nothing can be sent. The tree is
 `AppState::display_tree` (each server with its status, then its conversations;
 the host's channel groups are not in the snapshot), and the pane boundaries are
-`ui-common::splitter`. The member list is a virtual list of all members. The
+`ui-common::splitter`. The member list is a virtual list of all members, under
+their count; a conversation whose details were not sent gets no count, so it
+does not read as having no members. The
 desktop's pane views stay in `ui`, which depends on GPUI Kit and cannot be
 built for wasm32.
 

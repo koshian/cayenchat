@@ -443,6 +443,16 @@ impl BrowserChat {
             .child("Read-only: messages cannot be sent from this page.")
     }
 
+    /// The member list's heading. It has no count when the members are not
+    /// known, which is not the same as there being none.
+    fn members_heading(&self) -> String {
+        self.selected_conversation
+            .filter(|id| !self.unavailable_details.contains(id))
+            .and_then(|id| self.state.conversation(id))
+            .map(|conversation| format!("Members: {}", conversation.members.len()))
+            .unwrap_or_else(|| "Members".to_owned())
+    }
+
     fn members_pane(&self, height: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let selected = self
             .selected_conversation
@@ -462,7 +472,7 @@ impl BrowserChat {
                     .flex_none()
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child(format!("Members: {count}")),
+                    .child(self.members_heading()),
             )
             .child(
                 // Each conversation keeps a scroll position of its own.
@@ -494,6 +504,12 @@ impl BrowserChat {
     /// the desktop's tree order.
     fn tree_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mut rows = Vec::new();
+        let by_id: HashMap<_, _> = self
+            .state
+            .conversations()
+            .iter()
+            .map(|conversation| (conversation.id, conversation))
+            .collect();
         for (network, conversations) in self.state.display_tree().servers {
             rows.push(
                 div()
@@ -510,7 +526,7 @@ impl BrowserChat {
                     .into_any_element(),
             );
             for id in conversations {
-                let Some(conversation) = self.state.conversation(id) else {
+                let Some(conversation) = by_id.get(&id) else {
                     continue;
                 };
                 rows.push(
