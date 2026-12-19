@@ -1,16 +1,132 @@
 // SPDX-License-Identifier: MPL-2.0
 //! GPUI-free IRC connection configuration and credential reads.
 
+use std::collections::BTreeMap;
+
 use cayenchat_irc_core::{
     ChannelEncoding, CharRefMode, Connection, ConnectionConfig, Events, Ircv3Options,
     SaslCredentials,
 };
-use cayenchat_storage::{CredentialError, CredentialStore, SaslMechanism, Secret, ServerProfile};
+use cayenchat_storage::{
+    CredentialError, CredentialStore, SaslMechanism, Secret, SecretKey, ServerProfile,
+};
+
+/// Saved channel keys for a profile's marked auto-join channels.
+#[derive(Default)]
+pub struct StoredKeys {
+    pub keys: BTreeMap<String, String>,
+    /// False when any key read failed, so missing keys cannot be treated as absent.
+    pub complete: bool,
+}
+
+/// Secrets a saved connection still needs from its host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MissingCredentials {
+    pub server: bool,
+    pub sasl: bool,
+    pub key: bool,
+}
+
+impl MissingCredentials {
+    pub fn any(self) -> bool {
+        self.server || self.sasl
+    }
+
+    pub fn sasl_secret(self) -> bool {
+        self.sasl || self.key
+    }
+}
+
+/// Adds available secrets and reports which required values remain absent.
+pub fn fill_secrets(
+    config: &mut ConnectionConfig,
+    server: Option<&Secret>,
+    sasl: Option<&Secret>,
+    server_needed: bool,
+) -> MissingCredentials {
+    if let Some(password) = server.filter(|value| !value.is_empty()) {
+        config.server_password = Some(password.expose().to_owned());
+    }
+    if let (Some(credentials), Some(password)) =
+        (config.sasl.as_mut(), sasl.filter(|value| !value.is_empty()))
+    {
+        credentials.password = password.expose().to_owned();
+    }
+    let sasl_missing = config
+        .sasl
+        .as_ref()
+        .is_some_and(|credentials| credentials.password.is_empty());
+    let keyed = uses_sasl_key(config);
+    MissingCredentials {
+        server: server_needed && config.server_password.is_none(),
+        sasl: sasl_missing && !keyed,
+        key: sasl_missing && keyed,
+    }
+}
+
+pub fn uses_sasl_key(config: &ConnectionConfig) -> bool {
+    config.sasl.as_ref().is_some_and(|credentials| {
+        credentials.mechanism == cayenchat_irc_core::SaslMechanism::EcdsaNist256pChallenge
+    })
+}
+
+/// Validates configurations whose SASL secret is still being requested.
+pub fn while_missing_sasl<R>(
+    config: &mut ConnectionConfig,
+    check: impl FnOnce(&mut ConnectionConfig) -> R,
+) -> R {
+    let placeholder = config
+        .sasl
+        .as_mut()
+        .filter(|credentials| credentials.password.is_empty())
+        .map(|credentials| credentials.password = "-".into())
+        .is_some();
+    let result = check(config);
+    if placeholder && let Some(credentials) = config.sasl.as_mut() {
+        credentials.password.clear();
+    }
+    result
+}
+
+/// Reads only the keys marked for auto-join in `profile`.
+pub fn stored_channel_keys(profile: &ServerProfile, store: &CredentialStore) -> StoredKeys {
+    let mut stored = StoredKeys {
+        keys: BTreeMap::new(),
+        complete: true,
+    };
+    for channel in profile.channels_to_read_keys_for() {
+        match store.get(&SecretKey::channel_key(&profile.id, &channel)) {
+            Ok(Some(key)) if cayenchat_irc_core::valid_channel_key(key.expose()) => {
+                stored.keys.insert(channel, key.expose().to_owned());
+            }
+            Ok(_) => {}
+            Err(_) => stored.complete = false,
+        }
+    }
+    stored
+}
+
+/// Adds saved keys to a connection configuration, dropping the keys if the
+/// complete configuration fails validation.
+pub fn use_saved_channel_keys(config: &mut ConnectionConfig, keys: BTreeMap<String, String>) {
+    while_missing_sasl(config, |config| {
+        config.channel_keys = keys;
+        if config.validate().is_err() {
+            config.channel_keys.clear();
+        }
+    });
+}
 
 /// A profile cannot start a connection until it has a username.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigurationError {
     UsernameRequired,
+}
+
+#[derive(Debug)]
+pub enum PreparationError {
+    Configuration(ConfigurationError),
+    Invalid(String),
 }
 
 /// Starts an IRC connection through the shared host runtime.
@@ -198,4 +314,95 @@ pub fn saved_connection_secrets(
         !profile.sasl_mechanism.uses_key() || cayenchat_irc_core::sasl_key_is_valid(secret.expose())
     });
     Ok((server, sasl))
+}
+
+/// Builds a connection configuration from a saved profile, its saved
+/// credentials and its marked auto-join keys. An unreadable store is reported
+/// to the host as `readable == false`; missing values remain available for a
+/// credential prompt.
+pub fn prepare_saved_config(
+    profile: &ServerProfile,
+    shared_avatar: Option<String>,
+    secrets: Result<(Option<Secret>, Option<Secret>), CredentialError>,
+    keys: StoredKeys,
+    server_needed: bool,
+) -> Result<(ConnectionConfig, MissingCredentials, bool), PreparationError> {
+    let readable = secrets.is_ok();
+    let (server, sasl) = secrets.unwrap_or_default();
+    let mut config =
+        connection_config(profile, shared_avatar).map_err(PreparationError::Configuration)?;
+    let missing = fill_secrets(&mut config, server.as_ref(), sasl.as_ref(), server_needed);
+    while_missing_sasl(&mut config, |config| {
+        use_saved_channel_keys(config, keys.keys);
+        config.validate()
+    })
+    .map_err(PreparationError::Invalid)?;
+    Ok((config, missing, readable))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_profile_preparation_applies_credentials_and_reports_missing_values() {
+        let profile = ServerProfile {
+            id: "saved".into(),
+            host: "irc.example".into(),
+            use_tls: true,
+            nickname: "me".into(),
+            username: "me".into(),
+            sasl_enabled: true,
+            sasl_username: "account".into(),
+            server_saved: true,
+            sasl_saved: true,
+            ..ServerProfile::default()
+        };
+
+        let (config, missing, readable) = prepare_saved_config(
+            &profile,
+            None,
+            Ok((
+                Some(Secret::new("server-secret")),
+                Some(Secret::new("sasl-secret")),
+            )),
+            StoredKeys::default(),
+            false,
+        )
+        .unwrap();
+
+        assert!(readable);
+        assert!(!missing.any());
+        assert_eq!(config.server_password.as_deref(), Some("server-secret"));
+        assert_eq!(
+            config.sasl.as_ref().map(|sasl| sasl.password.as_str()),
+            Some("sasl-secret")
+        );
+    }
+
+    #[test]
+    fn missing_saved_sasl_secret_is_reported_without_invalidating_the_config() {
+        let profile = ServerProfile {
+            host: "irc.example".into(),
+            use_tls: true,
+            nickname: "me".into(),
+            username: "me".into(),
+            sasl_enabled: true,
+            sasl_username: "account".into(),
+            ..ServerProfile::default()
+        };
+
+        let (config, missing, readable) = prepare_saved_config(
+            &profile,
+            None,
+            Ok((None, None)),
+            StoredKeys::default(),
+            false,
+        )
+        .unwrap();
+
+        assert!(readable);
+        assert!(missing.sasl);
+        assert!(config.sasl.is_some_and(|sasl| sasl.password.is_empty()));
+    }
 }

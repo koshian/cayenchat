@@ -131,8 +131,8 @@ use cayenchat_app::{
 };
 use cayenchat_irc_core::{
     CaseMapping, ChannelActivityKind, Connection, ConnectionConfig, Event, HistoryMessage,
-    HistoryResume, MemberCommand, MessageReference, OlderHistoryStatus, OpRegainStatus,
-    RealNameFailure, WhoisInfo, WireDirection, valid_channel,
+    HistoryResume, MemberCommand, MessageReference, OpRegainStatus, RealNameFailure, WhoisInfo,
+    WireDirection, valid_channel,
 };
 use cayenchat_model::{
     ConversationId, Member, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display, names,
@@ -502,20 +502,19 @@ fn saved_connection_config_read(
     stored: impl StoredSource,
 ) -> Result<(ConnectionConfig, connect_auth::Missing, bool), String> {
     let stored = stored.stored(profile);
-    let readable = stored.secrets.is_ok();
-    let (server_password, sasl_password) = stored.secrets.unwrap_or_default();
-    let mut config = connection_config_without_secrets(profile, language)?;
-    let missing = connect_auth::fill(
-        &mut config,
-        server_password.as_ref(),
-        sasl_password.as_ref(),
+    cayenchat_runtime::connection::prepare_saved_config(
+        profile,
+        shared_peer_avatar(profile),
+        stored.secrets,
+        stored.keys,
         false,
-    );
-    connect_auth::while_incomplete(&mut config, |config| {
-        channel_keys::use_keys(config, stored.keys.keys);
-        config.validate()
-    })?;
-    Ok((config, missing, readable))
+    )
+    .map_err(|error| match error {
+        cayenchat_runtime::connection::PreparationError::Configuration(
+            cayenchat_runtime::connection::ConfigurationError::UsernameRequired,
+        ) => i18n_error(language, Key::UsernameRequired),
+        cayenchat_runtime::connection::PreparationError::Invalid(error) => error,
+    })
 }
 
 /// The IDs of the servers marked to connect at startup, in tree order. The
@@ -3227,9 +3226,7 @@ impl ChatWindow {
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
-        let retry = session
-            .lifecycle
-            .schedule_retry(session.active_config.is_some());
+        let retry = session.schedule_retry();
         self.run_lifecycle(network, retry, cx);
     }
 
@@ -5456,15 +5453,21 @@ impl ChatWindow {
                 }
             }
             self.end_key_tracking(network);
-            if let Some(refusal) = password_refusal {
-                // Not retried by itself, but the user can give the password.
-                self.password_refused(network, refusal, cx);
-            } else if refused {
-                // Retrying rejected credentials risks account lockout or a ban.
-                self.state
-                    .append_server_message(network, self.i18n.text(Key::EventRetryRefused));
-            } else {
-                self.schedule_retry(network, cx);
+            match cayenchat_runtime::session::end_disposition(refused, password_refusal.is_some()) {
+                cayenchat_runtime::session::EndDisposition::PasswordRefused => {
+                    // Not retried by itself, but the user can give the password.
+                    if let Some(refusal) = password_refusal {
+                        self.password_refused(network, refusal, cx);
+                    }
+                }
+                cayenchat_runtime::session::EndDisposition::Refused => {
+                    // Retrying rejected credentials risks account lockout or a ban.
+                    self.state
+                        .append_server_message(network, self.i18n.text(Key::EventRetryRefused));
+                }
+                cayenchat_runtime::session::EndDisposition::Retry => {
+                    self.schedule_retry(network, cx);
+                }
             }
             return false;
         }

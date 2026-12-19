@@ -7,7 +7,7 @@ use std::{
 };
 
 use cayenchat_app::{AppState, lifecycle::Lifecycle, own_avatar::OwnAvatar};
-use cayenchat_irc_core::{Connection, ConnectionConfig};
+use cayenchat_irc_core::{Connection, ConnectionConfig, ConnectionEvent};
 use cayenchat_model::NetworkId;
 use cayenchat_storage::Secret;
 
@@ -25,6 +25,26 @@ pub struct PeerAvatarConnection {
     pub enabled: bool,
     pub advertised: bool,
     pub answering: Option<String>,
+}
+
+/// The host action after an IRC connection ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndDisposition {
+    Retry,
+    Refused,
+    PasswordRefused,
+}
+
+/// Password refusals are answered by the credential flow; other refusals
+/// stop automatic retries to avoid repeated credential attempts.
+pub fn end_disposition(refused: bool, password_refused: bool) -> EndDisposition {
+    if password_refused {
+        EndDisposition::PasswordRefused
+    } else if refused {
+        EndDisposition::Refused
+    } else {
+        EndDisposition::Retry
+    }
 }
 
 /// A channel JOIN waiting for the server's answer.
@@ -122,6 +142,22 @@ impl Session {
         };
     }
 
+    /// Keeps the GPUI-free session facts synchronized with connection events.
+    pub fn observe_connection_event(&mut self, event: &ConnectionEvent) {
+        match event {
+            ConnectionEvent::TransportConnected => {
+                self.lifecycle.transport_up();
+                self.filehost = None;
+            }
+            ConnectionEvent::Registered { .. } => {
+                self.lifecycle.registered();
+                self.disconnected_at = None;
+            }
+            ConnectionEvent::FileHost(endpoint) => self.filehost.clone_from(endpoint),
+            _ => {}
+        }
+    }
+
     /// Writes a diagnostic to the network's server log.
     pub fn push_diagnostic(&self, state: &mut AppState, network: NetworkId, text: String) {
         let elapsed = self
@@ -136,6 +172,12 @@ impl Session {
         self.irc.is_some() || self.active_config.is_some()
     }
 
+    /// Decides whether an ended connection can be retried with its saved
+    /// configuration and records that retry in the lifecycle state.
+    pub fn schedule_retry(&mut self) -> Option<cayenchat_app::lifecycle::Effect> {
+        self.lifecycle.schedule_retry(self.active_config.is_some())
+    }
+
     /// Stops the worker and cancels retry state, returning the connection so
     /// a host that is exiting can wait for its QUIT flush.
     pub fn close(&mut self) -> Option<Connection> {
@@ -146,5 +188,36 @@ impl Session {
         let connection = self.irc.take()?;
         let _ = connection.disconnect();
         Some(connection)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_policy_keeps_auth_refusals_distinct_from_transport_ends() {
+        assert_eq!(end_disposition(false, false), EndDisposition::Retry);
+        assert_eq!(end_disposition(true, false), EndDisposition::Refused);
+        assert_eq!(end_disposition(true, true), EndDisposition::PasswordRefused);
+    }
+
+    #[test]
+    fn connection_events_update_session_lifecycle_and_filehost_state() {
+        let mut session = Session::new("profile".into());
+        session.lifecycle.connecting();
+        session.observe_connection_event(&ConnectionEvent::TransportConnected);
+        assert!(!session.lifecycle.opening());
+
+        session.observe_connection_event(&ConnectionEvent::FileHost(Some(
+            "https://files.example".into(),
+        )));
+        assert_eq!(session.filehost.as_deref(), Some("https://files.example"));
+
+        session.disconnected_at = Some(SystemTime::UNIX_EPOCH);
+        session.observe_connection_event(&ConnectionEvent::Registered {
+            nickname: "me".into(),
+        });
+        assert!(session.disconnected_at.is_none());
     }
 }

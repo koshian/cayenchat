@@ -28,27 +28,7 @@ use crate::{
 };
 
 /// Which passwords a configuration still lacks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Missing {
-    pub server: bool,
-    pub sasl: bool,
-    /// The SASL private key (ECDSA) is not there. No dialog can supply it:
-    /// the connection is not started and the user is pointed to the
-    /// settings.
-    pub key: bool,
-}
-
-impl Missing {
-    /// A password the dialog can ask for is missing.
-    pub(crate) fn any(self) -> bool {
-        self.server || self.sasl
-    }
-
-    /// The SASL password or key is missing.
-    pub(crate) fn sasl_secret(self) -> bool {
-        self.sasl || self.key
-    }
-}
+pub(crate) use cayenchat_runtime::connection::MissingCredentials as Missing;
 
 /// Puts the non-empty passwords into `config`.
 pub(crate) fn apply_secrets(
@@ -56,14 +36,7 @@ pub(crate) fn apply_secrets(
     server: Option<&Secret>,
     sasl: Option<&Secret>,
 ) {
-    if let Some(password) = server.filter(|value| !value.is_empty()) {
-        config.server_password = Some(password.expose().to_owned());
-    }
-    if let (Some(credentials), Some(password)) =
-        (config.sasl.as_mut(), sasl.filter(|value| !value.is_empty()))
-    {
-        credentials.password = password.expose().to_owned();
-    }
+    cayenchat_runtime::connection::fill_secrets(config, server, sasl, false);
 }
 
 /// Puts the passwords into `config` and says which ones it still lacks.
@@ -74,25 +47,13 @@ pub(crate) fn fill(
     sasl: Option<&Secret>,
     server_needed: bool,
 ) -> Missing {
-    apply_secrets(config, server, sasl);
-    let sasl_missing = config
-        .sasl
-        .as_ref()
-        .is_some_and(|credentials| credentials.password.is_empty());
-    let keyed = uses_key(config);
-    Missing {
-        server: server_needed && config.server_password.is_none(),
-        sasl: sasl_missing && !keyed,
-        key: sasl_missing && keyed,
-    }
+    cayenchat_runtime::connection::fill_secrets(config, server, sasl, server_needed)
 }
 
 /// Whether the SASL mechanism of `config` signs with a key (its "password"
 /// is then the stored key, which no dialog asks for).
 pub(crate) fn uses_key(config: &ConnectionConfig) -> bool {
-    config.sasl.as_ref().is_some_and(|credentials| {
-        credentials.mechanism == cayenchat_irc_core::SaslMechanism::EcdsaNist256pChallenge
-    })
+    cayenchat_runtime::connection::uses_sasl_key(config)
 }
 
 /// Whether `config` still connects the way `profile` says: same server,
@@ -183,17 +144,7 @@ pub(crate) fn while_incomplete<R>(
     config: &mut ConnectionConfig,
     check: impl FnOnce(&mut ConnectionConfig) -> R,
 ) -> R {
-    let placeholder = config
-        .sasl
-        .as_mut()
-        .filter(|credentials| credentials.password.is_empty())
-        .map(|credentials| credentials.password = "-".into())
-        .is_some();
-    let result = check(config);
-    if placeholder && let Some(credentials) = config.sasl.as_mut() {
-        credentials.password.clear();
-    }
-    result
+    cayenchat_runtime::connection::while_missing_sasl(config, check)
 }
 
 /// Why the last connection ended in a refusal the dialog answers (instead of

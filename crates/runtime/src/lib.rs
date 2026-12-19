@@ -3,6 +3,7 @@
 
 pub mod connection;
 pub mod conversation_ids;
+pub mod events;
 pub mod logs;
 pub mod session;
 pub use conversation_ids::ConversationIds;

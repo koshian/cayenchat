@@ -696,6 +696,13 @@ fn an_ambiguous_configured_name_matches_nothing_and_assigns_nothing() {
         .ids
         .configured_channels(&p.state, network, vec!["#ROOM{".into()]);
     assert_eq!(result, vec![("#ROOM{".to_owned(), None)]);
+    assert_eq!(
+        p.ids
+            .configured_channels(&p.state, network, vec!["#fresh".into()])[0]
+            .1,
+        Some(cayenchat_model::ConversationId(3)),
+        "an ambiguous lookup must not consume an ID"
+    );
     assert_eq!(p.state.conversations().len(), conversation_count);
     assert!(p.state.conversation(a).is_some());
     assert!(p.state.conversation(b).is_some());

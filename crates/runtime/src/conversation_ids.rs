@@ -619,3 +619,57 @@ impl ConversationIds {
         state.apply(network, event, context)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cayenchat_app::NetworkConfig;
+
+    #[test]
+    fn ambiguous_configured_channel_does_not_consume_an_id() {
+        let network = NetworkId(40);
+        let rule = NameRule::ascii_caseless(&[]);
+        let config = NetworkConfig {
+            id: network,
+            name: "test".into(),
+            channels: vec!["#room[".into(), "#room{".into()],
+            name_rule: rule,
+        };
+        let mut state = AppState::with_networks_and_ids(
+            vec![config.clone()],
+            vec![
+                (network, "#room[".into(), ConversationId(1)),
+                (network, "#room{".into(), ConversationId(2)),
+            ],
+        );
+        let mut ids = ConversationIds::empty();
+        assert_eq!(
+            ids.initial_channels(&config),
+            vec![
+                (network, "#room[".into(), ConversationId(1)),
+                (network, "#room{".into(), ConversationId(2)),
+            ]
+        );
+        let notifications = cayenchat_app::notifications::NotificationRules::default();
+        let context = app::EventContext {
+            notifications: &notifications,
+            window_active: false,
+        };
+        ids.apply_event(
+            &mut state,
+            network,
+            app::Event::NameRule(NameRule::ascii_caseless(&[('[', '{')])),
+            &context,
+            &mut |_| {},
+        );
+
+        assert_eq!(
+            ids.configured_channels(&state, network, vec!["#ROOM[".into()]),
+            vec![("#ROOM[".into(), None)]
+        );
+        assert_eq!(
+            ids.configured_channels(&state, network, vec!["#fresh".into()]),
+            vec![("#fresh".into(), Some(ConversationId(3)))]
+        );
+    }
+}
