@@ -16,17 +16,13 @@ use std::rc::Rc;
 
 #[cfg(target_arch = "wasm32")]
 use gpui::{
-    App, Application, ApplicationHandle, Entity, IntoElement, ListAlignment, ListState,
-    ParentElement, Render, StatefulInteractiveElement as _, Styled, Window, WindowOptions, div,
-    list, prelude::*, px, rgb,
+    App, Application, ApplicationHandle, IntoElement, ListAlignment, ListState, ParentElement,
+    Render, StatefulInteractiveElement as _, Styled, Window, WindowOptions, div, list, prelude::*,
+    px, rgb,
 };
-#[cfg(target_arch = "wasm32")]
-use gpui_base::input::{Input, InputState};
 
 #[cfg(target_arch = "wasm32")]
 const MAX_VISIBLE_MEMBERS: usize = 100;
-#[cfg(target_arch = "wasm32")]
-const MIN_LOG_HEIGHT: f32 = 40.;
 
 /// Owns the same application state and model instances used by the desktop.
 #[cfg(any(target_arch = "wasm32", test))]
@@ -40,8 +36,6 @@ pub struct BrowserChat {
     load_error: bool,
     #[cfg(target_arch = "wasm32")]
     log: ListState,
-    #[cfg(target_arch = "wasm32")]
-    ime_input: Option<Entity<InputState>>,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -183,8 +177,6 @@ impl BrowserChat {
             load_error: false,
             #[cfg(target_arch = "wasm32")]
             log: ListState::new(line_count, ListAlignment::Top, px(400.)),
-            #[cfg(target_arch = "wasm32")]
-            ime_input: None,
         })
     }
 
@@ -199,8 +191,6 @@ impl BrowserChat {
             load_error: true,
             #[cfg(target_arch = "wasm32")]
             log: ListState::new(0, ListAlignment::Top, px(400.)),
-            #[cfg(target_arch = "wasm32")]
-            ime_input: None,
         }
     }
 }
@@ -308,12 +298,6 @@ fn render_conversation_lines(conversation: &Conversation, times: &[TimeOfDay]) -
 #[cfg(target_arch = "wasm32")]
 impl Render for BrowserChat {
     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        let ime_input = self
-            .ime_input
-            .get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx)))
-            .clone();
-        let compact = window.viewport_size().height < px(360.);
-        let very_compact = window.viewport_size().height < px(220.);
         let selected = self
             .selected_conversation
             .and_then(|id| self.state.conversation(id));
@@ -368,16 +352,10 @@ impl Render for BrowserChat {
             .cloned();
         let log = self.log.clone();
         let viewport = window.viewport_size();
-        let member_max_height = (viewport.height / 4.).min(px(96.));
         let has_omitted_data =
             self.omitted.networks > 0 || self.omitted.conversations > 0 || self.omitted.detail > 0;
-        let ime_gap_count = if has_omitted_data { 5. } else { 4. };
-        let ime_reserved_height = px(48. + 72. + 32. + 64. + MIN_LOG_HEIGHT + ime_gap_count * 8.)
-            + member_max_height
-            + if has_omitted_data { px(24.) } else { px(0.) };
-        let show_ime_input = !compact && viewport.height >= ime_reserved_height;
-        let horizontal_padding = if compact { px(16.) } else { px(48.) };
-        let line_width = viewport.width - horizontal_padding;
+        // The log is 16 px of padding narrower than the viewport.
+        let line_width = viewport.width - px(16.);
         let conversation_choices = self
             .state
             .conversations()
@@ -408,65 +386,32 @@ impl Render for BrowserChat {
                     }))
             })
             .collect::<Vec<_>>();
-        let heading = div()
+        // Everything above the log lives in one scroll area capped at half the
+        // viewport, so the log always keeps the rest and both stay reachable.
+        let info = div()
+            .id("info")
             .flex_none()
-            .when(very_compact, |view| {
-                view.flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(div().text_lg().child("CayenChat WebUI"))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(0x9ca3af))
-                                    .child(channel_name.clone()),
-                            )
-                            .child(div().text_sm().text_color(rgb(0x9ca3af)).child(status)),
-                    )
-            })
-            .when(!very_compact, |view| {
-                view.child(div().text_2xl().child("CayenChat WebUI"))
-                    .child(div().text_color(rgb(0x9ca3af)).child(channel_name.clone()))
-                    .child(div().text_color(rgb(0x9ca3af)).child(status))
-            });
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_6()
-            .size_full()
-            .bg(rgb(0x17191f))
-            .text_color(rgb(0xe5e7eb))
-            .when(compact, |view| view.gap_1().p_2())
-            .child(heading)
+            .max_h(viewport.height / 2.)
+            .overflow_y_scroll()
+            .child(div().text_xl().child("CayenChat WebUI"))
+            .child(div().text_color(rgb(0x9ca3af)).child(channel_name))
+            .child(div().text_color(rgb(0x9ca3af)).child(status))
             .when(self.load_error, |view| {
                 view.child(div().child("スナップショットを読み込めませんでした。"))
             })
             .when(!self.load_error, |view| {
                 view.child(
                     div()
-                        .id("conversation-choices")
-                        .flex_none()
                         .flex()
+                        .flex_wrap()
                         .gap_1()
-                        .overflow_x_scroll()
                         .children(conversation_choices),
                 )
                 .child(
                     div()
-                        .id("members")
-                        .flex_none()
                         .text_sm()
                         .text_color(rgb(0x9ca3af))
                         .whitespace_normal()
-                        .max_h(member_max_height)
-                        .overflow_y_scroll()
                         .child(if detail_unavailable {
                             "Members and log details were not included in the initial snapshot."
                                 .to_owned()
@@ -478,7 +423,7 @@ impl Render for BrowserChat {
                     has_omitted_data,
                     |view| {
                         view.child(
-                            div().flex_none().text_sm().child(format!(
+                            div().text_sm().child(format!(
                                 "Initial snapshot omitted data ({} networks, {} conversations, {} details).",
                                 self.omitted.networks,
                                 self.omitted.conversations,
@@ -487,7 +432,16 @@ impl Render for BrowserChat {
                         )
                     },
                 )
-            })
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .size_full()
+            .bg(rgb(0x17191f))
+            .text_color(rgb(0xe5e7eb))
+            .child(info)
             .child(
                 list(log, move |index, _, _| {
                     div()
@@ -504,32 +458,8 @@ impl Render for BrowserChat {
                 })
                 .w_full()
                 .flex_1()
-                .min_h(px(MIN_LOG_HEIGHT)),
+                .min_h_0(),
             )
-            .when(show_ime_input, |view| {
-                view.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(0x9ca3af))
-                                .child("IME 確認欄（入力後に Enter を押して確定）"),
-                        )
-                        .child(
-                            div()
-                                .h(px(36.))
-                                .border_1()
-                                .border_color(rgb(0x4b5563))
-                                .rounded_md()
-                                .px_2()
-                                .child(Input::new(&ime_input)),
-                        ),
-                )
-            })
     }
 }
 
