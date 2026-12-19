@@ -629,6 +629,8 @@ struct Held {
     networks: HashMap<NetworkId, NetworkInfo>,
     network_order: Vec<NetworkId>,
     conversations: HashMap<ConversationId, Followed>,
+    /// The order the conversations arrived in, which is the source's.
+    conversation_order: Vec<ConversationId>,
 }
 
 #[derive(Clone, Debug)]
@@ -666,6 +668,9 @@ impl Held {
                 if !self.networks.contains_key(&info.network) {
                     // A conversation never stands without its network.
                     return;
+                }
+                if !self.conversations.contains_key(&info.id) {
+                    self.conversation_order.push(info.id);
                 }
                 self.conversations
                     .entry(info.id)
@@ -729,9 +734,13 @@ impl Held {
                 self.networks.remove(&id);
                 self.network_order.retain(|network| *network != id);
                 self.conversations.retain(|_, held| held.info.network != id);
+                self.conversation_order
+                    .retain(|conversation| self.conversations.contains_key(conversation));
             }
             Change::ConversationRemoved(id) => {
                 self.conversations.remove(&id);
+                self.conversation_order
+                    .retain(|conversation| *conversation != id);
             }
             Change::Member {
                 conversation,
@@ -879,7 +888,11 @@ impl Replica {
     }
 
     pub fn conversations(&self) -> impl Iterator<Item = &ConversationInfo> {
-        self.held.conversations.values().map(|held| &held.info)
+        self.held
+            .conversation_order
+            .iter()
+            .filter_map(|id| self.held.conversations.get(id))
+            .map(|held| &held.info)
     }
 
     pub fn conversation(&self, id: ConversationId) -> Option<&ConversationInfo> {
@@ -1558,6 +1571,33 @@ mod tests {
         assert_eq!(replica.lines(CHANNEL).unwrap()[0].text, "new line");
         assert!(!replica.conversation(CHANNEL).unwrap().joined);
         assert!(replica.conversation(CHANNEL).unwrap().topic.is_empty());
+    }
+
+    #[test]
+    fn a_replica_lists_conversations_in_the_source_order() {
+        let mut state = crate::AppState::with_networks(vec![NetworkConfig {
+            id: NETWORK,
+            name: "network".into(),
+            channels: (0..12).map(|n| format!("#room{n}")).collect(),
+            name_rule: test_rules::ASCII,
+        }]);
+        let subscription = state.subscribe(&Scope::default()).unwrap();
+        let mut replica = Replica::default();
+        drain(&mut state, subscription, &mut replica);
+        let order = |replica: &Replica| {
+            replica
+                .conversations()
+                .map(|conversation| conversation.id)
+                .collect::<Vec<_>>()
+        };
+        let mut expected: Vec<_> = state.conversations().iter().map(|c| c.id).collect();
+        assert_eq!(order(&replica), expected);
+
+        let added = ConversationId(100);
+        state.ensure_channel_with_id(NETWORK, "#later", added);
+        drain(&mut state, subscription, &mut replica);
+        expected.push(added);
+        assert_eq!(order(&replica), expected);
     }
 
     #[test]
