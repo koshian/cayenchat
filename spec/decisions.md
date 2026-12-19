@@ -166,6 +166,54 @@ shared window's missing-model note look at the model only when one is named;
 the switch, an external server's set-up and the daemon's presence are still
 checked.
 
+Stage 2 (#1694, the external server): the service holds the address, the model
+and the API key of the external OpenAI-compatible server (D116, D117), and does
+the sending. The address and model are in the same settings file, changed under
+the same lock (`server`; an address `check_server_url` refuses, or one with a
+control character, is `bad-input`; so is a missing one, which would stop the
+other product's working server). `server` only reads; `server-apply` changes the
+address and model and, when a key came with them, saves it, as one change: a key
+that cannot be stored leaves the settings as they were. The
+key is in the credential store of the daemon under its own entry
+(`SecretKey::TranslationServiceKey`), together with the address it was saved for
+(`bind_translation_key`), and the answers carry only `none`, `saved`,
+`other-url` or `unavailable` (the store cannot be read), never the key. The
+store is the one chosen in the client that saves the key (`server-apply
+<system|local-file>`); the daemon notes it in the settings file and reads and
+deletes there, so which product started the daemon changes nothing. With no
+key saved no store is opened. The daemon counts the keys it saves
+(`revision` in the answers, kept in the settings file); `server-key delete`
+names the one the client was shown and is refused once another has been saved,
+so an old screen does not delete a newer key, while a change of the address or
+model alone refuses nothing. `server` reads the settings and the key state
+under the lock that `server-apply` holds, so it never answers half of a change.
+Both products write the address and model into their sentences through
+`cayenchat_model::display::shown_line` (`service::shown_server`).
+
+A saved server sends nothing. Each product keeps the destination it allows in
+its own settings, written only by a successful apply (CayenChat's
+`translation_server_allowed_url`; the address field itself is a draft saved
+while it is typed), and names it in every request (`translate-server`,
+`Translator::daemon_server`), in the app, the panel and both command lines; no
+product makes an `OpenAiBackend` of its own. The daemon compares that address,
+written one way (`openai::destination`), with the one it holds when the request
+arrives, and refuses (`server`, nothing sent) on no match, no model or no
+address. It takes the address, model and key together then and keeps them for
+the request, so a change meanwhile does not redirect it and a key saved for
+another address is not sent. A failure of the local model never leads to the
+server, nor the reverse. Answers are decoded as the local model's are
+(`entities::decode`). An exchange with the server cannot be interrupted, so it
+holds one of `MAX_QUEUED` slots until it ends, also after its client left;
+beyond that a request is `busy`.
+
+"Apply" and "Save Key" in either settings window (`Client::apply_server`) are
+where the user chooses the shared server, and allow it for that product.
+Nothing is migrated by itself: older per-product addresses stay in the
+products' settings (Cayenslate's, which only its apply button wrote, as what it
+allows; CayenChat's as the field's text, which allows nothing until applied),
+and older keys stay in the credential store, unused. An automatic move would have to compare settings that one
+product cannot read of the other, or else take whichever started first.
+
 ## D003 — LimeChat as behavioral reference
 
 **Status:** Accepted

@@ -2,7 +2,10 @@
 use super::{ChatWindow, ShortcutPrefs, apply_shortcuts};
 use crate::translate_dialog::{AUTO_UPDATE_DELAY, Progress};
 use crate::translate_pair::{self, Side};
+use cayenchat_storage::credentials::MemoryBackend;
+use cayenchat_storage::{CredentialBackendKind, CredentialStore};
 use cayenchat_storage::{NoticeKey, SendKey, Settings, TranslateSendKey};
+use cayenchat_translate::daemon::KeyStatus;
 use cayenchat_translate::{Error, Language, ModelId, Translator};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext, px, size};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2110,6 +2113,32 @@ fn the_first_window_of_a_text_from_outside_shows_effects_unless_off(cx: &mut Tes
 
 // ---- an external server (#1390) ----
 
+/// Keeps the translation service of a test as long as its app.
+struct Service(#[allow(dead_code)] crate::support::FakeDaemon);
+
+impl gpui::Global for Service {}
+
+/// Starts a translation service holding the server of `settings` and `key`,
+/// so these tests go the way the app's translations go.
+fn start_server_service(cx: &mut TestAppContext, settings: &Settings, key: Option<&str>) {
+    let credentials = Arc::new(MemoryBackend::new(CredentialBackendKind::System));
+    let service = crate::support::daemon_with_credentials(
+        |_, _| Err(Error::NoModel),
+        Arc::new(move |_| CredentialStore::with_backend(credentials.clone())),
+    );
+    let client = crate::translate_daemon::daemon().unwrap().0;
+    let url = settings.experimental.translation_server_url.trim();
+    let model = settings.experimental.translation_server_model.trim();
+    // A server the settings cannot use is one the service does not take.
+    let applied = client.apply_server(
+        url,
+        model,
+        key.map(|key| (key, CredentialBackendKind::System)),
+    );
+    assert!(applied.is_ok() || key.is_none());
+    cx.update(|cx| cx.set_global(Service(service)));
+}
+
 /// A stand-in for an OpenAI-compatible server on this computer: it answers
 /// every chat completion with `server-<target>:<text>` for the model it was
 /// asked, and keeps the header and body of each request.
@@ -2206,6 +2235,7 @@ fn server_settings(url: &str) -> Settings {
     let mut settings = settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::AltEnter);
     settings.experimental.translation_backend = cayenchat_storage::TranslationBackend::External;
     settings.experimental.translation_server_url = url.into();
+    settings.experimental.translation_server_allowed_url = url.into();
     settings.experimental.translation_server_model = " plamo-translate ".into();
     settings
 }
@@ -2214,30 +2244,12 @@ fn server_settings(url: &str) -> Settings {
 /// model file on this computer and `key` in the credential store.
 fn open_server_chat<'a>(
     cx: &'a mut TestAppContext,
-    mut settings: Settings,
+    settings: Settings,
     key: Option<&str>,
 ) -> (Entity<ChatWindow>, &'a mut VisualTestContext) {
-    if key.is_some() {
-        settings.experimental.translation_server_key_saved = true;
-        settings.experimental.translation_server_key_url = settings
-            .experimental
-            .translation_server_url
-            .trim()
-            .to_owned();
-    }
+    start_server_service(cx, &settings, key);
     cx.update(|cx| {
-        let store = crate::secrets::install_memory(cx);
-        if let Some(key) = key {
-            store
-                .set(
-                    &cayenchat_storage::SecretKey::TranslationServerKey,
-                    &crate::translation::bind_key(
-                        settings.experimental.translation_server_url.trim(),
-                        key,
-                    ),
-                )
-                .unwrap();
-        }
+        crate::secrets::install_memory(cx);
         cx.set_global(crate::theme::Theme::new(
             cayenchat_storage::ThemeMode::Light,
             gpui::WindowAppearance::Light,
@@ -2393,6 +2405,15 @@ fn a_key_saved_in_the_settings_is_used_from_the_next_request(cx: &mut TestAppCon
     save_key_in_settings(form, &server.url, "sk-first", cx);
     ipc_answer(&chat, Command::Translate(ipc_request("二")), cx).unwrap();
     assert!(server.last().0.contains("Bearer sk-first"));
+    // The key went to the service only, not to this app's store or file.
+    let kept = cx.update(|_, cx| crate::secrets::store(cx));
+    assert!(
+        !kept
+            .contains(&cayenchat_storage::SecretKey::TranslationServerKey)
+            .unwrap()
+    );
+    let file = crate::settings_file::load().unwrap().unwrap();
+    assert!(!serde_json::to_string(&file).unwrap().contains("sk-first"));
     // And a new one from the next request.
     save_key_in_settings(form, &server.url, "sk-new", cx);
     ipc_answer(&chat, Command::Translate(ipc_request("三")), cx).unwrap();
@@ -2409,28 +2430,20 @@ fn a_key_saved_in_the_settings_is_used_from_the_next_request(cx: &mut TestAppCon
 fn a_key_is_only_saved_for_an_address_that_can_be_used_and_only_sent_there(
     cx: &mut TestAppContext,
 ) {
-    use cayenchat_storage::SecretKey;
     use cayenchat_translate::ipc::Command;
     let (one, two) = (FakeServer::start(), FakeServer::start());
     let settings = server_settings(&two.url);
     let _file = crate::settings_file::TestFile::with(&settings);
     let (chat, cx) = open_server_chat(cx, settings.clone(), Some("sk-two"));
     let form = open_server_settings(&settings, cx);
-    let stored = |cx: &mut VisualTestContext| {
-        cx.update(|_, cx| crate::secrets::store(cx))
-            .get(&SecretKey::TranslationServerKey)
-            .unwrap()
-            .unwrap()
-            .expose()
-            .to_owned()
-    };
-    let before = stored(cx);
+    let client = crate::translate_daemon::daemon().unwrap().0;
+    let before = client.server().unwrap();
     // An address the settings refuse: neither the key nor the address is
     // saved.
     let rejected = format!("{}?api_key=x", one.url);
     let said = save_key_in_settings(form, &rejected, "sk-new", cx);
     assert!(said.is_some_and(|said| !said.contains("sk-new")));
-    assert_eq!(stored(cx), before);
+    assert_eq!(client.server().unwrap(), before);
     let file = crate::settings_file::load().unwrap().unwrap();
     assert_eq!(file.experimental.translation_server_url, two.url);
     // Back at the address the old key was saved for: that key goes there,
@@ -2445,20 +2458,72 @@ fn a_key_is_only_saved_for_an_address_that_can_be_used_and_only_sent_there(
     save_key_in_settings(form, &one.url, "sk-one", cx);
     let file = crate::settings_file::load().unwrap().unwrap();
     assert_eq!(file.experimental.translation_server_url, one.url);
-    assert_eq!(file.experimental.translation_server_key_url, one.url);
     ipc_answer(&chat, Command::Translate(ipc_request("二")), cx).unwrap();
     assert!(one.last().0.contains("Bearer sk-one"));
     // Moved to the other address afterwards: no key goes there.
     let mut moved = settings.clone();
     moved.experimental = file.experimental.clone();
-    moved.experimental.translation_server_url = two.url.clone();
+    moved.experimental.translation_server_allowed_url = two.url.clone();
     chat.update(cx, |chat, cx| {
         chat.apply_translation_settings(&moved.experimental, cx)
     });
     let asked = two.count();
-    ipc_answer(&chat, Command::Translate(ipc_request("三")), cx).unwrap();
-    assert_eq!(two.count(), asked + 1);
-    assert!(!two.last().0.contains("Authorization"));
+    assert_eq!(
+        ipc_answer(&chat, Command::Translate(ipc_request("三")), cx),
+        Err(cayenchat_translate::ipc::Reason::Server)
+    );
+    assert_eq!(two.count(), asked);
+}
+
+#[gpui::test]
+fn an_address_is_allowed_by_applying_it_not_by_typing_it(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::{Command, Reason};
+    let (one, two) = (FakeServer::start(), FakeServer::start());
+    let settings = server_settings(&one.url);
+    let _file = crate::settings_file::TestFile::with(&settings);
+    let (chat, cx) = open_server_chat(cx, settings.clone(), None);
+    // The other product points the shared service elsewhere.
+    let client = crate::translate_daemon::daemon().unwrap().0;
+    client
+        .apply_server(&two.url, "plamo-translate", None)
+        .unwrap();
+    let form = open_server_settings(&settings, cx);
+    let type_into = |id: &'static str, text: &str, cx: &mut VisualTestContext| {
+        form.update(cx, |form, _, cx| {
+            form.settings
+                .item_field(id)
+                .unwrap()
+                .update(cx, |field, cx| field.set_text(text, cx));
+            form.autosave_now(None, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    // The same address typed in, and saved as the settings are while typing.
+    type_into("translation-server-url", &two.url, cx);
+    let file = crate::settings_file::load().unwrap().unwrap();
+    assert_eq!(file.experimental.translation_server_url, two.url);
+    assert_eq!(file.experimental.translation_server_allowed_url, one.url);
+    assert_eq!(
+        ipc_answer(&chat, Command::Translate(ipc_request("一")), cx),
+        Err(Reason::Server)
+    );
+    // An apply that is refused, here for its empty model, allows nothing and
+    // leaves the other product's server.
+    type_into("translation-server-model", "  ", cx);
+    let before = client.server().unwrap();
+    let said = save_key_in_settings(form, &two.url, "sk-new", cx);
+    assert!(said.is_some());
+    assert_eq!(client.server().unwrap(), before);
+    let file = crate::settings_file::load().unwrap().unwrap();
+    assert_eq!(file.experimental.translation_server_allowed_url, one.url);
+    assert_eq!(two.count(), 0);
+    // Applied: now it is allowed.
+    type_into("translation-server-model", "plamo-translate", cx);
+    save_key_in_settings(form, &two.url, "sk-new", cx);
+    ipc_answer(&chat, Command::Translate(ipc_request("二")), cx).unwrap();
+    assert_eq!(two.count(), 1);
+    assert_eq!(one.count(), 0);
 }
 
 #[gpui::test]
@@ -2470,15 +2535,19 @@ fn a_key_stored_for_another_address_is_not_sent(cx: &mut TestAppContext) {
     let mut settings = server_settings(&server.url);
     settings.experimental.translation_server_key_saved = true;
     settings.experimental.translation_server_key_url = server.url.clone();
-    let (chat, cx) = open_server_chat(cx, settings, None);
-    cx.update(|_, cx| {
-        crate::secrets::store(cx)
-            .set(
-                &cayenchat_storage::SecretKey::TranslationServerKey,
-                &crate::translation::bind_key("https://elsewhere.example/v1", "sk-other"),
-            )
-            .unwrap();
-    });
+    let (chat, cx) = open_server_chat(cx, settings.clone(), None);
+    let client = crate::translate_daemon::daemon().unwrap().0;
+    client
+        .apply_server(
+            "https://elsewhere.example/v1",
+            "plamo-translate",
+            Some(("sk-other", CredentialBackendKind::System)),
+        )
+        .unwrap();
+    client
+        .apply_server(&server.url, "plamo-translate", None)
+        .unwrap();
+    assert_eq!(client.server().unwrap().key, KeyStatus::ForOtherUrl);
     ipc_answer(&chat, Command::Translate(ipc_request("一")), cx).unwrap();
     assert!(!server.last().0.contains("Authorization"));
 }
@@ -2503,18 +2572,19 @@ fn a_server_that_cannot_be_reached_is_said_so(cx: &mut TestAppContext) {
 fn a_server_that_is_not_set_up_is_never_asked(cx: &mut TestAppContext) {
     use cayenchat_translate::ipc::{Command, Reason};
     let server = FakeServer::start();
-    // Plain http to another computer, a missing model, and no address.
-    for (url, model) in [
-        ("http://192.0.2.1:8080", "plamo-translate"),
+    // Plain http to another computer, no address applied, and a field with
+    // an address that was never applied.
+    for (typed, allowed) in [
+        ("http://192.0.2.1:8080", "http://192.0.2.1:8080"),
+        ("", ""),
         (server.url.as_str(), ""),
-        ("", "plamo-translate"),
     ] {
-        let mut settings = server_settings(url);
-        settings.experimental.translation_server_model = model.into();
+        let mut settings = server_settings(typed);
+        settings.experimental.translation_server_allowed_url = allowed.into();
         let (chat, cx) = open_server_chat(cx, settings, None);
         assert!(!chat.read_with(cx, |chat, _| chat.translation.ready()));
         let answer = ipc_answer(&chat, Command::Translate(ipc_request("こんにちは")), cx);
-        assert_eq!(answer, Err(Reason::Server), "{url} {model}");
+        assert_eq!(answer, Err(Reason::Server), "{typed} {allowed}");
     }
     assert_eq!(server.count(), 0);
 }

@@ -28,6 +28,7 @@ fn main() -> ExitCode {
         translator,
         &arguments.models,
         arguments.idle,
+        std::sync::Arc::new(cayenchat_storage::CredentialStore::open),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         // Another daemon has the endpoint, which is what the caller wants.

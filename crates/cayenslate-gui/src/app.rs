@@ -44,10 +44,6 @@ pub struct Cayenslate {
     panels_aside: Vec<WindowHandle<Panel<Cayenslate>>>,
     settings_window: Option<WindowHandle<SettingsView>>,
     last_panel_request: Option<Instant>,
-    /// A credential write is running (see `write_key`).
-    key_busy: bool,
-    /// The program is to end as soon as `key_busy` is over.
-    quit_pending: bool,
     door: CancelToken,
     _listening: Option<Listening>,
     /// The copy-twice helper, while its setting is on.
@@ -103,8 +99,6 @@ impl Cayenslate {
             panels_aside: Vec::new(),
             settings_window: None,
             last_panel_request: None,
-            key_busy: false,
-            quit_pending: false,
             door: CancelToken::new(),
             _listening: None,
             copy_helper: None,
@@ -131,8 +125,6 @@ impl Cayenslate {
             panels_aside: Vec::new(),
             settings_window: None,
             last_panel_request: None,
-            key_busy: false,
-            quit_pending: false,
             door: CancelToken::new(),
             _listening: None,
             copy_helper: None,
@@ -330,65 +322,10 @@ impl Cayenslate {
         })
     }
 
-    /// Writes (or, with `key_url` `None`, deletes) the API key in the
-    /// credential store and notes the result in the settings. The settings
-    /// are changed here, not by the settings window, so a window closed
-    /// meanwhile cannot leave the store and the settings disagreeing. One
-    /// write at a time: `None` when another is running. The result is sent
-    /// to `done` if anyone still waits for it.
-    pub fn write_key(
-        &mut self,
-        write: impl FnOnce() -> Result<(), cayenchat_storage::CredentialError> + Send + 'static,
-        key_url: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> Option<futures_channel::oneshot::Receiver<Result<(), String>>> {
-        if self.key_busy {
-            return None;
-        }
-        self.key_busy = true;
-        let writing = cx.background_executor().spawn(async move { write() });
-        let (done, result) = futures_channel::oneshot::channel();
-        cx.spawn(async move |this, cx| {
-            let written = writing.await;
-            let outcome = this
-                .update(cx, |this, cx| {
-                    this.key_busy = false;
-                    let result = match written {
-                        Ok(()) => {
-                            let saved = key_url.is_some();
-                            this.change_settings(
-                                true,
-                                |settings| {
-                                    settings.server_key_saved = saved;
-                                    settings.server_key_url = key_url.unwrap_or_default();
-                                },
-                                cx,
-                            )
-                        }
-                        Err(error) => Err(error.to_string()),
-                    };
-                    // A quit asked for meanwhile waits for the settings to
-                    // match the store.
-                    if this.quit_pending {
-                        cx.quit();
-                    }
-                    result
-                })
-                .unwrap_or(Ok(()));
-            let _ = done.send(outcome);
-        })
-        .detach();
-        Some(result)
-    }
-
-    /// Ends the program, once a credential write that is running has put its
-    /// result in the settings. Every way out goes through here.
+    /// Ends the program. Shared server changes are committed to the service
+    /// before the settings window reports success.
     pub fn quit(&mut self, cx: &mut Context<Self>) {
-        if self.key_busy {
-            self.quit_pending = true;
-        } else {
-            cx.quit();
-        }
+        cx.quit();
     }
 
     /// The files of the models were looked at again.

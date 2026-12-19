@@ -7,16 +7,17 @@
 
 use std::rc::Rc;
 
-use cayenchat_storage::{CredentialStore, SecretKey, TranslationBackend, bind_translation_key};
+use cayenchat_storage::TranslationBackend;
 use cayenchat_translate::ModelId;
-use cayenchat_translate::daemon::{Failure, ModelError, ModelStatus, Update};
+use cayenchat_translate::daemon::Update;
+use cayenchat_translate::daemon::{Failure, ModelError, ModelStatus};
 use cayenchat_translate::download::{Phase, Progress};
 use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA};
 use cayenchat_translate::openai::{self, ServerUrlError};
 use cayenchat_translate_ui::copy_helper;
 use cayenchat_translate_ui::kit::{self, KeyControls, ServerRows, ServerState};
 use cayenchat_translate_ui::models::{self, Follow, Operation};
-use cayenchat_translate_ui::service::{self, Shared};
+use cayenchat_translate_ui::service::{self, ServerView, Shared};
 use cayenchat_translate_ui::settings::{
     ModelActionHandler, ModelEntry, ModelRowLabels, ModelState, ModelStatusTexts, ServerField,
     ServerKeyStatus, ServerSettings, model_row, model_status, size_text,
@@ -51,6 +52,8 @@ pub struct SettingsView {
     /// The default model and the device, which the daemon keeps and
     /// CayenChat shows too (D131).
     service: Shared,
+    /// The service's server and whether a key is saved for it.
+    server: ServerView,
     /// How this window looks at the daemon's models, which it gets, checks
     /// and removes (D131): a download goes on in the daemon when this window
     /// closes.
@@ -209,6 +212,7 @@ impl SettingsView {
             ),
             feedback: None,
             service: Shared::default(),
+            server: ServerView::default(),
             following: Follow::default(),
             focus,
             app,
@@ -229,6 +233,7 @@ impl SettingsView {
     /// have changed since this one last looked.
     fn reading_service(&mut self, cx: &mut Context<Self>) {
         self.ask_service(Update::default(), cx);
+        self.refresh_server(cx);
         self.look_at_models(cx);
     }
 
@@ -248,6 +253,22 @@ impl SettingsView {
         if let Some(service) = Self::model_service() {
             models::refresh(self, service, Self::models_host(), cx);
         }
+    }
+
+    fn refresh_server(&mut self, cx: &mut Context<Self>) {
+        let Some((client, _)) = backend::daemon() else {
+            self.server = ServerView::Failed;
+            return;
+        };
+        service::server_request(
+            client,
+            |client| client.server(),
+            |this: &mut Self, result, cx| {
+                this.server.answered(result);
+                cx.notify();
+            },
+            cx,
+        );
     }
 
     /// Sends `update` to the daemon and, with its answer, the app's own copy
@@ -542,102 +563,102 @@ impl SettingsView {
 
     // ----- the external server -----
 
-    /// Saves the address and model ID of the server fields. Not when the
-    /// address is unusable: nothing is written then.
-    fn apply_server(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Makes the address and model ID of the server fields the service's,
+    /// with `key` saved for that address; this product's own setting, which
+    /// is the destination it allows, takes the same values. Nothing is
+    /// written when the address is unusable or the model is empty.
+    fn apply_server(&mut self, key: Option<String>, cx: &mut Context<Self>) {
         let i18n = self.i18n(cx);
         let url = self.url.read(cx).text().trim().to_owned();
         let model = self.server_model.read(cx).text().trim().to_owned();
-        if let Some(problem) = url_problem(&url) {
-            self.feedback = Some(i18n.text(problem));
+        let problem = url_problem(&url)
+            .or_else(|| model.is_empty().then_some("translation_server_not_set_up"));
+        let (None, Some((client, _))) = (problem, backend::daemon()) else {
+            self.feedback = Some(i18n.text(problem.unwrap_or("cayenslate_no_daemon")));
             cx.notify();
-            return false;
-        }
-        self.change(
-            true,
-            |settings| {
-                settings.server_url = url;
-                settings.server_model = model;
+            return;
+        };
+        let store = self.settings(cx).credential_backend;
+        let with_key = key.is_some();
+        let (allowed_url, allowed_model) = (url.clone(), model.clone());
+        service::server_request(
+            client,
+            move |client| {
+                let key = key.as_deref().map(|key| (key, store));
+                client.apply_server(&url, &model, key)
+            },
+            move |this: &mut Self, result, cx| {
+                let i18n = this.i18n(cx);
+                match result {
+                    Ok(state) => {
+                        this.server = ServerView::Read(state);
+                        this.change(
+                            true,
+                            move |settings| {
+                                settings.server_url = allowed_url;
+                                settings.server_model = allowed_model;
+                            },
+                            cx,
+                        );
+                        if with_key {
+                            this.key.update(cx, |field, cx| field.set_text("", cx));
+                        }
+                        // What kept the settings from being saved stays said.
+                        if this.feedback.is_none() {
+                            this.feedback = Some(i18n.text(if with_key {
+                                "translation_server_key_saved_feedback"
+                            } else {
+                                "cayenslate_server_applied"
+                            }));
+                        }
+                    }
+                    Err(_) => {
+                        this.refresh_server(cx);
+                        this.feedback = Some(i18n.text("translation_server_apply_failed"));
+                    }
+                }
+                cx.notify();
             },
             cx,
         );
-        if self.feedback.is_none() {
-            self.feedback = Some(i18n.text("cayenslate_server_applied"));
-        }
-        cx.notify();
-        true
     }
 
     fn save_key(&mut self, cx: &mut Context<Self>) {
-        let i18n = self.i18n(cx);
         let key = self.key.read(cx).text().trim().to_owned();
         if key.is_empty() {
-            self.feedback = Some(i18n.text("translation_server_key_required"));
+            self.feedback = Some(self.i18n(cx).text("translation_server_key_required"));
             cx.notify();
             return;
         }
-        // The key belongs to the address it is saved with.
-        if !self.apply_server(cx) {
-            return;
-        }
-        let url = self.settings(cx).server_url;
-        let backend = self.settings(cx).credential_backend;
-        let secret = bind_translation_key(&url, &key);
-        self.key_written(
-            move || CredentialStore::open(backend).set(&SecretKey::CayenslateServerKey, &secret),
-            Some(url),
-            cx,
-        );
+        self.apply_server(Some(key), cx);
     }
 
     fn delete_key(&mut self, cx: &mut Context<Self>) {
-        let backend = self.settings(cx).credential_backend;
-        self.key_written(
-            move || CredentialStore::open(backend).delete(&SecretKey::CayenslateServerKey),
-            None,
-            cx,
-        );
-    }
-
-    /// The application writes the key and notes it in the settings, whether
-    /// this window is still open or not; the window only shows the outcome.
-    fn key_written(
-        &mut self,
-        write: impl FnOnce() -> Result<(), cayenchat_storage::CredentialError> + Send + 'static,
-        key_url: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let saved = key_url.is_some();
-        let started = self
-            .app
-            .update(cx, |app, cx| app.write_key(write, key_url, cx))
-            .ok()
-            .flatten();
-        let Some(result) = started else {
-            // Another write is still running.
+        // The key this window was shown: one saved since, such as by the
+        // other product, is not deleted.
+        let (Some(state), Some((client, _))) = (self.server.state(), backend::daemon()) else {
             return;
         };
-        cx.spawn(async move |this, cx| {
-            let Ok(result) = result.await else { return };
-            let _ = this.update(cx, |this, cx| {
+        let revision = state.server.key_revision;
+        service::server_request(
+            client,
+            move |client| client.delete_server_key(revision),
+            |this: &mut Self, result, cx| {
                 let i18n = this.i18n(cx);
-                this.feedback = Some(match result {
-                    Ok(()) => {
-                        if saved {
-                            this.key.update(cx, |field, cx| field.set_text("", cx));
-                        }
-                        i18n.text(if saved {
-                            "translation_server_key_saved_feedback"
-                        } else {
-                            "translation_server_key_deleted_feedback"
-                        })
+                this.feedback = Some(i18n.text(match result {
+                    Ok(state) => {
+                        this.server = ServerView::Read(state);
+                        "translation_server_key_deleted_feedback"
                     }
-                    Err(error) => error,
-                });
+                    Err(_) => {
+                        this.refresh_server(cx);
+                        "translation_server_apply_failed"
+                    }
+                }));
                 cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     // ----- drawing -----
@@ -838,6 +859,24 @@ impl SettingsView {
             i18n.text("translation_server_privacy"),
             true,
         )];
+        let shared_status = match &self.server {
+            ServerView::Reading => i18n.text("translation_server_reading"),
+            ServerView::Failed => i18n.text("translation_server_unreadable"),
+            ServerView::Read(state) => match service::shown_server(state) {
+                Some([url, model]) => i18n.format(
+                    "translation_server_shared_status",
+                    &[("url", &url), ("model", &model)],
+                ),
+                None => i18n.text("translation_server_shared_status_none"),
+            },
+        };
+        // Said of the key only once the service has answered.
+        let key_unavailable = i18n.text(match self.server {
+            ServerView::Reading => "translation_server_reading",
+            ServerView::Failed => "translation_server_unreadable",
+            ServerView::Read(_) => "translation_server_key_unavailable",
+        });
+        items.push(Self::note(this, shared_status, false));
         let url = field(
             "url",
             "translation_server_url",
@@ -859,17 +898,11 @@ impl SettingsView {
                 key_missing: i18n.text("translation_server_key_none").into(),
                 key_current: i18n.text("translation_server_key_saved").into(),
                 key_other: i18n.text("translation_server_key_other_address").into(),
+                key_unavailable: key_unavailable.into(),
                 field_width: px(320.),
                 state: Rc::new(|this, cx| {
                     let i18n = this.i18n(cx);
-                    let settings = this.settings(cx);
-                    let key = match settings.key_url() {
-                        Some(url) if url == settings.server_url.trim() => {
-                            ServerKeyStatus::ForCurrentUrl
-                        }
-                        Some(_) => ServerKeyStatus::ForOtherUrl,
-                        None => ServerKeyStatus::Missing,
-                    };
+                    let key = this.server.key();
                     let warning = url_problem(this.url.read(cx).text()).or_else(|| {
                         this.server_model
                             .read(cx)
@@ -897,7 +930,7 @@ impl SettingsView {
                             .tab_index(0)
                             .child(apply.clone())
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.apply_server(cx);
+                                this.apply_server(None, cx);
                             })),
                     )
                     .into_any_element()
@@ -917,8 +950,11 @@ impl SettingsView {
                 input: self.key.clone(),
                 width: px(320.),
                 save: i18n.text("translation_server_key_save").into(),
-                delete: (settings.key_status() != ServerKeyStatus::Missing)
-                    .then(|| i18n.text("translation_server_key_delete").into()),
+                delete: matches!(
+                    settings.key_status(),
+                    ServerKeyStatus::ForCurrentUrl | ServerKeyStatus::ForOtherUrl
+                )
+                .then(|| i18n.text("translation_server_key_delete").into()),
                 hint: Some(i18n.text("translation_server_key_hint").into()),
                 save_action: Box::new(cx.listener(|this, _, _, cx| this.save_key(cx))),
                 delete_action: Box::new(cx.listener(|this, _, _, cx| this.delete_key(cx))),

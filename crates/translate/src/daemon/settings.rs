@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use cayenchat_storage::CredentialBackendKind;
 use serde_json::{Value, json};
 
 use crate::{Device, ModelId};
@@ -19,7 +20,12 @@ use crate::{Device, ModelId};
 pub(super) const FILE: &str = "translation-service-v2.json";
 
 /// Longest file read; a larger one is not the daemon's.
-const MAX_BYTES: u64 = 4096;
+const MAX_BYTES: u64 = 8192;
+
+/// Longest server address and model name taken (bytes), so that the file
+/// stays below [`MAX_BYTES`] whatever they hold.
+pub(super) const MAX_URL_BYTES: usize = 512;
+pub(super) const MAX_MODEL_BYTES: usize = 256;
 
 /// The lock file beside it: writers hold it from reading to replacing.
 const LOCK: &str = "translation-service-v2.lock";
@@ -73,6 +79,130 @@ pub struct Update {
     pub device: Option<DeviceChoice>,
 }
 
+/// The external server (D131): where it is and which model it is asked for.
+/// Saving them sends nothing; each product allows a destination of its own
+/// before a request goes there. The API key is not here, it is in the
+/// credential store.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerSettings {
+    /// The address as typed (trimmed); empty when none is set.
+    pub url: String,
+    pub model: String,
+    /// The credential store the saved key is in; `None` without a key. The
+    /// daemon's own note: it is not in the answer to a client.
+    pub(super) key_store: Option<CredentialBackendKind>,
+    /// Counts the keys saved, so that a client can name the one it was
+    /// shown when it deletes it. It says nothing about the key itself.
+    pub key_revision: u64,
+}
+
+/// The address and model of an apply, trimmed; `None` unless both are there
+/// and can be taken (see [`usable_url`], [`usable_model`]). An incomplete
+/// server would stop the other product's working one.
+pub(super) fn checked_server(url: &str, model: &str) -> Option<(String, String)> {
+    let (url, model) = (url.trim(), model.trim());
+    let complete = !url.is_empty() && !model.is_empty();
+    (complete && usable_url(url) && usable_model(model)).then(|| (url.to_owned(), model.to_owned()))
+}
+
+/// An address the service keeps: none, or one the external backend accepts
+/// (D116, D117), of a length that keeps the file small.
+fn usable_url(url: &str) -> bool {
+    url.is_empty()
+        || (url.len() <= MAX_URL_BYTES
+            && !url.chars().any(char::is_control)
+            && crate::openai::destination(url).is_ok())
+}
+
+/// A model name the service keeps: one line of a bounded length.
+fn usable_model(model: &str) -> bool {
+    model.len() <= MAX_MODEL_BYTES && !model.chars().any(char::is_control)
+}
+
+impl ServerSettings {
+    /// The text of the answer to `server`, with the key's `status`: one
+    /// `name=value` per line. The values hold no line break (checked on the
+    /// way in).
+    pub(super) fn to_text(&self, key: KeyStatus) -> String {
+        format!(
+            "url={}\nmodel={}\nkey={}\nrevision={}\n",
+            self.url,
+            self.model,
+            key.code(),
+            self.key_revision
+        )
+    }
+}
+
+/// Whether an API key is saved, as far as a client may learn it: never the
+/// key itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyStatus {
+    /// None is saved.
+    #[default]
+    None,
+    /// One is saved for the address in the settings.
+    ForCurrentUrl,
+    /// One is saved, for another address: it is not sent to this one.
+    ForOtherUrl,
+    /// The credential store could not be read; saved state is unknown.
+    Unavailable,
+}
+
+impl KeyStatus {
+    pub(super) const fn code(self) -> &'static str {
+        match self {
+            KeyStatus::None => "none",
+            KeyStatus::ForCurrentUrl => "saved",
+            KeyStatus::ForOtherUrl => "other-url",
+            KeyStatus::Unavailable => "unavailable",
+        }
+    }
+
+    pub(super) fn from_code(code: &str) -> Option<Self> {
+        [
+            Self::None,
+            Self::ForCurrentUrl,
+            Self::ForOtherUrl,
+            Self::Unavailable,
+        ]
+        .into_iter()
+        .find(|status| status.code() == code)
+    }
+}
+
+/// What `server` answers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerState {
+    /// The address and model the service holds.
+    pub server: ServerSettings,
+    pub key: KeyStatus,
+}
+
+impl ServerState {
+    pub(super) fn from_text(text: &str) -> Option<Self> {
+        let (mut url, mut model, mut key, mut revision) = (None, None, None, None);
+        for line in text.lines() {
+            match line.split_once('=')? {
+                ("url", value) => url = Some(value.to_owned()),
+                ("model", value) => model = Some(value.to_owned()),
+                ("key", value) => key = Some(KeyStatus::from_code(value)?),
+                ("revision", value) => revision = Some(value.parse().ok()?),
+                _ => return None,
+            }
+        }
+        Some(Self {
+            server: ServerSettings {
+                url: url?,
+                model: model?,
+                key_store: None,
+                key_revision: revision?,
+            },
+            key: key?,
+        })
+    }
+}
+
 impl Settings {
     /// These settings with `update` applied.
     pub fn with(self, update: Update) -> Self {
@@ -124,18 +254,29 @@ impl Store {
     /// What the file says. A missing, unreadable or odd file is the defaults,
     /// item by item: a value that is not one of the known ones is ignored.
     pub(super) fn load(&self) -> Settings {
+        self.load_all().0
+    }
+
+    /// The external server the file says: empty where it says none. An
+    /// address that is not usable counts as none.
+    pub(super) fn load_server(&self) -> ServerSettings {
+        self.load_all().1
+    }
+
+    fn load_all(&self) -> (Settings, ServerSettings) {
         let mut settings = Settings::default();
+        let mut server = ServerSettings::default();
         let Ok(file) = fs::File::open(&self.path) else {
-            return settings;
+            return (settings, server);
         };
         let mut bytes = Vec::new();
         if file.take(MAX_BYTES + 1).read_to_end(&mut bytes).is_err()
             || bytes.len() as u64 > MAX_BYTES
         {
-            return settings;
+            return (settings, server);
         }
         let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
-            return settings;
+            return (settings, server);
         };
         if let Some(model) = map
             .get("model")
@@ -151,7 +292,20 @@ impl Store {
         {
             settings.device = device;
         }
-        settings
+        // Each item on its own: a model that is not usable leaves the address.
+        let text = |name: &str| map.get(name).and_then(Value::as_str).map(str::trim);
+        if let Some(url) = text("server_url").filter(|url| usable_url(url)) {
+            server.url = url.to_owned();
+        }
+        if let Some(model) = text("server_model").filter(|model| usable_model(model)) {
+            server.model = model.to_owned();
+        }
+        server.key_store = text("server_key_store").and_then(super::store_from_code);
+        server.key_revision = map
+            .get("server_key_revision")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        (settings, server)
     }
 
     /// Applies `update` to what the file says now and saves the result when
@@ -161,6 +315,50 @@ impl Store {
         if update == Update::default() {
             return Ok(self.load());
         }
+        self.modify(|settings, server| (settings.with(update), server))
+            .map(|(settings, _)| settings)
+    }
+
+    /// Makes `url` and `model` (see [`checked_server`]) the server's, in one
+    /// write with the store a key was just saved in, which counts that key;
+    /// `None` leaves the note of an earlier key as it is.
+    pub(super) fn set_server(
+        &self,
+        url: String,
+        model: String,
+        key_store: Option<CredentialBackendKind>,
+    ) -> io::Result<()> {
+        self.modify(|settings, server| {
+            let key_revision = server
+                .key_revision
+                .wrapping_add(u64::from(key_store.is_some()));
+            let server = ServerSettings {
+                url,
+                model,
+                key_store: key_store.or(server.key_store),
+                key_revision,
+            };
+            (settings, server)
+        })
+        .map(drop)
+    }
+
+    /// Notes that there is no saved key any more.
+    pub(super) fn forget_key_store(&self) -> io::Result<()> {
+        self.modify(|settings, mut server| {
+            server.key_store = None;
+            (settings, server)
+        })
+        .map(drop)
+    }
+
+    /// Changes what the file says now by `change` and saves the result when
+    /// it differs, under the lock; what `change` leaves alone is what the
+    /// file has now, whatever the caller saw before.
+    fn modify(
+        &self,
+        change: impl FnOnce(Settings, ServerSettings) -> (Settings, ServerSettings),
+    ) -> io::Result<(Settings, ServerSettings)> {
         if let Some(directory) = self.path.parent() {
             fs::create_dir_all(directory)?;
         }
@@ -171,21 +369,25 @@ impl Store {
             .open(&self.lock)?;
         // Given back when `lock` is closed, also if the process ends.
         lock.lock()?;
-        let before = self.load();
-        let after = before.with(update);
+        let before = self.load_all();
+        let after = change(before.0, before.1.clone());
         if after != before {
-            self.save(after)?;
+            self.save(&after.0, &after.1)?;
         }
         Ok(after)
     }
 
-    /// Writes `settings` whole, through a file of its own that replaces the
+    /// Writes the settings whole, through a file of its own that replaces the
     /// old one, so that a crash leaves one or the other. The caller holds the
     /// lock, so the name can be fixed.
-    fn save(&self, settings: Settings) -> io::Result<()> {
+    fn save(&self, settings: &Settings, server: &ServerSettings) -> io::Result<()> {
         let text = json!({
             "model": settings.model.code(),
             "device": settings.device.code(),
+            "server_url": server.url,
+            "server_model": server.model,
+            "server_key_store": server.key_store.map(super::store_code),
+            "server_key_revision": server.key_revision,
         })
         .to_string();
         let partial = self.path.with_extension("json.part");

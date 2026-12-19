@@ -60,6 +60,24 @@ pub(crate) fn daemon(
     + Sync
     + 'static,
 ) -> FakeDaemon {
+    // No key is saved, so no store is opened.
+    daemon_with_credentials(
+        translate,
+        std::sync::Arc::new(cayenchat_storage::CredentialStore::open),
+    )
+}
+
+/// [`daemon`] keeping its API key in the store `credentials` opens.
+pub(crate) fn daemon_with_credentials(
+    translate: impl Fn(
+        &cayenchat_translate::Request,
+        &cayenchat_translate::CancelToken,
+    ) -> Result<String, cayenchat_translate::Error>
+    + Send
+    + Sync
+    + 'static,
+    credentials: cayenchat_translate::daemon::OpenCredentials,
+) -> FakeDaemon {
     use cayenchat_translate::daemon::{Client, serve};
 
     let directory = tempdir().unwrap();
@@ -78,7 +96,14 @@ pub(crate) fn daemon(
     let models = directory.path().to_owned();
     std::thread::spawn(move || {
         // Left to the end of the test run: it exits only when idle.
-        serve(&at, translator, &models, std::time::Duration::from_secs(60)).unwrap();
+        serve(
+            &at,
+            translator,
+            &models,
+            std::time::Duration::from_secs(60),
+            credentials,
+        )
+        .unwrap();
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     // Until it listens: a client that finds nothing would start a program.

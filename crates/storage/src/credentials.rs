@@ -104,6 +104,10 @@ pub enum SecretKey {
     /// is its own setting, and neither product deletes or replaces the
     /// other's.
     CayenslateServerKey,
+    /// The API key of the external translation server the translation service
+    /// holds (D131). It is the service's own entry: the two products' older
+    /// keys are never read in its place, only copied on the user's choice.
+    TranslationServiceKey,
 }
 
 impl SecretKey {
@@ -171,6 +175,7 @@ impl SecretKey {
             }
             Self::TranslationServerKey => "translation/server/api-key".to_owned(),
             Self::CayenslateServerKey => "cayenslate/server/api-key".to_owned(),
+            Self::TranslationServiceKey => "translation-service/server/api-key".to_owned(),
         }
     }
 }

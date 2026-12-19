@@ -41,6 +41,8 @@ markup5ever = "0.12"
 llama-cpp-2 = { workspace = true, optional = true }
 log = "0.4"
 serde_json.workspace = true
+# The service keeps the external server's API key in the credential store (D131).
+cayenchat-storage = { path = "../storage" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
