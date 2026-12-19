@@ -125,8 +125,6 @@ impl Cayenslate {
             panels_aside: Vec::new(),
             settings_window: None,
             last_panel_request: None,
-            key_busy: false,
-            quit_pending: false,
             door: CancelToken::new(),
             _listening: None,
             copy_helper: None,
