@@ -2375,3 +2375,14 @@ respectively, or 2.11 million and 1.43 million lines per second including receiv
 application. The absolute fan-out cost was 3.27 ms and 5.54 ms per 10,000
 lines. This isolates the app event and replica paths;
 it does not measure IRC transport, serialization or rendering.
+
+## Combined log in time order (2026-12-20, #1732)
+
+Release `perf_baseline::perf_baseline`, Linux x86_64, parent `b773fd08` and
+branch alternating, three runs each. `event_batch_256` medians (parent /
+branch): 1,807 / 1,764, 1,712 / 1,743 and 2,252 / 1,768 µs (the third parent
+run was slow in every scenario). `channel_switch`: 1,857 / 1,737,
+1,787 / 1,695 and 1,661 / 1,798 µs. No difference beyond the noise;
+`Message` stays 120 bytes. The logs in that test are already in time order, so
+it does not measure the sort of a log that is not (at most 2,000 lines, once
+per change of that conversation while it is not selected).
