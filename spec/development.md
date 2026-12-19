@@ -1774,6 +1774,15 @@ check when loaded).
 
 ### Translating from other programs: `cayenslate` (experimental, #1179, D102)
 
+Since the final migration in #1693, CayenChat keeps the standard-input translation
+command but no longer opens a panel. `cayenchat translate --panel` prints how to
+run the standalone Cayenslate executable with `--panel` before reading standard
+input. A `cayenslate` compatibility link made by CayenChat still runs its ordinary
+CLI and cannot open the panel; if an old link shadows the standalone command,
+check its target before removing it or run the standalone executable by its full
+path. The historical details below are superseded where they describe CayenChat
+opening the panel.
+
 While the experimental translation is on, `cayenchat translate` translates
 text with the translation of the app's settings: the daemon (with a downloaded
 model) or the external server. The app need not be running, except for

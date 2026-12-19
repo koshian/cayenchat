@@ -67,13 +67,23 @@ maintaining a separate WebUI snapshot model.
 
 ## D131 — Separate chat translation, the translation window and the engine
 
-**Status:** Planned
+**Status:** Accepted
 
 Follow the [translation service design](translation-service.md). Both clients
 edit one set of engine settings owned by the on-demand daemon. Each product
 authorizes external destinations independently. Only Cayenslate opens the
 general translation window and manages the optional shortcut helper. This
 replaces the settings and clipboard ownership rules of D125 and D129 in stages.
+The final migration (#1693) removes CayenChat's general translation panel,
+copy-helper startup, related settings and inter-product panel handoff. CayenChat
+keeps received-message translation, translate-and-send and its standard CLI;
+`cayenchat translate --panel` reports how to run the standalone Cayenslate
+executable with `--panel` without reading or forwarding the input. The
+`cayenslate` compatibility link made by CayenChat remains for standard input
+translation and cannot open the panel. Old CayenChat copy settings are ignored. See
+[`spec/translation-service.md`](translation-service.md).
+The panel and copy-helper behavior described in the earlier D098, D102 and
+D129 stages is historical and superseded by this final migration.
 
 Stage 1 (#1690, the daemon; the settings rows of both clients are #1707): the
 daemon keeps the default model and the device (CPU, automatic, GPU) in
@@ -5158,8 +5168,10 @@ clipboard-watching helper for macOS and Windows and the "copy and close"
 button of the translation window. D125 (#1527) has since moved the model to a
 daemon of its own, which the command asks itself: it now reads the settings
 (and an external server's key) and needs no running app for `translate`.
-`panel` stays on this door, which also still answers `translate` for a command
-of an earlier version.
+At this stage `panel` stayed on this door, which also answered `translate`
+for a command of an earlier version. D131's final migration (#1693) removes
+this panel door and its command handler from CayenChat; only Cayenslate handles
+`--panel` now.
 
 The app translated for other programs of the same user. The model stayed in
 the app (D098); the command and any helper only hand text over.
@@ -6939,7 +6951,8 @@ uses. Everything else is each product's own. Decided:
   (an error, nothing is overwritten); a lookup then keeps an old entry where
   it is for a later try. `storage/tests/two_programs.rs` runs six processes
   that write at the same moment over one file.
-- **Copy twice: which window opens.** One copy opens one window, and the text
+- **Historical copy-twice behavior (superseded by D131, #1693).** At the time,
+  one copy opened one window, and the text
   goes only to the product whose switch allowed it. The helper
   (`translate-ui`'s `copy_helper`, D102) is shared code, and each product
   starts it from its own executable (`cayenchat copy-helper`,
@@ -6958,14 +6971,17 @@ uses. Everything else is each product's own. Decided:
   (not necessarily the one started first) gets the copies, and the other's switch has no effect until it quits; the
   settings' texts say so. Reason: two watchers would send one copy to both.
   Cost, accepted: a helper waiting for the watch is a process that does
-  nothing; a hotkey (`--key`) is also under the one watch.
-- **A model the other product downloaded or deleted.** Each product reads the
+  nothing; a hotkey (`--key`) was also under the one watch. The final design
+  keeps the shared lock for compatibility with old CayenChat helpers, but only
+  Cayenslate starts a helper. CayenChat no longer has copy-helper settings or
+  a panel door; see [`spec/translation-service.md`](translation-service.md).
+- **Historical panel handoff (superseded by D131, #1693).** Each product reads the
   model directory at its start and when its own settings change it. A panel
   request for a local model checks that model's file first (one stat per
   request) and, when it differs from the cache, reads the directory again, so
-  it goes on or is refused by what is there now, in both directions
-  (`translate_ipc` and Cayenslate's `answer_panel_job`). Nothing is scanned per
-  frame.
+  it went on or was refused by what was there then, in both directions.
+  CayenChat's handoff was removed; Cayenslate checks current model state when
+  serving its panel. Nothing is scanned per frame.
 - **Ending, updating, removing.** Closing one product ends only its own
   processes (the daemon exits idle by itself, D125); the other's window,
   door and settings are untouched. A daemon of another protocol version runs

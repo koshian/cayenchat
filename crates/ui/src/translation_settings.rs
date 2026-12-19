@@ -30,7 +30,7 @@ use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA};
 use cayenchat_translate::openai::{self, ServerUrlError};
 use cayenchat_translate_ui::models::{self, Follow, Operation};
 use gpui::{prelude::*, *};
-use gpui_component::setting::{NumberFieldOptions, SettingField, SettingItem};
+use gpui_component::setting::SettingItem;
 
 use crate::{
     SettingsWindow,
@@ -930,7 +930,6 @@ impl SettingsWindow {
         table(tables::EXPERIMENTAL_TRANSLATE_SEND);
         if models {
             table(tables::EXPERIMENTAL_TRANSLATE_SEND_MODEL);
-            table(tables::EXPERIMENTAL_TRANSLATE_PANEL);
         }
         // A model a use is set to and that is not downloaded: said right
         // here.
@@ -944,52 +943,7 @@ impl SettingsWindow {
                 );
             }
         }
-        items.push(self.animation_item(this));
-        // The shortcut that opens the translation window from another app.
-        items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_COPY_HELPER, this));
-        if cfg!(any(target_os = "macos", target_os = "windows"))
-            && self.settings.values.experimental.copy_helper
-        {
-            items.push(self.copy_key_item(this));
-        }
         items
-    }
-
-    /// The longest time of the translation window's update effects (#1188).
-    fn animation_item(&self, this: &WeakEntity<Self>) -> SettingItem {
-        use cayenchat_storage::{TRANSLATE_ANIMATION_MAX_MS, TRANSLATE_ANIMATION_STEP_MS};
-        let i18n = &self.i18n;
-        let setter = this.clone();
-        SettingItem::new(
-            i18n.text(Key::TranslateAnimationMs),
-            SettingField::number_input(
-                NumberFieldOptions {
-                    min: 0.,
-                    max: f64::from(TRANSLATE_ANIMATION_MAX_MS),
-                    step: f64::from(TRANSLATE_ANIMATION_STEP_MS),
-                },
-                {
-                    // As typed (only kept in range): the field rewrites what
-                    // is being typed with whatever this returns, and what is
-                    // used (`Experimental::animation_ms`) is the same value.
-                    let ms = self
-                        .settings
-                        .values
-                        .experimental
-                        .translate_animation_ms
-                        .min(TRANSLATE_ANIMATION_MAX_MS);
-                    move |_| f64::from(ms)
-                },
-                move |value, cx| {
-                    let _ = setter.update(cx, |this, cx| {
-                        this.settings.values.experimental.translate_animation_ms =
-                            value.clamp(0., f64::from(TRANSLATE_ANIMATION_MAX_MS)) as u32;
-                        cx.notify();
-                    });
-                },
-            ),
-        )
-        .description(i18n.text(Key::TranslateAnimationMsHint))
     }
 
     /// The `cayenslate` link: where it is, and the button that fits it.
@@ -1056,7 +1010,7 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// The models the three uses are set to that are not downloaded and not
+    /// The models the two uses are set to that are not downloaded and not
     /// being downloaded, each once.
     fn missing_selected_models(&self) -> Vec<ModelId> {
         let experimental = &self.settings.values.experimental;
@@ -1064,7 +1018,6 @@ impl SettingsWindow {
         let uses = [
             default,
             experimental.translate_send_model.map_or(default, model_id),
-            experimental.translate_panel_model.map_or(default, model_id),
         ];
         let mut missing = Vec::new();
         for model in uses {
@@ -1436,7 +1389,6 @@ mod tests {
         cx: &mut TestAppContext,
         default: M,
         send: Option<M>,
-        panel: Option<M>,
         on: bool,
     ) -> (Entity<SettingsWindow>, &mut VisualTestContext) {
         crate::support::install_test_globals(cx);
@@ -1444,7 +1396,6 @@ mod tests {
         settings.experimental.translation = on;
         settings.experimental.translation_model = default;
         settings.experimental.translate_send_model = send;
-        settings.experimental.translate_panel_model = panel;
         // Only the 0.8B is on this test's disk.
         put_test_model(ModelId::Plamo0_8b, true);
         let owner = cx.add_window({
@@ -1463,7 +1414,7 @@ mod tests {
         default: M,
         on: bool,
     ) -> (Entity<SettingsWindow>, &mut VisualTestContext) {
-        let (form, cx) = open(cx, default, None, None, on);
+        let (form, cx) = open(cx, default, None, on);
         put_test_model(ModelId::Plamo0_8b, false);
         form.update(cx, |form, _| {
             form.translation.entry_mut(ModelId::Plamo0_8b).installed = false;
@@ -1517,7 +1468,7 @@ mod tests {
         use crate::settings_window::SettingsTab;
         let fake = FakeModels::new();
         with_models(&fake);
-        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, false);
         fake.say(ModelId::Plamo0_8b, true, 0, Work::Idle);
         form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
         cx.run_until_parked();
@@ -1553,7 +1504,7 @@ mod tests {
         use crate::settings_window::SettingsTab;
         let fake = FakeModels::new();
         with_models(&fake);
-        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, false);
         for there in [true, false] {
             fake.say(ModelId::Plamo2b, false, u64::from(there), Work::Idle);
             form.update(cx, |form, cx| {
@@ -1575,7 +1526,7 @@ mod tests {
         use std::time::Duration;
         let fake = FakeModels::new();
         with_models(&fake);
-        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, false);
         fake.say(ModelId::Plamo2b, false, 1, progress());
         let looks = || *fake.looks.lock().unwrap();
         form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
@@ -1623,7 +1574,7 @@ mod tests {
     fn closing_the_window_leaves_the_download_to_the_daemon(cx: &mut TestAppContext) {
         let fake = FakeModels::new();
         with_models(&fake);
-        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, false);
         form.update(cx, |form, cx| {
             form.ask_model_license(ModelId::Plamo2b, cx);
             form.accept_translation_license(ModelId::Plamo2b, cx);
@@ -1636,7 +1587,7 @@ mod tests {
 
     #[gpui::test]
     fn a_model_lost_during_a_download_is_seen_with_the_new_one(cx: &mut TestAppContext) {
-        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, false);
         form.update(cx, |form, cx| {
             downloading(form, ModelId::Plamo2b, cx);
             // One look tells both: the old model is gone and the new one is
@@ -1796,7 +1747,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         // Off with a model there: removing it records that there was one.
-        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, false);
         form.update(cx, |form, cx| {
             remove(form, ModelId::Plamo0_8b, cx);
             finish(form, ModelId::Plamo0_8b, Ended::Installed, cx);
@@ -1823,7 +1774,7 @@ mod tests {
         // The default is not there but another model is.
         let fake = FakeModels::new();
         with_models(&fake);
-        let (form, cx) = open(cx, M::Plamo8b, None, None, false);
+        let (form, cx) = open(cx, M::Plamo8b, None, false);
         form.update(cx, |form, cx| {
             downloading(form, ModelId::Plamo8b, cx);
             form.toggle_translation(cx);
@@ -1872,7 +1823,7 @@ mod tests {
     #[gpui::test]
     fn the_device_and_where_the_model_runs_are_shown_with_a_model(cx: &mut TestAppContext) {
         use crate::settings_window::SettingsTab;
-        let (form, cx) = open(cx, M::Plamo0_8b, None, None, true);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, true);
         form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
         cx.run_until_parked();
         let rows = |form: &Entity<SettingsWindow>, cx: &mut VisualTestContext| {
@@ -1894,7 +1845,7 @@ mod tests {
         use crate::settings_window::SettingsTab;
         use cayenchat_storage::TranslationDevice;
         use cayenchat_translate::{Language, Request, Translator};
-        let (form, cx) = open(cx, M::Plamo0_8b, None, None, true);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, true);
         // A model loaded on the CPU, before any choice.
         let owner = form.read_with(cx, |form, _| form.owner);
         let (done, loaded) = std::sync::mpsc::channel();
@@ -1937,7 +1888,7 @@ mod tests {
     #[gpui::test]
     fn the_question_opens_below_its_model_and_moves_to_another(cx: &mut TestAppContext) {
         use crate::settings_window::SettingsTab;
-        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, false);
         form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
         cx.run_until_parked();
         crate::support::scroll_settings_to(cx, "translation-model-download-31b");
@@ -1963,7 +1914,7 @@ mod tests {
     fn cancelling_closes_the_license_without_starting_a_download(cx: &mut TestAppContext) {
         use crate::settings_window::SettingsTab;
         use gpui::Modifiers;
-        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, false);
         form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
         cx.run_until_parked();
         form.update(cx, |form, cx| form.ask_model_license(ModelId::Plamo2b, cx));
@@ -1985,7 +1936,7 @@ mod tests {
     fn accepting_starts_the_download_of_that_models_row_only(cx: &mut TestAppContext) {
         let fake = FakeModels::new();
         with_models(&fake);
-        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, false);
         form.update(cx, |form, cx| {
             form.ask_model_license(ModelId::Plamo2b, cx);
             let consent = form.translation.consent.expect("asked");
@@ -2011,7 +1962,7 @@ mod tests {
     fn cancelling_a_download_asks_the_daemon_and_keeps_the_partial_file(cx: &mut TestAppContext) {
         let fake = FakeModels::new();
         with_models(&fake);
-        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, false);
         fake.say(ModelId::Plamo8b, false, 5, progress());
         form.update(cx, |form, cx| form.sync_translation_models(cx));
         cx.run_until_parked();
@@ -2033,7 +1984,7 @@ mod tests {
     fn a_download_the_daemon_cannot_start_says_so(cx: &mut TestAppContext) {
         let fake = FakeModels::new();
         with_models(&fake);
-        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, false);
         fake.refusals
             .lock()
             .unwrap()
@@ -2052,20 +2003,22 @@ mod tests {
 
     #[gpui::test]
     fn a_model_a_use_is_set_to_and_that_is_missing_is_named_once(cx: &mut TestAppContext) {
-        let (form, cx) = open(cx, M::Plamo0_8b, Some(M::Plamo2b), Some(M::Plamo2b), true);
+        let (form, cx) = open(cx, M::Plamo0_8b, Some(M::Plamo2b), true);
         form.read_with(cx, |form, _| {
             assert_eq!(form.missing_selected_models(), [ModelId::Plamo2b]);
         });
         // A use that follows the default names the default.
-        let (form, cx) = open(cx, M::Plamo31b, None, Some(M::Plamo0_8b), true);
+        let (form, cx) = open(cx, M::Plamo31b, None, true);
         form.read_with(cx, |form, _| {
             assert_eq!(form.missing_selected_models(), [ModelId::Plamo31b]);
         });
     }
 
     #[gpui::test]
-    fn deleting_a_model_that_is_not_the_default_keeps_the_switch(cx: &mut TestAppContext) {
-        let (form, cx) = open(cx, M::Plamo0_8b, None, Some(M::Plamo2b), true);
+    fn deleting_an_unselected_model_keeps_the_switch_and_adds_no_missing_choice(
+        cx: &mut TestAppContext,
+    ) {
+        let (form, cx) = open(cx, M::Plamo0_8b, None, true);
         form.update(cx, |form, cx| {
             put_test_model(ModelId::Plamo2b, true);
             said(form, ModelId::Plamo2b, true, 0, Work::Idle, cx);
@@ -2075,8 +2028,8 @@ mod tests {
             assert!(!form.translation.entry(ModelId::Plamo2b).installed);
             assert!(form.translation.entry(ModelId::Plamo0_8b).installed);
             assert!(form.settings.values.experimental.translation);
-            // The panel's choice stays and is now reported missing.
-            assert_eq!(form.missing_selected_models(), [ModelId::Plamo2b]);
+            // The removed panel model was not a chat translation use.
+            assert!(form.missing_selected_models().is_empty());
         });
         // Not even the default's removal turns the switch off: the default
         // can be chosen again and the other models keep working (#1189).
@@ -2091,7 +2044,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         // The switch is off: the model's own button still works.
-        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, false);
         form.update(cx, |form, cx| {
             finish(form, ModelId::Plamo8b, Ended::Stopped, cx);
         });
@@ -2110,7 +2063,7 @@ mod tests {
         use gpui::Modifiers;
         let fake = FakeModels::new();
         with_models(&fake);
-        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, false);
         let model = ModelId::Plamo2b;
         // Another process is downloading it: the daemon keeps the files.
         fake.say(model, false, 4, Work::Idle);
@@ -2156,7 +2109,7 @@ mod tests {
     fn a_model_the_daemon_did_not_let_go_is_not_removed(cx: &mut TestAppContext) {
         let fake = FakeModels::new();
         with_models(&fake);
-        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, false);
         let model = ModelId::Plamo2b;
         fake.say(model, true, 0, Work::Idle);
         put_test_model(model, true);
@@ -2228,7 +2181,7 @@ mod tests {
         client
             .apply_server("https://translate.example/v1", "m", None)
             .unwrap();
-        let (form, cx) = open(cx, M::Plamo0_8b, None, None, true);
+        let (form, cx) = open(cx, M::Plamo0_8b, None, true);
         cx.executor().allow_parking();
         form.read_with(cx, |form, _| {
             assert_eq!(form.translation.server, ServerView::Reading);

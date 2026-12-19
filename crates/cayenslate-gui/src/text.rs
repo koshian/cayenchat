@@ -70,3 +70,31 @@ fn locale_directories() -> Vec<PathBuf> {
     }
     paths
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_and_copy_shortcut_texts_are_present_in_the_catalogs() {
+        let text = Text::new();
+        for key in [
+            "translate_panel_model",
+            "translate_panel_model_missing",
+            "translate_panel_title",
+            "translate_panel_copy",
+            "translate_panel_copy_close",
+            "translate_panel_swap",
+            "translate_panel_no_model_hint",
+            "copy_key",
+            "copy_key_hint",
+            "copy_key_hint_windows",
+            "copy_key_default",
+            "copy_key_default_windows",
+            "copy_key_reset",
+            "copy_key_unsupported",
+        ] {
+            assert_ne!(text.text(key), key, "missing Cayenslate text: {key}");
+        }
+    }
+}

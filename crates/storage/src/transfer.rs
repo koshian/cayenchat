@@ -476,7 +476,6 @@ mod tests {
             translation: true,
             translation_target: TranslationTarget::English,
             translation_model: TranslationModel::Plamo31b,
-            translate_panel_model: Some(TranslationModel::Plamo8b),
             translation_backend: TranslationBackend::External,
             translation_device: TranslationDevice::Gpu,
             translation_server_url: "https://other.example".into(),
@@ -508,7 +507,6 @@ mod tests {
             settings.experimental.translation_model,
             current.experimental.translation_model
         );
-        assert_eq!(settings.experimental.translate_panel_model, None);
         // An import never starts sending this machine's text to a server.
         assert_eq!(
             settings.experimental.translation_backend,

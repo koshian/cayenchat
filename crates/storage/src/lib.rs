@@ -2319,22 +2319,6 @@ pub struct Experimental {
     pub translate_send_source: TranslationTarget,
     /// The language the "translate and send" dialog translates into.
     pub translate_send_target: TranslationTarget,
-    /// While the translation is on, keep a helper running that opens the
-    /// translation window when the user copies twice in quick
-    /// succession (#1179; macOS and Windows). Off by default, and part of
-    /// this machine's choices like `translation`.
-    pub copy_helper: bool,
-    /// The key that opens the translation window with the text on the
-    /// clipboard, pressed once, in the form GPUI reports a key (`ctrl-shift-t`;
-    /// #1179). `None` is the default: copying twice in quick succession. A
-    /// key that cannot be used reads as the default. Files without it read as
-    /// `None`.
-    pub copy_helper_key: Option<String>,
-    /// The longest the translation window's update effects take, in
-    /// milliseconds (#1188): the original's highlight and the translation's
-    /// character-by-character replacement. 0 turns them off. Read as
-    /// [`Experimental::animation_ms`], which keeps it in range.
-    pub translate_animation_ms: u32,
     /// The model that translates received messages, and the one the two
     /// uses below follow when they have none of their own (#1189). Files
     /// without it read as the 0.8B, which is what they used before. Like
@@ -2343,9 +2327,6 @@ pub struct Experimental {
     pub translation_model: TranslationModel,
     /// The model of "translate and send"; `None` follows `translation_model`.
     pub translate_send_model: Option<TranslationModel>,
-    /// The model the translation window starts with; `None` follows
-    /// `translation_model`.
-    pub translate_panel_model: Option<TranslationModel>,
     /// What translates: the model on this computer (the default) or an
     /// external OpenAI-compatible server (#1390). Files without it read as
     /// the local model. Like `translation`, a settings import leaves it and
@@ -2399,20 +2380,6 @@ pub enum TranslationDevice {
     Gpu,
 }
 
-/// The default and the limits of [`Experimental::translate_animation_ms`].
-pub const TRANSLATE_ANIMATION_DEFAULT_MS: u32 = 600;
-pub const TRANSLATE_ANIMATION_MAX_MS: u32 = 2000;
-pub const TRANSLATE_ANIMATION_STEP_MS: u32 = 100;
-
-impl Experimental {
-    /// The animation time in range; a file may hold anything. The step only
-    /// belongs to the field's `+` and `-`: a value typed in is kept as it is,
-    /// so what the field shows, what is saved and what is used are one.
-    pub fn animation_ms(&self) -> u32 {
-        self.translate_animation_ms.min(TRANSLATE_ANIMATION_MAX_MS)
-    }
-}
-
 impl Default for Experimental {
     fn default() -> Self {
         Self {
@@ -2427,12 +2394,8 @@ impl Default for Experimental {
             translation_target: TranslationTarget::default(),
             translate_send_source: TranslationTarget::Japanese,
             translate_send_target: TranslationTarget::English,
-            copy_helper: false,
-            copy_helper_key: None,
-            translate_animation_ms: TRANSLATE_ANIMATION_DEFAULT_MS,
             translation_model: TranslationModel::default(),
             translate_send_model: None,
-            translate_panel_model: None,
             translation_backend: TranslationBackend::Local,
             translation_device: TranslationDevice::Cpu,
             translation_server_url: String::new(),
@@ -2864,38 +2827,6 @@ fn short_hash(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Where the running app listens for translation requests from other
-/// programs of the same user (#1179): a socket (`<runtime directory>`, else
-/// `<data directory>`, `/CayenChat/ipc/translate.sock`; a test build's
-/// directory instead) or, on Windows, the named pipe prefix
-/// `\\.\pipe\CayenChat-translate` (`-test` in a test build), to which the
-/// pipe transport appends the user's SID. Nothing is created here.
-pub fn translation_ipc_path() -> Result<PathBuf, String> {
-    #[cfg(windows)]
-    {
-        let suffix = if cfg!(feature = "test-build") {
-            "-test"
-        } else {
-            ""
-        };
-        Ok(PathBuf::from(format!(
-            r"\\.\pipe\CayenChat-translate{suffix}"
-        )))
-    }
-    #[cfg(not(windows))]
-    {
-        #[cfg(feature = "test-build")]
-        let base = test_build_directory()?;
-        #[cfg(not(feature = "test-build"))]
-        let base = {
-            dirs::runtime_dir()
-                .or_else(dirs::data_dir)
-                .ok_or("Could not find the user runtime or data directory.")?
-        };
-        translation_socket_path(base)
-    }
-}
-
 /// Where Cayenslate keeps its own settings (#1586): `<config
 /// directory>/Cayenslate/settings.json`, or `cayenslate-settings.json` in a
 /// test build's directory. A file of its own, so that CayenChat's settings
@@ -2913,9 +2844,9 @@ pub fn cayenslate_settings_path() -> Result<PathBuf, String> {
     }
 }
 
-/// The lock file of the copy-twice helpers (#1587): shared by CayenChat and
-/// Cayenslate, so that only one helper of the user watches the clipboard at a
-/// time and one double copy opens one window. Nothing is created here.
+/// The shared lock file for Cayenslate and old CayenChat copy helpers
+/// (#1587): an older installation cannot watch at the same time as Cayenslate.
+/// Nothing is created here.
 pub fn copy_helper_lock_path() -> Result<PathBuf, String> {
     #[cfg(feature = "test-build")]
     {
@@ -2932,8 +2863,7 @@ pub fn copy_helper_lock_path() -> Result<PathBuf, String> {
 /// (#1586): a socket (`<runtime directory>`, else `<data directory>`,
 /// `/cayenslate/ipc/panel.sock`; a test build's directory instead) or, on
 /// Windows, the named pipe prefix `\\.\pipe\Cayenslate-panel` (`-test` in a
-/// test build). It is not CayenChat's door (`translation_ipc_path`): each
-/// product has its own. Nothing is created here.
+/// test build). Nothing is created here.
 pub fn cayenslate_ipc_path() -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
@@ -2959,9 +2889,8 @@ pub fn cayenslate_ipc_path() -> Result<PathBuf, String> {
     }
 }
 
-/// `path` when it fits a socket address, else a socket in a directory of the
-/// user's own under `/tmp` (see `short_socket_path`), `panel-test.sock` in a
-/// test build.
+/// `path` when it fits a socket address, else a socket in the user's private
+/// directory under `/tmp`, `panel-test.sock` in a test build.
 #[cfg(not(windows))]
 fn short_panel_path(path: PathBuf) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
@@ -3000,106 +2929,15 @@ pub fn translation_key_for<'a>(secret: &'a Secret, url: &str) -> Option<&'a str>
     (saved_for == url && !key.is_empty()).then_some(key)
 }
 
-/// The longest socket path `translation_ipc_path` hands out: below the
-/// `sun_path` size of every Unix we run on (104 bytes on macOS and FreeBSD,
-/// 108 on Linux, each with its terminating NUL).
+/// The longest socket path handed out on Unix: below the `sun_path` size of
+/// every Unix we run on (104 bytes on macOS and FreeBSD, 108 on Linux, each
+/// with its terminating NUL).
 #[cfg(not(windows))]
 const MAX_SOCKET_PATH: usize = 100;
 
-/// `path` when it fits a socket address, else a socket in a directory of the
-/// user's own under `/tmp` (`/tmp/CayenChat-<uid>/translate-<hash>.sock`,
-/// `translate-test.sock` in a test build, so that the two stay apart, #1533).
-/// The hash keeps long paths for different runtime directories apart. The
-/// transport makes that directory mode 0700 and refuses one that belongs to
-/// another user, so a name taken by someone else is an error, not a door.
-#[cfg(not(windows))]
-fn short_socket_path(path: PathBuf) -> PathBuf {
-    use std::os::unix::ffi::OsStrExt;
-    if path.as_os_str().as_bytes().len() <= MAX_SOCKET_PATH {
-        return path;
-    }
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    let name = if cfg!(feature = "test-build") {
-        "translate-test.sock".to_owned()
-    } else {
-        format!("translate-{}.sock", short_hash(path.as_os_str().as_bytes()))
-    };
-    PathBuf::from(format!("/tmp/CayenChat-{uid}")).join(name)
-}
-
-#[cfg(not(windows))]
-fn translation_socket_path(base: PathBuf) -> Result<PathBuf, String> {
-    #[cfg(feature = "test-build")]
-    let path = base.join("ipc").join("translate.sock");
-    #[cfg(not(feature = "test-build"))]
-    let path = canonicalize_directory(base)?
-        .join("CayenChat")
-        .join("ipc")
-        .join("translate.sock");
-    Ok(short_socket_path(path))
-}
-
-/// Resolve symlinks in the existing part of `path` while keeping a stable
-/// result when the final data directory (or a symlink's target) has not been
-/// created yet. Trailing `/` and `/.` are dropped before a component is
-/// tested as a link, so every spelling resolves the same way.
-#[cfg(all(not(windows), not(feature = "test-build")))]
-fn canonicalize_directory(mut path: PathBuf) -> Result<PathBuf, String> {
-    let fail =
-        |error: std::io::Error| format!("Could not resolve translation socket directory: {error}");
-    let mut missing = Vec::new();
-    let mut links_remaining = 40;
-    loop {
-        match std::fs::canonicalize(&path) {
-            Ok(mut resolved) => {
-                resolved.extend(missing.iter().rev());
-                return Ok(resolved);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let plain = path.components().as_path().to_path_buf();
-                match std::fs::read_link(&plain) {
-                    Ok(target) => {
-                        if links_remaining == 0 {
-                            return Err("Could not resolve translation socket directory: \
-                                        too many links."
-                                .into());
-                        }
-                        links_remaining -= 1;
-                        path = match plain.parent() {
-                            Some(parent) if !target.is_absolute() => parent.join(target),
-                            _ => target,
-                        };
-                    }
-                    Err(link_error) if link_error.kind() == std::io::ErrorKind::NotFound => {
-                        let Some(name) = plain.file_name() else {
-                            return Err(fail(error));
-                        };
-                        missing.push(name.to_os_string());
-                        path = plain.parent().map_or_else(PathBuf::new, Path::to_path_buf);
-                        if path.as_os_str().is_empty() {
-                            return Err(fail(error));
-                        }
-                    }
-                    Err(link_error) => return Err(fail(link_error)),
-                }
-            }
-            Err(error) => return Err(fail(error)),
-        }
-    }
-}
-
 #[cfg(all(test, not(windows)))]
-mod short_socket_path_tests {
+mod daemon_path_tests {
     use super::*;
-    #[cfg(not(feature = "test-build"))]
-    use std::os::unix::fs::symlink;
-
-    #[test]
-    fn a_path_that_fits_is_kept() {
-        let path = PathBuf::from("/run/user/1000/CayenChat/ipc/translate.sock");
-        assert_eq!(short_socket_path(path.clone()), path);
-    }
 
     #[test]
     fn daemon_paths_that_do_not_fit_stay_apart() {
@@ -3112,149 +2950,6 @@ mod short_socket_path_tests {
         assert!(socket("a").as_os_str().len() <= MAX_SOCKET_PATH);
         let fits = PathBuf::from("/run/user/1000/cayenslate/daemon-v2.sock");
         assert_eq!(short_daemon_path(fits.clone()), fits);
-    }
-
-    #[test]
-    fn a_path_that_does_not_fit_moves_under_tmp() {
-        let long = PathBuf::from(format!("/{}/translate.sock", "d".repeat(MAX_SOCKET_PATH)));
-        let short = short_socket_path(long);
-        assert!(short.to_str().unwrap().starts_with("/tmp/CayenChat-"));
-        assert!(short.as_os_str().len() <= MAX_SOCKET_PATH);
-    }
-
-    #[cfg(not(feature = "test-build"))]
-    #[test]
-    fn long_paths_for_different_runtime_directories_stay_apart() {
-        let socket = |directory: &str| {
-            let long = PathBuf::from(format!(
-                "/{}/CayenChat/ipc/translate.sock",
-                directory.repeat(MAX_SOCKET_PATH)
-            ));
-            short_socket_path(long)
-        };
-        assert_ne!(socket("a"), socket("b"));
-        assert_eq!(socket("a"), socket("a"));
-    }
-
-    #[cfg(not(feature = "test-build"))]
-    #[test]
-    fn long_paths_for_the_same_directory_spelling_resolve_to_one_socket() {
-        let root = tempfile::tempdir().unwrap();
-        let directory = root.path().join("runtime").join("r".repeat(80));
-        std::fs::create_dir_all(&directory).unwrap();
-        let alias = root.path().join("runtime-link");
-        symlink(root.path().join("runtime"), &alias).unwrap();
-
-        let real = translation_socket_path(directory.clone()).unwrap();
-        let symlinked = translation_socket_path(alias.join("./").join("r".repeat(80))).unwrap();
-        let dotted =
-            translation_socket_path(root.path().join("runtime").join(".").join("r".repeat(80)))
-                .unwrap();
-
-        assert_eq!(real, symlinked);
-        assert_eq!(real, dotted);
-    }
-
-    #[cfg(not(feature = "test-build"))]
-    #[test]
-    fn an_uncreated_data_directory_keeps_its_socket_path_after_creation() {
-        let root = tempfile::tempdir().unwrap();
-        let directory = root.path().join("d".repeat(80)).join("new").join("data");
-        let before = translation_socket_path(directory.clone()).unwrap();
-
-        std::fs::create_dir_all(&directory).unwrap();
-        let after = translation_socket_path(directory).unwrap();
-
-        assert_eq!(before, after);
-    }
-
-    #[cfg(not(feature = "test-build"))]
-    #[test]
-    fn an_uncreated_symlink_target_keeps_its_socket_path_after_creation() {
-        let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("t".repeat(80)).join("new").join("data");
-        let alias = root.path().join("alias");
-        symlink(&target, &alias).unwrap();
-
-        let before = translation_socket_path(alias.clone()).unwrap();
-        std::fs::create_dir_all(&target).unwrap();
-        let after = translation_socket_path(alias).unwrap();
-
-        assert_eq!(before, after);
-    }
-
-    #[cfg(not(feature = "test-build"))]
-    #[test]
-    fn an_uncreated_symlink_target_keeps_its_socket_path_for_every_trailing_spelling() {
-        let root = tempfile::tempdir().unwrap();
-        for tail in ["", "/", "/.", "//./", "/more/new"] {
-            let name = format!("t{}", tail.len());
-            let target = root.path().join("t".repeat(80)).join(&name);
-            let alias = root.path().join(format!("alias{name}"));
-            symlink(&target, &alias).unwrap();
-            let spelled = PathBuf::from(format!("{}{tail}", alias.display()));
-
-            let before = translation_socket_path(spelled.clone()).unwrap();
-            std::fs::create_dir_all(&target).unwrap();
-            std::fs::create_dir_all(target.join(tail.trim_start_matches('/'))).unwrap();
-            let after = translation_socket_path(spelled).unwrap();
-
-            assert_eq!(before, after, "tail {tail:?}");
-        }
-    }
-
-    #[cfg(not(feature = "test-build"))]
-    #[test]
-    fn a_symlink_loop_is_an_error() {
-        let root = tempfile::tempdir().unwrap();
-        let (a, b) = (root.path().join("a"), root.path().join("b"));
-        symlink(&b, &a).unwrap();
-        symlink(&a, &b).unwrap();
-        assert!(translation_socket_path(a).is_err());
-    }
-
-    /// A test build uses the spelling it is given: the whole candidate
-    /// decides, at exactly `MAX_SOCKET_PATH` bytes and one more.
-    #[cfg(feature = "test-build")]
-    #[test]
-    fn a_test_build_uses_the_given_spelling_at_the_length_limit() {
-        let suffix = "/ipc/translate.sock".len();
-        let base = |len: usize| PathBuf::from(format!("/{}", "a".repeat(len - 1)));
-        let fits = base(MAX_SOCKET_PATH - suffix);
-        assert_eq!(
-            translation_socket_path(fits.clone()).unwrap(),
-            fits.join("ipc/translate.sock")
-        );
-        let long = base(MAX_SOCKET_PATH - suffix + 1);
-        assert_eq!(
-            translation_socket_path(long).unwrap().file_name().unwrap(),
-            "translate-test.sock"
-        );
-    }
-
-    /// Run with and without `test-build`, this keeps the two apart.
-    #[test]
-    fn a_test_build_has_its_own_short_name() {
-        let long = PathBuf::from(format!("/{}/translate.sock", "d".repeat(MAX_SOCKET_PATH)));
-        let short = short_socket_path(long);
-        if cfg!(feature = "test-build") {
-            assert_eq!(short.file_name().unwrap(), "translate-test.sock");
-        } else {
-            assert!(
-                short
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("translate-")
-            );
-            assert!(
-                short
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .ends_with(".sock")
-            );
-        }
     }
 }
 
@@ -3574,19 +3269,13 @@ pub fn keep_unreadable_copy_of(path: &Path) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
 
-    /// CayenChat and Cayenslate run side by side (#1587): what is each
-    /// product's own must never be the other's, and what is shared (the
-    /// daemon, the models) is one place by construction, not by two
-    /// functions that happen to agree.
+    /// CayenChat and Cayenslate share the daemon and models, but keep their
+    /// settings and credentials separate (#1587).
     #[test]
-    fn the_two_products_have_their_own_settings_doors_and_keys() {
+    fn the_two_products_have_separate_settings_and_keys_and_share_the_daemon() {
         let settings = settings_path().unwrap();
         let slate_settings = cayenslate_settings_path().unwrap();
         assert_ne!(settings, slate_settings);
-        assert_ne!(
-            translation_ipc_path().unwrap(),
-            cayenslate_ipc_path().unwrap()
-        );
         assert_ne!(
             SecretKey::TranslationServerKey.name(),
             SecretKey::CayenslateServerKey.name()
@@ -3594,7 +3283,6 @@ mod tests {
         // Shared: one daemon destination and one model directory, neither
         // named after a product's own settings.
         let daemon = translation_daemon_path().unwrap();
-        assert_ne!(daemon, translation_ipc_path().unwrap());
         assert_ne!(daemon, cayenslate_ipc_path().unwrap());
         assert!(translation_model_directory().unwrap().ends_with("models"));
     }
@@ -4534,24 +4222,6 @@ mod tests {
     }
 
     #[test]
-    fn translate_animation_time_defaults_and_stays_in_range() {
-        assert_eq!(Experimental::default().animation_ms(), 600);
-        let at = |ms| Experimental {
-            translate_animation_ms: ms,
-            ..Default::default()
-        };
-        assert_eq!(at(0).animation_ms(), 0);
-        assert_eq!(at(150).animation_ms(), 150);
-        assert_eq!(at(2000).animation_ms(), 2000);
-        assert_eq!(at(u32::MAX).animation_ms(), 2000);
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("settings.json");
-        fs::write(&path, r#"{"version":15}"#).unwrap();
-        let loaded = load_from(&path).unwrap().unwrap();
-        assert_eq!(loaded.experimental.animation_ms(), 600);
-    }
-
-    #[test]
     fn settings_from_before_the_external_server_translate_locally() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
@@ -4610,12 +4280,8 @@ mod tests {
             translation_target: TranslationTarget::English,
             translate_send_source: TranslationTarget::English,
             translate_send_target: TranslationTarget::Japanese,
-            copy_helper: true,
-            copy_helper_key: Some("ctrl-shift-t".into()),
-            translate_animation_ms: 1200,
             translation_model: TranslationModel::Plamo2b,
             translate_send_model: Some(TranslationModel::Plamo8b),
-            translate_panel_model: None,
             translation_backend: TranslationBackend::External,
             translation_device: TranslationDevice::Gpu,
             translation_server_url: "https://translate.example/v1".into(),
@@ -6176,29 +5842,30 @@ mod tests {
     }
 
     #[test]
-    fn translation_models_default_to_the_08b_and_round_trip() {
+    fn obsolete_panel_copy_and_animation_settings_are_ignored() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
         // A file from before the choice: the 0.8B everywhere, as it ran then.
         fs::write(
             &path,
-            r#"{"version":15,"selected_server":"","servers":[],"experimental":{"translation":true}}"#,
+            r#"{"version":15,"selected_server":"","servers":[],"experimental":{"translation":true,"copy_helper":true,"copy_helper_key":"ctrl-shift-t","translate_panel_model":"31b","translate_animation_ms":1200}}"#,
         )
         .unwrap();
         let mut settings = load_from(&path).unwrap().unwrap();
         let experimental = &settings.experimental;
         assert_eq!(experimental.translation_model, TranslationModel::Plamo0_8b);
         assert_eq!(experimental.translate_send_model, None);
-        assert_eq!(experimental.translate_panel_model, None);
         // Nor was the end of the first setup recorded (#1232).
         assert!(!experimental.translation_set_up);
         settings.experimental.translation_model = TranslationModel::Plamo8b;
         settings.experimental.translate_send_model = Some(TranslationModel::Plamo2b);
-        settings.experimental.translate_panel_model = Some(TranslationModel::Plamo31b);
         save_to(&path, &settings).unwrap();
         assert_eq!(load_from(&path).unwrap(), Some(settings));
         let text = fs::read_to_string(&path).unwrap();
-        for name in ["\"8b\"", "\"2b\"", "\"31b\""] {
+        assert!(!text.contains("copy_helper"));
+        assert!(!text.contains("translate_panel_model"));
+        assert!(!text.contains("translate_animation_ms"));
+        for name in ["\"8b\"", "\"2b\""] {
             assert!(text.contains(name), "{name}");
         }
     }

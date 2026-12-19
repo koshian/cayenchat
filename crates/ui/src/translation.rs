@@ -34,7 +34,6 @@ use crate::theme::Theme;
 use crate::tooltip::TextTooltip;
 use crate::translate_daemon;
 use cayenchat_translate_ui::ReceivedTranslations;
-use cayenchat_translate_ui::copy_helper;
 use cayenchat_translate_ui::service::{self, Shared};
 pub(crate) use cayenchat_translate_ui::{Key, Pressed, View};
 
@@ -81,17 +80,6 @@ impl Server {
     pub(crate) fn is_set_up(&self) -> bool {
         self.usable
     }
-}
-
-/// What a translation is for. Each use has its model in the settings (#1189).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Use {
-    /// Received messages (and what no setting of its own covers).
-    Received,
-    /// "Translate and send".
-    Send,
-    /// The translation window.
-    Panel,
 }
 
 /// The model of the settings file as the translation crate names it.
@@ -178,7 +166,6 @@ pub(crate) struct Translations {
     /// The model of received messages, and of the uses that name none.
     model: ModelId,
     send_model: Option<ModelId>,
-    panel_model: Option<ModelId>,
     target: Language,
     /// The languages "translate and send" opens with (#1167): what the user
     /// writes in, and what it is translated into.
@@ -191,8 +178,6 @@ pub(crate) struct Translations {
     /// whether it exists yet or not, so every use follows it.
     device: TranslationDevice,
     translator: Option<Arc<Translator>>,
-    /// The longest the translation window's update effects take (#1188).
-    animation_ms: u32,
     received: ReceivedTranslations,
     /// What the main window knows of the daemon's default model and device
     /// (D131), which it reads when it is brought to the front.
@@ -206,30 +191,19 @@ impl Translations {
             installed: HashSet::new(),
             model: ModelId::default(),
             send_model: None,
-            panel_model: None,
             target: Language::Japanese,
             send_from: Language::Japanese,
             send_into: Language::English,
             server: None,
             device: TranslationDevice::default(),
             translator: None,
-            animation_ms: cayenchat_storage::TRANSLATE_ANIMATION_DEFAULT_MS,
             received: ReceivedTranslations::new(),
             service: Shared::default(),
         }
     }
 
-    pub(crate) fn animation_ms(&self) -> u32 {
-        self.animation_ms
-    }
-
-    pub(crate) fn set_animation_ms(&mut self, ms: u32) {
-        self.animation_ms = ms;
-    }
-
-    /// Whether the experimental translation is switched on, whether or not
-    /// the model is there (the translation window is offered then, and says
-    /// what is missing).
+    /// Whether experimental translation is switched on, regardless of
+    /// whether the model is available yet.
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
     }
@@ -256,10 +230,6 @@ impl Translations {
     }
 
     /// The external server, when one translates instead of the local model.
-    pub(crate) fn server(&self) -> Option<&Server> {
-        self.server.as_ref()
-    }
-
     /// Applies the backend of the settings. A change ends what the old one
     /// runs or queues (its requests answer `Cancelled`) and the next request
     /// makes a translator for the new one. Returns whether it changed.
@@ -301,43 +271,23 @@ impl Translations {
         DeviceStatus::of(self.device, in_use.map(|(device, _)| device), fell_back)
     }
 
-    /// Whether the file of `model` is there.
-    pub(crate) fn is_installed(&self, model: ModelId) -> bool {
-        self.installed.contains(&model)
+    /// The model the "translate and send" setting names, if any.
+    pub(crate) fn named_send_model(&self) -> Option<ModelId> {
+        self.send_model
     }
 
-    /// The settings name a model for `purpose` itself; otherwise its
-    /// requests name none and the daemon's default applies (D131).
-    pub(crate) fn named_model(&self, purpose: Use) -> Option<ModelId> {
-        match purpose {
-            Use::Received => None,
-            Use::Send => self.send_model,
-            Use::Panel => self.panel_model,
-        }
+    pub(crate) fn names_send_model(&self) -> bool {
+        self.send_model.is_some()
     }
 
-    pub(crate) fn names_model(&self, purpose: Use) -> bool {
-        self.named_model(purpose).is_some()
+    /// The model the "translate and send" dialog shows by default.
+    pub(crate) fn send_model(&self) -> ModelId {
+        self.send_model.unwrap_or(self.model)
     }
 
-    /// The model the settings name for `purpose`.
-    pub(crate) fn model_for(&self, purpose: Use) -> ModelId {
-        match purpose {
-            Use::Received => self.model,
-            Use::Send => self.send_model.unwrap_or(self.model),
-            Use::Panel => self.panel_model.unwrap_or(self.model),
-        }
-    }
-
-    pub(crate) fn set_models(
-        &mut self,
-        model: ModelId,
-        send: Option<ModelId>,
-        panel: Option<ModelId>,
-    ) {
+    pub(crate) fn set_models(&mut self, model: ModelId, send: Option<ModelId>) {
         self.model = model;
         self.send_model = send;
-        self.panel_model = panel;
     }
 
     /// The switch on and every model there, as a headless test cannot set up.
@@ -364,20 +314,6 @@ impl Translations {
     pub(crate) fn set_send_languages(&mut self, from: Language, into: Language) {
         self.send_from = from;
         self.send_into = into;
-    }
-
-    /// The model files that are there, without the release of the loaded
-    /// model that losing one causes.
-    #[cfg(test)]
-    pub(crate) fn force_installed(&mut self, installed: HashSet<ModelId>) {
-        TEST_MODELS.with_borrow_mut(|models| *models = installed.clone());
-        self.installed = installed;
-    }
-
-    /// Whether a translator (and with it a loaded model) exists.
-    #[cfg(test)]
-    pub(crate) fn has_translator(&self) -> bool {
-        self.translator.is_some()
     }
 
     /// Answers with `translator` instead of loading the model.
@@ -446,9 +382,9 @@ impl Translations {
 
     /// The translator, made on first use by `make` for the backend of the
     /// settings (`None` is the local model). The one translator serves every
-    /// use (received messages, translate and send, the translation window
-    /// and with it the copy helper, and `cayenslate`), so a model two uses
-    /// share is loaded once and there is one queue.
+    /// use in CayenChat (received messages and translate and send), so a model
+    /// they share is loaded once and there is one queue. Cayenslate has its
+    /// own client of the shared daemon.
     pub(crate) fn translator(
         &mut self,
         make: impl FnOnce(Option<&Server>) -> Option<Translator>,
@@ -614,34 +550,16 @@ impl ChatWindow {
             language(settings.translate_send_source),
             language(settings.translate_send_target),
         );
-        self.translation.set_animation_ms(settings.animation_ms());
         self.translation.set_models(
             model_id(settings.translation_model),
             settings.translate_send_model.map(model_id),
-            settings.translate_panel_model.map(model_id),
         );
         // A change of the backend ends what the old one runs; those requests
         // answer `Cancelled` and settle as they do for a removed model.
         self.translation.set_server(Server::of(settings));
         self.translation.set_device(settings.translation_device);
         let lost = self.refresh_translation_model();
-        // The View menu offers the translation window only while it is on.
-        self.refresh_menus(cx);
-        self.sync_translate_ipc(cx);
-        // Only while the translation is on: the helper hands text to the
-        // door that is open only then.
-        let key = copy_helper::effective_key(settings.copy_helper_key.as_deref());
-        if !self.translation.enabled() || !settings.copy_helper {
-            self.copy_helper = None;
-        } else if self.copy_helper.as_ref().map(copy_helper::Helper::key) != Some(key) {
-            // Not running, or waiting for another key: a new one.
-            self.copy_helper = None;
-            self.copy_helper = cayenchat_storage::translation_ipc_path()
-                .ok()
-                .zip(cayenchat_storage::copy_helper_lock_path().ok())
-                .and_then(|(door, lock)| copy_helper::Helper::start(&door, &lock, key));
-        }
-        self.close_unusable_translation_views(&lost, cx);
+        self.close_unusable_translate_dialog(&lost);
         self.redraw_translations(&changed, cx);
         // Whether rows offer translation may have changed too.
         self.redraw_channel_log(cx);
@@ -680,26 +598,14 @@ impl ChatWindow {
                 follow(&mut this.saved);
                 let experimental = this.saved.experimental.clone();
                 this.apply_translation_settings(&experimental, cx);
-                // What the open translation window shows follows too.
-                let shown = this.translation.model_for(Use::Panel);
-                if let Some(handle) = this.translate_panel {
-                    let _ = handle.update(cx, |panel, _, cx| panel.follow_model(shown, cx));
-                }
             },
             cx,
         );
     }
 
-    /// What is on screen for a translation that cannot run any more: the
-    /// window goes with the switch, and what waits for a model that is gone
-    /// (the model the window or the dialog itself uses, not the settings')
-    /// stops.
-    fn close_unusable_translation_views(&mut self, lost: &[ModelId], cx: &mut Context<Self>) {
-        if !self.translation.enabled() {
-            self.close_translate_panel(cx);
-        } else if !lost.is_empty() {
-            self.stop_translate_panel(lost, cx);
-        }
+    /// Close the send dialog if its model is unavailable or its translation
+    /// setting is off.
+    fn close_unusable_translate_dialog(&mut self, lost: &[ModelId]) {
         // Turned off or its model gone: the dialog's translation is too.
         let gone = self.translate_dialog.as_ref().is_some_and(|dialog| {
             // Only a model the dialog names itself can be lost or missing.
@@ -714,7 +620,7 @@ impl ChatWindow {
     /// A model file was downloaded or deleted in the settings window.
     pub(crate) fn translation_model_changed(&mut self, cx: &mut Context<Self>) {
         let lost = self.refresh_translation_model();
-        self.close_unusable_translation_views(&lost, cx);
+        self.close_unusable_translate_dialog(&lost);
         // The buttons appear or go.
         self.redraw_channel_log(cx);
     }

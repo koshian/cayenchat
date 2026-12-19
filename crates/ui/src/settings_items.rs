@@ -750,52 +750,6 @@ pub(crate) const EXPERIMENTAL_TRANSLATE_SEND_MODEL: &[Item] = &[Item::select(
 .hint(Key::TranslateSendModelHint)
 .enabled_when(|s| s.experimental.translation)];
 
-/// The model the translation window starts with (#1189). Its own choice in
-/// the window changes that window only.
-pub(crate) const EXPERIMENTAL_TRANSLATE_PANEL: &[Item] = &[Item::select(
-    "translate-panel-model",
-    Key::TranslatePanelModelSetting,
-    &[
-        option!(
-            Key::TranslationModelFollowDefault,
-            experimental.translate_panel_model = None
-        ),
-        option!(
-            Key::TranslationModelName08b,
-            experimental.translate_panel_model = Some(TranslationModel::Plamo0_8b)
-        ),
-        option!(
-            Key::TranslationModelName2b,
-            experimental.translate_panel_model = Some(TranslationModel::Plamo2b)
-        ),
-        option!(
-            Key::TranslationModelName8b,
-            experimental.translate_panel_model = Some(TranslationModel::Plamo8b)
-        ),
-        option!(
-            Key::TranslationModelName31b,
-            experimental.translate_panel_model = Some(TranslationModel::Plamo31b)
-        ),
-    ],
-)
-.hint(Key::TranslatePanelModelSettingHint)
-.enabled_when(|s| s.experimental.translation)];
-
-/// The copy-twice helper's switch (#1179). Only where the helper exists.
-pub(crate) const EXPERIMENTAL_COPY_HELPER: &[Item] = &[Item::toggle(
-    "copy-helper",
-    Key::CopyHelper,
-    |s| s.experimental.copy_helper,
-    |s, on| s.experimental.copy_helper = on,
-)
-.hint(if cfg!(target_os = "windows") {
-    Key::CopyHelperHintWindows
-} else {
-    Key::CopyHelperHint
-})
-.only_if(cfg!(any(target_os = "macos", target_os = "windows")))
-.enabled_when(|s| s.experimental.translation)];
-
 /// The theme mode row at the top of the Appearance tab. The color, opacity,
 /// font and wallpaper rows are their own widgets.
 pub(crate) const APPEARANCE_THEME: &[Item] = &[Item::select(
@@ -943,8 +897,6 @@ const TABLES: &[&[Item]] = &[
     EXPERIMENTAL_TRANSLATION,
     EXPERIMENTAL_TRANSLATE_SEND,
     EXPERIMENTAL_TRANSLATE_SEND_MODEL,
-    EXPERIMENTAL_TRANSLATE_PANEL,
-    EXPERIMENTAL_COPY_HELPER,
     APPLICATION_WINDOW,
     APPLICATION_BEHAVIOR,
     APPLICATION_LOG,
@@ -1343,13 +1295,9 @@ mod tests {
                 Key::TranslationDefaultModelHint,
                 Key::TranslateSendModel,
                 Key::TranslateSendModelHint,
-                Key::TranslatePanelModelSetting,
-                Key::TranslatePanelModelSettingHint,
                 Key::TranslationModelFollowDefault,
                 Key::TranslationModelName08b,
                 Key::TranslationModelName31b,
-                Key::TranslatePanelModel,
-                Key::TranslatePanelModelMissing,
                 Key::TranslationLicenseIntro,
                 Key::TranslationLicenseAccept,
                 Key::TranslateButton,

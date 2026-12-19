@@ -107,8 +107,6 @@ mod toolbar;
 mod tooltip;
 mod translate_daemon;
 mod translate_dialog;
-mod translate_ipc;
-mod translate_panel;
 mod translation;
 mod translation_settings;
 mod tree_view;
@@ -283,7 +281,6 @@ actions!(
         SendMessageWithCtrl,
         SendNotice,
         TranslateAndSend,
-        OpenTranslate,
         HistoryPrevious,
         HistoryNext,
         OpenSettings,
@@ -856,17 +853,6 @@ struct ChatWindow {
     paste_prompt: Option<paste_dialog::PastePrompt>,
     /// The "translate and send" dialog (#1167).
     translate_dialog: Option<translate_dialog::TranslateDialog>,
-    /// The translation window of View > Translate (#1171).
-    translate_panel: Option<WindowHandle<translate_panel::TranslatePanel>>,
-    /// Earlier translation windows kept open because a request from another
-    /// program (#1179) came while they held the user's own edits.
-    translate_panels_aside: Vec<WindowHandle<translate_panel::TranslatePanel>>,
-    /// The socket other programs translate through (#1179); open only while
-    /// the translation is on.
-    translate_ipc: Option<translate_ipc::TranslateIpc>,
-    /// The helper that watches for a text copied twice (#1179); running only
-    /// while the translation and its own switch are on.
-    copy_helper: Option<cayenchat_translate_ui::copy_helper::Helper>,
     /// A multi-line paste waiting for the next frame, which has the window to
     /// ask about it in (the draft inputs are made without one).
     pending_paste: Option<(Entity<TextInput>, String)>,
@@ -1203,7 +1189,6 @@ impl ChatWindow {
             let _ = handle.update(cx, |view, _, cx| view.set_localizer(i18n, cx));
         }
         about::set_localizer(&self.i18n, cx);
-        self.localize_translate_panel(cx);
         cx.notify();
         window.refresh();
     }
@@ -1447,10 +1432,6 @@ impl ChatWindow {
             confirm_channel_dblclick_part: saved.confirm_channel_dblclick_part,
             paste_prompt: None,
             translate_dialog: None,
-            translate_panel: None,
-            translate_panels_aside: Vec::new(),
-            translate_ipc: None,
-            copy_helper: None,
             pending_paste: None,
             pending_image_paste: None,
             layout_file: None,
@@ -4758,7 +4739,6 @@ impl ChatWindow {
             self.debug_enabled,
             self.toolbar_shown,
             !self.menu_bar.always(),
-            self.translation.enabled(),
             &self.i18n,
         ));
     }
@@ -7067,7 +7047,6 @@ impl ChatWindow {
             .on_action(cx.listener(Self::send_message_with_ctrl))
             .on_action(cx.listener(Self::send_notice))
             .on_action(cx.listener(Self::translate_and_send))
-            .on_action(cx.listener(|this, _: &OpenTranslate, _, cx| this.open_translate_panel(cx)))
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
                 if event.keystroke.key == "enter" {
                     this.double_enter.key_up();
@@ -7678,18 +7657,6 @@ fn open_about(cx: &mut App) {
     }
 }
 
-/// Opens the translation window of the chat window, or raises it.
-fn open_translate(cx: &mut App) {
-    let Some(chat) = cx
-        .windows()
-        .into_iter()
-        .find_map(|w| w.downcast::<ChatWindow>())
-    else {
-        return;
-    };
-    let _ = chat.update(cx, |chat, _, cx| chat.open_translate_panel(cx));
-}
-
 /// Access keys for the menus of `app_menus` on Windows and Linux (File,
 /// Connection, Edit, View, Help), taken from the locale.
 fn menu_access_keys(i18n: &Localizer) -> menu_bar::AccessKeys {
@@ -7713,7 +7680,6 @@ fn app_menus(
     debug_enabled: bool,
     toolbar_shown: bool,
     menu_bar_hidden: bool,
-    translation_enabled: bool,
     i18n: &Localizer,
 ) -> Vec<Menu> {
     // macOS keeps Settings and Quit in the application menu; Windows and Linux
@@ -7776,14 +7742,6 @@ fn app_menus(
             ToggleDebug,
         ),
     ]);
-    // The experimental translation (#1162) offers the window (#1171) while it
-    // is on.
-    if translation_enabled {
-        view_items.extend([
-            MenuItem::separator(),
-            MenuItem::action(i18n.text(Key::MenuTranslate), OpenTranslate),
-        ]);
-    }
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut menus = vec![
         Menu {
@@ -8069,26 +8027,6 @@ fn fixed_bindings(channel_modifier: ChannelNumberModifier, cx: &App) -> Vec<KeyB
             FocusPreviousField,
             Some("TranslateDialog > TextInput"),
         ),
-        KeyBinding::new(
-            "tab",
-            cayenchat_translate_ui::PanelFocusNext,
-            Some("TranslatePanel"),
-        ),
-        KeyBinding::new(
-            "shift-tab",
-            cayenchat_translate_ui::PanelFocusPrevious,
-            Some("TranslatePanel"),
-        ),
-        KeyBinding::new(
-            "tab",
-            cayenchat_translate_ui::PanelFocusNext,
-            Some("TranslatePanel > TextInput"),
-        ),
-        KeyBinding::new(
-            "shift-tab",
-            cayenchat_translate_ui::PanelFocusPrevious,
-            Some("TranslatePanel > TextInput"),
-        ),
         KeyBinding::new("tab", FocusNextField, Some("PasteDialog")),
         KeyBinding::new("shift-tab", FocusPreviousField, Some("PasteDialog")),
         KeyBinding::new("tab", FocusNextField, Some("PasteDialog > TextInput")),
@@ -8219,10 +8157,6 @@ fn main() {
     if let Some(rest) = cli::translate_arguments(&args) {
         std::process::exit(cli::main(rest));
     }
-    // The clipboard watcher the app starts for itself (#1179).
-    if args.get(1).is_some_and(|arg| arg == "copy-helper") {
-        std::process::exit(cayenchat_translate_ui::copy_helper::main(&args[2..]));
-    }
     diagnostics::init();
     #[cfg(target_os = "windows")]
     process_mta::keep();
@@ -8254,7 +8188,6 @@ fn main() {
                 saved.connection_diagnostics,
                 saved.show_toolbar,
                 saved.menu_bar_auto_hide,
-                saved.experimental.translation,
                 &Localizer::new(Language::System),
             ));
             // Reached when no chat window handles it, e.g. from the settings
@@ -8263,8 +8196,6 @@ fn main() {
             // About belongs to no window: the menu bar of any window, or the
             // macOS application menu, reaches it here.
             cx.on_action(|_: &About, cx| open_about(cx));
-            // The same for View > Translate.
-            cx.on_action(|_: &OpenTranslate, cx| open_translate(cx));
             // macOS Dock "Quit" is the user's request too; the system's own
             // shutdown and `cx.quit()` never reach this handler.
             cx.on_quit_request(|cx| {
@@ -8432,7 +8363,6 @@ fn main() {
                         chat.debug_enabled,
                         chat.toolbar_shown,
                         !chat.menu_bar.always(),
-                        chat.translation.enabled(),
                         &chat.i18n,
                     ));
                     // What startup reported while the settings were read.

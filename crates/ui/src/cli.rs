@@ -8,7 +8,6 @@
 use std::ffi::OsString;
 
 use cayenchat_storage::{Experimental, Settings, TranslationTarget};
-use cayenchat_translate::ipc;
 use cayenchat_translate::{CancelToken, Error, Language, Request};
 
 use crate::translate_daemon;
@@ -20,13 +19,12 @@ pub use cayenchat_translate_cli::translate_arguments;
 use cayenchat_translate_cli::{self as command, Defaults, Host};
 
 const HELP: &str = "\
-Usage: cayenslate [--from LANG] [--to LANG] [--model MODEL] [--panel]
-       cayenchat translate [--from LANG] [--to LANG] [--model MODEL] [--panel]
+Usage: cayenchat translate [--from LANG] [--to LANG] [--model MODEL] [--panel]
 
 Translates the text read from standard input and writes the translation to
 standard output. CayenChat's experimental translation must be switched on in
 its settings, with the model downloaded or an external server set up.
-CayenChat itself need not be running, except for --panel.
+CayenChat itself need not be running.
 
 Options:
   -f, --from LANG   language of the text: a code such as ja, en, zh-hans, or
@@ -35,8 +33,8 @@ Options:
   -m, --model MODEL model to translate with: 0.8b, 2b, 8b or 31b (PLaMo 3
                     Translate, Q4_K_M); it must be downloaded in CayenChat,
                     or the command fails instead of using another one
-  -p, --panel       open the text in CayenChat's translation window instead
-                    of printing the translation
+  -p, --panel       deprecated; use `cayenslate --panel` (CayenChat does not
+                    forward the input)
   -h, --help        show this help
 
 A language left out is the one of the experimental \"translate and send\"
@@ -44,9 +42,19 @@ setting (Japanese into English by default). Use --from auto to have the
 language of the text detected.
 
 Without --model the translation uses the default model of the translation
-service, which Cayenslate's settings share, and runs on its device. With
---panel it uses the model selected in the open translation window; a new window starts with the window's model of the settings.
+service, which Cayenslate's settings share, and runs on its device. To open the
+translation panel, use the standalone Cayenslate command `cayenslate --panel`.
+Do not use a `cayenslate` compatibility link made by CayenChat; it still runs
+CayenChat and cannot open the panel. If that old link shadows the standalone
+command, run Cayenslate by its full path or remove the link after checking its
+target.
+翻訳パネルを開くには、独立版 Cayenslate の `cayenslate --panel` を
+使ってください。CayenChat の互換リンク `cayenslate` は CayenChat を起動するため、
+パネルを開けません。古いリンクが独立版より先に見つかる場合は、リンク先を
+確認して削除するか、Cayenslate をフルパスで起動してください。
 ";
+
+const PANEL_MIGRATION: &str = "CayenChat no longer supports --panel; use `cayenslate --panel` from standalone Cayenslate. Do not use a CayenChat compatibility link named `cayenslate`; it cannot open the panel. If that old link shadows the standalone command, run Cayenslate by its full path or remove the link after checking its target. CayenChat does not forward the input. / CayenChat の --panel は廃止されました。独立版 Cayenslate の `cayenslate --panel` を使ってください。`cayenslate` という CayenChat の互換リンクではパネルを開けません。古いリンクが独立版より先に見つかる場合は、リンク先を確認して削除するか、Cayenslate をフルパスで起動してください。入力は転送しません。";
 
 /// The saved settings, or why they cannot be read.
 fn saved_settings() -> Result<Settings, String> {
@@ -99,7 +107,7 @@ fn translate_by(settings: &Settings, request: Request) -> Result<String, String>
         .map_err(|error| error.to_string())
 }
 
-/// Runs the shared command with CayenChat's settings, translator and IPC path.
+/// Runs the shared command with CayenChat's settings, translator and panel migration.
 pub fn main(args: &[OsString]) -> i32 {
     #[cfg(windows)]
     attach_console();
@@ -111,10 +119,8 @@ pub fn main(args: &[OsString]) -> i32 {
         |request| translate_by(settings.as_ref()?, request),
         Host {
             help: HELP,
-            open_panel: |request| {
-                let path = cayenchat_storage::translation_ipc_path()?;
-                ipc::open_panel(&path, &request).map_err(|error| error.to_string())
-            },
+            panel_migration: Some(PANEL_MIGRATION),
+            open_panel: |_| unreachable!("CayenChat has no translation panel"),
         },
         &mut std::io::stdin().lock(),
         &mut std::io::stdout().lock(),
