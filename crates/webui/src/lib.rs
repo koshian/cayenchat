@@ -41,6 +41,20 @@ pub struct BrowserChat {
     log: ListState,
 }
 
+/// How many of the oldest lines of `old` are gone from `new`, when `new`
+/// continues the same log: what is left of `old` agrees with the start of
+/// `new` (lines may have been added at the end). `None` when nothing of the
+/// two lines up.
+#[cfg(any(target_arch = "wasm32", test))]
+fn lines_dropped_from_front(old: &[String], new: &[String]) -> Option<usize> {
+    let first = new.first()?;
+    (0..old.len()).find(|&dropped| {
+        let kept = &old[dropped..];
+        let overlap = kept.len().min(new.len());
+        kept[0] == *first && kept[..overlap] == new[..overlap]
+    })
+}
+
 #[cfg(any(target_arch = "wasm32", test))]
 impl BrowserChat {
     fn select_conversation(&mut self, id: ConversationId) -> Option<usize> {
@@ -60,6 +74,12 @@ impl BrowserChat {
             .filter(|id| next.state.conversation(*id).is_some())
             .or(next.selected_conversation);
         let changed_selection = selected != self.selected_conversation;
+        #[cfg(target_arch = "wasm32")]
+        let dropped_front = selected.filter(|_| !changed_selection).and_then(|id| {
+            lines_dropped_from_front(self.rendered_lines.get(&id)?, next.rendered_lines.get(&id)?)
+        });
+        #[cfg(target_arch = "wasm32")]
+        let old_count = self.log.item_count();
         self.state = next.state;
         self.unavailable_details = next.unavailable_details;
         self.rendered_lines = next.rendered_lines;
@@ -71,12 +91,39 @@ impl BrowserChat {
             let count = selected
                 .and_then(|id| self.state.conversation(id))
                 .map_or(0, |conversation| conversation.messages.len());
-            let following_end = self.log.is_scrolled_to_end().unwrap_or(false);
+            // At the end (a log that fits has nothing behind it) the view
+            // keeps following it; otherwise the line being read stays put.
+            let max = f32::from(self.log.max_offset_for_scrollbar().y);
+            let offset = f32::from(-self.log.scroll_px_offset_for_scrollbar().y);
+            let following_end = offset >= max - 1.0;
             let top = self.log.logical_scroll_top();
-            self.log.reset(count);
-            if following_end && !changed_selection {
+            match dropped_front.filter(|dropped| *dropped <= old_count) {
+                // The same log, older lines gone and newer ones added: the
+                // lines kept keep their measured heights.
+                Some(dropped) => {
+                    let kept = (old_count - dropped).min(count);
+                    self.log.splice(0..dropped, 0);
+                    self.log.splice(kept..old_count - dropped, count - kept);
+                }
+                None => self.log.reset(count),
+            }
+            if changed_selection {
+                // A different log starts at its top, as on the first load.
+            } else if following_end {
                 self.log.scroll_to_end();
-            } else if !changed_selection {
+            } else if let Some(dropped) = dropped_front {
+                self.log.scroll_to(gpui::ListOffset {
+                    item_ix: top
+                        .item_ix
+                        .saturating_sub(dropped)
+                        .min(count.saturating_sub(1)),
+                    offset_in_item: if top.item_ix < dropped {
+                        px(0.)
+                    } else {
+                        top.offset_in_item
+                    },
+                });
+            } else {
                 self.log.scroll_to(gpui::ListOffset {
                     item_ix: top.item_ix.min(count.saturating_sub(1)),
                     offset_in_item: top.offset_in_item,
@@ -774,6 +821,30 @@ mod tests {
         chat.replace_snapshot(only_alpha).unwrap();
         assert_eq!(chat.selected_conversation, Some(ConversationId(42)));
         assert!(chat.state.conversation(ConversationId(43)).is_none());
+    }
+
+    #[test]
+    fn trimmed_lines_are_found_by_what_the_new_log_still_shares() {
+        let lines = |range: std::ops::Range<u32>| -> Vec<String> {
+            range.map(|n| format!("line {n}")).collect()
+        };
+        assert_eq!(
+            lines_dropped_from_front(&lines(0..5), &lines(0..7)),
+            Some(0)
+        );
+        assert_eq!(
+            lines_dropped_from_front(&lines(0..5), &lines(2..7)),
+            Some(2)
+        );
+        assert_eq!(
+            lines_dropped_from_front(&lines(0..5), &lines(4..5)),
+            Some(4)
+        );
+        assert_eq!(lines_dropped_from_front(&lines(0..5), &lines(5..8)), None);
+        assert_eq!(lines_dropped_from_front(&[], &lines(0..2)), None);
+        // Repeated lines: the smallest shift that agrees.
+        let same = vec!["a".to_owned(); 3];
+        assert_eq!(lines_dropped_from_front(&same, &same), Some(0));
     }
 
     #[test]
