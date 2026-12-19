@@ -9,9 +9,9 @@
 //! cayenslated/2 translate <source|-> <target|-> <model|-> <cpu|gpu|gpu-retry|-> <bytes>\n<text>
 //! cayenslated/2 release <model>\n
 //! cayenslated/2 settings <model|-> <cpu|auto|gpu|->\n
-//! cayenslated/2 server <bytes>\n<url=…\nmodel=…\n>
-//! cayenslated/2 server-key save <system|local-file> <bytes>\n<url>\n<key>
-//! cayenslated/2 server-key delete <bytes>\n<url the client shows>
+//! cayenslated/2 server
+//! cayenslated/2 server-apply <system|local-file|-> <bytes>\n<url>\n<model>\n<key>
+//! cayenslated/2 server-key delete <key state shown> <bytes>\n<url shown>
 //! cayenslated/2 translate-server <source|-> <target|-> <bytes>\n<allowed url>\n<text>
 //! ok <bytes>[ <cpu|gpu|cpu-fallback>]\n<text>
 //! err <reason> <bytes>\n<message>
@@ -27,12 +27,13 @@
 //! `gpu-retry` is `gpu` for a model whose GPU load failed before: it is tried
 //! again, after the user chose the device.
 //!
-//! The external server (D131) is the service's too: `server` changes the
-//! address (checked as D116/D117 do) and the model, `server-key` saves or
-//! deletes the API key in the credential store, bound to the address it was
-//! saved for. The store is the one the client that saves names; the daemon
-//! notes it beside the settings and reads and deletes there, whoever started
-//! it. Both answer `url=…\nmodel=…\nkey=<none|saved|other-url|unavailable>\n`,
+//! The external server (D131) is the service's too: `server` reads it, and
+//! `server-apply` changes the address (checked as D116/D117 do) and the model
+//! and, with a store named, saves the API key in it, bound to that address,
+//! all or nothing. The daemon notes the store beside the settings and reads
+//! and deletes there, whoever started it. `server-key delete` is refused
+//! unless the address and the key state the client shows are still so. All
+//! three answer `url=…\nmodel=…\nkey=<none|saved|other-url|unavailable>\n`,
 //! never the key. `translate-server` carries the address the product allowed; the
 //! daemon sends only when it is the address it holds when the request
 //! arrives, takes the model and key together then, and keeps them for that
@@ -65,9 +66,7 @@ use cayenchat_storage::{
 };
 
 mod settings;
-pub use settings::{
-    DeviceChoice, KeyStatus, ServerSettings, ServerState, ServerUpdate, Settings, Update,
-};
+pub use settings::{DeviceChoice, KeyStatus, ServerSettings, ServerState, Settings, Update};
 use settings::{MAX_MODEL_BYTES, MAX_URL_BYTES};
 
 /// The longest body of a `server`, `server-key` or `translate-server`
@@ -294,65 +293,60 @@ impl Daemon {
             .map_err(|_| Reason::Server)
     }
 
-    /// Changes the address or the model. The key stays where it is, bound to
-    /// the address it was saved for: it is not sent to another one.
-    fn change_server(&self, update: ServerUpdate) -> Result<ServerState, Reason> {
-        let _held = self.server.lock().unwrap_or_else(|e| e.into_inner());
-        match self.store.update_server(update) {
-            Ok(Some(_)) => Ok(self.server_state()),
-            Ok(None) => Err(Reason::BadInput),
-            Err(_) => Err(Reason::Engine),
-        }
-    }
-
-    /// Saves `key` for `url`, which must be the address the service holds
-    /// now: a client that last saw another one does not bind its key to it.
-    /// It goes to the store `kind`, the choice of the user in the client that
-    /// saves it, which is noted: whoever starts a later daemon, the key is
-    /// read and deleted there.
-    fn save_key(
+    /// Makes `url` and `model` the server's and saves `key`, if one came with
+    /// them, for that address, as one change: when the key cannot be saved,
+    /// the settings stay as they were. A key saved earlier stays bound to its
+    /// own address and is not sent to another one. The key goes to the store
+    /// the user chose in the client that saves it, which is noted: whoever
+    /// starts a later daemon, the key is read and deleted there.
+    fn apply_server(
         &self,
         url: &str,
-        key: String,
-        kind: CredentialBackendKind,
+        model: &str,
+        key: Option<(&str, CredentialBackendKind)>,
     ) -> Result<ServerState, Reason> {
+        let (url, model) = settings::checked_server(url, model).ok_or(Reason::BadInput)?;
         let _held = self.server.lock().unwrap_or_else(|e| e.into_inner());
-        let server = self.store.load_server();
-        let destination = match_destination(url, &server).ok_or(Reason::Server)?;
-        if key.is_empty() || key.contains(['\n', '\r']) {
-            return Err(Reason::BadInput);
+        let before = self.store.load_server().key_store;
+        if let Some((key, kind)) = key {
+            if key.is_empty() || key.contains(['\n', '\r']) {
+                return Err(Reason::BadInput);
+            }
+            let destination = openai::destination(&url).map_err(|_| Reason::BadInput)?;
+            (self.credentials)(kind)
+                .set(
+                    &SecretKey::TranslationServiceKey,
+                    &bind_translation_key(&destination, key),
+                )
+                .map_err(|_| Reason::Server)?;
         }
-        (self.credentials)(kind)
-            .set(
-                &SecretKey::TranslationServiceKey,
-                &bind_translation_key(&destination, &key),
-            )
-            .map_err(|_| Reason::Server)?;
+        let kind = key.map(|(_, kind)| kind);
         self.store
-            .set_key_store(Some(kind))
+            .set_server(url, model, kind)
             .map_err(|_| Reason::Engine)?;
         // The key saved before in the other store is not read again; remove
         // it where that store still answers.
-        if let Some(before) = server.key_store.filter(|before| *before != kind) {
+        if let Some(before) = before.filter(|before| kind.is_some_and(|kind| kind != *before)) {
             let _ = (self.credentials)(before).delete(&SecretKey::TranslationServiceKey);
         }
         Ok(self.server_state())
     }
 
-    /// Deletes the key, for a client whose view has the address the service
-    /// holds now: an out of date screen does not delete the key of a server
-    /// it does not show.
-    fn delete_key(&self, expected_url: &str) -> Result<ServerState, Reason> {
+    /// Deletes the key, for a client whose view has the address and the key
+    /// state the service has now: an out of date screen does not delete a key
+    /// it did not show, such as one saved for this address since it showed
+    /// the key of another.
+    fn delete_key(&self, expected_url: &str, seen: KeyStatus) -> Result<ServerState, Reason> {
         let _held = self.server.lock().unwrap_or_else(|e| e.into_inner());
-        let server = self.store.load_server();
-        if expected_url != server.url {
+        let state = self.server_state();
+        if expected_url != state.server.url || seen != state.key {
             return Err(Reason::Server);
         }
-        if let Some(kind) = server.key_store {
+        if let Some(kind) = state.server.key_store {
             (self.credentials)(kind)
                 .delete(&SecretKey::TranslationServiceKey)
                 .map_err(|_| Reason::Server)?;
-            self.store.set_key_store(None).map_err(|_| Reason::Engine)?;
+            self.store.forget_key_store().map_err(|_| Reason::Engine)?;
         }
         Ok(self.server_state())
     }
@@ -488,38 +482,39 @@ impl Service for Daemon {
                     _ => Err(Reason::BadInput),
                 },
             ),
-            [PROTOCOL, "server", length] => {
+            [PROTOCOL, "server"] => Ok(Ok(Box::new(move |_: &Peer| {
+                Ok(server_answer(self.server_state()))
+            }))),
+            [PROTOCOL, "server-apply", store, length] => {
                 let Some(body) = read_body(stream, length, MAX_SERVER_BODY)? else {
                     return Ok(Err(Reason::BadInput));
                 };
-                Ok(match parse_server_update(&body) {
-                    Some(update) => Ok(Box::new(move |_: &Peer| {
-                        self.change_server(update).map(server_answer)
-                    })),
-                    None => Err(Reason::BadInput),
-                })
-            }
-            [PROTOCOL, "server-key", "save", store, length] => {
-                let Some(body) = read_body(stream, length, MAX_SERVER_BODY)? else {
+                // The address, the model and the key, which is empty with no
+                // store (`-`).
+                let mut parts = body.splitn(3, '\n').map(str::to_owned);
+                let (Some(url), Some(model), Some(key)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
                     return Ok(Err(Reason::BadInput));
                 };
-                // The address the key is for, then the key.
-                Ok(match (store_from_code(store), body.split_once('\n')) {
-                    (Some(kind), Some((url, key))) => {
-                        let (url, key) = (url.to_owned(), key.to_owned());
-                        Ok(Box::new(move |_: &Peer| {
-                            self.save_key(&url, key, kind).map(server_answer)
-                        }))
-                    }
-                    _ => Err(Reason::BadInput),
-                })
+                let store = match optional(store, store_from_code) {
+                    Some(store) if store.is_some() || key.is_empty() => store,
+                    _ => return Ok(Err(Reason::BadInput)),
+                };
+                Ok(Ok(Box::new(move |_: &Peer| {
+                    let key = store.map(|store| (key.as_str(), store));
+                    self.apply_server(&url, &model, key).map(server_answer)
+                })))
             }
-            [PROTOCOL, "server-key", "delete", length] => {
+            [PROTOCOL, "server-key", "delete", seen, length] => {
                 let Some(url) = read_body(stream, length, MAX_URL_BYTES)? else {
                     return Ok(Err(Reason::BadInput));
                 };
+                let Some(seen) = KeyStatus::from_code(seen) else {
+                    return Ok(Err(Reason::BadInput));
+                };
                 Ok(Ok(Box::new(move |_: &Peer| {
-                    self.delete_key(&url).map(server_answer)
+                    self.delete_key(&url, seen).map(server_answer)
                 })))
             }
             [PROTOCOL, "translate-server", source, target, length] => {
@@ -602,23 +597,6 @@ fn read_body(stream: &mut dyn Read, length: &str, max: usize) -> io::Result<Opti
     let mut body = vec![0u8; length];
     stream.read_exact(&mut body)?;
     Ok(String::from_utf8(body).ok())
-}
-
-/// The change a `server` request asks for: `url=` and `model=` lines, each
-/// at most once. An empty body only reads.
-fn parse_server_update(body: &str) -> Option<ServerUpdate> {
-    let mut update = ServerUpdate::default();
-    for line in body.lines() {
-        let slot = match line.split_once('=')? {
-            ("url", value) => (&mut update.url, value),
-            ("model", value) => (&mut update.model, value),
-            _ => return None,
-        };
-        if slot.0.replace(slot.1.to_owned()).is_some() {
-            return None;
-        }
-    }
-    Some(update)
 }
 
 fn server_answer(state: ServerState) -> Answer {
@@ -913,80 +891,48 @@ impl Client {
     /// The external server the service holds, and whether a key is saved for
     /// its address (never the key). Starts the daemon when there is none.
     pub fn server(&self) -> Result<ServerState, Error> {
-        self.change_server(ServerUpdate::default())
-    }
-
-    /// Changes the address or the model of the server and leaves what the
-    /// update does not name as the daemon has it now. An address the backend
-    /// refuses (D116, D117) is [`Error::BadInput`]. Nothing is sent anywhere
-    /// by this, and the saved key stays bound to the address it was saved
-    /// for, so a new address has none until one is saved for it.
-    pub fn change_server(&self, update: ServerUpdate) -> Result<ServerState, Error> {
-        let mut body = String::new();
-        for (name, value) in [("url", &update.url), ("model", &update.model)] {
-            if let Some(value) = value {
-                if value.contains(['\n', '\r']) {
-                    return Err(Error::BadInput);
-                }
-                body.push_str(&format!("{name}={value}\n"));
-            }
-        }
-        let mut message = format!("{PROTOCOL} server {}\n", body.len()).into_bytes();
-        message.extend_from_slice(body.as_bytes());
-        self.server_exchange(&message)
+        self.server_exchange(format!("{PROTOCOL} server\n").as_bytes())
     }
 
     /// What a product's "apply" of its server form does: the address and
-    /// model become the service's, then `key`, if one was typed, is saved for
-    /// that address in its store.
+    /// model become the service's and `key`, if one was typed, is saved for
+    /// that address in its store, all or nothing. An incomplete server, or an
+    /// address the backend refuses (D116, D117), is [`Error::BadInput`]; a key
+    /// that cannot be stored is [`Error::Server`]. Nothing is sent anywhere,
+    /// and a key saved earlier stays bound to its own address.
     pub fn apply_server(
         &self,
         url: &str,
         model: &str,
         key: Option<(&str, CredentialBackendKind)>,
     ) -> Result<ServerState, Error> {
-        let state = self.change_server(ServerUpdate {
-            url: Some(url.to_owned()),
-            model: Some(model.to_owned()),
-        })?;
-        match key {
-            Some((key, store)) => self.save_server_key(url, key, store),
-            None => Ok(state),
-        }
-    }
-
-    /// Saves `key` for `url`, which must be the address the service holds
-    /// now (otherwise [`Error::Server`] and nothing is saved), in the
-    /// credential store `store`. The daemon sends it only to this address.
-    pub fn save_server_key(
-        &self,
-        url: &str,
-        key: &str,
-        store: CredentialBackendKind,
-    ) -> Result<ServerState, Error> {
-        if url.contains(['\n', '\r']) || key.is_empty() || key.contains(['\n', '\r']) {
+        let line_break = |value: &str| value.contains(['\n', '\r']);
+        if line_break(url)
+            || line_break(model)
+            || key.is_some_and(|(key, _)| key.is_empty() || line_break(key))
+        {
             return Err(Error::BadInput);
         }
-        let body = format!("{url}\n{key}");
-        let mut message = format!(
-            "{PROTOCOL} server-key save {} {}\n",
-            store_code(store),
-            body.len()
-        )
-        .into_bytes();
+        let (store, key) = key.map_or(("-", ""), |(key, store)| (store_code(store), key));
+        let body = format!("{url}\n{model}\n{key}");
+        let mut message = format!("{PROTOCOL} server-apply {store} {}\n", body.len()).into_bytes();
         message.extend_from_slice(body.as_bytes());
         self.server_exchange(&message)
     }
 
-    /// Deletes the saved key, if `url` is still the address the service holds
-    /// (otherwise [`Error::Server`]).
-    pub fn delete_server_key(&self, url: &str) -> Result<ServerState, Error> {
+    /// Deletes the saved key, if `url` and `seen` are still the address and
+    /// the key state the service has (otherwise [`Error::Server`]).
+    pub fn delete_server_key(&self, url: &str, seen: KeyStatus) -> Result<ServerState, Error> {
         if url.contains(['\n', '\r']) || url.len() > MAX_URL_BYTES {
             return Err(Error::BadInput);
         }
-        let body = url.as_bytes();
-        let mut message = format!("{PROTOCOL} server-key delete {}\n", body.len()).into_bytes();
-        message.extend_from_slice(body);
+        let mut message = format!(
+            "{PROTOCOL} server-key delete {} {}\n",
+            seen.code(),
+            url.len()
+        )
+        .into_bytes();
+        message.extend_from_slice(url.as_bytes());
         self.server_exchange(&message)
     }
 

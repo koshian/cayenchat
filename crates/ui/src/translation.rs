@@ -58,12 +58,12 @@ pub(crate) const MAX_ENTRIES: usize = ReceivedTranslations::MAX_ENTRIES;
 #[cfg(test)]
 pub(crate) use cayenchat_translate_ui::Failure;
 
-/// The external server the settings name (#1390). The API key is not here:
-/// it is read from the credential store when a translator is made.
+/// The external server this app allows (#1390, D131). Its model and key are
+/// the translation service's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Server {
+    /// The applied address, not the one in the settings field.
     pub(crate) url: String,
-    pub(crate) model: String,
     usable: bool,
 }
 
@@ -71,14 +71,13 @@ impl Server {
     /// The server of the settings, `None` while the local model translates.
     pub(crate) fn of(settings: &Experimental) -> Option<Self> {
         (settings.translation_backend == TranslationBackend::External).then(|| {
-            let url = settings.translation_server_url.trim().to_owned();
-            let model = settings.translation_server_model.trim().to_owned();
-            let usable = !model.is_empty() && openai::check_server_url(&url).is_ok();
-            Self { url, model, usable }
+            let url = settings.translation_server_allowed_url.trim().to_owned();
+            let usable = openai::check_server_url(&url).is_ok();
+            Self { url, usable }
         })
     }
 
-    /// Whether it can be asked: an address the backend accepts and a model.
+    /// Whether it can be asked: an applied address the backend accepts.
     pub(crate) fn is_set_up(&self) -> bool {
         self.usable
     }

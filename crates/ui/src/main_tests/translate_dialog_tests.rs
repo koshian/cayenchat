@@ -2235,6 +2235,7 @@ fn server_settings(url: &str) -> Settings {
     let mut settings = settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::AltEnter);
     settings.experimental.translation_backend = cayenchat_storage::TranslationBackend::External;
     settings.experimental.translation_server_url = url.into();
+    settings.experimental.translation_server_allowed_url = url.into();
     settings.experimental.translation_server_model = " plamo-translate ".into();
     settings
 }
@@ -2462,7 +2463,7 @@ fn a_key_is_only_saved_for_an_address_that_can_be_used_and_only_sent_there(
     // Moved to the other address afterwards: no key goes there.
     let mut moved = settings.clone();
     moved.experimental = file.experimental.clone();
-    moved.experimental.translation_server_url = two.url.clone();
+    moved.experimental.translation_server_allowed_url = two.url.clone();
     chat.update(cx, |chat, cx| {
         chat.apply_translation_settings(&moved.experimental, cx)
     });
@@ -2472,6 +2473,57 @@ fn a_key_is_only_saved_for_an_address_that_can_be_used_and_only_sent_there(
         Err(cayenchat_translate::ipc::Reason::Server)
     );
     assert_eq!(two.count(), asked);
+}
+
+#[gpui::test]
+fn an_address_is_allowed_by_applying_it_not_by_typing_it(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::{Command, Reason};
+    let (one, two) = (FakeServer::start(), FakeServer::start());
+    let settings = server_settings(&one.url);
+    let _file = crate::settings_file::TestFile::with(&settings);
+    let (chat, cx) = open_server_chat(cx, settings.clone(), None);
+    // The other product points the shared service elsewhere.
+    let client = crate::translate_daemon::daemon().unwrap().0;
+    client
+        .apply_server(&two.url, "plamo-translate", None)
+        .unwrap();
+    let form = open_server_settings(&settings, cx);
+    let type_into = |id: &'static str, text: &str, cx: &mut VisualTestContext| {
+        form.update(cx, |form, _, cx| {
+            form.settings
+                .item_field(id)
+                .unwrap()
+                .update(cx, |field, cx| field.set_text(text, cx));
+            form.autosave_now(None, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    // The same address typed in, and saved as the settings are while typing.
+    type_into("translation-server-url", &two.url, cx);
+    let file = crate::settings_file::load().unwrap().unwrap();
+    assert_eq!(file.experimental.translation_server_url, two.url);
+    assert_eq!(file.experimental.translation_server_allowed_url, one.url);
+    assert_eq!(
+        ipc_answer(&chat, Command::Translate(ipc_request("一")), cx),
+        Err(Reason::Server)
+    );
+    // An apply that is refused, here for its empty model, allows nothing and
+    // leaves the other product's server.
+    type_into("translation-server-model", "  ", cx);
+    let before = client.server().unwrap();
+    let said = save_key_in_settings(form, &two.url, "sk-new", cx);
+    assert!(said.is_some());
+    assert_eq!(client.server().unwrap(), before);
+    let file = crate::settings_file::load().unwrap().unwrap();
+    assert_eq!(file.experimental.translation_server_allowed_url, one.url);
+    assert_eq!(two.count(), 0);
+    // Applied: now it is allowed.
+    type_into("translation-server-model", "plamo-translate", cx);
+    save_key_in_settings(form, &two.url, "sk-new", cx);
+    ipc_answer(&chat, Command::Translate(ipc_request("二")), cx).unwrap();
+    assert_eq!(two.count(), 1);
+    assert_eq!(one.count(), 0);
 }
 
 #[gpui::test]
@@ -2486,23 +2538,14 @@ fn a_key_stored_for_another_address_is_not_sent(cx: &mut TestAppContext) {
     let (chat, cx) = open_server_chat(cx, settings.clone(), None);
     let client = crate::translate_daemon::daemon().unwrap().0;
     client
-        .change_server(cayenchat_translate::daemon::ServerUpdate {
-            url: Some("https://elsewhere.example/v1".into()),
-            model: Some("plamo-translate".into()),
-        })
-        .unwrap();
-    client
-        .save_server_key(
+        .apply_server(
             "https://elsewhere.example/v1",
-            "sk-other",
-            CredentialBackendKind::System,
+            "plamo-translate",
+            Some(("sk-other", CredentialBackendKind::System)),
         )
         .unwrap();
     client
-        .change_server(cayenchat_translate::daemon::ServerUpdate {
-            url: Some(server.url.clone()),
-            model: Some("plamo-translate".into()),
-        })
+        .apply_server(&server.url, "plamo-translate", None)
         .unwrap();
     assert_eq!(client.server().unwrap().key, KeyStatus::ForOtherUrl);
     ipc_answer(&chat, Command::Translate(ipc_request("一")), cx).unwrap();
@@ -2529,18 +2572,19 @@ fn a_server_that_cannot_be_reached_is_said_so(cx: &mut TestAppContext) {
 fn a_server_that_is_not_set_up_is_never_asked(cx: &mut TestAppContext) {
     use cayenchat_translate::ipc::{Command, Reason};
     let server = FakeServer::start();
-    // Plain http to another computer, a missing model, and no address.
-    for (url, model) in [
-        ("http://192.0.2.1:8080", "plamo-translate"),
+    // Plain http to another computer, no address applied, and a field with
+    // an address that was never applied.
+    for (typed, allowed) in [
+        ("http://192.0.2.1:8080", "http://192.0.2.1:8080"),
+        ("", ""),
         (server.url.as_str(), ""),
-        ("", "plamo-translate"),
     ] {
-        let mut settings = server_settings(url);
-        settings.experimental.translation_server_model = model.into();
+        let mut settings = server_settings(typed);
+        settings.experimental.translation_server_allowed_url = allowed.into();
         let (chat, cx) = open_server_chat(cx, settings, None);
         assert!(!chat.read_with(cx, |chat, _| chat.translation.ready()));
         let answer = ipc_answer(&chat, Command::Translate(ipc_request("こんにちは")), cx);
-        assert_eq!(answer, Err(Reason::Server), "{url} {model}");
+        assert_eq!(answer, Err(Reason::Server), "{typed} {allowed}");
     }
     assert_eq!(server.count(), 0);
 }

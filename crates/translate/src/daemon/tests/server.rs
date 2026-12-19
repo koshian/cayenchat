@@ -8,6 +8,8 @@ use std::net::{TcpListener, TcpStream};
 
 use std::fs;
 
+use cayenchat_storage::CredentialError;
+use cayenchat_storage::credentials::CredentialBackend;
 use serde_json::{Value, json};
 
 use super::*;
@@ -114,14 +116,12 @@ const OTHER_KEY: &str = "dummy-key-Hc6Bd3Ny8Rt4";
 const STORE: CredentialBackendKind = CredentialBackendKind::System;
 
 fn save(client: &Client, url: &str, key: &str) -> Result<ServerState, Error> {
-    client.save_server_key(url, key, STORE)
+    let model = client.server()?.server.model;
+    client.apply_server(url, &model, Some((key, STORE)))
 }
 
-fn server_update(url: &str, model: &str) -> ServerUpdate {
-    ServerUpdate {
-        url: Some(url.into()),
-        model: Some(model.into()),
-    }
+fn set(client: &Client, url: &str, model: &str) -> Result<ServerState, Error> {
+    client.apply_server(url, model, None)
 }
 
 fn ask_server(client: &Client, allowed: &str, text: &str) -> Result<String, Error> {
@@ -147,9 +147,7 @@ fn an_allowed_destination_is_translated_with_the_saved_key() {
 
     assert_eq!(client.server().unwrap(), ServerState::default());
     // Saving the server sends nothing.
-    let state = client
-        .change_server(server_update(&server.url, "m1"))
-        .unwrap();
+    let state = set(&client, &server.url, "m1").unwrap();
     assert_eq!(state.server.url, server.url);
     assert_eq!(state.key, KeyStatus::None);
     let state = save(&client, &server.url, KEY).unwrap();
@@ -183,9 +181,7 @@ fn nothing_is_sent_without_the_products_permission() {
     let server = TestServer::start();
     let running = run(upper(Arc::default()), KEPT);
     let client = running.client();
-    client
-        .change_server(server_update(&server.url, "m1"))
-        .unwrap();
+    set(&client, &server.url, "m1").unwrap();
     save(&client, &server.url, KEY).unwrap();
 
     // One product allowed this destination; the other has allowed none, or
@@ -213,14 +209,12 @@ fn another_product_changing_the_address_does_not_move_the_first_ones_text() {
     let running = run(upper(Arc::default()), KEPT);
     let chat = running.client();
     let slate = running.client();
-    chat.change_server(server_update(&first.url, "m1")).unwrap();
+    set(&chat, &first.url, "m1").unwrap();
     save(&chat, &first.url, KEY).unwrap();
     assert_eq!(ask_server(&chat, &first.url, "one").unwrap(), "m1:ONE");
 
     // The other product points the service at its own server.
-    let state = slate
-        .change_server(server_update(&second.url, "m2"))
-        .unwrap();
+    let state = set(&slate, &second.url, "m2").unwrap();
     // The key stays bound to the old address and is not offered to the new.
     assert_eq!(state.key, KeyStatus::ForOtherUrl);
     assert_eq!(ask_server(&chat, &first.url, "two"), Err(Error::Server));
@@ -235,9 +229,6 @@ fn another_product_changing_the_address_does_not_move_the_first_ones_text() {
     );
     assert_eq!(second.requests()[0].authorization, None);
     assert_eq!(first.requests().len(), 1);
-
-    // A key cannot be saved for an address the service does not hold.
-    assert_eq!(save(&slate, &first.url, OTHER_KEY), Err(Error::Server));
     assert_eq!(saved_key(&running), Some(format!("{}/\n{KEY}", first.url)));
 }
 
@@ -246,9 +237,7 @@ fn a_request_in_flight_keeps_its_destination_when_the_settings_change() {
     let (first, second) = (TestServer::start(), TestServer::start());
     let running = run(upper(Arc::default()), KEPT);
     let client = Arc::new(running.client());
-    client
-        .change_server(server_update(&first.url, "m1"))
-        .unwrap();
+    set(&client, &first.url, "m1").unwrap();
     save(&client, &first.url, KEY).unwrap();
     first.hold.store(true, Ordering::SeqCst);
 
@@ -256,10 +245,12 @@ fn a_request_in_flight_keeps_its_destination_when_the_settings_change() {
     let pending = thread::spawn(move || ask_server(&asking, &url, "slow"));
     until(|| !first.requests().is_empty());
     // Changed while the server has the request.
-    client
-        .change_server(server_update(&second.url, "m2"))
-        .unwrap();
-    assert!(client.delete_server_key(&first.url).is_err());
+    set(&client, &second.url, "m2").unwrap();
+    assert!(
+        client
+            .delete_server_key(&first.url, KeyStatus::ForCurrentUrl)
+            .is_err()
+    );
     first.hold.store(false, Ordering::SeqCst);
 
     assert_eq!(pending.join().unwrap().unwrap(), "m1:SLOW");
@@ -272,22 +263,22 @@ fn a_key_is_replaced_and_deleted_and_never_read_back() {
     let server = TestServer::start();
     let running = run(upper(Arc::default()), KEPT);
     let client = running.client();
-    client
-        .change_server(server_update(&server.url, "m1"))
-        .unwrap();
+    set(&client, &server.url, "m1").unwrap();
 
     let state = save(&client, &server.url, KEY).unwrap();
     let state_text = format!("{state:?}");
     save(&client, &server.url, OTHER_KEY).unwrap();
     ask_server(&client, &server.url, "x").unwrap();
-    client.delete_server_key(&server.url).unwrap();
+    client
+        .delete_server_key(&server.url, KeyStatus::ForCurrentUrl)
+        .unwrap();
     let after = client.server().unwrap();
     assert_eq!(after.key, KeyStatus::None);
     ask_server(&client, &server.url, "y").unwrap();
     // A stale screen cannot delete a key saved for another current address.
     assert!(
         client
-            .delete_server_key("https://stale.example/v1")
+            .delete_server_key("https://stale.example/v1", KeyStatus::None)
             .is_err()
     );
 
@@ -310,9 +301,7 @@ fn a_key_is_replaced_and_deleted_and_never_read_back() {
 fn an_address_the_backend_refuses_is_not_kept() {
     let running = run(upper(Arc::default()), KEPT);
     let client = running.client();
-    client
-        .change_server(server_update("https://a.example/v1", "m"))
-        .unwrap();
+    set(&client, "https://a.example/v1", "m").unwrap();
     for url in [
         "http://remote.example",
         "ftp://a.example",
@@ -322,10 +311,7 @@ fn an_address_the_backend_refuses_is_not_kept() {
         "https://a.example/a\tb",
     ] {
         assert_eq!(
-            client.change_server(ServerUpdate {
-                url: Some(url.into()),
-                model: Some("changed".into()),
-            }),
+            set(&client, url, "changed"),
             Err(Error::BadInput),
             "{url:?}"
         );
@@ -334,19 +320,16 @@ fn an_address_the_backend_refuses_is_not_kept() {
     let state = client.server().unwrap();
     assert_eq!(state.server.url, "https://a.example/v1");
     assert_eq!(state.server.model, "m");
-    assert_eq!(
-        client.change_server(ServerUpdate {
-            model: Some("a\nb".into()),
-            ..ServerUpdate::default()
-        }),
-        Err(Error::BadInput)
-    );
-    // The address can be cleared.
-    let cleared = client.change_server(ServerUpdate {
-        url: Some(String::new()),
-        ..ServerUpdate::default()
-    });
-    assert_eq!(cleared.unwrap().server.url, "");
+    // An incomplete server does not replace the one the other product uses.
+    for (url, model) in [
+        ("https://b.example/v1", "a\nb"),
+        ("https://b.example/v1", "  "),
+        ("https://b.example/v1", ""),
+        ("", "m"),
+    ] {
+        assert_eq!(set(&client, url, model), Err(Error::BadInput));
+    }
+    assert_eq!(client.server().unwrap(), state);
 }
 
 #[test]
@@ -355,9 +338,7 @@ fn a_server_without_an_address_or_model_gets_nothing() {
     let running = run(upper(Arc::default()), KEPT);
     let client = running.client();
     assert_eq!(ask_server(&client, &server.url, "x"), Err(Error::Server));
-    client
-        .change_server(server_update(&server.url, ""))
-        .unwrap();
+    set(&client, "https://elsewhere.example", "m").unwrap();
     assert_eq!(ask_server(&client, &server.url, "x"), Err(Error::Server));
     assert!(server.requests().is_empty());
 }
@@ -368,9 +349,7 @@ fn the_local_model_failing_never_turns_to_the_server() {
     let failing = Translator::from_fn(|_, _| Err(Error::Engine("broken".into())));
     let running = run(failing, KEPT);
     let client = running.client();
-    client
-        .change_server(server_update(&server.url, "m1"))
-        .unwrap();
+    set(&client, &server.url, "m1").unwrap();
     save(&client, &server.url, KEY).unwrap();
     assert!(ask(&client, "local").is_err());
     assert!(
@@ -386,21 +365,14 @@ fn server_and_device_settings_do_not_undo_each_other() {
     let server = TestServer::start();
     let running = run(upper(Arc::default()), KEPT);
     let client = running.client();
-    client
-        .change_server(server_update(&server.url, "m1"))
-        .unwrap();
+    set(&client, &server.url, "m1").unwrap();
     client
         .change_settings(Update {
             model: Some(ModelId::Plamo2b),
             device: Some(DeviceChoice::Gpu),
         })
         .unwrap();
-    let state = client
-        .change_server(ServerUpdate {
-            model: Some("m2".into()),
-            ..ServerUpdate::default()
-        })
-        .unwrap();
+    let state = set(&client, &server.url, "m2").unwrap();
     assert_eq!(state.server.url, server.url);
     assert_eq!(state.server.model, "m2");
     let settings = client.settings().unwrap();
@@ -446,7 +418,9 @@ fn the_key_stays_in_the_store_it_was_saved_in_whoever_starts_the_daemon() {
     // Saved in the other store, the older one does not stay behind.
     apply(OTHER_KEY, CredentialBackendKind::System);
     assert!(held(&system) && !held(&file));
-    client.delete_server_key(&server.url).unwrap();
+    client
+        .delete_server_key(&server.url, KeyStatus::ForCurrentUrl)
+        .unwrap();
     assert!(!held(&system) && !held(&file));
     assert_eq!(client.server().unwrap().key, KeyStatus::None);
 }
@@ -456,9 +430,7 @@ fn a_translator_for_the_server_uses_the_destination_its_product_allowed() {
     let (first, second) = (TestServer::start(), TestServer::start());
     let running = run(upper(Arc::default()), KEPT);
     let client = Arc::new(running.client());
-    client
-        .change_server(server_update(&first.url, "m1"))
-        .unwrap();
+    set(&client, &first.url, "m1").unwrap();
     let translator = Translator::daemon_server(client.clone(), first.url.clone());
     let translate = |text: &str| {
         let (done, result) = mpsc::channel();
@@ -470,9 +442,7 @@ fn a_translator_for_the_server_uses_the_destination_its_product_allowed() {
         result.recv_timeout(Duration::from_secs(20)).unwrap()
     };
     assert_eq!(translate("a").unwrap(), "m1:A");
-    client
-        .change_server(server_update(&second.url, "m2"))
-        .unwrap();
+    set(&client, &second.url, "m2").unwrap();
     assert_eq!(translate("b"), Err(Error::Server));
     assert_eq!(first.requests().len(), 1);
     assert!(second.requests().is_empty());
@@ -483,9 +453,7 @@ fn external_answers_decode_character_references_once() {
     let server = TestServer::start();
     let running = run(upper(Arc::default()), KEPT);
     let client = running.client();
-    client
-        .change_server(server_update(&server.url, "m1"))
-        .unwrap();
+    set(&client, &server.url, "m1").unwrap();
     assert_eq!(
         ask_server(&client, &server.url, "entities").unwrap(),
         "A & B"
@@ -498,9 +466,7 @@ fn disconnected_external_requests_keep_their_bounded_work_slots() {
     server.hold.store(true, Ordering::SeqCst);
     let running = run(upper(Arc::default()), KEPT);
     let client = Arc::new(running.client());
-    client
-        .change_server(server_update(&server.url, "m1"))
-        .unwrap();
+    set(&client, &server.url, "m1").unwrap();
 
     let cancels: Vec<_> = (0..MAX_SERVER_REQUESTS)
         .map(|_| CancelToken::new())
@@ -530,4 +496,59 @@ fn disconnected_external_requests_keep_their_bounded_work_slots() {
     );
     assert_eq!(server.requests().len(), MAX_SERVER_REQUESTS);
     server.hold.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn an_old_screen_does_not_delete_a_key_saved_since() {
+    let server = TestServer::start();
+    let running = run(upper(Arc::default()), KEPT);
+    let client = running.client();
+    set(&client, "https://a.example/v1", "m").unwrap();
+    save(&client, "https://a.example/v1", KEY).unwrap();
+    // The screen shows the key of another address.
+    let seen = set(&client, &server.url, "m").unwrap();
+    assert_eq!(seen.key, KeyStatus::ForOtherUrl);
+    // The other product saves a key for the address shown.
+    save(&client, &server.url, OTHER_KEY).unwrap();
+    assert_eq!(
+        client.delete_server_key(&server.url, seen.key),
+        Err(Error::Server)
+    );
+    assert_eq!(client.server().unwrap().key, KeyStatus::ForCurrentUrl);
+}
+
+/// A store that refuses, as a locked keyring does.
+struct Refusing;
+
+impl CredentialBackend for Refusing {
+    fn kind(&self) -> CredentialBackendKind {
+        CredentialBackendKind::System
+    }
+
+    fn get(&self, _: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+        Err(CredentialError::Unavailable("locked".into()))
+    }
+
+    fn set(&self, _: &SecretKey, _: &Secret) -> Result<(), CredentialError> {
+        Err(CredentialError::Unavailable("locked".into()))
+    }
+
+    fn delete(&self, _: &SecretKey) -> Result<(), CredentialError> {
+        Err(CredentialError::Unavailable("locked".into()))
+    }
+}
+
+#[test]
+fn a_key_that_cannot_be_stored_leaves_the_server_as_it_was() {
+    let opener: OpenCredentials = Arc::new(|_| CredentialStore::with_backend(Arc::new(Refusing)));
+    let system = Arc::new(MemoryBackend::new(CredentialBackendKind::System));
+    let running = run_with(upper(Arc::default()), KEPT, system, opener);
+    let client = running.client();
+    set(&client, "https://a.example/v1", "m1").unwrap();
+    let before = client.server().unwrap();
+    assert_eq!(
+        client.apply_server("https://b.example/v1", "m2", Some((KEY, STORE))),
+        Err(Error::Server)
+    );
+    assert_eq!(client.server().unwrap(), before);
 }

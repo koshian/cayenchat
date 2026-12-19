@@ -7,12 +7,13 @@
 
 use std::sync::Arc;
 
-use cayenchat_translate::daemon::{Client, DeviceChoice, ServerState, Settings, Update};
+use cayenchat_translate::daemon::{Client, DeviceChoice, KeyStatus, ServerState, Settings, Update};
 use cayenchat_translate::{Error, ModelId};
 use gpui::{App, AppContext as _, Context, SharedString};
 use gpui_component::setting::SettingItem;
 
 use crate::kit;
+use crate::settings::ServerKeyStatus;
 
 /// Runs one server operation away from the UI thread and applies its answer
 /// to the window that requested it.
@@ -29,6 +30,48 @@ pub fn server_request<V: 'static>(
         let _ = weak.update(cx, |this, cx| done(this, result, cx));
     })
     .detach();
+}
+
+/// What a window knows of the service's external server: an answer not read
+/// yet, or that could not be read, is not a server that is not set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ServerView {
+    #[default]
+    Reading,
+    Failed,
+    Read(ServerState),
+}
+
+impl ServerView {
+    pub fn state(&self) -> Option<&ServerState> {
+        match self {
+            ServerView::Read(state) => Some(state),
+            ServerView::Reading | ServerView::Failed => None,
+        }
+    }
+
+    /// Takes in an answer; a failed request keeps what an earlier one said.
+    pub fn answered(&mut self, result: Result<ServerState, Error>) {
+        match result {
+            Ok(state) => *self = ServerView::Read(state),
+            Err(error) => {
+                log::warn!("translation daemon: {error}");
+                if self.state().is_none() {
+                    *self = ServerView::Failed;
+                }
+            }
+        }
+    }
+
+    /// The key as the rows show it; unknown until an answer is there.
+    pub fn key(&self) -> ServerKeyStatus {
+        match self.state().map(|state| state.key) {
+            Some(KeyStatus::None) => ServerKeyStatus::Missing,
+            Some(KeyStatus::ForCurrentUrl) => ServerKeyStatus::ForCurrentUrl,
+            Some(KeyStatus::ForOtherUrl) => ServerKeyStatus::ForOtherUrl,
+            Some(KeyStatus::Unavailable) | None => ServerKeyStatus::Unavailable,
+        }
+    }
 }
 
 /// What a window knows of the daemon's settings.

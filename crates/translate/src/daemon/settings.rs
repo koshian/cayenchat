@@ -93,23 +93,13 @@ pub struct ServerSettings {
     pub(super) key_store: Option<CredentialBackendKind>,
 }
 
-/// A change of the server: what is `None` is left as it is.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ServerUpdate {
-    pub url: Option<String>,
-    pub model: Option<String>,
-}
-
-impl ServerUpdate {
-    /// The update with its values trimmed, or `None` when one cannot be
-    /// taken (see [`usable_url`], [`usable_model`]).
-    pub(super) fn checked(self) -> Option<Self> {
-        let url = self.url.map(|url| url.trim().to_owned());
-        let model = self.model.map(|model| model.trim().to_owned());
-        let url_ok = url.as_deref().is_none_or(usable_url);
-        let model_ok = model.as_deref().is_none_or(usable_model);
-        (url_ok && model_ok).then_some(Self { url, model })
-    }
+/// The address and model of an apply, trimmed; `None` unless both are there
+/// and can be taken (see [`usable_url`], [`usable_model`]). An incomplete
+/// server would stop the other product's working one.
+pub(super) fn checked_server(url: &str, model: &str) -> Option<(String, String)> {
+    let (url, model) = (url.trim(), model.trim());
+    let complete = !url.is_empty() && !model.is_empty();
+    (complete && usable_url(url) && usable_model(model)).then(|| (url.to_owned(), model.to_owned()))
 }
 
 /// An address the service keeps: none, or one the external backend accepts
@@ -127,14 +117,6 @@ fn usable_model(model: &str) -> bool {
 }
 
 impl ServerSettings {
-    fn with(self, update: ServerUpdate) -> Self {
-        Self {
-            url: update.url.unwrap_or(self.url),
-            model: update.model.unwrap_or(self.model),
-            key_store: self.key_store,
-        }
-    }
-
     /// The text of the answer to `server`, with the key's `status`: one
     /// `name=value` per line. The values hold no line break (checked on the
     /// way in).
@@ -164,7 +146,7 @@ pub enum KeyStatus {
 }
 
 impl KeyStatus {
-    const fn code(self) -> &'static str {
+    pub(super) const fn code(self) -> &'static str {
         match self {
             KeyStatus::None => "none",
             KeyStatus::ForCurrentUrl => "saved",
@@ -173,7 +155,7 @@ impl KeyStatus {
         }
     }
 
-    fn from_code(code: &str) -> Option<Self> {
+    pub(super) fn from_code(code: &str) -> Option<Self> {
         [
             Self::None,
             Self::ForCurrentUrl,
@@ -327,23 +309,31 @@ impl Store {
             .map(|(settings, _)| settings)
     }
 
-    /// [`Store::update`] for the external server, which is checked first:
-    /// `None` when `update` holds a value that cannot be taken.
-    pub(super) fn update_server(&self, update: ServerUpdate) -> io::Result<Option<ServerSettings>> {
-        let Some(update) = update.checked() else {
-            return Ok(None);
-        };
-        if update == ServerUpdate::default() {
-            return Ok(Some(self.load_server()));
-        }
-        self.modify(|settings, server| (settings, server.with(update)))
-            .map(|(_, server)| Some(server))
+    /// Makes `url` and `model` (see [`checked_server`]) the server's, in one
+    /// write with the store a key was just saved in; `None` leaves the note
+    /// of an earlier key as it is.
+    pub(super) fn set_server(
+        &self,
+        url: String,
+        model: String,
+        key_store: Option<CredentialBackendKind>,
+    ) -> io::Result<()> {
+        self.modify(|settings, server| {
+            let key_store = key_store.or(server.key_store);
+            let server = ServerSettings {
+                url,
+                model,
+                key_store,
+            };
+            (settings, server)
+        })
+        .map(drop)
     }
 
-    /// Notes which credential store the saved key is in, `None` for no key.
-    pub(super) fn set_key_store(&self, store: Option<CredentialBackendKind>) -> io::Result<()> {
+    /// Notes that there is no saved key any more.
+    pub(super) fn forget_key_store(&self) -> io::Result<()> {
         self.modify(|settings, mut server| {
-            server.key_store = store;
+            server.key_store = None;
             (settings, server)
         })
         .map(drop)

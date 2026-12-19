@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use crate::translation::{DeviceStatus, device_setting};
 use cayenchat_storage::TranslationBackend;
-use cayenchat_translate::daemon::{ServerState as DaemonServerState, Update};
+use cayenchat_translate::daemon::Update;
 use cayenchat_translate::download::{self, DownloadError, Phase, Progress};
 use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA, ModelStore};
 use cayenchat_translate::openai::{self, ServerUrlError};
@@ -51,7 +51,7 @@ type Install = Box<dyn FnOnce(&CancelToken) -> Result<(), DownloadError>>;
 use cayenchat_translate_ui::kit::{
     KeyControls, ServerRows, ServerState, key_controls, server_items,
 };
-use cayenchat_translate_ui::service::{self, Shared};
+use cayenchat_translate_ui::service::{self, ServerView, Shared};
 use cayenchat_translate_ui::settings::{
     BackendChoice, ModelActionHandler, ModelRowLabels, ModelStatusTexts, ServerField,
     ServerKeyStatus, ServerSettings, model_status, size_text,
@@ -75,8 +75,8 @@ pub(crate) struct TranslationSettings {
     /// The default model and the device, which the daemon keeps and
     /// Cayenslate shows too (D131).
     service: Shared,
-    /// Latest server and key status reported by cayenslated.
-    server_state: Option<DaemonServerState>,
+    /// The service's server and whether a key is saved for it.
+    server: ServerView,
 }
 
 fn slot(model: ModelId) -> usize {
@@ -98,7 +98,7 @@ impl TranslationSettings {
             consent_close_generation: 0,
             command_failed: false,
             service: Shared::default(),
-            server_state: None,
+            server: ServerView::default(),
         }
     }
 
@@ -162,20 +162,6 @@ fn server_problem(settings: &cayenchat_storage::Experimental) -> Option<Key> {
     })
 }
 
-fn server_settings(state: Option<&DaemonServerState>) -> ServerSettings {
-    let key = match state.map(|state| state.key) {
-        Some(cayenchat_translate::daemon::KeyStatus::None) => ServerKeyStatus::Missing,
-        Some(cayenchat_translate::daemon::KeyStatus::ForCurrentUrl) => {
-            ServerKeyStatus::ForCurrentUrl
-        }
-        Some(cayenchat_translate::daemon::KeyStatus::ForOtherUrl) => ServerKeyStatus::ForOtherUrl,
-        Some(cayenchat_translate::daemon::KeyStatus::Unavailable) | None => {
-            ServerKeyStatus::Unavailable
-        }
-    };
-    ServerSettings { key }
-}
-
 /// What keeps the server address `url` from being used, if anything.
 fn url_problem(url: &str) -> Option<Key> {
     let url = url.trim();
@@ -233,18 +219,17 @@ impl SettingsWindow {
 
     /// Reads the service's server and whether a key is saved for it, never
     /// the key.
-    fn refresh_translation_server(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_translation_server(&mut self, cx: &mut Context<Self>) {
         let Some((client, _)) = translate_daemon::daemon() else {
+            self.translation.server = ServerView::Failed;
             return;
         };
         service::server_request(
             client,
             |client| client.server(),
             |this, result, cx| {
-                if let Ok(state) = result {
-                    this.translation.server_state = Some(state);
-                    cx.notify();
-                }
+                this.translation.server.answered(result);
+                cx.notify();
             },
             cx,
         );
@@ -779,18 +764,19 @@ impl SettingsWindow {
             })
             .keywords([i18n.text(Key::TranslationBackendExternal)]),
         ];
-        let server_state = self.translation.server_state.clone();
+        let server = self.translation.server.clone();
         items.push(element_item(this, move |this, _, cx| {
-            let text = server_state
-                .as_ref()
-                .filter(|state| !state.server.url.is_empty())
-                .map(|state| {
-                    this.i18n.format(
-                        Key::TranslationServerSharedStatus,
-                        &[("url", &state.server.url), ("model", &state.server.model)],
-                    )
-                })
-                .unwrap_or_else(|| this.i18n.text(Key::TranslationServerSharedStatusNone));
+            let text = match &server {
+                ServerView::Reading => this.i18n.text(Key::TranslationServerReading),
+                ServerView::Failed => this.i18n.text(Key::TranslationServerUnreadable),
+                ServerView::Read(state) if state.server.url.is_empty() => {
+                    this.i18n.text(Key::TranslationServerSharedStatusNone)
+                }
+                ServerView::Read(state) => this.i18n.format(
+                    Key::TranslationServerSharedStatus,
+                    &[("url", &state.server.url), ("model", &state.server.model)],
+                ),
+            };
             div()
                 .debug_selector(|| "translation-server-shared-status".into())
                 .text_color(settings_theme::palette(cx).text_secondary)
@@ -848,10 +834,19 @@ impl SettingsWindow {
                 key_missing: i18n.text(Key::TranslationServerKeyNone).into(),
                 key_current: i18n.text(Key::TranslationServerKeySaved).into(),
                 key_other: i18n.text(Key::TranslationServerKeyOtherAddress).into(),
-                key_unavailable: i18n.text(Key::TranslationServerKeyUnavailable).into(),
+                // Said of the key only once the service has answered.
+                key_unavailable: i18n
+                    .text(match self.translation.server {
+                        ServerView::Reading => Key::TranslationServerReading,
+                        ServerView::Failed => Key::TranslationServerUnreadable,
+                        ServerView::Read(_) => Key::TranslationServerKeyUnavailable,
+                    })
+                    .into(),
                 field_width: px(crate::settings_items::TEXT_FIELD_WIDTH),
                 state: Rc::new(|this, _| ServerState {
-                    settings: server_settings(this.translation.server_state.as_ref()),
+                    settings: ServerSettings {
+                        key: this.translation.server.key(),
+                    },
                     warning: server_problem(&this.saved.experimental)
                         .map(|key| this.i18n.text(key).into()),
                 }),
@@ -901,8 +896,8 @@ impl SettingsWindow {
     }
 
     /// Makes the address and model of the fields the service's, with `key`
-    /// saved for that address. This is also where this product allows that
-    /// destination: its own setting takes the same values.
+    /// saved for that address. Only when that worked does this product allow
+    /// that destination: what is typed in the field allows nothing.
     fn apply_server_settings(&mut self, key: Option<String>, cx: &mut Context<Self>) {
         let text = |id| {
             self.settings
@@ -912,7 +907,8 @@ impl SettingsWindow {
         };
         let url = text("translation-server-url");
         let model = text("translation-server-model");
-        let problem = url_problem(&url);
+        let problem = url_problem(&url)
+            .or_else(|| model.is_empty().then_some(Key::TranslationServerNotSetUp));
         let daemon = translate_daemon::daemon();
         let (None, Some((client, _))) = (problem, daemon) else {
             // Nothing is written: not the key, and not the address.
@@ -925,7 +921,7 @@ impl SettingsWindow {
         };
         let store = self.saved.credential_backend;
         let with_key = key.is_some();
-        let (allowed_url, allowed_model) = (url.clone(), model.clone());
+        let allowed = url.clone();
         service::server_request(
             client,
             move |client| {
@@ -935,10 +931,11 @@ impl SettingsWindow {
             move |this: &mut Self, result, cx| {
                 let done = match result {
                     Ok(state) => {
-                        this.translation.server_state = Some(state);
-                        let experimental = &mut this.settings.values.experimental;
-                        experimental.translation_server_url = allowed_url;
-                        experimental.translation_server_model = allowed_model;
+                        this.translation.server = ServerView::Read(state);
+                        this.settings
+                            .values
+                            .experimental
+                            .translation_server_allowed_url = allowed;
                         this.save_translation(cx);
                         if with_key {
                             this.translation_key
@@ -948,7 +945,10 @@ impl SettingsWindow {
                             Key::TranslationServerApplied
                         }
                     }
-                    Err(_) => Key::TranslationServerApplyFailed,
+                    Err(_) => {
+                        this.refresh_translation_server(cx);
+                        Key::TranslationServerApplyFailed
+                    }
                 };
                 // What kept the settings file from being written stays said.
                 if this.feedback.is_none() || done == Key::TranslationServerApplyFailed {
@@ -976,11 +976,12 @@ impl SettingsWindow {
         let Some((client, _)) = translate_daemon::daemon() else {
             return;
         };
-        let Some(url) = self
+        // What this window shows, which the service checks is still so.
+        let Some((url, seen)) = self
             .translation
-            .server_state
-            .as_ref()
-            .map(|state| state.server.url.clone())
+            .server
+            .state()
+            .map(|state| (state.server.url.clone(), state.key))
         else {
             self.feedback = Some(self.i18n.text(Key::TranslationServerApplyFailed));
             cx.notify();
@@ -988,17 +989,20 @@ impl SettingsWindow {
         };
         service::server_request(
             client,
-            move |client| client.delete_server_key(&url),
-            |this, result, cx| match result {
-                Ok(state) => {
-                    this.translation.server_state = Some(state);
-                    this.feedback = Some(this.i18n.text(Key::TranslationServerKeyDeletedFeedback));
-                    cx.notify();
-                }
-                Err(_) => {
-                    this.feedback = Some(this.i18n.text(Key::TranslationServerApplyFailed));
-                    cx.notify();
-                }
+            move |client| client.delete_server_key(&url, seen),
+            |this, result, cx| {
+                let said = match result {
+                    Ok(state) => {
+                        this.translation.server = ServerView::Read(state);
+                        Key::TranslationServerKeyDeletedFeedback
+                    }
+                    Err(_) => {
+                        this.refresh_translation_server(cx);
+                        Key::TranslationServerApplyFailed
+                    }
+                };
+                this.feedback = Some(this.i18n.text(said));
+                cx.notify();
             },
             cx,
         );
@@ -2011,6 +2015,39 @@ mod tests {
                     .translation_server_key_saved
             );
         });
+    }
+
+    /// The server another product set is read as soon as the external one is
+    /// chosen, not only when the window is opened or activated again.
+    #[gpui::test]
+    fn choosing_the_external_server_reads_the_one_the_service_has(cx: &mut TestAppContext) {
+        use cayenchat_translate_ui::service::ServerView;
+        let service = crate::support::daemon_with_credentials(
+            |_, _| Err(cayenchat_translate::Error::NoModel),
+            std::sync::Arc::new(cayenchat_storage::CredentialStore::open),
+        );
+        let client = crate::translate_daemon::daemon().unwrap().0;
+        client
+            .apply_server("https://translate.example/v1", "m", None)
+            .unwrap();
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, true);
+        cx.executor().allow_parking();
+        form.read_with(cx, |form, _| {
+            assert_eq!(form.translation.server, ServerView::Reading);
+        });
+        form.update(cx, |form, cx| {
+            form.choose(
+                &crate::settings_items::EXPERIMENTAL_TRANSLATION_BACKEND[0],
+                1,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
+            let state = form.translation.server.state().expect("the server is read");
+            assert_eq!(state.server.url, "https://translate.example/v1");
+        });
+        drop(service);
     }
 
     #[test]
