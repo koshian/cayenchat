@@ -197,13 +197,15 @@ the file-output regression tests, not by this timing.
 
 ### Shared session runtime (#1720)
 
-Three headless release runs of the same test on Linux x86_64 with
-`rustc 1.99.1` measured the 256-event batch at 2,622.1, 1,738.1 and
-1,745.3 µs (median of run medians 1,745.3 µs). Two runs fall within the
-previous 1,707.6–1,806.4 µs range; the first was higher. This is not paired
-against a fresh parent build, so the first-run spread remains unexplained.
-The batch limit and event order are unchanged; these runs check the extracted
-runtime receive path against the existing event-batch baseline.
+Three headless release runs of `perf_baseline::perf_baseline` after the shared
+event and persistence routing measured `event_batch_256` at 1,817.9, 1,811.6
+and 1,784.4 µs (median 1,811.6 µs). Two runs are just above the earlier
+1,707.6–1,806.4 µs range; the third is within it. This is not paired against a
+fresh parent build, so it does not establish a regression. The benchmark calls
+`ChatWindow::handle_events` directly and does not exercise
+`runtime::connection::receive_batch`; these values describe UI event
+application, not the extracted receive operation. The batch limit and event
+order are unchanged.
 
 ### Scenarios and load
 
