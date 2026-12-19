@@ -197,11 +197,11 @@ the file-output regression tests, not by this timing.
 
 ### Shared session runtime (#1720)
 
-Three headless release runs of `perf_baseline::perf_baseline` after the shared
-event and persistence routing measured `event_batch_256` at 1,817.9, 1,811.6
-and 1,784.4 µs (median 1,811.6 µs). Two runs are just above the earlier
-1,707.6–1,806.4 µs range; the third is within it. This is not paired against a
-fresh parent build, so it does not establish a regression. The benchmark calls
+Release builds of master (`e7fbf9bb`) and of the change, run alternately three
+times each on the same loaded machine (`perf_baseline::perf_baseline`),
+measured `event_batch_256` medians of 1,859.5, 1,756.8 and 1,764.8 µs before
+and 1,744.9, 1,782.5 and 1,773.8 µs after: no difference beyond the spread of
+the runs. The benchmark calls
 `ChatWindow::handle_events` directly and does not exercise
 `runtime::connection::receive_batch`; these values describe UI event
 application, not the extracted receive operation. The batch limit and event
