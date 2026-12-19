@@ -1,0 +1,17 @@
+# systemd user service of the headless CayenChat daemon (HEADLESS.md).
+#
+#   cp cayenchatd.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now cayenchatd
+[Unit]
+Description=CayenChat headless daemon
+
+[Service]
+# Where the archive was unpacked.
+ExecStart=%h/cayenchat-headless/cayenchatd
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

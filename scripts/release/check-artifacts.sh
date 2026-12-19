@@ -11,6 +11,7 @@ case "$PRODUCT" in
   cayenchat)
     EXPECTED="cayenchat-${VERSION}-freebsd14-x86_64.pkg
 cayenchat-${VERSION}-freebsd15-x86_64.pkg
+cayenchat-${VERSION}-headless-linux-x86_64.tar.gz
 cayenchat-${VERSION}-linux-x86_64.deb
 cayenchat-${VERSION}-macos-arm64.zip
 cayenchat-${VERSION}-windows-arm64.zip

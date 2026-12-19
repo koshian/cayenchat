@@ -201,7 +201,8 @@ jobs:
 
           cat > intro.md <<'EOF_NOTES'
           Downloads: the Linux x86_64 `.deb`, the Windows x86_64 and ARM64 `.zip`
-          files, the macOS ARM64 `.zip` and the FreeBSD x86_64 `.pkg` packages
+          files, the macOS ARM64 `.zip`, the headless Linux x86_64 `.tar.gz`
+          (`cayenchatd` and the WebUI, see HEADLESS.md) and the FreeBSD x86_64 `.pkg` packages
           for FreeBSD 14 and 15 (not yet tried on a real FreeBSD; install with
           `pkg install ./<file>.pkg`). `SHA256SUMS` lists their SHA-256
           checksums (`sha256sum -c SHA256SUMS`).

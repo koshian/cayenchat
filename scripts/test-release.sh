@@ -24,7 +24,8 @@ artifacts() { # artifacts VERSION [LINUX_FILE] -> directory
   mkdir -p "$dir"
   touch "$dir/cayenchat-$1-macos-arm64.zip" "$dir/cayenchat-$1-windows-arm64.zip" \
     "$dir/cayenchat-$1-windows-x86_64.zip" "$dir/${2:-cayenchat-$1-linux-x86_64.deb}" \
-    "$dir/cayenchat-$1-freebsd14-x86_64.pkg" "$dir/cayenchat-$1-freebsd15-x86_64.pkg"
+    "$dir/cayenchat-$1-freebsd14-x86_64.pkg" "$dir/cayenchat-$1-freebsd15-x86_64.pkg" \
+    "$dir/cayenchat-$1-headless-linux-x86_64.tar.gz"
   echo "$dir"
 }
 
