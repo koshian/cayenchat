@@ -12,8 +12,11 @@ use cayenchat_app::{ActivityChange, RoleChange};
 
 use super::*;
 
-mod conversation_ids;
-pub(crate) use conversation_ids::ConversationIds;
+pub(crate) use cayenchat_runtime::ConversationIds;
+
+#[cfg(test)]
+#[path = "irc_events/conversation_ids_tests.rs"]
+mod conversation_ids_tests;
 
 pub(crate) enum BatchConnectionEvent {
     Other,

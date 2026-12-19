@@ -60,6 +60,7 @@ path = "src/main.rs"
 
 [dependencies]
 cayenchat-app.workspace = true
+cayenchat-runtime.workspace = true
 cayenchat-irc-core.workspace = true
 cayenchat-upload.workspace = true
 cayenchat-media.workspace = true

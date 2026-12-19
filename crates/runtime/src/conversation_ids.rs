@@ -1,5 +1,7 @@
-// SPDX-License-Identifier: GPL-3.0-only
-use super::*;
+// SPDX-License-Identifier: MPL-2.0
+use cayenchat_app::events::{Effect, EventContext, Place};
+use cayenchat_app::{AppState, events as app};
+use cayenchat_model::{ConversationId, NetworkId};
 
 use cayenchat_model::names::NameRule;
 use std::collections::{HashMap, HashSet};
@@ -8,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 /// network in the window, so discovery order on one network cannot collide
 /// with another. Removed keys are forgotten, but `next` never moves back.
 #[derive(Default)]
-pub(crate) struct ConversationIds {
+pub struct ConversationIds {
     next: u32,
     /// Channel IDs by the folded name each is looked up with: its joined
     /// name, else its last joined name, else its registered name.
@@ -55,7 +57,7 @@ impl Pick {
 }
 
 impl ConversationIds {
-    pub(crate) fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
             next: 1,
             ..Self::default()
@@ -79,7 +81,7 @@ impl ConversationIds {
             .push(id);
     }
 
-    pub(crate) fn initial_channels(
+    pub fn initial_channels(
         &mut self,
         config: &cayenchat_app::NetworkConfig,
     ) -> Vec<(NetworkId, String, ConversationId)> {
@@ -135,7 +137,7 @@ impl ConversationIds {
 
     /// The channel we are in that the server's `name` means. Updates of
     /// members, topic, modes and our own departure use only this.
-    pub(crate) fn joined_channel(
+    pub fn joined_channel(
         &self,
         state: &AppState,
         network: NetworkId,
@@ -145,7 +147,7 @@ impl ConversationIds {
     }
 
     /// The server name currently attached to a joined channel ID.
-    pub(crate) fn joined_name(&self, network: NetworkId, id: ConversationId) -> Option<&str> {
+    pub fn joined_name(&self, network: NetworkId, id: ConversationId) -> Option<&str> {
         self.joined
             .contains(&(network, id))
             .then(|| self.resume_name(network, id))
@@ -155,12 +157,12 @@ impl ConversationIds {
     /// Resolves a user operation that targets an existing channel ID. A
     /// registered/display spelling is not a valid send target once a JOIN
     /// confirmed a different spelling.
-    pub(crate) fn send_channel_name(&self, network: NetworkId, id: ConversationId) -> Option<&str> {
+    pub fn send_channel_name(&self, network: NetworkId, id: ConversationId) -> Option<&str> {
         self.joined_name(network, id)
     }
 
     /// The spelling used to resume a channel's history on this connection.
-    pub(crate) fn resume_name(&self, network: NetworkId, id: ConversationId) -> Option<&str> {
+    pub fn resume_name(&self, network: NetworkId, id: ConversationId) -> Option<&str> {
         self.last_joined
             .get(&(network, id))
             .or_else(|| self.channel_names.get(&(network, id)))
@@ -189,7 +191,7 @@ impl ConversationIds {
         })
     }
 
-    fn message_channel(
+    pub fn message_channel(
         &self,
         state: &AppState,
         network: NetworkId,
@@ -265,7 +267,7 @@ impl ConversationIds {
 
     /// Whether another channel holds a name that compares equal to `name`
     /// under the server's rule (one lookup in the held-name index).
-    pub(crate) fn held_by_another(
+    pub fn held_by_another(
         &self,
         state: &AppState,
         network: NetworkId,
@@ -280,7 +282,7 @@ impl ConversationIds {
     /// The conversation a configured channel name stands for now, without
     /// assigning one. Settings edits (an auto-join entry to remove) use it to
     /// tell which entries belong to which conversation.
-    pub(crate) fn configured_match(
+    pub fn configured_match(
         &self,
         state: &AppState,
         network: NetworkId,
@@ -289,7 +291,7 @@ impl ConversationIds {
         self.configured_pick(state, network, name).id()
     }
 
-    pub(crate) fn configured_channels(
+    pub fn configured_channels(
         &mut self,
         state: &AppState,
         network: NetworkId,
@@ -328,11 +330,26 @@ impl ConversationIds {
             .map_or(Pick::Ambiguous, Pick::Found)
     }
 
-    pub(crate) fn peer_name(&self, network: NetworkId, id: ConversationId) -> Option<&str> {
+    pub fn peer_name(&self, network: NetworkId, id: ConversationId) -> Option<&str> {
         self.peer_names.get(&(network, id)).map(String::as_str)
     }
 
-    pub(crate) fn peer(
+    /// Resolves an existing private conversation without allocating one.
+    pub fn existing_peer(
+        &self,
+        state: &AppState,
+        network: NetworkId,
+        name: &str,
+    ) -> Option<ConversationId> {
+        self.peer_pick(state, network, name).id()
+    }
+
+    /// The conversation currently awaiting an IRC history response.
+    pub fn pending_history_target(&self, network: NetworkId) -> Option<ConversationId> {
+        self.pending_history.get(&network).copied()
+    }
+
+    pub fn peer(
         &mut self,
         state: &mut AppState,
         network: NetworkId,
@@ -355,7 +372,7 @@ impl ConversationIds {
         Some(conversation)
     }
 
-    pub(crate) fn renamed_peer(
+    pub fn renamed_peer(
         &mut self,
         state: &AppState,
         network: NetworkId,
@@ -383,11 +400,11 @@ impl ConversationIds {
         }
     }
 
-    pub(crate) fn forget(&mut self, removed: &[ConversationId]) {
+    pub fn forget(&mut self, removed: &[ConversationId]) {
         self.forget_except(removed, &[]);
     }
 
-    pub(crate) fn forget_except(&mut self, removed: &[ConversationId], kept: &[ConversationId]) {
+    pub fn forget_except(&mut self, removed: &[ConversationId], kept: &[ConversationId]) {
         let forget = |id: &ConversationId| removed.contains(id) && !kept.contains(id);
         self.channels.retain(|_, ids| {
             ids.retain(|id| !forget(id));
@@ -569,7 +586,7 @@ impl ConversationIds {
         Some(routed)
     }
 
-    pub(crate) fn apply_event(
+    pub fn apply_event(
         &mut self,
         state: &mut AppState,
         network: NetworkId,
@@ -602,6 +619,3 @@ impl ConversationIds {
         state.apply(network, event, context)
     }
 }
-
-#[cfg(test)]
-mod tests;

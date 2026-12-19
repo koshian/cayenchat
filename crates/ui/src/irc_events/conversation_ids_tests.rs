@@ -650,11 +650,15 @@ fn removing_a_conversation_takes_only_its_own_auto_join_entries() {
     use crate::channel_settings_dialog::{auto_join_listed, remove_auto_join};
     let (p, a, b) = registered_name_shared_by_a_and_b();
     let network = p.network;
-    let next = p.ids.next;
+    let conversation_count = p.state.conversations().len();
     assert_eq!(p.ids.configured_match(&p.state, network, "#room["), Some(b));
     assert_eq!(p.ids.configured_match(&p.state, network, "#room{"), Some(a));
     assert_eq!(p.ids.configured_match(&p.state, network, "#room#"), None);
-    assert_eq!(p.ids.next, next, "matching assigns no ID");
+    assert_eq!(
+        p.state.conversations().len(),
+        conversation_count,
+        "matching assigns no ID"
+    );
     let owns = |id| {
         let (state, ids) = (&p.state, &p.ids);
         move |name: &str| ids.configured_match(state, network, name) == Some(id)
@@ -686,13 +690,13 @@ fn an_ambiguous_configured_name_matches_nothing_and_assigns_nothing() {
     let (mut p, a, b) = registered_name_shared_by_a_and_b();
     let network = p.network;
     set_rule(&mut p, rfc1459());
-    let next = p.ids.next;
+    let conversation_count = p.state.conversations().len();
     assert_eq!(p.ids.configured_match(&p.state, network, "#ROOM{"), None);
     let result = p
         .ids
         .configured_channels(&p.state, network, vec!["#ROOM{".into()]);
     assert_eq!(result, vec![("#ROOM{".to_owned(), None)]);
-    assert_eq!(p.ids.next, next);
+    assert_eq!(p.state.conversations().len(), conversation_count);
     assert!(p.state.conversation(a).is_some());
     assert!(p.state.conversation(b).is_some());
 }
@@ -786,8 +790,8 @@ fn rename_collision_preserves_both_histories_and_only_the_new_owner_gets_message
             app::Event::PrivateMessage(message(nick)),
         );
     }
-    let alice = ids.peer_pick(&state, net, "alice").id().unwrap();
-    let bob = ids.peer_pick(&state, net, "bob").id().unwrap();
+    let alice = ids.existing_peer(&state, net, "alice").unwrap();
+    let bob = ids.existing_peer(&state, net, "bob").unwrap();
     dispatch_to(
         &mut ids,
         &mut state,
@@ -821,7 +825,7 @@ fn rename_collision_preserves_both_histories_and_only_the_new_owner_gets_message
     ] {
         dispatch_to(&mut ids, &mut state, &mut [&mut other], net, event);
     }
-    assert_eq!(ids.peer_pick(&state, net, "Bob").id(), Some(alice));
+    assert_eq!(ids.existing_peer(&state, net, "Bob"), Some(alice));
     assert_eq!(ids.peer_name(net, bob), None);
     for sub in [&state, &other] {
         let owner = sub.conversation(alice).unwrap();
@@ -837,7 +841,7 @@ fn rename_collision_preserves_both_histories_and_only_the_new_owner_gets_message
         net,
         app::Event::PrivateMessage(message("bob")),
     );
-    let fresh = ids.peer_pick(&state, net, "bob").id().unwrap();
+    let fresh = ids.existing_peer(&state, net, "bob").unwrap();
     assert!(![alice, bob].contains(&fresh));
 }
 
@@ -857,7 +861,7 @@ fn a_delayed_send_acceptance_does_not_recreate_a_closed_private_conversation() {
         network,
         app::Event::PrivateMessage(message("bob")),
     );
-    let closed = ids.peer_pick(&state, network, "bob").id().unwrap();
+    let closed = ids.existing_peer(&state, network, "bob").unwrap();
     assert!(state.close_private(closed));
     ids.forget(&[closed]);
 
@@ -867,7 +871,7 @@ fn a_delayed_send_acceptance_does_not_recreate_a_closed_private_conversation() {
         network,
         app::Event::PrivateMessage(message("bob")),
     );
-    let recreated = ids.peer_pick(&state, network, "bob").id().unwrap();
+    let recreated = ids.existing_peer(&state, network, "bob").unwrap();
     assert_ne!(closed, recreated);
     let before = state.conversation(recreated).unwrap().messages.len();
 
@@ -907,7 +911,7 @@ fn history_follows_the_id_even_after_a_rename_and_reuse_of_the_old_nick() {
             resumed: false,
         },
     );
-    let id = ids.peer_pick(&state, net, "alice").id().unwrap();
+    let id = ids.existing_peer(&state, net, "alice").unwrap();
     for event in [
         app::Event::UserNickChanged {
             from: "alice".into(),
@@ -945,7 +949,7 @@ fn history_follows_the_id_even_after_a_rename_and_reuse_of_the_old_nick() {
             .iter()
             .any(|line| line.text == "earlier")
     );
-    let fresh = ids.peer_pick(&state, net, "alice").id().unwrap();
+    let fresh = ids.existing_peer(&state, net, "alice").unwrap();
     assert_eq!(state.conversation(fresh).unwrap().messages.len(), 1);
 }
 
@@ -971,7 +975,7 @@ fn offline_channel_keeps_its_id_until_removal_and_late_history_cannot_reopen_it(
         resumed: false,
     };
     dispatch(&mut ids, &mut state, net, request());
-    assert_eq!(ids.pending_history.get(&net), Some(&offline));
+    assert_eq!(ids.pending_history_target(net), Some(offline));
     dispatch(&mut ids, &mut state, net, part("#CHAT"));
     assert_eq!(state.remove_channel(offline), Some(net));
     ids.forget(&[offline]);

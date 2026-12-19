@@ -6778,6 +6778,17 @@ event replaces everything. The stream's wake hook (`watch_subscription`) is the
 only change to `app`: it signals, so the host stays event driven. See
 `spec/architecture.md`, "Live WebUI updates".
 
+## D134 — GPUI-free shared session runtime (#1720)
+
+The reusable host operations used by the desktop live in the MPL-2.0
+`cayenchat-runtime` crate. It owns profile-to-connection configuration,
+per-profile connection and lifecycle state, credential reads, connection
+startup and bounded event batches, IRC conversation identity routing into
+`AppState`, and asynchronous conversation log persistence. GPUI remains the
+desktop executor and handles its presentation effects and UI scheduling. Keep
+the runtime dependency graph free of GPUI and native UI crates. See
+`spec/architecture.md`, "Shared presentation state and host boundary".
+
 ## D126 — Cayenslate's own window and command (#1586, part of #1568)
 
 **Status:** Accepted; implemented for #1586 (part 2 of 4 of #1568). Packaging,

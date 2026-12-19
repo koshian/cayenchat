@@ -64,11 +64,11 @@ resolves the destination from the requesting view and names it by
 logs stay shared, so a confirmation or failure reaches the same line once.
 Saving, desktop notifications and sending stay with the host, which applies an
 event once whatever the number of views.
-The desktop IRC adapter (`ui::irc_events::ConversationIds`) assigns IDs across
-networks, including the offline channels passed to `AppState::with_networks_and_ids`.
+The GPUI-free `runtime::ConversationIds` assigns IDs across networks,
+including the offline channels passed to `AppState::with_networks_and_ids`.
 It resolves each event once and delivers an `events::RoutedEvent` to
-`AppState::apply`. The same event can reach subscribers in different states.
-Only test fixtures offer the older name-based setup helpers.
+`AppState::apply`. The desktop adapter uses that same runtime path; only test
+fixtures offer the older name-based setup helpers.
 Desktop and WebUI use the same `model` values and `app::ConnectionStatus` for
 initial display and subsequent updates, while each frontend owns its own
 selection and unread interaction state. A WebUI must not construct a second
@@ -83,7 +83,15 @@ window state, attachment bytes and IRC parser/wire types. `irc-core` remains
 behind a backend adapter that maps protocol events into `app::events::Event`;
 it does not depend on a UI or browser transport. Host-specific operations
 (network connection, persistence, credentials, file selection, notifications
-and window/runtime integration) stay in the host layer.
+and window/runtime integration) stay in the host layer. The GPUI-free
+`cayenchat-runtime` crate is the reusable part of that layer: it loads saved
+settings, stores each profile's connection and lifecycle state, maps server
+profiles to IRC connection configuration, reads only credentials marked as
+saved, starts connections and drains their events in bounded batches, applies
+IRC conversation identity updates to `AppState`, and owns the asynchronous
+conversation-log writer. The desktop's GPUI driver keeps timers and
+presentation effects, and uses these runtime operations rather than
+implementing a second connection/configuration/logging path.
 
 ### Local read-only WebUI HTTP service (#1570)
 

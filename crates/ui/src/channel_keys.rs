@@ -15,6 +15,7 @@ use std::future::Future;
 
 use cayenchat_irc_core::{ConnectionConfig, valid_channel_key};
 use cayenchat_model::{NetworkId, names::NameRule};
+pub(crate) use cayenchat_runtime::KeyJoin;
 use cayenchat_storage::{CredentialStore, Secret, SecretKey, ServerProfile};
 use gpui::{prelude::*, *};
 
@@ -50,21 +51,6 @@ struct JoinRead {
     generation: u64,
     revision: u64,
     channels: Vec<(String, bool)>,
-}
-
-/// A JOIN waiting for the server's answer.
-pub struct KeyJoin {
-    /// The channel as it was requested. Names are compared under the
-    /// server's current casemapping, which may change after the JOIN was
-    /// sent (CASEMAPPING arrives in the first ISUPPORT).
-    pub channel: String,
-    /// The key typed in the dialog for this attempt, if it came from there.
-    pub typed: Option<Secret>,
-    /// Whether to save `typed` once the JOIN worked.
-    pub remember: bool,
-    /// A saved key was used (now or in an earlier attempt of this dialog)
-    /// and the server refused it; it is replaced or removed by the outcome.
-    pub stale: bool,
 }
 
 /// The dialog asking for the key of one channel on one server.
@@ -1112,17 +1098,6 @@ impl ChatWindow {
 impl KeyPrompt {
     pub fn input(&self) -> &Entity<TextInput> {
         &self.input
-    }
-}
-
-impl KeyJoin {
-    fn untyped(channel: &str, stale: bool) -> Self {
-        Self {
-            channel: channel.to_owned(),
-            typed: None,
-            remember: false,
-            stale,
-        }
     }
 }
 

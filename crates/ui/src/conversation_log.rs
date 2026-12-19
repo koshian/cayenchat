@@ -6,143 +6,21 @@
 //! server log, failed sends and CTCP other than ACTION never are.
 
 use crate::{file_dialog, localization::Key};
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
+use std::time::SystemTime;
 
 use cayenchat_app::Kind as MessageKind;
 use cayenchat_irc_core::text::strip_formatting;
 use cayenchat_model::{ConversationId, NetworkId};
+#[cfg(test)]
+use cayenchat_runtime::logs::received_time;
+pub(crate) use cayenchat_runtime::logs::{ConversationLogs, Notice};
 use cayenchat_storage::{
     ConversationLog,
-    chatlog::{ChatLogger, Kind, Notify, Record, Retired, Scope, Status},
+    chatlog::{Kind, Record, Scope},
 };
 use gpui::{prelude::*, *};
 
 use crate::{ChatWindow, SettingsWindow, settings_theme};
-
-/// Own messages waiting for the server's echo that are remembered at most.
-const PENDING_LIMIT: usize = 64;
-
-/// Stopped loggers that are remembered at most.
-const MAX_RETIRED: usize = 8;
-
-/// What the user should be told about the logger, once.
-pub enum Notice {
-    Failed(String),
-    Locked,
-}
-
-/// The logger and the settings it was started with.
-pub struct ConversationLogs {
-    options: ConversationLog,
-    directory: Option<PathBuf>,
-    logger: Option<ChatLogger>,
-    /// Loggers that were stopped and may still be writing; the next one on
-    /// the same directory waits (a while) for them before it takes the lock.
-    retired: Vec<Retired>,
-    /// Wakes the window when a logger fails or is locked out.
-    notify: Notify,
-    /// Own messages whose echo has not arrived (`echo-message`): they are
-    /// logged once the server confirms them, not when it refuses them.
-    pending: HashMap<(NetworkId, u64), Record>,
-    announced_lock: bool,
-}
-
-impl ConversationLogs {
-    pub fn new(options: &ConversationLog, notify: Notify) -> Self {
-        let mut logs = Self {
-            options: ConversationLog::default(),
-            directory: None,
-            logger: None,
-            retired: Vec::new(),
-            notify,
-            pending: HashMap::new(),
-            announced_lock: false,
-        };
-        logs.apply(options);
-        logs
-    }
-
-    /// Follows changed settings: starts, stops or moves the logger. Turning
-    /// a log off stops the writing at once; files stay. Nothing here waits
-    /// for the disk.
-    pub fn apply(&mut self, options: &ConversationLog) {
-        let directory = options.resolved_directory();
-        let wanted = options.enabled() && directory.is_some();
-        if !wanted || self.directory != directory {
-            self.stop();
-        }
-        if wanted && self.logger.is_none() {
-            self.logger = directory.clone().map(|directory| {
-                ChatLogger::start_after(directory, &self.retired, Some(Arc::clone(&self.notify)))
-            });
-            self.directory = directory;
-            self.announced_lock = false;
-        }
-        self.options = options.clone();
-        // A message held for a kind of log that is now off is never written.
-        let options = &self.options;
-        self.pending.retain(|_, record| match record.scope {
-            Scope::Channel => options.channels,
-            Scope::Private => options.private,
-        });
-    }
-
-    /// Ends the writer thread, which writes what is queued first, without
-    /// waiting for it.
-    pub fn stop(&mut self) {
-        if let Some(logger) = self.logger.take() {
-            self.retired.retain(|retired| !retired.is_finished());
-            // Only the newest few are remembered; a disk that hangs cannot
-            // make this list, or the waiting loggers, grow.
-            if self.retired.len() >= MAX_RETIRED {
-                self.retired.remove(0);
-            }
-            self.retired.push(logger.retire());
-        }
-        self.directory = None;
-        self.pending.clear();
-    }
-
-    /// Stops and waits (at most `timeout`) for what is queued to be written:
-    /// for the way out of the application.
-    pub fn finish(&mut self, timeout: Duration) {
-        self.stop();
-        let deadline = std::time::Instant::now() + timeout;
-        for retired in &self.retired {
-            retired.wait(deadline.saturating_duration_since(std::time::Instant::now()));
-        }
-    }
-
-    pub(crate) fn wants(&self, scope: Scope) -> bool {
-        self.logger.is_some()
-            && match scope {
-                Scope::Channel => self.options.channels,
-                Scope::Private => self.options.private,
-            }
-    }
-
-    pub fn status(&self) -> Option<Status> {
-        self.logger.as_ref().map(ChatLogger::status)
-    }
-
-    /// A failure or a lock the user has not been told about.
-    pub fn notice(&mut self) -> Option<Notice> {
-        let logger = self.logger.as_ref()?;
-        if let Some(failure) = logger.take_announcement() {
-            return Some(Notice::Failed(failure));
-        }
-        if logger.status().locked && !self.announced_lock {
-            self.announced_lock = true;
-            return Some(Notice::Locked);
-        }
-        None
-    }
-}
 
 impl ChatWindow {
     /// Follows the saved settings.
@@ -202,7 +80,7 @@ impl ChatWindow {
             }
         };
         Some(Record {
-            time: received_time(time, SystemTime::now()),
+            time: time.unwrap_or_else(SystemTime::now),
             network: self.log_network_name(network)?,
             scope,
             conversation,
@@ -214,11 +92,8 @@ impl ChatWindow {
 
     /// Writes `record` if its kind of log is on now, whenever it was made.
     fn write_log(&self, record: Option<Record>) {
-        if let Some(record) = record
-            && self.conversation_logs.wants(record.scope)
-            && let Some(logger) = &self.conversation_logs.logger
-        {
-            logger.log(record);
+        if let Some(record) = record {
+            self.conversation_logs.log(record);
         }
     }
 
@@ -353,10 +228,7 @@ impl ChatWindow {
 
     /// Our own message that the server will echo: logged when it confirms.
     pub(crate) fn hold_own_message(&mut self, network: NetworkId, local_id: u64, record: Record) {
-        let pending = &mut self.conversation_logs.pending;
-        if pending.len() < PENDING_LIMIT {
-            pending.insert((network, local_id), record);
-        }
+        self.conversation_logs.hold(network, local_id, record);
     }
 
     /// The echo came: the held message is logged with the server's time and
@@ -369,60 +241,22 @@ impl ChatWindow {
         action: Option<&str>,
         server_time: Option<SystemTime>,
     ) {
-        if let Some(mut record) = self.conversation_logs.pending.remove(&(network, local_id)) {
-            if let Some(time) = server_time {
-                record.time = received_time(Some(time), SystemTime::now());
-            }
-            // The server may have changed the text; an ACTION's own text
-            // comes apart from the `* …` the conversation shows.
-            let text = if record.kind == Kind::Action {
-                action
-            } else {
-                text
-            };
-            if let Some(text) = text {
-                record.body = strip_formatting(text);
-            }
-            self.write_log(Some(record));
-        }
+        self.conversation_logs
+            .release(network, local_id, text, action, server_time);
     }
 
     /// The server refused the message, or the connection ended first.
     pub(crate) fn drop_own_message(&mut self, network: NetworkId, local_id: u64) {
-        self.conversation_logs.pending.remove(&(network, local_id));
+        self.conversation_logs.drop_pending(network, local_id);
     }
 
     pub(crate) fn drop_own_messages(&mut self, network: NetworkId) {
-        self.conversation_logs
-            .pending
-            .retain(|(owner, _), _| *owner != network);
+        self.conversation_logs.drop_network(network);
     }
 
     /// Our own message that needs no echo, written straight away.
     pub(crate) fn write_own_message(&self, record: Option<Record>) {
         self.write_log(record);
-    }
-}
-
-/// How far the server's time may be from ours before it is not believed.
-const SERVER_TIME_TOLERANCE: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// The time a line is logged with: the server's (`server-time`) when it is
-/// within 24 hours of `now`, else `now`. Only lines received now are logged,
-/// so a lying or wrong clock must not spread files over any number of days.
-fn received_time(server: Option<SystemTime>, now: SystemTime) -> SystemTime {
-    match server {
-        Some(time) => {
-            let gap = time
-                .duration_since(now)
-                .unwrap_or_else(|error| error.duration());
-            if gap <= SERVER_TIME_TOLERANCE {
-                time
-            } else {
-                now
-            }
-        }
-        None => now,
     }
 }
 

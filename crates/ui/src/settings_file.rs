@@ -8,7 +8,7 @@ use cayenchat_storage::Settings;
 
 #[cfg(not(test))]
 pub(crate) fn load() -> Result<Option<Settings>, String> {
-    cayenchat_storage::load()
+    cayenchat_runtime::load_settings()
 }
 
 /// Orders the read-modify-write of the file inside this process. It is held
