@@ -17,7 +17,8 @@ use std::{
 use cayenchat_app::{
     AppState, ConnectionStatus,
     stream::{
-        Item, MAX_DETAIL_CONVERSATIONS, MAX_SYNC_LINES, Replica, Scope, SubscriptionId, Value,
+        Change, Item, MAX_DETAIL_CONVERSATIONS, MAX_SYNC_LINES, Replica, Scope, SubscriptionId,
+        Value,
     },
 };
 use cayenchat_model::{ConversationKind, NetworkId};
@@ -33,13 +34,10 @@ pub struct Capture {
     items: Vec<Item>,
 }
 
-/// Takes the current values from `state` through one short subscription.
-/// `label` gives the public name of a network: the stream's own name for it
-/// is the connection host, which must not leave the process. `None` when no
-/// subscription could be opened.
-pub fn capture(state: &mut AppState, label: impl Fn(NetworkId) -> String) -> Option<Capture> {
-    // The members and newest lines of the first conversations; a read-only
-    // body has no selection to prefer.
+/// Opens the subscription both the body of `GET /api/snapshot` and the live
+/// stream start from: the members and newest lines of the first
+/// conversations (a read-only body has no selection to prefer).
+pub fn subscribe(state: &mut AppState) -> Option<SubscriptionId> {
     let scope = Scope {
         detail: state
             .conversations()
@@ -50,18 +48,45 @@ pub fn capture(state: &mut AppState, label: impl Fn(NetworkId) -> String) -> Opt
         lines: MAX_SYNC_LINES,
         ..Scope::default()
     };
-    let subscription = state.subscribe(&scope)?;
-    let items = state.poll_subscription(subscription, usize::MAX);
-    state.unsubscribe(subscription);
-    let mut items = items?;
+    state.subscribe(&scope)
+}
+
+/// Takes what waits for `subscription`. `label` gives the public name of a
+/// network: the stream's own name for it is the connection host, which must
+/// not leave the process. `None` when the subscription is over.
+pub fn poll(
+    state: &mut AppState,
+    subscription: SubscriptionId,
+    label: impl Fn(NetworkId) -> String,
+) -> Option<Vec<Item>> {
+    let mut items = state.poll_subscription(subscription, usize::MAX)?;
     for item in &mut items {
-        if let Item::Value(Value::Network(info)) = item {
-            info.name = label(info.id);
+        match item {
+            Item::Value(Value::Network(info))
+            | Item::Change(Change::Set(Value::Network(info)))
+            | Item::Change(Change::NetworkAdded(info)) => info.name = label(info.id),
+            // A conversation that appears later (a join, a new private
+            // chat) gets the same members and lines as the first ones; its
+            // current values are queued after this batch. Over the detail
+            // limit it stays without them.
+            Item::Change(Change::ConversationAdded(info)) => {
+                state.follow(subscription, info.id, MAX_SYNC_LINES);
+            }
+            _ => {}
         }
     }
+    Some(items)
+}
+
+/// Takes the current values from `state` through one short subscription.
+/// `None` when no subscription could be opened.
+pub fn capture(state: &mut AppState, label: impl Fn(NetworkId) -> String) -> Option<Capture> {
+    let subscription = subscribe(state)?;
+    let items = poll(state, subscription, label);
+    state.unsubscribe(subscription);
     Some(Capture {
         subscription,
-        items,
+        items: items?,
     })
 }
 
@@ -72,13 +97,20 @@ impl Capture {
         for item in self.items {
             replica.feed(self.subscription, item);
         }
-        if replica.is_syncing() {
-            return Err(io::Error::other("the sync did not finish"));
-        }
-        let mut writer = BoundedWriter(Vec::new());
-        serde_json::to_writer(&mut writer, &Snapshot::of(&replica))?;
-        Ok(writer.0.into())
+        encode(&replica)
     }
+}
+
+/// The JSON of the values a replica holds, within the response size cap.
+/// The same text is the body of `GET /api/snapshot` and each `snapshot`
+/// event of the live stream.
+pub(crate) fn encode(replica: &Replica) -> Result<Arc<[u8]>, io::Error> {
+    if replica.is_syncing() {
+        return Err(io::Error::other("the sync did not finish"));
+    }
+    let mut writer = BoundedWriter(Vec::new());
+    serde_json::to_writer(&mut writer, &Snapshot::of(replica))?;
+    Ok(writer.0.into())
 }
 
 #[derive(Serialize)]

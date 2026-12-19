@@ -11,7 +11,7 @@
   </head>
   <body>
     <script type="module">
-      import init, { start } from "./pkg/cayenchat_webui.js";
+      import init, { start, update, set_live } from "./pkg/cayenchat_webui.js";
       await init();
       try {
         const response = await fetch("/api/snapshot", { cache: "no-store" });
@@ -19,6 +19,21 @@
       } catch {
         start("");
       }
+      // Live updates: every event carries all current values. The browser
+      // reconnects by itself after a lost connection; one the server refused
+      // (EventSource gives up) is retried here.
+      function follow() {
+        const events = new EventSource("/api/events");
+        events.addEventListener("snapshot", (event) => update(event.data));
+        events.onopen = () => set_live(true);
+        events.onerror = () => {
+          set_live(false);
+          if (events.readyState === EventSource.CLOSED) {
+            setTimeout(follow, 3000);
+          }
+        };
+      }
+      follow();
     </script>
   </body>
 </html>
