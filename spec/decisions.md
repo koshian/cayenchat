@@ -6693,6 +6693,21 @@ metadata、attachment bytes、IRC wire 型は購読の対象外で、本文に�
 `host`、`host:port`、`[ipv6]`、`[ipv6]:port` 以外（ユーザー情報、符号付きや空のポート、
 括弧の後ろの余分な文字）は値を持たず、どの経路でも受理されない。
 
+## D133 — Live WebUI updates as snapshot events (#1572)
+
+Live updates reuse D132's body. `GET /api/events` opens one subscription of the
+common stream per connection and writes the JSON of the values a `Replica`
+holds as a `snapshot` event whenever they change, at most every 250 ms. Chosen
+over per-change deltas: a delta format would need a second wire encoding of
+`Change` and of the lines, and a browser-side replica to apply it, for a view
+that already builds its state from the snapshot JSON. The cost is bandwidth
+(bounded by the 8 MiB cap, only while a browser is connected) and a rebuild of
+the view per event. Revisit with deltas if measurements ask for it. Resync is
+a reconnect: the browser's `EventSource` opens a new subscription whose first
+event replaces everything. The stream's wake hook (`watch_subscription`) is the
+only change to `app`: it signals, so the host stays event driven. See
+`spec/architecture.md`, "Live WebUI updates".
+
 ## D126 — Cayenslate's own window and command (#1586, part of #1568)
 
 **Status:** Accepted; implemented for #1586 (part 2 of 4 of #1568). Packaging,
