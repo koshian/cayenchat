@@ -323,11 +323,12 @@ impl Daemon {
     }
 
     /// Makes `url` and `model` the server's and saves `key`, if one came with
-    /// them, for that address, as one change: when the key cannot be saved,
-    /// the settings stay as they were. A key saved earlier stays bound to its
-    /// own address and is not sent to another one. The key goes to the store
-    /// the user chose in the client that saves it, which is noted: whoever
-    /// starts a later daemon, the key is read and deleted there.
+    /// them, for that address, as one change: when the key or the settings
+    /// cannot be saved, both stay as they were (a key already stored is put
+    /// back). A key saved earlier stays bound to its own address and is not
+    /// sent to another one. The key goes to the store the user chose in the
+    /// client that saves it, which is noted: whoever starts a later daemon,
+    /// the key is read and deleted there.
     fn apply_server(
         &self,
         url: &str,
@@ -337,22 +338,36 @@ impl Daemon {
         let (url, model) = settings::checked_server(url, model).ok_or(Reason::BadInput)?;
         let held = self.hold_server();
         let before = self.store.load_server().key_store;
+        // The store written to and what it held, to put back.
+        let mut replaced = None;
         if let Some((key, kind)) = key {
             if key.is_empty() || key.contains(['\n', '\r']) {
                 return Err(Reason::BadInput);
             }
             let destination = openai::destination(&url).map_err(|_| Reason::BadInput)?;
-            (self.credentials)(kind)
+            let store = (self.credentials)(kind);
+            // An unreadable entry can still be replaced, but not put back.
+            let previous = store.get(&SecretKey::TranslationServiceKey);
+            store
                 .set(
                     &SecretKey::TranslationServiceKey,
                     &bind_translation_key(&destination, key),
                 )
                 .map_err(|_| Reason::Server)?;
+            replaced = Some((store, previous));
         }
         let kind = key.map(|(_, kind)| kind);
-        self.store
-            .set_server(url, model, kind)
-            .map_err(|_| Reason::Engine)?;
+        if self.store.set_server(url, model, kind).is_err() {
+            if let Some((store, Ok(previous))) = replaced {
+                // A store that now refuses leaves nothing more to do; the
+                // apply is reported as failed either way.
+                let _ = match previous {
+                    Some(secret) => store.set(&SecretKey::TranslationServiceKey, &secret),
+                    None => store.delete(&SecretKey::TranslationServiceKey),
+                };
+            }
+            return Err(Reason::Engine);
+        }
         // The key saved before in the other store is not read again; remove
         // it where that store still answers.
         if let Some(before) = before.filter(|before| kind.is_some_and(|kind| kind != *before)) {

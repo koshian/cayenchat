@@ -595,3 +595,38 @@ fn a_key_that_cannot_be_stored_leaves_the_server_as_it_was() {
     );
     assert_eq!(client.server().unwrap(), before);
 }
+
+#[test]
+fn settings_that_cannot_be_saved_leave_the_key_as_it_was() {
+    let server = TestServer::start();
+    let running = run(upper(Arc::default()), KEPT);
+    let client = running.client();
+    set(&client, &server.url, "m1").unwrap();
+    // A directory where the settings are written through fails the write.
+    let blocked = running
+        .models
+        .join(settings::FILE)
+        .with_extension("json.part");
+    let fails = || {
+        let before = (client.server().unwrap(), saved_key(&running));
+        assert!(matches!(
+            client.apply_server("https://b.example/v1", "m2", Some((OTHER_KEY, STORE))),
+            Err(Error::Engine(_))
+        ));
+        assert_eq!((client.server().unwrap(), saved_key(&running)), before);
+    };
+
+    // With no key yet, none is left behind.
+    fs::create_dir(&blocked).unwrap();
+    fails();
+    fs::remove_dir(&blocked).unwrap();
+
+    save(&client, &server.url, KEY).unwrap();
+    fs::create_dir(&blocked).unwrap();
+    fails();
+    ask_server(&client, &server.url, "x").unwrap();
+    assert_eq!(
+        server.requests()[0].authorization.as_deref(),
+        Some(&*format!("Bearer {KEY}"))
+    );
+}
