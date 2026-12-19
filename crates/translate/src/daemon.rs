@@ -13,6 +13,8 @@
 //! cayenslated/2 server-apply <system|local-file|-> <bytes>\n<url>\n<model>\n<key>
 //! cayenslated/2 server-key delete <key revision shown>\n
 //! cayenslated/2 translate-server <source|-> <target|-> <bytes>\n<allowed url>\n<text>
+//! cayenslated/2 models\n
+//! cayenslated/2 <fetch|cancel|remove> <model>\n
 //! ok <bytes>[ <cpu|gpu|cpu-fallback>]\n<text>
 //! err <reason> <bytes>\n<message>
 //! ```
@@ -43,6 +45,17 @@
 //! Closing the connection cancels that request only. `release` lets go of a
 //! model before its file is deleted, cancelling the requests for it from every
 //! client. Nothing here writes a text anywhere.
+//!
+//! The daemon also owns the model files (D131, [`models`]). `models` answers
+//! one line per model: `<model> <installed 0|1> <partial bytes>
+//! <installed by|-> <work>` with
+//! `-`, `downloading <done> <total>`, `verifying <done> <total>` or
+//! `failed <network|io|mismatch>` as the work. `fetch` starts the download on
+//! a thread of the daemon and answers at once; the daemon does not exit while
+//! one runs. It answers the number of the download (nothing when the model is
+//! there), which `models` names as `installed by` when that one installed it.
+//! `cancel` stops it, and `remove` stops it, releases the model and deletes
+//! its files, refusing with `in-use` (nothing removed) or `storage`.
 
 use std::ffi::OsString;
 use std::io::{self, Read};
@@ -66,6 +79,7 @@ use cayenchat_storage::{
     translation_key_for,
 };
 
+mod models;
 mod settings;
 pub use settings::{DeviceChoice, KeyStatus, ServerSettings, ServerState, Settings, Update};
 use settings::{MAX_MODEL_BYTES, MAX_URL_BYTES};
@@ -95,6 +109,8 @@ fn store_from_code(code: &str) -> Option<CredentialBackendKind> {
     .into_iter()
     .find(|kind| store_code(*kind) == code)
 }
+pub use models::{Failure, ModelError, ModelStatus, Work};
+use models::{Models, Source};
 
 /// The version is also part of the endpoint's name: another format gets
 /// another name, and its daemon runs beside this one.
@@ -171,6 +187,8 @@ struct Daemon {
     /// with a pair that was set together and a change cannot fall between.
     server: Mutex<()>,
     server_requests: Arc<AtomicUsize>,
+    /// The model files: getting, checking and removing them (D131).
+    models: Arc<Models>,
 }
 
 struct DeviceSeen {
@@ -230,22 +248,26 @@ impl Daemon {
                     (device, due, due)
                 }
             };
-            self.translator
-                .submit_on(
-                    device,
-                    retry_gpu,
-                    request,
-                    cancel.clone(),
-                    move |translated| {
-                        // On the worker, before it can load another model.
-                        let ran = translator.upgrade().and_then(|t| t.device_in_use());
-                        let _ = done.send((translated, ran));
-                    },
-                )
-                .map_err(|error| match error {
-                    Error::Engine(_) => Reason::WorkerStart,
-                    error => Reason::from(&error),
-                })?;
+            // Not while the model's files are being removed: the worker must
+            // not load it again between its release and the deletion.
+            self.models.unless_removing(model, || {
+                self.translator
+                    .submit_on(
+                        device,
+                        retry_gpu,
+                        request,
+                        cancel.clone(),
+                        move |translated| {
+                            // On the worker, before it can load another model.
+                            let ran = translator.upgrade().and_then(|t| t.device_in_use());
+                            let _ = done.send((translated, ran));
+                        },
+                    )
+                    .map_err(|error| match error {
+                        Error::Engine(_) => Reason::WorkerStart,
+                        error => Reason::from(&error),
+                    })
+            })?;
             if due {
                 seen.retry_gpu.retain(|m| *m != model);
             }
@@ -421,14 +443,39 @@ impl Daemon {
         }
     }
 
+    /// A request about one model's files, answered with the text of `act`.
+    fn on_model<'a>(
+        &'a self,
+        model: &str,
+        act: impl FnOnce(&'a Self, ModelId) -> Result<String, Reason> + 'a,
+    ) -> Result<Reply<'a>, Reason> {
+        let model = ModelId::from_code(model).ok_or(Reason::BadInput)?;
+        Ok(Box::new(move |_: &Peer| {
+            act(self, model).map(|text| Answer { tag: None, text })
+        }))
+    }
+
     /// Returns once the worker no longer holds `model`.
     fn release(&self, model: ModelId) {
+        self.release_within(model, None);
+    }
+
+    /// Returns whether the worker no longer holds `model`, waiting at most
+    /// `limit` for it (for ever without one).
+    fn release_within(&self, model: ModelId, limit: Option<Duration>) -> bool {
         let (done, released) = mpsc::channel();
         self.translator.release_then(model, move || {
             let _ = done.send(());
         });
-        // An error means the worker ended, which also dropped the model.
-        let _ = released.recv();
+        // A disconnected channel means the worker ended, which also dropped
+        // the model.
+        match limit {
+            Some(limit) => !matches!(released.recv_timeout(limit), Err(RecvTimeoutError::Timeout)),
+            None => {
+                let _ = released.recv();
+                true
+            }
+        }
     }
 
     fn take_server_slot(&self) -> bool {
@@ -473,6 +520,25 @@ impl Service for Daemon {
                 })),
                 None => Err(Reason::BadInput),
             }),
+            [PROTOCOL, "models"] => Ok(Ok(Box::new(move |_: &Peer| {
+                Ok(Answer {
+                    tag: None,
+                    text: models::statuses_to_text(&self.models.statuses()),
+                })
+            }))),
+            [PROTOCOL, "fetch", model] => Ok(self.on_model(model, |this, model| {
+                let job = this.models.fetch(model)?;
+                Ok(job.map_or_else(String::new, |job| job.to_string()))
+            })),
+            [PROTOCOL, "cancel", model] => Ok(self.on_model(model, |this, model| {
+                this.models.cancel(model);
+                Ok(String::new())
+            })),
+            [PROTOCOL, "remove", model] => Ok(self.on_model(model, |this, model| {
+                this.models
+                    .remove(model, |limit| this.release_within(model, Some(limit)))?;
+                Ok(String::new())
+            })),
             [PROTOCOL, "settings", model, device] => Ok(
                 match (
                     optional(model, ModelId::from_code),
@@ -650,6 +716,25 @@ pub fn serve(
     idle: Duration,
     credentials: OpenCredentials,
 ) -> io::Result<()> {
+    serve_from(
+        endpoint,
+        translator,
+        models,
+        idle,
+        Source::official(),
+        credentials,
+    )
+}
+
+/// [`serve`] getting the models from `source`.
+fn serve_from(
+    endpoint: &Path,
+    translator: Translator,
+    models: &Path,
+    idle: Duration,
+    source: Source,
+    credentials: OpenCredentials,
+) -> io::Result<()> {
     let store = settings::Store::in_directory(models);
     let daemon = Arc::new(Daemon {
         translator: Arc::new(translator),
@@ -661,8 +746,10 @@ pub fn serve(
         credentials,
         server: Mutex::new(()),
         server_requests: Arc::new(AtomicUsize::new(0)),
+        models: Arc::new(Models::new(models.to_owned(), source)),
     });
     let server = Server::start_service(endpoint, daemon.clone(), MAX_CONNECTIONS)?;
+    daemon.models.set_busy(server.busy());
     server.run_until_idle(idle, || {
         // A request whose client left may still be loading or running.
         for model in ModelId::ALL {
@@ -860,11 +947,22 @@ impl Client {
         cancel: &CancelToken,
         consumed: Option<&mut bool>,
     ) -> Result<ipc::Received, Error> {
+        self.exchange_raw(message, cancel, consumed)
+            .map_err(Called::into_error)
+    }
+
+    /// [`Client::exchange`] that says which refusal it was.
+    fn exchange_raw(
+        &self,
+        message: &[u8],
+        cancel: &CancelToken,
+        consumed: Option<&mut bool>,
+    ) -> Result<ipc::Received, Called> {
         let epoch = self.starts().epoch;
         let stream = match self.connect() {
             Ok(stream) => stream,
             Err(error) if not_running(&error) => self.start(epoch, cancel)?,
-            Err(error) => return Err(unreachable_daemon(&error)),
+            Err(error) => return Err(unreachable_daemon(&error).into()),
         };
         self.call(stream, message, epoch, cancel, consumed)
     }
@@ -964,6 +1062,55 @@ impl Client {
         self.exchange(&message, cancel, None).map(|r| r.text)
     }
 
+    /// Every model as the daemon sees it now: the files in the model
+    /// directory (also those another process made or removed) and what the
+    /// daemon is doing for each. Starts the daemon when there is none.
+    pub fn models(&self) -> Result<Vec<ModelStatus>, Error> {
+        let message = format!("{PROTOCOL} models\n");
+        let received = self.exchange(message.as_bytes(), &CancelToken::new(), None)?;
+        models::statuses_from_text(&received.text).ok_or_else(|| {
+            Error::Engine("the translation daemon's model list was not understood".into())
+        })
+    }
+
+    /// Has the daemon get `model` (the user has agreed to its license): it
+    /// downloads, verifies and installs it on its own, and stays until it is
+    /// done. Returns as soon as the work has begun; [`Client::models`] shows
+    /// its progress. A model that is being got is not got twice, and an
+    /// interrupted or failed download is continued.
+    /// Returns the number of the download (the running one when it joined
+    /// it), which [`ModelStatus::installed_by`] names once it installed the
+    /// model; `None` when the model is there already.
+    pub fn fetch_model(&self, model: ModelId) -> Result<Option<u64>, ModelError> {
+        let answer = self.on_model("fetch", model)?;
+        if answer.is_empty() {
+            return Ok(None);
+        }
+        answer.parse().map(Some).map_err(|_| {
+            ModelError::Daemon(Error::Engine(
+                "the translation daemon's answer was not understood".into(),
+            ))
+        })
+    }
+
+    /// Stops the download of `model`. What was fetched stays.
+    pub fn cancel_model(&self, model: ModelId) -> Result<(), ModelError> {
+        self.on_model("cancel", model).map(drop)
+    }
+
+    /// Deletes the files of `model` (a partial one too) once the daemon has
+    /// let go of it. [`ModelError::InUse`] says that nothing was removed.
+    pub fn remove_model(&self, model: ModelId) -> Result<(), ModelError> {
+        self.on_model("remove", model).map(drop)
+    }
+
+    fn on_model(&self, operation: &str, model: ModelId) -> Result<String, ModelError> {
+        let message = format!("{PROTOCOL} {operation} {}\n", model.code());
+        self.exchange_raw(message.as_bytes(), &CancelToken::new(), None)
+            .map(|received| received.text)
+            .map_err(Called::into_model_error)
+    }
+
     /// Makes the daemon let go of `model` before its file is deleted, and
     /// returns once it has. No daemon is started: one that is not there holds
     /// nothing. One that takes no clients but holds the endpoint's lock is
@@ -992,6 +1139,7 @@ impl Client {
         let message = format!("{PROTOCOL} release {}\n", model.code());
         self.call(stream, message.as_bytes(), epoch, &CancelToken::new(), None)
             .map(drop)
+            .map_err(Called::into_error)
     }
 
     fn connect(&self) -> io::Result<Box<dyn Duplex>> {
@@ -1009,9 +1157,9 @@ impl Client {
         epoch: u64,
         cancel: &CancelToken,
         mut consumed: Option<&mut bool>,
-    ) -> Result<ipc::Received, Error> {
+    ) -> Result<ipc::Received, Called> {
         if cancel.is_cancelled() {
-            return Err(Error::Cancelled);
+            return Err(Error::Cancelled.into());
         }
         let deadline = Instant::now() + CALL_DEADLINE;
         // Declared after the stream: dropped (and ended) before it closes.
@@ -1036,17 +1184,18 @@ impl Client {
                     *consumed = true;
                 }
                 starts.succeeded();
-                Err(refusal(reason))
+                Err(Called::Refused(reason))
             }
-            Err(_) if cancel.is_cancelled() => Err(Error::Cancelled),
-            Err(_) if watchdog.fired() => Err(Error::Engine(
-                "the translation daemon did not answer in time".into(),
-            )),
+            Err(_) if cancel.is_cancelled() => Err(Error::Cancelled.into()),
+            Err(_) if watchdog.fired() => {
+                Err(Error::Engine("the translation daemon did not answer in time".into()).into())
+            }
             Err(error) => {
                 starts.failed(epoch, Instant::now());
                 Err(Error::Engine(format!(
                     "the translation daemon stopped before answering: {error}"
-                )))
+                ))
+                .into())
             }
         }
     }
@@ -1209,6 +1358,36 @@ fn unreachable_daemon(error: &io::Error) -> Error {
     Error::Engine(format!("could not reach the translation daemon: {error}"))
 }
 
+/// Why a call got no answer: the daemon refused it, or it never got one.
+enum Called {
+    Refused(Reason),
+    Failed(Error),
+}
+
+impl From<Error> for Called {
+    fn from(error: Error) -> Self {
+        Called::Failed(error)
+    }
+}
+
+impl Called {
+    fn into_error(self) -> Error {
+        match self {
+            Called::Refused(reason) => refusal(reason),
+            Called::Failed(error) => error,
+        }
+    }
+
+    /// For a request about a model's files.
+    fn into_model_error(self) -> ModelError {
+        match self {
+            Called::Refused(Reason::InUse) => ModelError::InUse,
+            Called::Refused(Reason::Storage) => ModelError::Storage,
+            other => ModelError::Daemon(other.into_error()),
+        }
+    }
+}
+
 fn refusal(reason: Reason) -> Error {
     match reason {
         Reason::NoModel => Error::NoModel,
@@ -1218,9 +1397,11 @@ fn refusal(reason: Reason) -> Error {
         Reason::Cancelled => Error::Cancelled,
         Reason::ModelDamaged => Error::ModelDamaged,
         Reason::Server => Error::Server,
-        Reason::Engine | Reason::Disabled | Reason::WorkerStart => {
-            Error::Engine("the translation daemon could not translate".into())
-        }
+        Reason::Engine
+        | Reason::Disabled
+        | Reason::WorkerStart
+        | Reason::InUse
+        | Reason::Storage => Error::Engine("the translation daemon could not translate".into()),
     }
 }
 

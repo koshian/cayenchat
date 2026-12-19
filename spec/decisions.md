@@ -106,6 +106,46 @@ order the daemon made them and the last is the latest; a failed one leaves the
 answer before it. Switching to the local model reads again, since the rows are
 not read while an external server is chosen.
 
+Stage 2 (#1692, the model files): the daemon also gets, checks and removes
+the model files, so both products ask one place and neither touches the files.
+`models` answers one line per model (is the finished file there, bytes of a
+partial one, the number of the download that installed it, and the daemon's
+own work: `-`, `downloading`, `verifying` or `failed network|io|mismatch`),
+read from the directory each time, so a file made or removed by the other
+product, an older build or by hand is seen at once. `fetch <model>` (after the user agreed to the license in a GUI) starts
+`download::download` on a thread of the daemon and answers at once; a second
+`fetch` of a model being got joins it (one download, one progress), an
+interrupted or failed one is continued with a `Range` request, and the file
+gets its name (`Verified::install`) only while its request is still the
+model's work. `cancel` stops it and keeps the partial file; `remove` stops the
+download, has the engine let go of the model for every client (`release`, at
+most 60 s) and deletes the files with `ModelStore::remove`, so it refuses with
+`in-use` and removes nothing when the engine does not let go or another
+process (an older CayenChat, a daemon of another endpoint) holds the model's
+lock, and with `storage` when a file cannot be removed. While a model is being
+removed no other request starts on it: not a `fetch`, a second `remove` or a
+translation with it (refused as `no-model`), so the worker cannot load it again
+between its release and the deletion. The daemon does not leave as idle while
+a download runs (the idle time starts when it ends). The GUIs keep none of
+this: `translate-ui::models` asks off the UI thread, looks at the answer when
+a tab or window opens, after each request of its own and every 500 ms while a
+download runs, and a download goes on in the daemon when a window closes. A
+window's requests for one model reach the daemon in the order it made them (a
+stop right after a start is not lost), and Cayenslate's settings window looks
+again when it becomes active, as CayenChat's does. The consent and the license
+text stay in the GUIs. The first model installed on the machine becomes the
+daemon's default model when its download ends, decided once under the install
+lock whether or not a window watches; the GUIs read it back. The first
+setup's switch stays in CayenChat's settings and goes on only for a download
+that CayenChat itself asked for while no other model is installed (D106).
+`fetch` answers the number of the download (the running one when it joins it,
+nothing when the model is there; numbers start from the daemon's start time),
+and `models` names it once that download installed the file and the default
+model is saved, until the file is seen to be gone (removed by the daemon or
+another process). A window takes only that number as its own, so a download
+that was stopped and begun again elsewhere between two looks is not. Not
+done: moving the settings of an external server.
+
 The devices of both clients' translations are the daemon's (they use
 `Translator::daemon_defaults`, as the command lines do), and so is the model
 of a translation that names none: a window sends the model only when one was

@@ -488,6 +488,31 @@ mod tests {
     }
 
     #[test]
+    fn multiple_connections_sync_independently_and_survive_each_others_disconnects() {
+        let (host, server) = server(state());
+        let (selection_sender, selection_receiver) = std::sync::mpsc::channel();
+        host.run(move |state| selection_sender.send(state.selection()).unwrap());
+        let selection = selection_receiver.recv().unwrap();
+        let mut first = Stream::connect(&server);
+        let mut second = Stream::connect(&server);
+        assert!(first.status().contains("200"));
+        assert!(second.status().contains("200"));
+        assert_eq!(texts(&first.next().unwrap()), ["hello"]);
+        assert_eq!(texts(&second.next().unwrap()), ["hello"]);
+
+        drop(first);
+        wait_until(|| host.open.load(Ordering::SeqCst) == 1);
+        host.run(|state| say(state, "still connected"));
+
+        let update = second.next().unwrap();
+        assert_eq!(texts(&update), ["hello", "still connected"]);
+        assert_eq!(host.open.load(Ordering::SeqCst), 1);
+        let (selection_sender, selection_receiver) = std::sync::mpsc::channel();
+        host.run(move |state| selection_sender.send(state.selection()).unwrap());
+        assert_eq!(selection_receiver.recv().unwrap(), selection);
+    }
+
+    #[test]
     fn stopping_the_server_ends_every_subscription() {
         let (host, server) = server(state());
         let mut streams: Vec<_> = (0..2).map(|_| Stream::connect(&server)).collect();

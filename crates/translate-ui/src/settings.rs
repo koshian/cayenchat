@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Translation settings state shared by GPUI front ends.
 //!
-//! The host owns persistence, model files and credentials. This module keeps
-//! the state shown by shared translation settings independent of those host
-//! facilities.
+//! The host owns persistence and credentials; the model files are the daemon's
+//! (`models`). This module keeps the state shown by shared translation
+//! settings independent of those host facilities.
 
 use cayenchat_translate::{
-    CancelToken,
+    daemon::{Failure as DownloadFailure, ModelStatus, Work},
     download::{Phase, Progress},
 };
 use cayenchat_ui_common::input::TextInput;
@@ -140,16 +140,18 @@ pub struct ServerField {
     pub input: Entity<TextInput>,
 }
 
-/// Work shown for one local model.
+/// Work shown for one local model. The daemon does it (D131): this is what it
+/// said last, or what its host noted about a request of its own.
 pub enum ModelState {
     Idle,
     Downloading {
         progress: Progress,
-        cancel: CancelToken,
     },
     /// A failed download can be resumed without asking for the license again.
     Failed(String),
-    /// Removal failed; a future download still needs license consent.
+    /// The daemon turned a request away or could not be asked (a removal
+    /// that found the files in use, a download that could not be started); a
+    /// future download still needs license consent.
     RemovalFailed(String),
 }
 
@@ -196,10 +198,23 @@ impl ModelEntry {
         }
     }
 
-    pub fn cancel_download(&self) {
-        if let ModelState::Downloading { cancel, .. } = &self.state {
-            cancel.cancel();
-        }
+    /// Takes in what the daemon says of this model. A request it turned away
+    /// ([`ModelState::RemovalFailed`]) stays until the daemon has work for the
+    /// model or the model's file comes or goes (the other product did it).
+    pub fn apply(&mut self, status: &ModelStatus, failed: &dyn Fn(DownloadFailure) -> String) {
+        let was_installed = std::mem::replace(&mut self.installed, status.installed);
+        self.partial = status.partial > 0;
+        self.state = match (
+            status.work,
+            std::mem::replace(&mut self.state, ModelState::Idle),
+        ) {
+            (Work::Downloading(progress), _) => ModelState::Downloading { progress },
+            (Work::Failed(failure), _) => ModelState::Failed(failed(failure)),
+            (Work::Idle, ModelState::RemovalFailed(text)) if was_installed == status.installed => {
+                ModelState::RemovalFailed(text)
+            }
+            (Work::Idle, _) => ModelState::Idle,
+        };
     }
 }
 
@@ -273,7 +288,6 @@ mod tests {
                 done: 1,
                 total: 2,
             },
-            cancel: CancelToken::new(),
         };
         let idle = ModelEntry::new(true, false);
         assert!(downloading.is_downloading());
@@ -301,6 +315,53 @@ mod tests {
                 ..ModelActions::default()
             }
         );
+    }
+
+    fn said(installed: bool, partial: u64, work: Work) -> ModelStatus {
+        ModelStatus {
+            model: cayenchat_translate::ModelId::Plamo0_8b,
+            installed,
+            partial,
+            installed_by: None,
+            work,
+        }
+    }
+
+    #[test]
+    fn an_entry_follows_what_the_daemon_says() {
+        let failed = |failure: DownloadFailure| format!("{failure:?}");
+        let progress = Progress {
+            phase: Phase::Downloading,
+            done: 5,
+            total: 9,
+        };
+        let mut entry = ModelEntry::new(false, false);
+        entry.apply(&said(false, 5, Work::Downloading(progress)), &failed);
+        assert!(entry.is_downloading() && entry.partial && !entry.installed);
+        entry.apply(
+            &said(false, 5, Work::Failed(DownloadFailure::Mismatch)),
+            &failed,
+        );
+        assert!(matches!(&entry.state, ModelState::Failed(text) if text == "Mismatch"));
+        // Gone from the daemon (dismissed, or removed by the other product).
+        entry.apply(&said(false, 0, Work::Idle), &failed);
+        assert!(matches!(entry.state, ModelState::Idle) && !entry.partial);
+        // Another process installed it.
+        entry.apply(&said(true, 0, Work::Idle), &failed);
+        assert!(entry.installed && matches!(entry.state, ModelState::Idle));
+    }
+
+    #[test]
+    fn a_turned_away_request_stays_while_the_files_are_there() {
+        let failed = |_: DownloadFailure| String::new();
+        let mut entry = ModelEntry::new(true, false);
+        // A removal that was turned away: the files are still there.
+        entry.state = ModelState::RemovalFailed("in use".into());
+        entry.apply(&said(true, 0, Work::Idle), &failed);
+        assert!(matches!(entry.state, ModelState::RemovalFailed(_)));
+        // The files are gone (removed elsewhere): nothing to say any more.
+        entry.apply(&said(false, 0, Work::Idle), &failed);
+        assert!(matches!(entry.state, ModelState::Idle));
     }
 
     #[test]

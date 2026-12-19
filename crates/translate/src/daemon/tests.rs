@@ -63,7 +63,7 @@ fn memory() -> (Arc<MemoryBackend>, OpenCredentials) {
 
 fn run(translator: Translator, idle: Duration) -> Running {
     let (credentials, opener) = memory();
-    run_with(translator, idle, credentials, opener)
+    run_with_source(translator, idle, credentials, opener, Source::official())
 }
 
 fn run_with(
@@ -72,13 +72,28 @@ fn run_with(
     credentials: Arc<MemoryBackend>,
     opener: OpenCredentials,
 ) -> Running {
+    run_with_source(translator, idle, credentials, opener, Source::official())
+}
+
+fn run_from(translator: Translator, idle: Duration, source: Source) -> Running {
+    let (credentials, opener) = memory();
+    run_with_source(translator, idle, credentials, opener, source)
+}
+
+fn run_with_source(
+    translator: Translator,
+    idle: Duration,
+    credentials: Arc<MemoryBackend>,
+    opener: OpenCredentials,
+    source: Source,
+) -> Running {
     let directory = tempdir();
     let endpoint = endpoint(directory.path());
     let models = directory.path().join("models");
     let (done, ended) = mpsc::channel();
     let (at, kept) = (endpoint.clone(), models.clone());
     thread::spawn(move || {
-        let _ = done.send(serve(&at, translator, &kept, idle, opener));
+        let _ = done.send(serve_from(&at, translator, &kept, idle, source, opener));
     });
     let deadline = Instant::now() + Duration::from_secs(20);
     // Until it listens. The idle time starts over after this connection.
@@ -142,6 +157,8 @@ fn upper(seen: Arc<Seen>) -> Translator {
         Ok(request.text.to_uppercase())
     })
 }
+
+mod models;
 
 fn until(mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -876,6 +893,7 @@ fn requests_at_the_same_time_try_the_gpu_again_only_once() {
         credentials: memory().1,
         server: Mutex::new(()),
         server_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        models: Arc::new(Models::new(directory.path().to_owned(), Source::official())),
     };
     let choose = |device| {
         daemon
