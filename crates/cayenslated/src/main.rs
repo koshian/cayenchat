@@ -12,7 +12,7 @@ use cayenchat_translate::daemon::{self, Arguments};
 fn main() -> ExitCode {
     let Some(arguments) = Arguments::parse(std::env::args_os().skip(1)) else {
         eprintln!(
-            "usage: cayenslated --endpoint <path> --models <absolute directory> [--idle-ms <n>]"
+            "usage: cayenslated --endpoint <path> --models <absolute directory> [--idle-ms <n>] [--credentials <system|local-file>]"
         );
         return ExitCode::from(2);
     };
@@ -22,12 +22,14 @@ fn main() -> ExitCode {
             eprintln!("cayenslated: panic at {location}");
         }
     }));
+    let credentials = arguments.credentials;
     let translator = Translator::new(arguments.models.clone());
     match daemon::serve(
         &arguments.endpoint,
         translator,
         &arguments.models,
         arguments.idle,
+        daemon::credentials_in(credentials),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         // Another daemon has the endpoint, which is what the caller wants.

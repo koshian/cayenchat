@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 
 use super::*;
+use cayenchat_storage::credentials::MemoryBackend;
+
+mod server;
 
 /// Short enough for a Unix socket even with a long `TMPDIR`.
 fn tempdir() -> tempfile::TempDir {
@@ -44,16 +47,29 @@ struct Running {
     /// Where the daemon keeps its settings.
     models: PathBuf,
     ended: Receiver<io::Result<()>>,
+    /// What the daemon keeps its API key in.
+    credentials: Arc<MemoryBackend>,
+}
+
+/// An in-memory credential store, and what opens it.
+fn memory() -> (Arc<MemoryBackend>, OpenCredentials) {
+    let backend = Arc::new(MemoryBackend::new(CredentialBackendKind::System));
+    let shared = backend.clone();
+    (
+        backend,
+        Arc::new(move || CredentialStore::with_backend(shared.clone())),
+    )
 }
 
 fn run(translator: Translator, idle: Duration) -> Running {
+    let (credentials, opener) = memory();
     let directory = tempdir();
     let endpoint = endpoint(directory.path());
     let models = directory.path().join("models");
     let (done, ended) = mpsc::channel();
     let (at, kept) = (endpoint.clone(), models.clone());
     thread::spawn(move || {
-        let _ = done.send(serve(&at, translator, &kept, idle));
+        let _ = done.send(serve(&at, translator, &kept, idle, opener));
     });
     let deadline = Instant::now() + Duration::from_secs(20);
     // Until it listens. The idle time starts over after this connection.
@@ -66,6 +82,7 @@ fn run(translator: Translator, idle: Duration) -> Running {
         endpoint,
         models,
         ended,
+        credentials,
     }
 }
 
@@ -262,6 +279,7 @@ fn an_idle_daemon_exits_and_frees_the_endpoint() {
         upper(Arc::default()),
         &daemon.models,
         Duration::ZERO,
+        memory().1,
     )
     .unwrap();
 }
@@ -366,7 +384,14 @@ fn a_daemon_that_is_leaving_keeps_its_lock_and_release_waits_for_the_model() {
     // same path, where this process waits for its own server instead.)
     if cfg!(windows) {
         assert!(is_taken(
-            &serve(&other_spelling, upper(Arc::default()), &daemon.models, KEPT).unwrap_err()
+            &serve(
+                &other_spelling,
+                upper(Arc::default()),
+                &daemon.models,
+                KEPT,
+                memory().1,
+            )
+            .unwrap_err()
         ));
     }
     let client = Client::new(other_spelling, "/nonexistent/cayenslated", "/nonexistent");
@@ -480,11 +505,35 @@ fn the_command_line_is_read() {
             endpoint: "e".into(),
             models: models.into(),
             idle: Duration::from_millis(20),
+            credentials: CredentialBackendKind::System,
         })
     );
     assert_eq!(
         parse(&["--endpoint", "e", "--models", models]).map(|a| a.idle),
         Some(IDLE_EXIT)
+    );
+    assert_eq!(
+        parse(&[
+            "--endpoint",
+            "e",
+            "--models",
+            models,
+            "--credentials",
+            "local-file"
+        ])
+        .map(|a| a.credentials),
+        Some(CredentialBackendKind::LocalFile)
+    );
+    assert_eq!(
+        parse(&[
+            "--endpoint",
+            "e",
+            "--models",
+            models,
+            "--credentials",
+            "other"
+        ]),
+        None
     );
     assert_eq!(parse(&["--endpoint", "e"]), None);
     assert_eq!(parse(&["--endpoint", "e", "--models", "relative"]), None);
@@ -685,7 +734,7 @@ fn daemons_of_one_model_directory_do_not_undo_each_others_items() {
     let (at, kept) = (endpoint(other.path()), first.models.clone());
     let (done, _ended) = mpsc::channel();
     thread::spawn(move || {
-        let _ = done.send(serve(&at, second, &kept, KEPT));
+        let _ = done.send(serve(&at, second, &kept, KEPT, memory().1));
     });
     let other_client = Client::new(
         endpoint(other.path()),
@@ -839,6 +888,8 @@ fn requests_at_the_same_time_try_the_gpu_again_only_once() {
             retry_gpu: Vec::new(),
         }),
         store,
+        credentials: memory().1,
+        server: Mutex::new(()),
     };
     let choose = |device| {
         daemon

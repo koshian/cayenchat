@@ -293,7 +293,7 @@ mod daemon_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use cayenchat_translate::daemon::{Client, DeviceChoice, Settings, Update, serve};
+    use cayenchat_translate::daemon::{self, Client, DeviceChoice, Settings, Update, serve};
     use cayenchat_translate::{ModelId, Translator, openai};
     use gpui::{AppContext as _, Context, TestAppContext};
 
@@ -337,7 +337,15 @@ mod daemon_tests {
         let (at, kept) = (endpoint.clone(), models.clone());
         let translator =
             Translator::external(|_| Ok(openai::OpenAiBackend::new("", String::new(), None)));
-        std::thread::spawn(move || serve(&at, translator, &kept, Duration::from_secs(60)));
+        std::thread::spawn(move || {
+            serve(
+                &at,
+                translator,
+                &kept,
+                Duration::from_secs(60),
+                daemon::credentials_in(Default::default()),
+            )
+        });
         let client = Arc::new(Client::new(&endpoint, "cayenslated-not-there", &models));
         // Until it listens: the client has no program to start.
         let deadline = std::time::Instant::now() + Duration::from_secs(20);

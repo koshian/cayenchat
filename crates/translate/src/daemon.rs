@@ -9,6 +9,10 @@
 //! cayenslated/2 translate <source|-> <target|-> <model|-> <cpu|gpu|gpu-retry|-> <bytes>\n<text>
 //! cayenslated/2 release <model>\n
 //! cayenslated/2 settings <model|-> <cpu|auto|gpu|->\n
+//! cayenslated/2 server <bytes>\n<url=…\nmodel=…\n>
+//! cayenslated/2 server-key save <bytes>\n<url>\n<key>
+//! cayenslated/2 server-key delete\n
+//! cayenslated/2 translate-server <source|-> <target|-> <bytes>\n<allowed url>\n<text>
 //! ok <bytes>[ <cpu|gpu|cpu-fallback>]\n<text>
 //! err <reason> <bytes>\n<message>
 //! ```
@@ -22,6 +26,16 @@
 //! so a client with an older view cannot undo another's change of another item.
 //! `gpu-retry` is `gpu` for a model whose GPU load failed before: it is tried
 //! again, after the user chose the device.
+//!
+//! The external server (D131) is the service's too: `server` changes the
+//! address (checked as D116/D117 do) and the model, `server-key` saves or
+//! deletes the API key in the credential store, bound to the address it was
+//! saved for. Both answer `url=…\nmodel=…\nkey=<none|saved|other-url>\n`, never
+//! the key. `translate-server` carries the address the product allowed; the
+//! daemon sends only when it is the address it holds when the request
+//! arrives, takes the model and key together then, and keeps them for that
+//! request. It never replaces the local model nor is replaced by it.
+//!
 //! Closing the connection cancels that request only. `release` lets go of a
 //! model before its file is deleted, cancelling the requests for it from every
 //! client. Nothing here writes a text anywhere.
@@ -39,11 +53,29 @@ use crate::ipc::{
     self, Answer, CALL_DEADLINE, ClientError, Duplex, Peer, Reason, Reply, Server, Service,
     Watchdog, platform,
 };
+use crate::openai::{self, OpenAiBackend};
 use crate::{CancelToken, Device, Error, IDLE_UNLOAD, MAX_INPUT_BYTES, MAX_QUEUED};
 use crate::{Language, ModelId, Request, Translator};
+use cayenchat_storage::{
+    CredentialBackendKind, CredentialStore, Secret, SecretKey, bind_translation_key,
+    translation_key_for,
+};
 
+mod migration;
 mod settings;
-pub use settings::{DeviceChoice, Settings, Update};
+pub use migration::{Decision, LegacyServer, decide_migration};
+pub use settings::{
+    DeviceChoice, KeyStatus, ServerSettings, ServerState, ServerUpdate, Settings, Update,
+};
+use settings::{MAX_MODEL_BYTES, MAX_URL_BYTES};
+
+/// The longest body of a `server`, `server-key` or `translate-server`
+/// request besides the text to translate: an address, a model or a key.
+const MAX_SERVER_BODY: usize = MAX_URL_BYTES + MAX_MODEL_BYTES + 4096;
+
+/// Opens the credential store the API key is in, for each use (a store can
+/// be locked, or gone, from one use to the next).
+pub type OpenCredentials = Arc<dyn Fn() -> CredentialStore + Send + Sync>;
 
 /// The version is also part of the endpoint's name: another format gets
 /// another name, and its daemon runs beside this one.
@@ -110,6 +142,12 @@ struct Daemon {
     /// one is waited for: what the settings said last, and the models that
     /// have not yet been asked to try the GPU again since the device changed.
     seen: Mutex<DeviceSeen>,
+    /// Opens the store of the server's API key.
+    credentials: OpenCredentials,
+    /// Held while the server settings and its key change, and while a
+    /// request takes up its destination and key, so that a request is sent
+    /// with a pair that was set together and a change cannot fall between.
+    server: Mutex<()>,
 }
 
 struct DeviceSeen {
@@ -210,6 +248,112 @@ impl Daemon {
         }
     }
 
+    /// The server and whether a key is saved for it. A key that cannot be
+    /// read counts as none saved: the status never says more than the store.
+    fn server_state(&self) -> ServerState {
+        let server = self.store.load_server();
+        let key = match self.saved_key() {
+            Ok(Some(secret)) => key_status(&secret, &server.url),
+            _ => KeyStatus::None,
+        };
+        ServerState { server, key }
+    }
+
+    fn saved_key(&self) -> Result<Option<Secret>, Reason> {
+        (self.credentials)()
+            .get(&SecretKey::TranslationServiceKey)
+            .map_err(|_| Reason::Server)
+    }
+
+    /// Changes the address or the model. The key stays where it is, bound to
+    /// the address it was saved for: it is not sent to another one.
+    fn change_server(&self, update: ServerUpdate) -> Result<ServerState, Reason> {
+        let _held = self.server.lock().unwrap_or_else(|e| e.into_inner());
+        match self.store.update_server(update) {
+            Ok(Some(_)) => Ok(self.server_state()),
+            Ok(None) => Err(Reason::BadInput),
+            Err(_) => Err(Reason::Engine),
+        }
+    }
+
+    /// Saves `key` for `url`, which must be the address the service holds
+    /// now: a client that last saw another one does not bind its key to it.
+    fn save_key(&self, url: &str, key: String) -> Result<ServerState, Reason> {
+        let _held = self.server.lock().unwrap_or_else(|e| e.into_inner());
+        let server = self.store.load_server();
+        let destination = match_destination(url, &server).ok_or(Reason::Server)?;
+        if key.is_empty() || key.contains(['\n', '\r']) {
+            return Err(Reason::BadInput);
+        }
+        (self.credentials)()
+            .set(
+                &SecretKey::TranslationServiceKey,
+                &bind_translation_key(&destination, &key),
+            )
+            .map_err(|_| Reason::Server)?;
+        Ok(self.server_state())
+    }
+
+    fn delete_key(&self) -> Result<ServerState, Reason> {
+        let _held = self.server.lock().unwrap_or_else(|e| e.into_inner());
+        (self.credentials)()
+            .delete(&SecretKey::TranslationServiceKey)
+            .map_err(|_| Reason::Server)?;
+        Ok(self.server_state())
+    }
+
+    /// Translates with the external server (D131), if `allowed` is where the
+    /// service would send it. The destination, model and key are taken
+    /// together now and kept for this request: a change of the settings
+    /// while it runs does not redirect it. Nothing falls back to the local
+    /// model, and the local model's failures never come here.
+    fn translate_server(
+        &self,
+        request: Request,
+        allowed: &str,
+        peer: &Peer,
+    ) -> Result<Answer, Reason> {
+        let backend = {
+            let _held = self.server.lock().unwrap_or_else(|e| e.into_inner());
+            let server = self.store.load_server();
+            if server.model.is_empty() {
+                return Err(Reason::Server);
+            }
+            let destination = match_destination(allowed, &server).ok_or(Reason::Server)?;
+            // Read only for the destination the product allowed.
+            let key = match self.saved_key()? {
+                Some(secret) => translation_key_for(&secret, &destination).map(str::to_owned),
+                None => None,
+            };
+            OpenAiBackend::new(&destination, server.model, key)
+        };
+        let cancel = CancelToken::new();
+        let (done, result) = mpsc::channel();
+        let token = cancel.clone();
+        thread::Builder::new()
+            .name("translate-server".into())
+            .spawn(move || {
+                let _ = done.send(backend.translate(&request, &token));
+            })
+            .map_err(|_| Reason::WorkerStart)?;
+        loop {
+            match result.recv_timeout(PEER_POLL) {
+                Ok(translated) => {
+                    return translated
+                        .map(|text| Answer { tag: None, text })
+                        .map_err(|error| Reason::from(&error));
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(Reason::Engine),
+            }
+            if peer.is_gone() {
+                // Nobody awaits it; the exchange ends within its deadline.
+                cancel.cancel();
+                return Err(Reason::Cancelled);
+            }
+        }
+    }
+
     /// Returns once the worker no longer holds `model`.
     fn release(&self, model: ModelId) {
         let (done, released) = mpsc::channel();
@@ -251,6 +395,64 @@ impl Service for Daemon {
                     _ => Err(Reason::BadInput),
                 },
             ),
+            [PROTOCOL, "server", length] => {
+                let Some(body) = read_body(stream, length, MAX_SERVER_BODY)? else {
+                    return Ok(Err(Reason::BadInput));
+                };
+                Ok(match parse_server_update(&body) {
+                    Some(update) => Ok(Box::new(move |_: &Peer| {
+                        self.change_server(update).map(server_answer)
+                    })),
+                    None => Err(Reason::BadInput),
+                })
+            }
+            [PROTOCOL, "server-key", "save", length] => {
+                let Some(body) = read_body(stream, length, MAX_SERVER_BODY)? else {
+                    return Ok(Err(Reason::BadInput));
+                };
+                // The address the key is for, then the key.
+                Ok(match body.split_once('\n') {
+                    Some((url, key)) => {
+                        let (url, key) = (url.to_owned(), key.to_owned());
+                        Ok(Box::new(move |_: &Peer| {
+                            self.save_key(&url, key).map(server_answer)
+                        }))
+                    }
+                    None => Err(Reason::BadInput),
+                })
+            }
+            [PROTOCOL, "server-key", "delete"] => Ok(Ok(Box::new(move |_: &Peer| {
+                self.delete_key().map(server_answer)
+            }))),
+            [PROTOCOL, "translate-server", source, target, length] => {
+                let (Ok(source), Ok(target)) =
+                    (ipc::language_field(source), ipc::language_field(target))
+                else {
+                    return Ok(Err(Reason::BadInput));
+                };
+                let Some(body) = read_body(stream, length, MAX_INPUT_BYTES + MAX_URL_BYTES + 1)?
+                else {
+                    return Ok(Err(Reason::BadInput));
+                };
+                // The destination the product allowed, then the text.
+                let Some((allowed, text)) = body.split_once('\n') else {
+                    return Ok(Err(Reason::BadInput));
+                };
+                if text.is_empty() || text.len() > MAX_INPUT_BYTES || allowed.len() > MAX_URL_BYTES
+                {
+                    return Ok(Err(Reason::BadInput));
+                }
+                let allowed = allowed.to_owned();
+                let request = Request {
+                    text: text.to_owned(),
+                    source,
+                    target,
+                    model: None,
+                };
+                Ok(Ok(Box::new(move |peer: &Peer| {
+                    self.translate_server(request, &allowed, peer)
+                })))
+            }
             [PROTOCOL, "translate", source, target, model, device, length] => {
                 let device = match device {
                     "-" => None,
@@ -290,6 +492,65 @@ impl Service for Daemon {
     }
 }
 
+/// The body of a request: `length` bytes of UTF-8 within `max`. `None` is a
+/// length or text that is not one; nothing is read for a length over `max`.
+fn read_body(stream: &mut dyn Read, length: &str, max: usize) -> io::Result<Option<String>> {
+    let Ok(length) = length.parse::<usize>() else {
+        return Ok(None);
+    };
+    if length > max {
+        return Ok(None);
+    }
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body)?;
+    Ok(String::from_utf8(body).ok())
+}
+
+/// The change a `server` request asks for: `url=` and `model=` lines, each
+/// at most once. An empty body only reads.
+fn parse_server_update(body: &str) -> Option<ServerUpdate> {
+    let mut update = ServerUpdate::default();
+    for line in body.lines() {
+        let slot = match line.split_once('=')? {
+            ("url", value) => (&mut update.url, value),
+            ("model", value) => (&mut update.model, value),
+            _ => return None,
+        };
+        if slot.0.replace(slot.1.to_owned()).is_some() {
+            return None;
+        }
+    }
+    Some(update)
+}
+
+fn server_answer(state: ServerState) -> Answer {
+    Answer {
+        tag: None,
+        text: state.server.to_text(state.key),
+    }
+}
+
+/// The destination of `url` if it is where `server` sends: the same address
+/// as the settings hold, written one way ([`openai::destination`]).
+fn match_destination(url: &str, server: &ServerSettings) -> Option<String> {
+    let held = openai::destination(&server.url).ok()?;
+    (openai::destination(url).ok()? == held).then_some(held)
+}
+
+/// What the key in the store is for, as far as a client may learn it.
+fn key_status(secret: &Secret, url: &str) -> KeyStatus {
+    let Some((saved_for, key)) = secret.expose().split_once('\n') else {
+        return KeyStatus::None;
+    };
+    if key.is_empty() {
+        return KeyStatus::None;
+    }
+    match openai::destination(url) {
+        Ok(held) if saved_for == held => KeyStatus::ForCurrentUrl,
+        _ => KeyStatus::ForOtherUrl,
+    }
+}
+
 /// A settings field of a request: `None` is not one, `Some(None)` is the `-`
 /// that leaves the item as it is.
 fn optional<T>(field: &str, parse: impl FnOnce(&str) -> Option<T>) -> Option<Option<T>> {
@@ -299,16 +560,23 @@ fn optional<T>(field: &str, parse: impl FnOnce(&str) -> Option<T>) -> Option<Opt
     }
 }
 
+/// The store of `kind`, opened for each use: what `cayenslated` serves with.
+pub fn credentials_in(kind: CredentialBackendKind) -> OpenCredentials {
+    Arc::new(move || CredentialStore::open(kind))
+}
+
 /// Serves `translator` at `endpoint` until no client has connected for
 /// `idle`, then lets go of its model and returns. The settings are kept in
 /// `models`, the directory the translator reads. The endpoint's lock is held
 /// all along, so this fails at once when another daemon has it (see
-/// [`is_taken`]).
+/// [`is_taken`]). The external server's API key is in the store `credentials`
+/// opens.
 pub fn serve(
     endpoint: &Path,
     translator: Translator,
     models: &Path,
     idle: Duration,
+    credentials: OpenCredentials,
 ) -> io::Result<()> {
     let store = settings::Store::in_directory(models);
     let daemon = Arc::new(Daemon {
@@ -318,6 +586,8 @@ pub fn serve(
             retry_gpu: Vec::new(),
         }),
         store,
+        credentials,
+        server: Mutex::new(()),
     });
     let server = Server::start_service(endpoint, daemon.clone(), MAX_CONNECTIONS)?;
     server.run_until_idle(idle, || {
@@ -337,13 +607,17 @@ pub fn is_taken(error: &io::Error) -> bool {
 }
 
 /// The command line of the daemon: `--endpoint <path> --models <directory>`
-/// and optionally `--idle-ms <milliseconds>`. Its client writes it; both
-/// paths are absolute.
+/// and optionally `--idle-ms <milliseconds>` and
+/// `--credentials <system|local-file>`. Its client writes it; both paths are
+/// absolute.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Arguments {
     pub endpoint: PathBuf,
     pub models: PathBuf,
     pub idle: Duration,
+    /// Where the external server's API key is kept: the store of the user's
+    /// choice in the client that starts the daemon (`system`, `local-file`).
+    pub credentials: CredentialBackendKind,
 }
 
 impl Arguments {
@@ -352,12 +626,20 @@ impl Arguments {
     pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Option<Self> {
         let mut arguments = arguments.into_iter();
         let (mut endpoint, mut models, mut idle) = (None, None, IDLE_EXIT);
+        let mut credentials = CredentialBackendKind::System;
         while let Some(name) = arguments.next() {
             let value = arguments.next()?;
             match name.to_str()? {
                 "--endpoint" => endpoint = Some(PathBuf::from(value)),
                 "--models" => models = Some(PathBuf::from(value)),
                 "--idle-ms" => idle = Duration::from_millis(value.to_str()?.parse().ok()?),
+                "--credentials" => {
+                    credentials = match value.to_str()? {
+                        "system" => CredentialBackendKind::System,
+                        "local-file" => CredentialBackendKind::LocalFile,
+                        _ => return None,
+                    }
+                }
                 _ => return None,
             }
         }
@@ -365,6 +647,7 @@ impl Arguments {
             endpoint: endpoint?,
             models: models.filter(|models| models.is_absolute())?,
             idle,
+            credentials,
         })
     }
 }
@@ -419,6 +702,7 @@ pub struct Client {
     program: PathBuf,
     models: PathBuf,
     idle: Duration,
+    credentials: CredentialBackendKind,
     starts: Mutex<Starts>,
     /// [`START_WAIT`], shorter in a test.
     start_wait: Duration,
@@ -437,9 +721,17 @@ impl Client {
             program: program.into(),
             models: models.into(),
             idle: IDLE_EXIT,
+            credentials: CredentialBackendKind::System,
             starts: Mutex::default(),
             start_wait: START_WAIT,
         }
+    }
+
+    /// Where a daemon this client starts keeps the external server's API key:
+    /// the credential store the user chose in this client.
+    pub fn with_credentials(mut self, credentials: CredentialBackendKind) -> Self {
+        self.credentials = credentials;
+        self
     }
 
     /// The idle time of a daemon this client starts, for tests.
@@ -544,6 +836,87 @@ impl Client {
         Settings::from_text(&received.text).ok_or_else(|| {
             Error::Engine("the translation daemon's settings were not understood".into())
         })
+    }
+
+    /// The external server the service holds, and whether a key is saved for
+    /// its address (never the key). Starts the daemon when there is none.
+    pub fn server(&self) -> Result<ServerState, Error> {
+        self.change_server(ServerUpdate::default())
+    }
+
+    /// Changes the address or the model of the server and leaves what the
+    /// update does not name as the daemon has it now. An address the backend
+    /// refuses (D116, D117) is [`Error::BadInput`]. Nothing is sent anywhere
+    /// by this, and the saved key stays bound to the address it was saved
+    /// for, so a new address has none until one is saved for it.
+    pub fn change_server(&self, update: ServerUpdate) -> Result<ServerState, Error> {
+        let mut body = String::new();
+        for (name, value) in [("url", &update.url), ("model", &update.model)] {
+            if let Some(value) = value {
+                if value.contains(['\n', '\r']) {
+                    return Err(Error::BadInput);
+                }
+                body.push_str(&format!("{name}={value}\n"));
+            }
+        }
+        let mut message = format!("{PROTOCOL} server {}\n", body.len()).into_bytes();
+        message.extend_from_slice(body.as_bytes());
+        self.server_exchange(&message)
+    }
+
+    /// Saves `key` for `url`, which must be the address the service holds
+    /// now (otherwise [`Error::Server`] and nothing is saved). The key goes
+    /// to the credential store of the daemon, which sends it only to this
+    /// address.
+    pub fn save_server_key(&self, url: &str, key: &str) -> Result<ServerState, Error> {
+        if url.contains(['\n', '\r']) || key.is_empty() || key.contains(['\n', '\r']) {
+            return Err(Error::BadInput);
+        }
+        let body = format!("{url}\n{key}");
+        let mut message = format!("{PROTOCOL} server-key save {}\n", body.len()).into_bytes();
+        message.extend_from_slice(body.as_bytes());
+        self.server_exchange(&message)
+    }
+
+    /// Deletes the saved key.
+    pub fn delete_server_key(&self) -> Result<ServerState, Error> {
+        self.server_exchange(format!("{PROTOCOL} server-key delete\n").as_bytes())
+    }
+
+    fn server_exchange(&self, message: &[u8]) -> Result<ServerState, Error> {
+        let received = self.exchange(message, &CancelToken::new(), None)?;
+        ServerState::from_text(&received.text).ok_or_else(|| {
+            Error::Engine("the translation daemon's server settings were not understood".into())
+        })
+    }
+
+    /// Translates `request` with the external server, for a product that
+    /// allowed sending to `allowed` (the address it saved). The daemon sends
+    /// nothing unless that is the address it holds now ([`Error::Server`]
+    /// otherwise), and never turns to the local model. The model the request
+    /// names is not used: the server's model is the service's setting.
+    pub fn translate_server(
+        &self,
+        request: &Request,
+        allowed: &str,
+        cancel: &CancelToken,
+    ) -> Result<String, Error> {
+        if request.text.is_empty()
+            || request.text.len() > MAX_INPUT_BYTES
+            || allowed.contains(['\n', '\r'])
+        {
+            return Err(Error::BadInput);
+        }
+        let code = |language: Option<Language>| language.map_or("-", Language::code);
+        let body_length = allowed.len() + 1 + request.text.len();
+        let mut message = format!(
+            "{PROTOCOL} translate-server {} {} {body_length}\n{allowed}\n",
+            code(request.source),
+            code(request.target),
+        )
+        .into_bytes();
+        message.extend_from_slice(request.text.as_bytes());
+        self.exchange(&message, cancel, None).map(|r| r.text)
     }
 
     /// Makes the daemon let go of `model` before its file is deleted, and
@@ -710,6 +1083,11 @@ impl Client {
             .arg(&self.models)
             .arg("--idle-ms")
             .arg(self.idle.as_millis().to_string())
+            .arg("--credentials")
+            .arg(match self.credentials {
+                CredentialBackendKind::System => "system",
+                CredentialBackendKind::LocalFile => "local-file",
+            })
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

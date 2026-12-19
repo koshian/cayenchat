@@ -284,6 +284,15 @@ pub fn check_server_url(server_url: &str) -> Result<(), ServerUrlError> {
     server_url_of(server_url).map(drop)
 }
 
+/// The destination `server_url` names, written one way: what the address
+/// checks of [`check_server_url`] accept, as the URL parser spells it (host
+/// and scheme in lower case, default port left out). Two addresses are the
+/// same destination when this gives the same text; a product's permission to
+/// send there, and the address a key was saved for, are compared so.
+pub fn destination(server_url: &str) -> Result<String, ServerUrlError> {
+    server_url_of(server_url).map(String::from)
+}
+
 fn server_url_of(server_url: &str) -> Result<url::Url, ServerUrlError> {
     let url = url::Url::parse(server_url.trim()).map_err(|_| ServerUrlError::Invalid)?;
     let host = url.host().ok_or(ServerUrlError::Invalid)?;

@@ -1006,6 +1006,7 @@ name = "cayenchat-translate"
 version = "1.3.0"
 dependencies = [
  "bytes",
+ "cayenchat-storage",
  "http-body-util",
  "hyper",
  "hyper-rustls",
@@ -1203,6 +1204,7 @@ dependencies = [
 name = "cayenslated"
 version = "1.3.0"
 dependencies = [
+ "cayenchat-storage",
  "cayenchat-translate",
  "tempfile",
 ]

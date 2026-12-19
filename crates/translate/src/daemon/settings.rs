@@ -19,7 +19,12 @@ use crate::{Device, ModelId};
 pub(super) const FILE: &str = "translation-service-v2.json";
 
 /// Longest file read; a larger one is not the daemon's.
-const MAX_BYTES: u64 = 4096;
+const MAX_BYTES: u64 = 8192;
+
+/// Longest server address and model name taken (bytes), so that the file
+/// stays below [`MAX_BYTES`] whatever they hold.
+pub(super) const MAX_URL_BYTES: usize = 512;
+pub(super) const MAX_MODEL_BYTES: usize = 256;
 
 /// The lock file beside it: writers hold it from reading to replacing.
 const LOCK: &str = "translation-service-v2.lock";
@@ -73,6 +78,129 @@ pub struct Update {
     pub device: Option<DeviceChoice>,
 }
 
+/// The external server (D131): where it is and which model it is asked for.
+/// Saving them sends nothing; each product allows a destination of its own
+/// before a request goes there. The API key is not here, it is in the
+/// credential store.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerSettings {
+    /// The address as typed (trimmed); empty when none is set.
+    pub url: String,
+    pub model: String,
+}
+
+/// A change of the server: what is `None` is left as it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerUpdate {
+    pub url: Option<String>,
+    pub model: Option<String>,
+}
+
+impl ServerUpdate {
+    /// The update with its values trimmed, or `None` when one cannot be
+    /// taken (see [`usable_url`], [`usable_model`]).
+    pub(super) fn checked(self) -> Option<Self> {
+        let url = self.url.map(|url| url.trim().to_owned());
+        let model = self.model.map(|model| model.trim().to_owned());
+        let url_ok = url.as_deref().is_none_or(usable_url);
+        let model_ok = model.as_deref().is_none_or(usable_model);
+        (url_ok && model_ok).then_some(Self { url, model })
+    }
+}
+
+/// An address the service keeps: none, or one the external backend accepts
+/// (D116, D117), of a length that keeps the file small.
+fn usable_url(url: &str) -> bool {
+    url.is_empty()
+        || (url.len() <= MAX_URL_BYTES
+            && !url.chars().any(char::is_control)
+            && crate::openai::destination(url).is_ok())
+}
+
+/// A model name the service keeps: one line of a bounded length.
+fn usable_model(model: &str) -> bool {
+    model.len() <= MAX_MODEL_BYTES && !model.chars().any(char::is_control)
+}
+
+impl ServerSettings {
+    fn with(self, update: ServerUpdate) -> Self {
+        Self {
+            url: update.url.unwrap_or(self.url),
+            model: update.model.unwrap_or(self.model),
+        }
+    }
+
+    /// The text of the answer to `server`, with the key's `status`: one
+    /// `name=value` per line. The values hold no line break (checked on the
+    /// way in).
+    pub(super) fn to_text(&self, key: KeyStatus) -> String {
+        format!(
+            "url={}\nmodel={}\nkey={}\n",
+            self.url,
+            self.model,
+            key.code()
+        )
+    }
+}
+
+/// Whether an API key is saved, as far as a client may learn it: never the
+/// key itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyStatus {
+    /// None is saved.
+    #[default]
+    None,
+    /// One is saved for the address in the settings.
+    ForCurrentUrl,
+    /// One is saved, for another address: it is not sent to this one.
+    ForOtherUrl,
+}
+
+impl KeyStatus {
+    const fn code(self) -> &'static str {
+        match self {
+            KeyStatus::None => "none",
+            KeyStatus::ForCurrentUrl => "saved",
+            KeyStatus::ForOtherUrl => "other-url",
+        }
+    }
+
+    fn from_code(code: &str) -> Option<Self> {
+        [Self::None, Self::ForCurrentUrl, Self::ForOtherUrl]
+            .into_iter()
+            .find(|status| status.code() == code)
+    }
+}
+
+/// What `server` answers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerState {
+    /// The address and model the service holds.
+    pub server: ServerSettings,
+    pub key: KeyStatus,
+}
+
+impl ServerState {
+    pub(super) fn from_text(text: &str) -> Option<Self> {
+        let (mut url, mut model, mut key) = (None, None, None);
+        for line in text.lines() {
+            match line.split_once('=')? {
+                ("url", value) => url = Some(value.to_owned()),
+                ("model", value) => model = Some(value.to_owned()),
+                ("key", value) => key = Some(KeyStatus::from_code(value)?),
+                _ => return None,
+            }
+        }
+        Some(Self {
+            server: ServerSettings {
+                url: url?,
+                model: model?,
+            },
+            key: key?,
+        })
+    }
+}
+
 impl Settings {
     /// These settings with `update` applied.
     pub fn with(self, update: Update) -> Self {
@@ -124,18 +252,29 @@ impl Store {
     /// What the file says. A missing, unreadable or odd file is the defaults,
     /// item by item: a value that is not one of the known ones is ignored.
     pub(super) fn load(&self) -> Settings {
+        self.load_all().0
+    }
+
+    /// The external server the file says: empty where it says none. An
+    /// address that is not usable counts as none.
+    pub(super) fn load_server(&self) -> ServerSettings {
+        self.load_all().1
+    }
+
+    fn load_all(&self) -> (Settings, ServerSettings) {
         let mut settings = Settings::default();
+        let mut server = ServerSettings::default();
         let Ok(file) = fs::File::open(&self.path) else {
-            return settings;
+            return (settings, server);
         };
         let mut bytes = Vec::new();
         if file.take(MAX_BYTES + 1).read_to_end(&mut bytes).is_err()
             || bytes.len() as u64 > MAX_BYTES
         {
-            return settings;
+            return (settings, server);
         }
         let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
-            return settings;
+            return (settings, server);
         };
         if let Some(model) = map
             .get("model")
@@ -151,7 +290,15 @@ impl Store {
         {
             settings.device = device;
         }
-        settings
+        // Each item on its own: a model that is not usable leaves the address.
+        let text = |name: &str| map.get(name).and_then(Value::as_str).map(str::trim);
+        if let Some(url) = text("server_url").filter(|url| usable_url(url)) {
+            server.url = url.to_owned();
+        }
+        if let Some(model) = text("server_model").filter(|model| usable_model(model)) {
+            server.model = model.to_owned();
+        }
+        (settings, server)
     }
 
     /// Applies `update` to what the file says now and saves the result when
@@ -161,6 +308,30 @@ impl Store {
         if update == Update::default() {
             return Ok(self.load());
         }
+        self.modify(|settings, server| (settings.with(update), server))
+            .map(|(settings, _)| settings)
+    }
+
+    /// [`Store::update`] for the external server, which is checked first:
+    /// `None` when `update` holds a value that cannot be taken.
+    pub(super) fn update_server(&self, update: ServerUpdate) -> io::Result<Option<ServerSettings>> {
+        let Some(update) = update.checked() else {
+            return Ok(None);
+        };
+        if update == ServerUpdate::default() {
+            return Ok(Some(self.load_server()));
+        }
+        self.modify(|settings, server| (settings, server.with(update)))
+            .map(|(_, server)| Some(server))
+    }
+
+    /// Changes what the file says now by `change` and saves the result when
+    /// it differs, under the lock; what `change` leaves alone is what the
+    /// file has now, whatever the caller saw before.
+    fn modify(
+        &self,
+        change: impl FnOnce(Settings, ServerSettings) -> (Settings, ServerSettings),
+    ) -> io::Result<(Settings, ServerSettings)> {
         if let Some(directory) = self.path.parent() {
             fs::create_dir_all(directory)?;
         }
@@ -171,21 +342,23 @@ impl Store {
             .open(&self.lock)?;
         // Given back when `lock` is closed, also if the process ends.
         lock.lock()?;
-        let before = self.load();
-        let after = before.with(update);
+        let before = self.load_all();
+        let after = change(before.0, before.1.clone());
         if after != before {
-            self.save(after)?;
+            self.save(&after.0, &after.1)?;
         }
         Ok(after)
     }
 
-    /// Writes `settings` whole, through a file of its own that replaces the
+    /// Writes the settings whole, through a file of its own that replaces the
     /// old one, so that a crash leaves one or the other. The caller holds the
     /// lock, so the name can be fixed.
-    fn save(&self, settings: Settings) -> io::Result<()> {
+    fn save(&self, settings: &Settings, server: &ServerSettings) -> io::Result<()> {
         let text = json!({
             "model": settings.model.code(),
             "device": settings.device.code(),
+            "server_url": server.url,
+            "server_model": server.model,
         })
         .to_string();
         let partial = self.path.with_extension("json.part");

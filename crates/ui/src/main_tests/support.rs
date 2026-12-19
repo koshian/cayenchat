@@ -60,7 +60,7 @@ pub(crate) fn daemon(
     + Sync
     + 'static,
 ) -> FakeDaemon {
-    use cayenchat_translate::daemon::{Client, serve};
+    use cayenchat_translate::daemon::{Client, credentials_in, serve};
 
     let directory = tempdir().unwrap();
     #[cfg(unix)]
@@ -78,7 +78,14 @@ pub(crate) fn daemon(
     let models = directory.path().to_owned();
     std::thread::spawn(move || {
         // Left to the end of the test run: it exits only when idle.
-        serve(&at, translator, &models, std::time::Duration::from_secs(60)).unwrap();
+        serve(
+            &at,
+            translator,
+            &models,
+            std::time::Duration::from_secs(60),
+            credentials_in(Default::default()),
+        )
+        .unwrap();
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     // Until it listens: a client that finds nothing would start a program.
