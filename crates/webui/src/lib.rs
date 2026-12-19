@@ -34,8 +34,25 @@ pub struct BrowserChat {
     omitted: SnapshotOmitted,
     #[cfg(target_arch = "wasm32")]
     load_error: bool,
+    /// The live update stream is connected (it reconnects by itself).
+    #[cfg(target_arch = "wasm32")]
+    live: bool,
     #[cfg(target_arch = "wasm32")]
     log: ListState,
+}
+
+/// How many of the oldest lines of `old` are gone from `new`, when `new`
+/// continues the same log: what is left of `old` agrees with the start of
+/// `new` (lines may have been added at the end). `None` when nothing of the
+/// two lines up.
+#[cfg(any(target_arch = "wasm32", test))]
+fn lines_dropped_from_front(old: &[String], new: &[String]) -> Option<usize> {
+    let first = new.first()?;
+    (0..old.len()).find(|&dropped| {
+        let kept = &old[dropped..];
+        let overlap = kept.len().min(new.len());
+        kept[0] == *first && kept[..overlap] == new[..overlap]
+    })
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -44,6 +61,78 @@ impl BrowserChat {
         let message_count = self.state.conversation(id)?.messages.len();
         self.selected_conversation = Some(id);
         Some(message_count)
+    }
+
+    /// Replaces every value with the ones of a newer snapshot, as each event
+    /// of the live stream carries them. The selected conversation stays
+    /// selected while it exists; the log keeps its place, or keeps following
+    /// the end if it was there.
+    fn replace_snapshot(&mut self, snapshot: Snapshot) -> Result<(), ()> {
+        let next = Self::from_snapshot(snapshot)?;
+        let selected = self
+            .selected_conversation
+            .filter(|id| next.state.conversation(*id).is_some())
+            .or(next.selected_conversation);
+        let changed_selection = selected != self.selected_conversation;
+        #[cfg(target_arch = "wasm32")]
+        let dropped_front = selected.filter(|_| !changed_selection).and_then(|id| {
+            lines_dropped_from_front(self.rendered_lines.get(&id)?, next.rendered_lines.get(&id)?)
+        });
+        #[cfg(target_arch = "wasm32")]
+        let old_count = self.log.item_count();
+        self.state = next.state;
+        self.unavailable_details = next.unavailable_details;
+        self.rendered_lines = next.rendered_lines;
+        self.omitted = next.omitted;
+        self.selected_conversation = selected;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.load_error = false;
+            let count = selected
+                .and_then(|id| self.state.conversation(id))
+                .map_or(0, |conversation| conversation.messages.len());
+            // At the end (a log that fits has nothing behind it) the view
+            // keeps following it; otherwise the line being read stays put.
+            let max = f32::from(self.log.max_offset_for_scrollbar().y);
+            let offset = f32::from(-self.log.scroll_px_offset_for_scrollbar().y);
+            let following_end = offset >= max - 1.0;
+            let top = self.log.logical_scroll_top();
+            match dropped_front.filter(|dropped| *dropped <= old_count) {
+                // The same log, older lines gone and newer ones added: the
+                // lines kept keep their measured heights.
+                Some(dropped) => {
+                    let kept = (old_count - dropped).min(count);
+                    self.log.splice(0..dropped, 0);
+                    self.log.splice(kept..old_count - dropped, count - kept);
+                }
+                None => self.log.reset(count),
+            }
+            if changed_selection {
+                // A different log starts at its top, as on the first load.
+            } else if following_end {
+                self.log.scroll_to_end();
+            } else if let Some(dropped) = dropped_front {
+                self.log.scroll_to(gpui::ListOffset {
+                    item_ix: top
+                        .item_ix
+                        .saturating_sub(dropped)
+                        .min(count.saturating_sub(1)),
+                    offset_in_item: if top.item_ix < dropped {
+                        px(0.)
+                    } else {
+                        top.offset_in_item
+                    },
+                });
+            } else {
+                self.log.scroll_to(gpui::ListOffset {
+                    item_ix: top.item_ix.min(count.saturating_sub(1)),
+                    offset_in_item: top.offset_in_item,
+                });
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = changed_selection;
+        Ok(())
     }
 
     fn from_snapshot(snapshot: Snapshot) -> Result<Self, ()> {
@@ -176,6 +265,8 @@ impl BrowserChat {
             #[cfg(target_arch = "wasm32")]
             load_error: false,
             #[cfg(target_arch = "wasm32")]
+            live: true,
+            #[cfg(target_arch = "wasm32")]
             log: ListState::new(line_count, ListAlignment::Top, px(400.)),
         })
     }
@@ -189,6 +280,7 @@ impl BrowserChat {
             rendered_lines: HashMap::new(),
             omitted: SnapshotOmitted::default(),
             load_error: true,
+            live: true,
             #[cfg(target_arch = "wasm32")]
             log: ListState::new(0, ListAlignment::Top, px(400.)),
         }
@@ -396,6 +488,13 @@ impl Render for BrowserChat {
             .child(div().text_xl().child("CayenChat WebUI"))
             .child(div().text_color(rgb(0x9ca3af)).child(channel_name))
             .child(div().text_color(rgb(0x9ca3af)).child(status))
+            .when(!self.live, |view| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .child("Live updates are disconnected. Reconnecting…"),
+                )
+            })
             .when(self.load_error, |view| {
                 view.child(div().child("スナップショットを読み込めませんでした。"))
             })
@@ -466,6 +565,44 @@ impl Render for BrowserChat {
 #[cfg(target_arch = "wasm32")]
 thread_local! {
     static APP_HANDLE: std::cell::RefCell<Option<ApplicationHandle>> = const { std::cell::RefCell::new(None) };
+    static CHAT: std::cell::RefCell<Option<gpui::Entity<BrowserChat>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` on the chat view, from the loader's JavaScript callbacks.
+#[cfg(target_arch = "wasm32")]
+fn with_chat(f: impl FnOnce(&mut BrowserChat, &mut gpui::Context<BrowserChat>)) {
+    let Some(chat) = CHAT.with(|slot| slot.borrow().clone()) else {
+        return;
+    };
+    APP_HANDLE.with(|slot| {
+        if let Some(handle) = slot.borrow().as_ref() {
+            handle.update(|cx| {
+                chat.update(cx, |chat, cx| {
+                    f(chat, cx);
+                    cx.notify();
+                })
+            });
+        }
+    });
+}
+
+/// Applies one `snapshot` event of `/api/events`. A body that cannot be read
+/// is ignored: the next event replaces all values anyway.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn update(snapshot_json: String) {
+    if let Ok(snapshot) = serde_json::from_str(&snapshot_json) {
+        with_chat(|chat, _| {
+            let _ = chat.replace_snapshot(snapshot);
+        });
+    }
+}
+
+/// Whether the live update stream is connected.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn set_live(live: bool) {
+    with_chat(|chat, _| chat.live = live);
 }
 
 /// Starts the GPUI Web backend after the JavaScript loader initialized WASM.
@@ -495,6 +632,7 @@ pub fn start(snapshot_json: String) {
                 .and_then(|snapshot| BrowserChat::from_snapshot(snapshot).ok())
                 .unwrap_or_else(BrowserChat::failed_to_load)
         });
+        CHAT.with(|slot| *slot.borrow_mut() = Some(chat.clone()));
         cx.open_window(WindowOptions::default(), move |_, _| chat)
             .expect("open browser chat window");
     });
@@ -621,5 +759,109 @@ mod tests {
         assert_eq!(chat.omitted.networks, 0);
         assert_eq!(chat.omitted.conversations, 0);
         assert_eq!(chat.omitted.detail, 1);
+    }
+
+    fn live_snapshot(status: &str, lines: &[&str], topic: &str) -> Snapshot {
+        let messages = lines
+            .iter()
+            .map(|text| {
+                format!(r#"{{"time":"12:34","sender":"alice","text":"{text}","activity":false}}"#)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        serde_json::from_str(&format!(
+            r##"{{
+                "networks":[{{"id":7,"name":"Example","status":{{"state":"{status}"}}}}],
+                "conversations":[
+                    {{"id":42,"network":7,"kind":"channel","name":"#alpha","joined":true,"topic":"{topic}","members":["alice"],"messages":[{messages}]}},
+                    {{"id":43,"network":7,"kind":"channel","name":"#beta","joined":true,"topic":"","members":[],"messages":[]}}
+                ],
+                "omitted":{{"networks":0,"conversations":0,"detail":0}}
+            }}"##
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_live_event_replaces_status_topic_members_and_log() {
+        let mut chat =
+            BrowserChat::from_snapshot(live_snapshot("connecting", &["one"], "old")).unwrap();
+        chat.replace_snapshot(live_snapshot("online", &["one", "two"], "new"))
+            .unwrap();
+        assert_eq!(
+            chat.state.status(NetworkId(7)),
+            Some(&ConnectionStatus::Online)
+        );
+        let conversation = chat.state.conversation(ConversationId(42)).unwrap();
+        assert_eq!(conversation.topic, "new");
+        // Each event holds the whole log: nothing is added twice.
+        assert_eq!(conversation.messages.len(), 2);
+        assert_eq!(
+            chat.rendered_lines.get(&ConversationId(42)).unwrap().len(),
+            2
+        );
+        assert_eq!(
+            chat.rendered_lines.get(&ConversationId(42)).unwrap()[1],
+            "12:34  <alice> two"
+        );
+    }
+
+    #[test]
+    fn a_live_event_keeps_the_selection_while_it_exists() {
+        let mut chat = BrowserChat::from_snapshot(live_snapshot("online", &["one"], "")).unwrap();
+        chat.select_conversation(ConversationId(43));
+        chat.replace_snapshot(live_snapshot("online", &["one", "two"], ""))
+            .unwrap();
+        assert_eq!(chat.selected_conversation, Some(ConversationId(43)));
+
+        let only_alpha = serde_json::from_str(
+            r##"{"networks":[{"id":7,"name":"Example","status":{"state":"online"}}],"conversations":[{"id":42,"network":7,"kind":"channel","name":"#alpha","joined":true,"topic":"","members":[],"messages":[]}],"omitted":{"networks":0,"conversations":0,"detail":0}}"##,
+        )
+        .unwrap();
+        chat.replace_snapshot(only_alpha).unwrap();
+        assert_eq!(chat.selected_conversation, Some(ConversationId(42)));
+        assert!(chat.state.conversation(ConversationId(43)).is_none());
+    }
+
+    #[test]
+    fn trimmed_lines_are_found_by_what_the_new_log_still_shares() {
+        let lines = |range: std::ops::Range<u32>| -> Vec<String> {
+            range.map(|n| format!("line {n}")).collect()
+        };
+        assert_eq!(
+            lines_dropped_from_front(&lines(0..5), &lines(0..7)),
+            Some(0)
+        );
+        assert_eq!(
+            lines_dropped_from_front(&lines(0..5), &lines(2..7)),
+            Some(2)
+        );
+        assert_eq!(
+            lines_dropped_from_front(&lines(0..5), &lines(4..5)),
+            Some(4)
+        );
+        assert_eq!(lines_dropped_from_front(&lines(0..5), &lines(5..8)), None);
+        assert_eq!(lines_dropped_from_front(&[], &lines(0..2)), None);
+        // Repeated lines: the smallest shift that agrees.
+        let same = vec!["a".to_owned(); 3];
+        assert_eq!(lines_dropped_from_front(&same, &same), Some(0));
+    }
+
+    #[test]
+    fn an_unreadable_live_event_leaves_the_view_as_it_was() {
+        let mut chat = BrowserChat::from_snapshot(live_snapshot("online", &["one"], "")).unwrap();
+        let bad_time = serde_json::from_str(
+            r##"{"networks":[{"id":7,"name":"Example","status":{"state":"online"}}],"conversations":[{"id":42,"network":7,"kind":"channel","name":"#alpha","joined":true,"topic":"","members":[],"messages":[{"time":"bad","sender":"a","text":"x"}]}],"omitted":{"networks":0,"conversations":0,"detail":0}}"##,
+        )
+        .unwrap();
+        assert!(chat.replace_snapshot(bad_time).is_err());
+        assert_eq!(
+            chat.state
+                .conversation(ConversationId(42))
+                .unwrap()
+                .messages
+                .len(),
+            1
+        );
     }
 }
