@@ -15,6 +15,8 @@ use std::future::Future;
 
 use cayenchat_irc_core::{ConnectionConfig, valid_channel_key};
 use cayenchat_model::{NetworkId, names::NameRule};
+pub(crate) use cayenchat_runtime::KeyJoin;
+pub(crate) use cayenchat_runtime::connection::StoredKeys;
 use cayenchat_storage::{CredentialStore, Secret, SecretKey, ServerProfile};
 use gpui::{prelude::*, *};
 
@@ -52,21 +54,6 @@ struct JoinRead {
     channels: Vec<(String, bool)>,
 }
 
-/// A JOIN waiting for the server's answer.
-pub struct KeyJoin {
-    /// The channel as it was requested. Names are compared under the
-    /// server's current casemapping, which may change after the JOIN was
-    /// sent (CASEMAPPING arrives in the first ISUPPORT).
-    pub channel: String,
-    /// The key typed in the dialog for this attempt, if it came from there.
-    pub typed: Option<Secret>,
-    /// Whether to save `typed` once the JOIN worked.
-    pub remember: bool,
-    /// A saved key was used (now or in an earlier attempt of this dialog)
-    /// and the server refused it; it is replaced or removed by the outcome.
-    pub stale: bool,
-}
-
 /// The dialog asking for the key of one channel on one server.
 pub struct KeyPrompt {
     pub network: NetworkId,
@@ -102,19 +89,7 @@ pub fn plain_join_channels(text: &str) -> Option<Vec<String>> {
 /// key the connection cannot send just means no key: the 475 then asks for
 /// it.
 pub fn use_keys(config: &mut ConnectionConfig, keys: BTreeMap<String, String>) {
-    config.channel_keys = keys;
-    if config.validate().is_err() {
-        config.channel_keys.clear();
-    }
-}
-
-/// The saved keys read from the store, and whether the read was complete.
-#[derive(Default)]
-pub struct StoredKeys {
-    pub keys: BTreeMap<String, String>,
-    /// False when some read failed: a channel missing from `keys` may still
-    /// have a saved key, so `keys` must not be taken as all there is.
-    pub complete: bool,
+    cayenchat_runtime::connection::use_saved_channel_keys(config, keys);
 }
 
 /// The saved keys of the auto-join channels `profile` notes as keyed, read on
@@ -191,20 +166,7 @@ pub fn keyed_channel_added(before: &[String], profile: &ServerProfile) -> bool {
 /// The saved keys of the channels `profile` notes as keyed. The store is not
 /// touched when there are none (#643).
 pub(crate) fn stored_channel_keys(profile: &ServerProfile, store: &CredentialStore) -> StoredKeys {
-    let mut stored = StoredKeys {
-        keys: BTreeMap::new(),
-        complete: true,
-    };
-    for channel in profile.channels_to_read_keys_for() {
-        match store.get(&SecretKey::channel_key(&profile.id, &channel)) {
-            Ok(Some(key)) if valid_channel_key(key.expose()) => {
-                stored.keys.insert(channel, key.expose().to_owned());
-            }
-            Ok(_) => {}
-            Err(_) => stored.complete = false,
-        }
-    }
-    stored
+    cayenchat_runtime::connection::stored_channel_keys(profile, store)
 }
 
 /// The saved key of each channel flagged as noted; the store is not read for
@@ -1112,17 +1074,6 @@ impl ChatWindow {
 impl KeyPrompt {
     pub fn input(&self) -> &Entity<TextInput> {
         &self.input
-    }
-}
-
-impl KeyJoin {
-    fn untyped(channel: &str, stale: bool) -> Self {
-        Self {
-            channel: channel.to_owned(),
-            typed: None,
-            remember: false,
-            stale,
-        }
     }
 }
 

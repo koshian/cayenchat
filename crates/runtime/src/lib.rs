@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: MPL-2.0
+//! GPUI-free runtime state shared by CayenChat hosts.
+
+pub mod connection;
+pub mod conversation_ids;
+pub mod events;
+pub mod logs;
+pub mod session;
+pub use conversation_ids::ConversationIds;
+pub use session::{KeyJoin, PeerAvatarConnection, Session, stage_line};
+
+/// Loads the existing saved application settings for a host.
+pub fn load_settings() -> Result<Option<cayenchat_storage::Settings>, String> {
+    cayenchat_storage::load()
+}

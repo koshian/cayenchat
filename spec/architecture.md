@@ -64,11 +64,11 @@ resolves the destination from the requesting view and names it by
 logs stay shared, so a confirmation or failure reaches the same line once.
 Saving, desktop notifications and sending stay with the host, which applies an
 event once whatever the number of views.
-The desktop IRC adapter (`ui::irc_events::ConversationIds`) assigns IDs across
-networks, including the offline channels passed to `AppState::with_networks_and_ids`.
+The GPUI-free `runtime::ConversationIds` assigns IDs across networks,
+including the offline channels passed to `AppState::with_networks_and_ids`.
 It resolves each event once and delivers an `events::RoutedEvent` to
-`AppState::apply`. The same event can reach subscribers in different states.
-Only test fixtures offer the older name-based setup helpers.
+`AppState::apply`. The desktop adapter uses that same runtime path; only test
+fixtures offer the older name-based setup helpers.
 Desktop and WebUI use the same `model` values and `app::ConnectionStatus` for
 initial display and subsequent updates, while each frontend owns its own
 selection and unread interaction state. A WebUI must not construct a second
@@ -83,7 +83,25 @@ window state, attachment bytes and IRC parser/wire types. `irc-core` remains
 behind a backend adapter that maps protocol events into `app::events::Event`;
 it does not depend on a UI or browser transport. Host-specific operations
 (network connection, persistence, credentials, file selection, notifications
-and window/runtime integration) stay in the host layer.
+and window/runtime integration) stay in the host layer. The GPUI-free
+`cayenchat-runtime` crate is the reusable part of that layer: it loads saved
+settings, stores each profile's connection and lifecycle state, maps server
+profiles to IRC connection configuration, reads only credentials marked as
+saved, starts connections and drains their events in bounded batches,
+translates IRC connection, roster, message and history events into shared app
+events (with localization and mention policy supplied by the host), and applies
+IRC conversation identity updates and those events to `AppState`. A host
+passes every resulting `app::Effect` to `logs::ConversationLogs::persist`, which
+alone decides what is written, held for the server's confirmation or dropped,
+and then acts on the effects that concern its frontend. An ended connection is
+given to `Session::observe_connection_event` (records a close of ours and
+classifies a refusal), `events::apply_session_end` (state) and, once the batch
+is applied, `Session::finish_connection` (retry, give up, or ask for a
+password). Saved channel keys and password completeness are prepared by the
+runtime from the profile and credential store. The desktop's GPUI driver keeps
+dialogs, wording, timers and presentation effects, and uses these runtime
+operations rather than implementing a second connection/configuration/logging
+path.
 
 ### Local read-only WebUI HTTP service (#1570)
 
@@ -3756,7 +3774,7 @@ characters, and are `%XX`-escaped in conversation names by `path_component`;
 servers whose display name (else host) is the same when lowercased are all
 given the profile ID suffix, as case-insensitive file systems would otherwise
 merge their folders; and a server time more than 24 hours from the moment the
-line is received (for `log_record` and the echo in `release_own_message`) is
+line is received (`runtime::logs`, also for the echo of our own message) is
 replaced by the received time, so a wrong or hostile clock cannot make any
 number of day files.
 

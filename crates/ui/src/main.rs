@@ -130,20 +130,22 @@ use cayenchat_app::{
     timeline::TimelineLine,
 };
 use cayenchat_irc_core::{
-    CaseMapping, ChannelActivityKind, ChannelEncoding, CharRefMode, Connection, ConnectionConfig,
-    Event, HistoryMessage, HistoryResume, Ircv3Options, MemberCommand, MessageReference,
-    OlderHistoryStatus, OpRegainStatus, RealNameFailure, SaslCredentials, WhoisInfo, WireDirection,
-    valid_channel,
+    CaseMapping, ChannelActivityKind, Connection, ConnectionConfig, Event, HistoryMessage,
+    HistoryResume, MemberCommand, MessageReference, OpRegainStatus, RealNameFailure, WhoisInfo,
+    WireDirection, valid_channel,
 };
 use cayenchat_model::{
     ConversationId, Member, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display, names,
 };
-use cayenchat_storage::chatlog::{Kind as LogKind, Scope};
+use cayenchat_runtime::connection::{
+    channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options, nick_collision,
+    sasl_mechanism, saved_connection_secrets,
+};
+use cayenchat_runtime::session::AfterEnd;
 use cayenchat_storage::{
-    Appearance, ChannelLook, ChannelNumberModifier, CredentialError, CredentialStore,
-    Ircv3Preferences, Language, NoticeKey, Notifications, Secret, SecretKey, SendKey,
-    ServerProfile, Settings, TextKeyTheme, ThemeMode, TranslateSendKey, UnreadLogPosition,
-    WallpaperRegion,
+    Appearance, ChannelLook, ChannelNumberModifier, CredentialError, CredentialStore, Language,
+    NoticeKey, Notifications, Secret, SecretKey, SendKey, ServerProfile, Settings, TextKeyTheme,
+    ThemeMode, TranslateSendKey, UnreadLogPosition, WallpaperRegion,
 };
 use cayenchat_translate_ui::pair as translate_pair;
 use cayenchat_ui_common::input::select_unit;
@@ -242,9 +244,6 @@ const WAKE_GRACE: Duration = Duration::from_secs(3);
 const SLEEP_WAIT: Duration = cayenchat_irc_core::SLEEP_FLUSH_LIMIT;
 /// Most lines the combined other-channel log keeps on screen.
 const COMBINED_LOG_LIMIT: usize = 1_000;
-/// Worker events applied per update before yielding to input and redraws.
-const EVENT_BATCH_LIMIT: usize = 256;
-
 /// Whether the IRC worker is still delivering events to
 /// [`ChatWindow::handle_events`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -341,32 +340,6 @@ actions!(
 #[action(namespace = cayenchat, no_json)]
 struct Navigate {
     command: Command<'static>,
-}
-
-/// The passwords saved for the profile with Save in its settings or in the
-/// password dialog. The store is touched only for a password the profile
-/// notes as saved (D068); the SASL one also only while SASL is on. Runs on
-/// the store thread (`secrets::run`).
-fn saved_connection_secrets(
-    profile: &ServerProfile,
-    store: &CredentialStore,
-) -> Result<(Option<Secret>, Option<Secret>), CredentialError> {
-    let server = if profile.server_password_saved() {
-        store.get(&profile.server_password_key())?
-    } else {
-        None
-    };
-    let sasl = if profile.sasl_enabled && profile.sasl_secret_saved() {
-        store.get(&profile.sasl_secret_key())?
-    } else {
-        None
-    };
-    // A stored key that cannot be used counts as missing, so the connection
-    // is not started with it.
-    let sasl = sasl.filter(|secret| {
-        !profile.sasl_mechanism.uses_key() || cayenchat_irc_core::sasl_key_is_valid(secret.expose())
-    });
-    Ok((server, sasl))
 }
 
 /// What the credential store holds for a connection made from a profile:
@@ -477,54 +450,13 @@ fn connection_config_without_secrets(
     profile: &ServerProfile,
     language: Language,
 ) -> Result<ConnectionConfig, String> {
-    let mut config = ConnectionConfig::tls(
-        profile.host.clone(),
-        profile.nickname.clone(),
-        profile.channels(),
-    );
-    if profile.username.is_empty() {
-        return Err(i18n_error(language, Key::UsernameRequired));
-    }
-    config.username = profile.username.clone();
-    config.realname = profile.realname.clone();
-    config.quit_message = profile.quit_message.clone();
-    config.sleep_quit_message = profile.sleep_quit_message.clone();
-    config.part_message = profile.part_message.clone();
-    config.port = profile.port;
-    config.use_tls = profile.use_tls;
-    config.verify_tls_certificates = profile.verify_tls_certificates;
-    config.allow_plaintext_pass = profile.allow_plaintext_pass;
-    config.regain_ops = profile.regain_ops;
-    config.nick_collision = nick_collision(profile.nick_collision);
-    config.alternate_nicknames = cayenchat_storage::parse_alt_nicks(&profile.alt_nicks);
-    config.encoding = profile.encoding.label().into();
-    config.char_refs = char_ref_mode(profile.char_refs);
-    config.channel_encodings = channel_encodings(profile);
-    config.ircv3 = ircv3_options(profile.ircv3);
-    config.shared_avatar = shared_peer_avatar(profile);
-    if profile.sasl_enabled {
-        config.sasl = Some(SaslCredentials {
-            mechanism: sasl_mechanism(profile.sasl_mechanism),
-            username: profile.sasl_username.clone(),
-            password: String::new(),
-        });
-    }
-    Ok(config)
-}
-
-/// The mechanism a connection uses for the one the profile names.
-fn sasl_mechanism(
-    mechanism: cayenchat_storage::SaslMechanism,
-) -> cayenchat_irc_core::SaslMechanism {
-    use cayenchat_irc_core::SaslMechanism as Wire;
-    use cayenchat_storage::SaslMechanism as Saved;
-    match mechanism {
-        Saved::Plain => Wire::Plain,
-        Saved::ScramSha1 => Wire::ScramSha1,
-        Saved::ScramSha256 => Wire::ScramSha256,
-        Saved::ScramSha512 => Wire::ScramSha512,
-        Saved::EcdsaNist256pChallenge => Wire::EcdsaNist256pChallenge,
-    }
+    cayenchat_runtime::connection::connection_config(profile, shared_peer_avatar(profile)).map_err(
+        |error| match error {
+            cayenchat_runtime::connection::ConfigurationError::UsernameRequired => {
+                i18n_error(language, Key::UsernameRequired)
+            }
+        },
+    )
 }
 
 /// Makes `config` register with a nickname the user typed. A rejection of it
@@ -533,94 +465,6 @@ fn sasl_mechanism(
 fn with_typed_nickname(config: &mut ConnectionConfig, nickname: String) {
     config.nickname = nickname;
     config.nick_collision = cayenchat_irc_core::NickCollision::Dialog;
-}
-
-fn nick_collision(choice: cayenchat_storage::NickCollision) -> cayenchat_irc_core::NickCollision {
-    use cayenchat_irc_core::NickCollision as Core;
-    use cayenchat_storage::NickCollision as Saved;
-    match choice {
-        Saved::Underscore => Core::Underscore,
-        Saved::Underscores => Core::Underscores,
-        Saved::Digits => Core::Digits,
-        Saved::Alternates => Core::Alternates,
-        Saved::Dialog => Core::Dialog,
-    }
-}
-
-/// The mode a connection converts numeric character references with.
-fn char_ref_mode(mode: cayenchat_storage::CharRefMode) -> CharRefMode {
-    match mode {
-        cayenchat_storage::CharRefMode::Auto => CharRefMode::Auto,
-        cayenchat_storage::CharRefMode::Iso2022Jp => CharRefMode::Iso2022Jp,
-        cayenchat_storage::CharRefMode::Off => CharRefMode::Off,
-    }
-}
-
-/// The channels of `profile` with settings of their own, as a connection
-/// takes them.
-fn channel_encodings(profile: &ServerProfile) -> Vec<ChannelEncoding> {
-    profile
-        .channel_charsets
-        .iter()
-        .map(|entry| ChannelEncoding {
-            channel: entry.channel.clone(),
-            decode: entry.decode.map(|encoding| encoding.label().to_owned()),
-            encode: entry.encode.map(|encoding| encoding.label().to_owned()),
-            char_refs: entry.char_refs.map(char_ref_mode),
-        })
-        .collect()
-}
-
-/// Makes `connection` follow the channel settings `profile` holds now, which
-/// a settings window may have changed: every saved channel is set, and one
-/// the connection had but the profile no longer has is cleared. On a server
-/// that requires UTF-8 (`UTF8ONLY`) the encodings it cannot use are left
-/// out, so the numeric character reference mode still applies.
-fn follow_channel_settings(
-    connection: &Connection,
-    before: &[ChannelEncoding],
-    profile: &ServerProfile,
-) {
-    let after = channel_encodings(profile);
-    for gone in before
-        .iter()
-        .filter(|old| !after.iter().any(|new| new.channel == old.channel))
-    {
-        let _ = connection.set_channel_encoding(&gone.channel, None, None, None);
-    }
-    for entry in after.iter().filter(|new| !before.contains(new)) {
-        let (decode, encode) = (entry.decode.as_deref(), entry.encode.as_deref());
-        if connection
-            .set_channel_encoding(&entry.channel, decode, encode, entry.char_refs)
-            .is_err()
-        {
-            fn utf8(label: Option<&str>) -> Option<&str> {
-                label.filter(|label| label.eq_ignore_ascii_case("UTF-8"))
-            }
-            let _ = connection.set_channel_encoding(
-                &entry.channel,
-                utf8(decode),
-                utf8(encode),
-                entry.char_refs,
-            );
-        }
-    }
-}
-
-/// The IRCv3 extensions a connection asks for, from the server's opt-ins.
-fn ircv3_options(preferences: Ircv3Preferences) -> Ircv3Options {
-    Ircv3Options {
-        message_tags: preferences.message_tags,
-        server_time: preferences.server_time,
-        batch: preferences.batch,
-        // Avatar metadata is always asked for when a server offers it:
-        // references only, nothing is downloaded unless avatars are shown.
-        metadata: true,
-        peer_avatars: preferences.peer_avatars,
-        chathistory: preferences.chathistory,
-        confirmed_sending: preferences.confirmed_sending,
-        accounts: preferences.accounts,
-    }
 }
 
 /// The URL this server shares with other clients through CTCP AVATAR: the
@@ -658,20 +502,19 @@ fn saved_connection_config_read(
     stored: impl StoredSource,
 ) -> Result<(ConnectionConfig, connect_auth::Missing, bool), String> {
     let stored = stored.stored(profile);
-    let readable = stored.secrets.is_ok();
-    let (server_password, sasl_password) = stored.secrets.unwrap_or_default();
-    let mut config = connection_config_without_secrets(profile, language)?;
-    let missing = connect_auth::fill(
-        &mut config,
-        server_password.as_ref(),
-        sasl_password.as_ref(),
+    cayenchat_runtime::connection::prepare_saved_config(
+        profile,
+        shared_peer_avatar(profile),
+        stored.secrets,
+        stored.keys,
         false,
-    );
-    connect_auth::while_incomplete(&mut config, |config| {
-        channel_keys::use_keys(config, stored.keys.keys);
-        config.validate()
-    })?;
-    Ok((config, missing, readable))
+    )
+    .map_err(|error| match error {
+        cayenchat_runtime::connection::PreparationError::Configuration(
+            cayenchat_runtime::connection::ConfigurationError::UsernameRequired,
+        ) => i18n_error(language, Key::UsernameRequired),
+        cayenchat_runtime::connection::PreparationError::Invalid(error) => error,
+    })
 }
 
 /// The IDs of the servers marked to connect at startup, in tree order. The
@@ -764,21 +607,12 @@ fn irc_message_meta(
     account: Option<&str>,
     provenance: Provenance,
 ) -> MessageMeta {
-    MessageMeta {
-        server_time,
-        native_id: msgid.and_then(cayenchat_model::NativeMessageId::new),
-        account: account.and_then(cayenchat_model::ServicesAccount::new),
-        ..MessageMeta::with_provenance(provenance)
-    }
+    cayenchat_runtime::events::message_meta(server_time, msgid, account, provenance)
 }
 
 /// The provenance of an event's `replayed` flag.
 fn event_provenance(replayed: bool) -> Provenance {
-    if replayed {
-        Provenance::Replayed
-    } else {
-        Provenance::Live
-    }
+    cayenchat_runtime::events::event_provenance(replayed)
 }
 
 /// What leads a message's text in the log: `alice: ` before a message,
@@ -806,13 +640,7 @@ fn copied_log_line(time: Option<TimeOfDay>, prefix: &str, body: &str) -> String 
 /// PRIVMSG that is a CTCP ACTION (`/me`) is told apart here, once, and shown
 /// by its action text. A NOTICE is never an action.
 fn received_kind(text: &str, notice: bool) -> (Kind, &str) {
-    if notice {
-        return (Kind::Notice, text);
-    }
-    match cayenchat_irc_core::text::action_text(text) {
-        Some(action) => (Kind::Action, action),
-        None => (Kind::Message, text),
-    }
+    cayenchat_runtime::events::received_kind(text, notice)
 }
 
 impl ChatWindow {
@@ -2268,22 +2096,16 @@ impl ChatWindow {
         cx.background_executor().allow_parking();
         cx.spawn(async move |this, cx| {
             loop {
-                let first = events.recv().await;
-                let worker = if first.is_none() {
+                let batch = cayenchat_runtime::connection::receive_batch(&mut events).await;
+                let worker = if batch.closed {
                     Worker::Closed
                 } else {
                     Worker::Running
                 };
-                let mut batch: Vec<Event> = first.into_iter().collect();
-                while batch.len() < EVENT_BATCH_LIMIT
-                    && let Some(event) = events.try_recv()
-                {
-                    batch.push(event);
-                }
                 let keep_going = this
                     .update(cx, |this, cx| {
                         this.is_current(network, generation)
-                            && this.handle_events(network, batch, worker, cx)
+                            && this.handle_events(network, batch.events, worker, cx)
                     })
                     .unwrap_or(false);
                 if !keep_going {
@@ -2895,7 +2717,7 @@ impl ChatWindow {
             log.lists.remove(&Selection::Server(network));
         });
         self.ensure_inputs(cx);
-        let outcome = match Connection::connect(config) {
+        let outcome = match cayenchat_runtime::connection::connect(config) {
             Ok(connection) => {
                 connection.set_transcript(self.debug_enabled);
                 if let Some(session) = self.sessions.get_mut(&network) {
@@ -3336,7 +3158,7 @@ impl ChatWindow {
         self.state
             .append_server_message(network, self.i18n.text(Key::EventReconnecting));
         self.prompt_feedback = None;
-        match Connection::connect(config) {
+        match cayenchat_runtime::connection::connect(config) {
             Ok(connection) => {
                 connection.set_transcript(self.debug_enabled);
                 if let Some(session) = self.sessions.get_mut(&network) {
@@ -3389,16 +3211,12 @@ impl ChatWindow {
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
-        let retry = session
-            .lifecycle
-            .schedule_retry(session.active_config.is_some());
+        let retry = session.schedule_retry();
         self.run_lifecycle(network, retry, cx);
     }
 
-    /// Records that `network`'s connection ended. `announce` raises the
-    /// selected server's end as a notice; it is set for a refusal and a
-    /// failed user-made connect. A connection that ended by itself, a failed
-    /// automatic retry and an end the user asked for are only logged.
+    /// Records that `network`'s connection could not be started. `announce`
+    /// raises it as a notice; it is set for a failed user-made connect.
     fn record_disconnect(
         &mut self,
         network: NetworkId,
@@ -3407,28 +3225,16 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         if let Some(session) = self.sessions.get_mut(&network) {
-            session.lifecycle.ended();
-            session
-                .disconnected_at
-                .get_or_insert_with(std::time::SystemTime::now);
-            session.pending_whois.clear();
+            session.ended();
         }
-        let diagnostic = format!("Disconnected: {reason}");
-        let reason = failure_reason::localized(&self.i18n, reason);
-        let message = self.i18n.status_disconnected(&reason);
+        let wording = self.disconnect_wording(reason);
+        let line = wording.line.clone();
         self.apply_event(
             network,
-            cayenchat_app::events::Event::Disconnected {
-                diagnostic,
-                reason,
-                line: message.clone(),
-            },
+            cayenchat_runtime::events::disconnected(wording),
             cx,
         );
-        // Another server's disconnect is shown in its tree row and log only.
-        if announce && self.selected_network_id() == Some(network) {
-            self.raise_error(Some(network), message, notices::Origin::Background, cx);
-        }
+        self.announce_disconnect(network, line, announce, cx);
     }
 
     /// Just before the machine sleeps: sends QUIT with the sleep message on
@@ -5548,13 +5354,17 @@ impl ChatWindow {
             }
             // These side effects run before translation and preserve event
             // order; the batch still owns its disconnect/retry summary.
-            match self.handle_connection_batch_event(network, &event, cx) {
-                irc_events::BatchConnectionEvent::Other => {}
-                irc_events::BatchConnectionEvent::Disconnected => disconnected = true,
-                irc_events::BatchConnectionEvent::Refused(refusal) => {
-                    disconnected = true;
-                    refused = true;
-                    password_refusal = refusal;
+            self.handle_connection_batch_event(network, &event, cx);
+            if let Event::Connection(connection) = &event
+                && let Some(end) = cayenchat_runtime::session::SessionEnd::of(
+                    connection,
+                    self.server_password_used(network),
+                )
+            {
+                disconnected = true;
+                refused |= end.refused;
+                if end.refused {
+                    password_refusal = end.password;
                 }
             }
             if self.handle_join_batch_event(network, &event, cx) {
@@ -5609,24 +5419,21 @@ impl ChatWindow {
         }
         if disconnected || worker_closed {
             self.state.set_join_switch(network, None);
-            if let Some(session) = self.sessions.get_mut(&network) {
-                session.irc = None;
-                session.filehost = None;
-                // Only a refused password uses them again (taken there).
-                if password_refusal.is_none() {
-                    session.sent_secrets = (None, None);
-                }
-            }
+            let after = self
+                .sessions
+                .get_mut(&network)
+                .map(|session| session.finish_connection(refused, password_refusal));
             self.end_key_tracking(network);
-            if let Some(refusal) = password_refusal {
-                // Not retried by itself, but the user can give the password.
-                self.password_refused(network, refusal, cx);
-            } else if refused {
-                // Retrying rejected credentials risks account lockout or a ban.
-                self.state
-                    .append_server_message(network, self.i18n.text(Key::EventRetryRefused));
-            } else {
-                self.schedule_retry(network, cx);
+            match after {
+                Some(AfterEnd::PasswordRefused(refusal)) => {
+                    self.password_refused(network, refusal, cx);
+                }
+                Some(AfterEnd::Refused) => {
+                    self.state
+                        .append_server_message(network, self.i18n.text(Key::EventRetryRefused));
+                }
+                Some(AfterEnd::Retry(retry)) => self.run_lifecycle(network, retry, cx),
+                None => {}
             }
             return false;
         }

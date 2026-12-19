@@ -195,6 +195,18 @@ is skipped by the existing logging gate; it checks that carrying the resolved
 ID adds no cost to the default receive path. The opt-in log path is covered by
 the file-output regression tests, not by this timing.
 
+### Shared session runtime (#1720)
+
+Release builds of master (`e7fbf9bb`) and of the change, run alternately three
+times each on the same loaded machine (`perf_baseline::perf_baseline`),
+measured `event_batch_256` medians of 1,859.5, 1,756.8 and 1,764.8 µs before
+and 1,744.9, 1,782.5 and 1,773.8 µs after: no difference beyond the spread of
+the runs. The benchmark calls
+`ChatWindow::handle_events` directly and does not exercise
+`runtime::connection::receive_batch`; these values describe UI event
+application, not the extracted receive operation. The batch limit and event
+order are unchanged.
+
 ### Scenarios and load
 
 Defaults: 10 channels (`#perf00`–`#perf09`), 50 NAMES entries each, 10 s

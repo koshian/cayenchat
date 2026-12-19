@@ -10,6 +10,7 @@ members = [
   "crates/cayenslate",
   "crates/cayenslated",
   "crates/app",
+  "crates/runtime",
   "crates/ui-common",
   "crates/translate-ui",
   "crates/cayenslate-gui",
@@ -31,6 +32,7 @@ publish = false
 [workspace.dependencies]
 cayenchat-model = { path = "crates/model" }
 cayenchat-app = { path = "crates/app" }
+cayenchat-runtime = { path = "crates/runtime" }
 cayenchat-irc-core = { path = "crates/irc-core" }
 cayenchat-upload = { path = "crates/upload" }
 cayenchat-media = { path = "crates/media" }
