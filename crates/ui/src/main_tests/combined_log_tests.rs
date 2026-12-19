@@ -1,13 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::newest_lines;
-use cayenchat_model::{Conversation, ConversationId, Message, NetworkId, TimeOfDay};
+use super::{CombinedKey, CombinedOrders, combined_key, newest_lines};
+use cayenchat_model::{Conversation, ConversationId, Message, NetworkId, TimeOfDay, Timestamp};
 
-/// The previous implementation: every tail collected, then sorted.
+fn keys_at(millis: u64, sequence: u64) -> CombinedKey {
+    (Timestamp::from_millis(millis), sequence)
+}
+
+fn newest(
+    conversations: &[Conversation],
+    excluded: Option<ConversationId>,
+    limit: usize,
+) -> Vec<(CombinedKey, ConversationId, usize)> {
+    newest_lines(
+        conversations,
+        excluded,
+        limit,
+        &mut CombinedOrders::default(),
+    )
+}
+
+/// The plain definition: every line collected, then sorted.
 fn collect_and_sort(
     conversations: &[Conversation],
     excluded: Option<ConversationId>,
     limit: usize,
-) -> Vec<(u64, ConversationId, usize)> {
+) -> Vec<(CombinedKey, ConversationId, usize)> {
     let mut rows: Vec<_> = conversations
         .iter()
         .filter(|c| Some(c.id) != excluded)
@@ -15,12 +32,10 @@ fn collect_and_sort(
             c.messages
                 .iter()
                 .enumerate()
-                .rev()
-                .take(limit)
-                .map(move |(index, m)| (m.sequence, c.id, index))
+                .map(move |(index, m)| (combined_key(m), c.id, index))
         })
         .collect();
-    rows.sort_unstable_by_key(|(sequence, _, _)| *sequence);
+    rows.sort_unstable_by_key(|(key, _, _)| *key);
     rows.drain(..rows.len().saturating_sub(limit));
     rows
 }
@@ -49,6 +64,13 @@ fn merged_tails_match_collecting_and_sorting() {
             time: TimeOfDay::new(0, 0),
             sequence,
             timestamp: None,
+            // Some lines are older than lines before them in their log, as
+            // requested history appended later is.
+            ordered_at: Timestamp::from_millis(if sequence % 11 == 0 {
+                sequence / 10
+            } else {
+                sequence
+            }),
             native_id: None,
             account: None,
             delivery_failed: false,
@@ -67,27 +89,32 @@ fn merged_tails_match_collecting_and_sorting() {
             },
         });
     }
+    let mut orders = CombinedOrders::default();
     for excluded in [None, Some(ConversationId(2)), Some(ConversationId(4))] {
         for limit in [0, 1, 7, 100, 1_000] {
+            let expected = collect_and_sort(&conversations, excluded, limit);
+            assert_eq!(newest(&conversations, excluded, limit), expected);
             assert_eq!(
-                newest_lines(&conversations, excluded, limit),
-                collect_and_sort(&conversations, excluded, limit),
-                "excluded {excluded:?}, limit {limit}"
+                newest_lines(&conversations, excluded, limit, &mut orders),
+                expected,
+                "kept orders, excluded {excluded:?}, limit {limit}"
             );
         }
     }
 }
 
 #[test]
-fn system_lines_merge_with_conversation_lines_by_sequence() {
+fn system_lines_merge_with_conversation_lines_by_time_then_sequence() {
     use super::{CombinedRow, combined_rows};
-    let system: std::collections::VecDeque<_> = [2u64, 5]
+    // Sequences 5 and 2 are kept in that order, but their times are not.
+    let system: std::collections::VecDeque<_> = [(5u64, 50), (6, 20)]
         .into_iter()
-        .map(|sequence| {
-            let mut message = Message {
+        .map(|(sequence, millis)| {
+            let message = Message {
                 time: TimeOfDay::new(0, 0),
                 sequence,
                 timestamp: None,
+                ordered_at: Timestamp::from_millis(millis),
                 native_id: None,
                 account: None,
                 delivery_failed: false,
@@ -101,19 +128,21 @@ fn system_lines_merge_with_conversation_lines_by_sequence() {
                 action: false,
                 provenance: cayenchat_model::Provenance::Live,
             };
-            message.sequence = sequence;
             (NetworkId(1), message)
         })
         .collect();
-    let lines = vec![(1, ConversationId(1), 0), (3, ConversationId(1), 1)];
+    let lines = vec![
+        (keys_at(10, 1), ConversationId(1), 0),
+        (keys_at(20, 3), ConversationId(1), 1),
+    ];
     let rows = combined_rows(lines.clone(), &system, 10);
     assert_eq!(
         rows,
         [
-            (1, CombinedRow::Line(ConversationId(1), 0)),
-            (2, CombinedRow::System(0)),
-            (3, CombinedRow::Line(ConversationId(1), 1)),
-            (5, CombinedRow::System(1)),
+            (keys_at(10, 1), CombinedRow::Line(ConversationId(1), 0)),
+            (keys_at(20, 3), CombinedRow::Line(ConversationId(1), 1)),
+            (keys_at(20, 6), CombinedRow::System(1)),
+            (keys_at(50, 5), CombinedRow::System(0)),
         ]
     );
     assert_eq!(combined_rows(lines, &system, 2), rows[2..]);

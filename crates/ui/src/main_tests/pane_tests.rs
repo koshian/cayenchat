@@ -2317,11 +2317,153 @@ fn requested_history_is_inserted_quietly_before_newer_lines(cx: &mut TestAppCont
         }
         let b = &chat.state.conversations()[1];
         // The combined log shows every line the conversation holds, history
-        // included, in sequence order.
-        let rows = super::newest_lines(chat.state.conversations(), None, 10);
-        let expected: Vec<_> = b.messages.iter().map(|m| m.sequence).collect();
+        // included, in time order.
+        let rows = super::newest_lines(
+            chat.state.conversations(),
+            None,
+            10,
+            &mut Default::default(),
+        );
+        let mut expected: Vec<_> = b.messages.iter().map(super::combined_key).collect();
+        expected.sort_unstable();
         assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), expected);
     });
+}
+
+/// History that arrives late for one conversation is older than what other
+/// conversations already said, and stays above it in the combined log,
+/// whichever conversation's reply arrives first.
+#[gpui::test]
+fn the_combined_log_orders_late_history_by_its_time(cx: &mut TestAppContext) {
+    use cayenchat_irc_core::{Event, HistoryMessage, MessageEvent};
+    use std::time::{Duration, SystemTime};
+
+    crate::support::install_test_globals(cx);
+    for reversed in [false, true] {
+        let mut settings = crate::settings_with_channels("#a,#b,#c,#d");
+        settings.language = cayenchat_storage::Language::English;
+        let (chat, cx) =
+            cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
+        chat.update(cx, |chat, cx| {
+            let mut events = vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Registered {
+                    nickname: "alice".into(),
+                },
+            )];
+            events.extend(["#a", "#b", "#c", "#d"].map(|channel| {
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
+                    channel: channel.into(),
+                })
+            }));
+            chat.handle_events(NetworkId(1), events, Worker::Running, cx);
+            let [c, d] =
+                ["#c", "#d"].map(|name| chat.state.channel_id(NetworkId(1), name).unwrap());
+            chat.state
+                .dispatch(cayenchat_app::Command::SelectChannel(d));
+            let now = SystemTime::now();
+            let at = |ago: u64| Some(now - Duration::from_secs(ago));
+            let said = |text: &str, server_time| {
+                Event::Message(MessageEvent::ChannelMessage {
+                    channel: "#a".into(),
+                    sender: "bob".into(),
+                    text: text.into(),
+                    notice: false,
+                    server_time,
+                    msgid: None,
+                    account: None,
+                    replayed: false,
+                })
+            };
+            chat.handle_events(
+                NetworkId(1),
+                vec![said("first", at(360)), said("second", at(359))],
+                Worker::Running,
+                cx,
+            );
+            let reply = |channel: &str, lines: &[(&str, u64)]| {
+                let lines = lines
+                    .iter()
+                    .map(|&(text, ago)| HistoryMessage {
+                        sender: "carol".into(),
+                        text: text.into(),
+                        notice: false,
+                        server_time: at(ago),
+                        msgid: None,
+                        account: None,
+                    })
+                    .collect();
+                let mut events = vec![Event::History(
+                    cayenchat_irc_core::HistoryEvent::HistoryRequested {
+                        channel: channel.into(),
+                        resumed: false,
+                    },
+                )];
+                events.extend(latest_reply(channel, lines, false));
+                events
+            };
+            // Each channel has its own request (a connection has one at a
+            // time). One is answered between the live lines and the
+            // activity, the other after everything else.
+            let mut replies = [
+                reply("#a", &[("afternoon", 80_000)]),
+                reply("#b", &[("noon", 86_400), ("evening", 72_000)]),
+            ];
+            if reversed {
+                replies.reverse();
+            }
+            let [earlier, later] = replies;
+            chat.handle_events(NetworkId(1), earlier, Worker::Running, cx);
+            chat.state
+                .append_conversation_activity(c, "activity".into());
+            chat.handle_events(NetworkId(1), vec![said("last", None)], Worker::Running, cx);
+            chat.handle_events(NetworkId(1), later, Worker::Running, cx);
+
+            let wanted = [
+                "noon",
+                "afternoon",
+                "evening",
+                "first",
+                "second",
+                "activity",
+                "last",
+            ];
+            let text = |id, index: usize| {
+                chat.state.conversation(id).unwrap().messages[index]
+                    .text
+                    .clone()
+            };
+            // The newest lines are chosen in this order too: late history
+            // does not push recent lines out.
+            let newest = super::newest_lines(
+                chat.state.conversations(),
+                Some(d),
+                2,
+                &mut Default::default(),
+            );
+            let newest: Vec<_> = newest
+                .iter()
+                .map(|&(_, id, index)| text(id, index))
+                .collect();
+            assert_eq!(newest, wanted[5..]);
+            chat.sync_log_lists(cx);
+            let shown: Vec<_> = chat
+                .combined_log
+                .read(cx)
+                .rows
+                .iter()
+                .filter_map(|row| match *row {
+                    super::CombinedRow::Line(id, index) => Some(
+                        chat.state.conversation(id).unwrap().messages[index]
+                            .text
+                            .clone(),
+                    ),
+                    super::CombinedRow::System(_) => None,
+                })
+                .filter(|text| wanted.contains(&text.as_str()))
+                .collect();
+            assert_eq!(shown, wanted);
+        });
+    }
 }
 
 #[gpui::test]

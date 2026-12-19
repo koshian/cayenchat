@@ -48,7 +48,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | Shared event subscriptions: at most 8; at most 4,096 queued changes and an estimated 4 MiB of queued changes plus followed values per subscriber; the receiver holds no changes back (they queue after the sync end); sync snapshots up to 8 MiB, 2,000 conversations, 16 detailed conversations and 500 lines per detail | `app::stream::Hub`, `AppState::subscribe`, `AppState::follow`, `stream::Replica` | A slow subscriber loses its queue at once and its next poll says the subscription ended (no record of it is kept); it cannot back up event application or another subscriber. Member and line values are copied only when a subscriber follows that conversation. |
 | Diagnostics transcript: lines of the server log, whose limit it shares (`MAX_RETAINED`, 2,000 per server) | `AppState::append_diagnostic_message`, `push_bounded` | While the connection diagnostics are on every IRC line is recorded, so it must be bounded; the oldest 1,000 are dropped in one step past the limit. Wire lines may push out older server notices (D080). |
 | IRC lines reach the transcript only during registration or while the debug transcript is on | `irc-core` `Transcript`, `Connection::set_transcript` | An established session does no per-line formatting, allocation or extra event for the transcript, which halves the worker→UI events of incoming traffic. |
-| combined log: newest 1,000 lines held by other channels (any provenance or activity), rebuilt only when the last message sequence, the log revision (history insertions and edits) or the selection changes, by merging conversation tails newest-first | `ui` `SUB_LOG_LIMIT`, `sync_log_lists`, `newest_lines` | Keystrokes do not rebuild it, and the rebuild does not grow with every retained line when there are many conversations. |
+| combined log: newest 1,000 lines, by time then sequence, held by other channels (any provenance or activity), rebuilt only when their revisions, the system lines or the selection change, by merging the conversations' newest ends; a log that is not in time order is indexed once per change of that conversation | `ui` `COMBINED_LOG_LIMIT`, `sync_log_lists`, `newest_lines`, `CombinedOrders` | Keystrokes do not rebuild it, and beyond the logs that changed the rebuild does not grow with every retained line when there are many conversations. |
 | At most 1,000 conversations per network; messages for unknown channels go to the bounded server log | `app` `MAX_CONVERSATIONS_PER_NETWORK` | A hostile server or bouncer cannot grow memory without limit. |
 | WHOIS collection capped (32 pending nicknames, 512 items each, 256 KiB total channel-entry bytes and 256 KiB total extra-line bytes); rosters cached only for joined channels | `irc-core` `MAX_PENDING_WHOIS`, `MAX_WHOIS_ITEMS`, `MAX_WHOIS_CHANNEL_BYTES`, `MAX_WHOIS_EXTRA_BYTES` | Same. |
 | Virtualized panes: both logs, member list and channel tree use GPUI `list`/`uniform_list` with 400 px overdraw | `ui::log_list` | Only rows near the viewport are laid out. |
@@ -71,7 +71,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | Server log | 2,000 messages, trimmed to 1,000 | per network | |
 | Conversations | 1,000 | per network | |
 | Diagnostics transcript | in the server log's 2,000 lines | per server | IRC lines are formatted and sent to the UI only during registration and while the connection diagnostics switch is on (saved in the settings, off by default); with it on, the cost of formatting and sending every line is accepted, and a tag section is kept whole. A registered connection with the switch off formats nothing. No application-wide bound beyond the servers' own. |
-| combined log | 1,000 rows (indices only) | window | Rebuilt by a heap merge of conversation tails that stops at 1,000 rows. |
+| combined log | 1,000 rows (indices only), plus 4 bytes per retained line of the conversations not in time order | window | Rebuilt by a heap merge of the conversations' newest ends that stops at 1,000 rows. |
 | Received IRC line | 16 KiB including the line ending | per connection | Enforced by the vendored irc-proto codec while reading; a longer line ends the connection. Also bounds the text of every message. |
 | Worker→UI events | 512 | per connection | Back-pressure, not a drop. |
 | UI→worker commands | 128 | per connection | `try_send`; a full queue rejects the command. |
@@ -2375,3 +2375,14 @@ respectively, or 2.11 million and 1.43 million lines per second including receiv
 application. The absolute fan-out cost was 3.27 ms and 5.54 ms per 10,000
 lines. This isolates the app event and replica paths;
 it does not measure IRC transport, serialization or rendering.
+
+## Combined log in time order (2026-12-20, #1732)
+
+Release `perf_baseline::perf_baseline`, Linux x86_64, parent `b773fd08` and
+branch alternating, three runs each. `event_batch_256` medians (parent /
+branch): 1,807 / 1,764, 1,712 / 1,743 and 2,252 / 1,768 µs (the third parent
+run was slow in every scenario). `channel_switch`: 1,857 / 1,737,
+1,787 / 1,695 and 1,661 / 1,798 µs. No difference beyond the noise;
+`Message` stays 120 bytes. The logs in that test are already in time order, so
+it does not measure the sort of a log that is not (at most 2,000 lines, once
+per change of that conversation while it is not selected).

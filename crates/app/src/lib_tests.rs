@@ -3247,3 +3247,29 @@ fn notified_history_lines_follow_their_line_when_the_block_is_ordered() {
         .unwrap();
     assert_eq!(line.text, "newer");
 }
+
+#[test]
+fn lines_are_ordered_by_source_time_but_never_after_their_receipt() {
+    let mut state = live_state("irc.example".into(), vec!["#a".into()]);
+    let network = NetworkId(1);
+    let now = || Timestamp::from_system_time(SystemTime::now()).unwrap();
+    let before = now();
+    for stamp in [Some(5_000), None, Some(before.as_millis() + 86_400_000)] {
+        state.append_channel_message_at(
+            network,
+            "#a",
+            "bob",
+            &format!("{stamp:?}"),
+            Kind::Message,
+            meta(stamp, None, Provenance::Live),
+        );
+    }
+    let after = now();
+    let messages = &state.conversations()[0].messages;
+    assert_eq!(messages[0].ordered_at, Timestamp::from_millis(5_000));
+    for message in &messages[1..] {
+        assert!((before..=after).contains(&message.ordered_at));
+    }
+    // The source's own time stays as sent.
+    assert!(messages[2].timestamp.unwrap() > after);
+}

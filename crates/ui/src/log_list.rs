@@ -14,16 +14,17 @@ const OVERDRAW: f32 = 400.;
 /// A list of `prefix` fixed rows followed by rows identified by ascending keys
 /// (message arrival sequences for logs). Logs are bottom-anchored, which keeps
 /// the newest line visible while the user is at the end and preserves the
-/// position after scrolling up.
-pub struct LogList {
+/// position after scrolling up. The combined log's keys are its rows' time
+/// and sequence.
+pub struct LogList<K = u64> {
     pub state: ListState,
     prefix: usize,
-    sequences: Vec<u64>,
+    sequences: Vec<K>,
     shapes: Vec<u8>,
     scroll_handler: bool,
 }
 
-impl LogList {
+impl<K: Ord + Copy> LogList<K> {
     /// Scrolls so that row `at` is fully visible, moving as little as
     /// possible. The list only knows the height of rows it has laid out, and
     /// reveals a row after unmeasured ones wrongly. Then this scrolls part of
@@ -98,7 +99,7 @@ impl LogList {
     /// or removed above it: the anchor is the row's sequence, not its index,
     /// and rows above it need no measured height. A list following the
     /// bottom keeps following it.
-    pub fn sync(&mut self, prefix: usize, sequences: &[u64]) {
+    pub fn sync(&mut self, prefix: usize, sequences: &[K]) {
         self.sync_shaped(prefix, sequences, &[]);
     }
 
@@ -106,7 +107,7 @@ impl LogList {
     /// `shapes` holds one value per row (empty: all rows have shape 0); a row
     /// kept from the previous sync whose shape changed has its measured
     /// height forgotten, as [`invalidate`](Self::invalidate) does.
-    pub fn sync_shaped(&mut self, prefix: usize, sequences: &[u64], shapes: &[u8]) {
+    pub fn sync_shaped(&mut self, prefix: usize, sequences: &[K], shapes: &[u8]) {
         let anchor = self.anchor();
         if prefix != self.prefix {
             self.state.splice(0..self.prefix, prefix);
@@ -160,7 +161,7 @@ impl LogList {
 
     /// The sequences present before and after whose shape differs. One
     /// merge walk over both ascending lists, only when shapes changed.
-    fn reshaped(&self, sequences: &[u64], shapes: &[u8]) -> Vec<u64> {
+    fn reshaped(&self, sequences: &[K], shapes: &[u8]) -> Vec<K> {
         // Equal shape lists say nothing about kept rows when the sequences
         // moved (trim plus append): row 2 can go from Text to Header.
         if sequences == self.sequences.as_slice() && shapes == self.shapes.as_slice() {
@@ -188,7 +189,7 @@ impl LogList {
     /// tree after the user reordered it. Rows equal at the start and at the
     /// end of both lists are kept; the span between them is replaced. The row
     /// at the top stays there when it still exists.
-    pub fn sync_unordered(&mut self, prefix: usize, keys: &[u64]) {
+    pub fn sync_unordered(&mut self, prefix: usize, keys: &[K]) {
         let anchor = self.anchor();
         if prefix != self.prefix {
             self.state.splice(0..self.prefix, prefix);
@@ -231,7 +232,7 @@ impl LogList {
 
     /// The message row at the top of a scrolled list and the offset into
     /// it. `None` while following the bottom or with a fixed row on top.
-    fn anchor(&self) -> Option<(u64, Pixels)> {
+    fn anchor(&self) -> Option<(K, Pixels)> {
         let top = self.state.logical_scroll_top();
         let index = top.item_ix.checked_sub(self.prefix)?;
         self.sequences
@@ -241,7 +242,7 @@ impl LogList {
 
     /// Scrolls so the row with `sequence` is at the top; a line the list
     /// does not hold is ignored.
-    pub fn scroll_to_sequence(&mut self, sequence: u64) {
+    pub fn scroll_to_sequence(&mut self, sequence: K) {
         if let Ok(index) = self.sequences.binary_search(&sequence) {
             self.scroll_to_row(self.prefix + index, px(0.));
         }
@@ -289,7 +290,7 @@ impl LogList {
     /// finished). The row at the scroll top is left alone: it is on screen,
     /// so it is measured again anyway, and replacing it would reset the
     /// scroll offset within it.
-    pub fn invalidate(&mut self, sequence: u64) {
+    pub fn invalidate(&mut self, sequence: K) {
         let Ok(index) = self.sequences.binary_search(&sequence) else {
             return;
         };

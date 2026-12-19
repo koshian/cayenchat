@@ -1748,6 +1748,7 @@ impl AppState {
         }
         if let Some(time) = meta.server_time {
             message.timestamp = Timestamp::from_system_time(time);
+            message.ordered_at = ordering_time(message.timestamp, jiff::Timestamp::now());
             message.time = display_time(Some(time));
         }
         let confirmed = message.clone();
@@ -2827,6 +2828,14 @@ fn display_time(received: Option<SystemTime>) -> TimeOfDay {
     TimeOfDay::new(local.hour() as u8, local.minute() as u8)
 }
 
+/// [`Message::ordered_at`] of a line received now with the source time `source`.
+/// The caller reads `received` through Jiff: `SystemTime::now` panics in a
+/// browser (wasm32).
+fn ordering_time(source: Option<Timestamp>, received: jiff::Timestamp) -> Timestamp {
+    let received = Timestamp::from_millis(u64::try_from(received.as_millisecond()).unwrap_or(0));
+    source.map_or(received, |source| source.min(received))
+}
+
 /// A timeline item from `meta`, without its sequence yet.
 /// Every retained line is built here, so its text never carries
 /// bidirectional controls (`display::neutralize_bidi`).
@@ -2843,10 +2852,13 @@ fn notice_marked(text: &str, kind: Kind, meta: MessageMeta) -> (String, MessageM
 
 fn new_message(sender: String, text: String, line: Line, meta: MessageMeta) -> Message {
     let text = display::neutralize_bidi_owned(text);
+    let received = jiff::Timestamp::now();
+    let timestamp = meta.server_time.and_then(Timestamp::from_system_time);
     Message {
-        time: display_time(meta.server_time),
+        time: display_time(meta.server_time.or_else(|| Some(received.into()))),
         sequence: 0,
-        timestamp: meta.server_time.and_then(Timestamp::from_system_time),
+        timestamp,
+        ordered_at: ordering_time(timestamp, received),
         native_id: meta.native_id,
         account: meta.account,
         // The sender stays as sent: it keys self checks and avatars. It is
