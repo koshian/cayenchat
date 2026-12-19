@@ -7092,8 +7092,12 @@ watching while Cayenslate is not running, only when the user turns it on.
 - **The window starts the background one at once**, also on macOS, where the
   agent's registration starts one too; the lock makes the second one wait and
   end.
-- **macOS uses a launch agent** in the bundle (`SMAppService`), not the app's
-  login item: the login item would start the window.
+- **macOS uses a launch agent**, not the app's login item: the login item would
+  start the window. It is a plist written to `~/Library/LaunchAgents`, naming
+  this executable, like the Windows `Run` value. Registering an agent inside the
+  bundle with `SMAppService` failed on an ad hoc signed package ("Operation not
+  permitted"); `SMAppService` is only asked whether the user turned the plist
+  off. An app running from App Translocation is not registered.
 - **A registration the user turned off** in the system's settings is left as it
   is, and the helper runs with the window only. CayenChat's explicit startup
   checkbox keeps its own behavior on Windows.

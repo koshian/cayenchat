@@ -189,42 +189,8 @@ impl System for Os {
     }
 }
 
-/// A launch agent inside the app bundle, which the package puts there
-/// (`cayenslate-package.yml`); it runs `copy-helper --resident`. A test build
-/// is another bundle, so its agent is another registration.
 #[cfg(target_os = "macos")]
-mod platform {
-    use cayenchat_ui_common::login_item::{Status, service};
-    use objc2::rc::{Retained, autoreleasepool};
-    use objc2_foundation::NSString;
-    use objc2_service_management::SMAppService;
-
-    const PLIST: &str = "com.cayenchat.cayenslate.copy-helper.plist";
-
-    fn agent() -> Retained<SMAppService> {
-        // SAFETY: a plain message send with a constant name.
-        unsafe { SMAppService::agentServiceWithPlistName(&NSString::from_str(PLIST)) }
-    }
-
-    pub fn status() -> Result<Status, String> {
-        // Asked every second by a background helper, which has no run loop
-        // to drain a pool.
-        Ok(autoreleasepool(|_| service::status(&agent())))
-    }
-
-    pub fn register() -> Result<(), String> {
-        let agent = agent();
-        // Registering what is registered is an error to the system.
-        if service::status(&agent) == Status::Enabled {
-            return Ok(());
-        }
-        service::register(&agent)
-    }
-
-    pub fn unregister() -> Result<(), String> {
-        service::unregister(&agent())
-    }
-}
+use crate::launch_agent as platform;
 
 #[cfg(target_os = "windows")]
 mod platform {

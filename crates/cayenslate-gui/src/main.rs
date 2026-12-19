@@ -8,6 +8,8 @@
 mod app;
 mod background;
 mod ipc;
+#[cfg(any(target_os = "macos", test))]
+mod launch_agent;
 mod settings_window;
 mod text;
 mod theme;

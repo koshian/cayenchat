@@ -696,14 +696,15 @@ it on while Cayenslate is not running", and check:
    does not turn it on again.
 
 The registration is the launch agent
-`Contents/Library/LaunchAgents/com.cayenchat.cayenslate.copy-helper.plist` on
-macOS (`launchctl print gui/$UID/com.cayenchat.cayenslate.copy-helper`; in a
-test package the label is `com.cayenchat.cayenslate.test.copy-helper`) and
-the value `Cayenslate` under
-`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows. To remove it,
-turn the switch off before deleting the app; after deleting it first, delete
-the Windows value by hand. On Windows the running helper keeps
-`cayenslate-gui.exe` open, so turn the switch off before updating too.
+`~/Library/LaunchAgents/com.cayenchat.cayenslate.copy-helper.plist` on macOS
+(`com.cayenchat.cayenslate.test.copy-helper.plist` for a test package;
+`launchctl print gui/$UID/<name without .plist>` once loaded at login) and the
+value `Cayenslate` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+on Windows. On macOS move a downloaded app (to Applications, say) before turning
+the switch on. To remove the registration, turn the switch off before deleting
+the app; after deleting it first, delete the plist or the value by hand. On
+Windows the running helper keeps `cayenslate-gui.exe` open, so turn the switch
+off before updating too.
 
 #### Changes that need a person's confirmation
 

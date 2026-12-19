@@ -115,8 +115,11 @@ CayenChat はコピーを監視せず、汎用翻訳パネルも開かない。�
 コピー2回やキー操作の成立時にも、本文を読む前に読み直し、解除済みの操作では
 本文を読まない。GUI は常駐の終了を
 監視しなくてよい（GUI のヘルパーが引き継ぐ）。専用のロックで常駐は1つになる
-（新しいものは前のものの終了を10秒まで待つ）。登録先は macOS がアプリ内の
-LaunchAgent（`SMAppService`）、Windows が HKCU の `Run`（値の名前
+（新しいものは前のものの終了を10秒まで待つ）。登録先は macOS が
+`~/Library/LaunchAgents/<バンドル識別子>.copy-helper.plist`（次回ログインから
+launchd が起動する。無効化は `SMAppService` の `statusForLegacyURL` で読む。
+ダウンロード後に移動せず一時的な場所から実行しているアプリは登録せず、
+失敗を表示する）、Windows が HKCU の `Run`（値の名前
 `Cayenslate`、隔離テスト版は `Cayenslate (isolated test)`）。OS で無効にされた
 登録は変更せず、GUI 実行中だけの監視にする。設定ファイルが読めないときは
 登録を変更しない。
