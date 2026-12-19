@@ -437,6 +437,7 @@ fn open_settings_window(app: WeakEntity<Cayenslate>, cx: &mut App) {
     let opened = cx.open_window(
         WindowOptions {
             app_id: Some(APP_ID.into()),
+            icon: window_icon(),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(420.), px(420.))),
             titlebar: Some(TitlebarOptions {
@@ -457,6 +458,15 @@ fn open_settings_window(app: WeakEntity<Cayenslate>, cx: &mut App) {
         }
         Err(error) => log::warn!("Could not open the settings window: {error}"),
     }
+}
+
+/// The windows' icon on X11. Windows takes it from the executable, macOS from
+/// the bundle and Wayland from the desktop file.
+fn window_icon() -> Option<Arc<image::RgbaImage>> {
+    let png = include_bytes!("../resources/linux/cayenslate.png");
+    image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .ok()
+        .map(|icon| Arc::new(icon.into_rgba8()))
 }
 
 /// Redraws with the system's light or dark colors when they change.
@@ -500,6 +510,7 @@ fn open_panel_window(app: WeakEntity<Cayenslate>, text: Option<Request>, cx: &mu
     let opened = cx.open_window(
         WindowOptions {
             app_id: Some(APP_ID.into()),
+            icon: window_icon(),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(400.), px(560.))),
             titlebar: Some(TitlebarOptions {
@@ -618,7 +629,13 @@ impl PanelHost for Cayenslate {
 
 #[cfg(test)]
 mod tests {
-    use super::usable_saved_key;
+    use super::{usable_saved_key, window_icon};
+
+    #[test]
+    fn the_window_icon_decodes() {
+        let icon = window_icon().expect("the checked-in PNG");
+        assert_eq!(icon.dimensions(), (128, 128));
+    }
 
     /// A hand-edited key gets the recorder's rules: a bare letter or a
     /// modifier alone is the double copy, a shortcut or function key is kept.
