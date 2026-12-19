@@ -284,9 +284,11 @@ jobs:
   # The headless daemon with the WebUI it serves (HEADLESS.md), an archive of
   # its own: a NAS or VPS needs none of the desktop app's libraries. Built on
   # the oldest supported Ubuntu so that its glibc requirement stays low.
+  # There is no isolated one: who asks for `isolated` must not get a program
+  # that reads their own settings and passwords.
   headless-linux-x86_64:
     name: Package headless Linux x86_64
-    if: inputs.platform == 'all' || inputs.platform == 'linux-x86_64'
+    if: (inputs.platform == 'all' || inputs.platform == 'linux-x86_64') && !inputs.isolated
     runs-on: ubuntu-22.04
 
     steps:

@@ -422,7 +422,9 @@ desktop file and `/usr/share/cayenchat/locales`), so they cannot coexist:
 `sudo apt install ./<file>.deb` asks to remove the other one instead of
 silently overwriting it (`dpkg -i` just fails). `isolated=true` builds with
 the `test-build` feature, so the reporter's own settings and passwords are
-not used (suffix `-isolated`).
+not used (suffix `-isolated`). The headless archive has no isolated variant
+and is left out of such a run; to try it without the reporter's settings,
+start the regular Test Build with another `HOME` (and `XDG_*` unset).
 `heic_test=true` also gives, for each selected Windows platform,
 `cayenchat-test-<short SHA>-<platform>-heic-test.zip`: the UI test program of
 that ref, since the CI runners cannot read a real HEIC (D109). On a Windows
