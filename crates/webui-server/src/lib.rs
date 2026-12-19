@@ -2,6 +2,7 @@
 //! Local-only read API for the browser frontend: a snapshot and live
 //! updates of the common stream.
 
+mod assets;
 mod deadline;
 mod events;
 mod origin;
@@ -28,6 +29,7 @@ use tokio::{
 
 use deadline::WriteDeadline;
 
+pub use assets::Assets;
 pub use events::{Batch, EventClient, EventFeed, EventOpen, EventRequests, event_channel};
 pub use origin::{Origin, parse_proxy_origins};
 pub use snapshot::{Capture, capture, poll, subscribe};
@@ -37,6 +39,10 @@ const EVENTS_PATH: &str = "/api/events";
 const SNAPSHOT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Live updates are batched: what arrives within this time of the first change
+/// goes out together.
+pub const UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The UI-side receiver for snapshot requests, one per HTTP GET.
 pub struct SnapshotRequests(mpsc::Receiver<SnapshotReply>);
@@ -85,11 +91,41 @@ pub struct Server {
 }
 
 impl Server {
+    /// Starts the service for the settings: the nonzero port, the reverse
+    /// proxy origins (one per line) and, for a host that serves the browser
+    /// screen itself, its files. The returned channels are the host's to
+    /// answer.
+    pub fn start(
+        port: u16,
+        proxy_origins: &str,
+        assets: Option<Assets>,
+    ) -> Result<(Self, SnapshotRequests, EventRequests), String> {
+        if port == 0 {
+            return Err("HTTP port must be between 1 and 65535".into());
+        }
+        let proxy_origins = parse_proxy_origins(proxy_origins)?;
+        let (snapshots, snapshot_requests) = snapshot_channel();
+        let (events, event_requests) = event_channel();
+        let server = Self::listen(port, snapshots, events, proxy_origins, assets)
+            .map_err(|error| error.to_string())?;
+        Ok((server, snapshot_requests, event_requests))
+    }
+
     pub fn bind(
         port: u16,
         snapshots: SnapshotClient,
         events: EventClient,
         proxy_origins: Vec<Origin>,
+    ) -> io::Result<Self> {
+        Self::listen(port, snapshots, events, proxy_origins, None)
+    }
+
+    fn listen(
+        port: u16,
+        snapshots: SnapshotClient,
+        events: EventClient,
+        proxy_origins: Vec<Origin>,
+        assets: Option<Assets>,
     ) -> io::Result<Self> {
         let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
         let (stop_tx, stop_rx) = oneshot::channel();
@@ -121,8 +157,15 @@ impl Server {
                             }
                         };
                         let _ = ready_tx.send(Ok(address));
-                        if let Err(error) =
-                            accept_loop(listener, snapshots, events, proxy_origins, stop_rx).await
+                        if let Err(error) = accept_loop(
+                            listener,
+                            snapshots,
+                            events,
+                            proxy_origins,
+                            assets.map(Arc::new),
+                            stop_rx,
+                        )
+                        .await
                         {
                             let _ = failure_tx.send(error.to_string());
                         }
@@ -172,6 +215,7 @@ async fn accept_loop(
     snapshots: SnapshotClient,
     events: EventClient,
     proxy_origins: Vec<Origin>,
+    assets: Option<Arc<Assets>>,
     mut stop: oneshot::Receiver<()>,
 ) -> io::Result<()> {
     let endpoint = listener.local_addr()?;
@@ -192,6 +236,7 @@ async fn accept_loop(
                 };
                 let snapshots = snapshots.clone();
                 let events = events.clone();
+                let assets = assets.clone();
                 let allowed = allowed.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
@@ -203,15 +248,25 @@ async fn accept_loop(
                         move |request| {
                             let snapshots = snapshots.clone();
                             let events = events.clone();
+                            let assets = assets.clone();
                             let allowed = allowed.clone();
                             let streaming = streaming.clone();
                             async move {
                                 let response =
-                                    handle_request(request, &snapshots, &events, &allowed)
+                                    handle_request(
+                                        request,
+                                        &snapshots,
+                                        &events,
+                                        &allowed,
+                                        assets.as_deref(),
+                                    )
                                         .await;
-                                if response.headers().get(header::CONTENT_TYPE).is_some_and(
+                                // Streams, and files sent with `Connection: close`.
+                                if response.headers().contains_key(header::CONNECTION)
+                                    || response.headers().get(header::CONTENT_TYPE).is_some_and(
                                     |value| value == events::CONTENT_TYPE,
-                                ) {
+                                    )
+                                {
                                     streaming.store(true, Ordering::Release);
                                 }
                                 Ok::<_, std::convert::Infallible>(response)
@@ -280,6 +335,7 @@ async fn handle_request<B>(
     snapshots: &SnapshotClient,
     events: &EventClient,
     allowed: &[Origin],
+    assets: Option<&Assets>,
 ) -> Response<Body> {
     let (status, body) = if !from_allowed_origin(&request, allowed) {
         (StatusCode::FORBIDDEN, "forbidden".as_bytes().to_vec())
@@ -288,6 +344,17 @@ async fn handle_request<B>(
             StatusCode::METHOD_NOT_ALLOWED,
             b"method not allowed".to_vec(),
         )
+    } else if let Some((content_type, bytes)) = assets
+        .filter(|_| request.uri().query().is_none())
+        .and_then(|assets| assets.get(request.uri().path()))
+    {
+        let mut response = finish(StatusCode::OK, Some(content_type), full(bytes));
+        // A large file may take longer than a request is allowed to; the
+        // connection ends with it, so no idle peer keeps its slot.
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, http::HeaderValue::from_static("close"));
+        return response;
     } else if ![SNAPSHOT_PATH, EVENTS_PATH].contains(&request.uri().path())
         || request.uri().query().is_some()
     {
@@ -319,7 +386,7 @@ async fn handle_request<B>(
     finish(status, content_type, full(body))
 }
 
-fn full(body: Vec<u8>) -> Body {
+fn full(body: impl Into<hyper::body::Bytes>) -> Body {
     http_body_util::BodyExt::boxed(http_body_util::Full::new(body.into()))
 }
 
@@ -428,6 +495,7 @@ mod tests {
                 client,
                 &event_channel().0,
                 &allowed(proxies),
+                None,
             ))
     }
 
@@ -589,6 +657,7 @@ mod tests {
                     &client(state()),
                     &event_channel().0,
                     &allowed,
+                    None,
                 ))
                 .status()
         };
