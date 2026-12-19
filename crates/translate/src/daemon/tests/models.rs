@@ -446,7 +446,7 @@ fn another_process_downloading_keeps_the_files_in_place() {
 fn removing_while_downloading_leaves_nothing_behind() {
     let gate = Arc::new(Gate::default());
     // It leaves when the download thread is done: the idle exit waits for it.
-    let daemon = serving(&gate, Duration::from_millis(400));
+    let daemon = serving(&gate, SHORT);
     let client = daemon.client();
     client.fetch_model(MODEL).unwrap();
     until(|| status(&client).partial > 100);
@@ -494,11 +494,11 @@ fn a_download_and_a_removal_of_one_model_do_not_start_on_each_other() {
 #[test]
 fn the_daemon_stays_while_a_download_runs_and_leaves_when_it_is_done() {
     let gate = Arc::new(Gate::default());
-    let daemon = serving(&gate, Duration::from_millis(300));
+    let daemon = serving(&gate, SHORT);
     let client = daemon.client();
     client.fetch_model(MODEL).unwrap();
-    // No connection for much longer than the idle time.
-    thread::sleep(Duration::from_millis(1500));
+    // No connection for longer than the idle time.
+    thread::sleep(SHORT + Duration::from_secs(1));
     assert!(daemon.ended.try_recv().is_err(), "left during the download");
     gate.open();
     let ended = daemon
