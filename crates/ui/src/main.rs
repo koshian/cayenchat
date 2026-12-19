@@ -115,6 +115,7 @@ mod tree_view;
 mod upload_dialog;
 mod wake;
 mod wallpaper_crop;
+mod webui;
 mod whois;
 mod window_layout;
 
@@ -976,6 +977,8 @@ struct ChatWindow {
     /// Stable IDs assigned at the IRC adapter boundary and shared by every
     /// consumer of this host's event stream.
     conversation_ids: irc_events::ConversationIds,
+    /// The local read-only HTTP service (#1570).
+    webui: webui::WebuiService,
     /// The logs, views of their own that keep their scroll positions,
     /// selection and rows.
     channel_log: Entity<ChannelLog>,
@@ -1542,6 +1545,18 @@ impl ChatWindow {
         window.os_set_title(&self.window_title());
     }
 
+    pub(crate) fn apply_webui_settings(
+        &mut self,
+        settings: &cayenchat_storage::Experimental,
+        cx: &mut Context<Self>,
+    ) {
+        self.webui.apply(settings, cx);
+    }
+
+    pub(crate) fn webui_status(&self) -> Option<Result<String, String>> {
+        self.webui.status()
+    }
+
     fn with_settings(
         saved: Settings,
         feedback: Option<String>,
@@ -1604,9 +1619,12 @@ impl ChatWindow {
         });
         let chat = cx.entity();
         let log_focus = cx.focus_handle();
+        let mut webui = webui::WebuiService::default();
+        webui.apply(&saved.experimental, cx);
         let mut this = Self {
             state,
             conversation_ids,
+            webui,
             channel_log: cx.new(|cx| ChannelLog::new(&chat, log_focus.clone(), cx)),
             combined_log: cx.new(|cx| CombinedLog::new(&chat, cx)),
             member_list: cx.new(|cx| member_list::MemberList::new(&chat, cx)),
@@ -1790,11 +1808,15 @@ impl ChatWindow {
             theme::apply(this.theme_mode, &this.appearance, cx);
         })
         .detach();
-        cx.observe_window_activation(window, |this, window, _| {
+        cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
             // The draft keeps its logical focus while another window is in
             // front, so a wait of "Enter twice" ends with the activation.
             this.double_enter.reset();
+            // Cayenslate may have changed the default model and the device.
+            if this.window_active {
+                this.follow_translation_service(cx);
+            }
         })
         .detach();
         // A choice of members (it can be acted on all at once) ends when
@@ -2866,7 +2888,9 @@ impl ChatWindow {
         let removed = self.state.reset_network_with_ids(network, reset_channels);
         self.conversation_ids.forget_except(&removed, &kept);
         self.log_ambiguous_channel_settings(&ambiguous);
-        self.forget_conversation_views(&removed, cx);
+        // A kept conversation starts with an empty log too.
+        let emptied: Vec<_> = removed.iter().chain(&kept).copied().collect();
+        self.forget_conversation_views(&emptied, cx);
         self.channel_log.update(cx, |log, _| {
             log.lists.remove(&Selection::Server(network));
         });

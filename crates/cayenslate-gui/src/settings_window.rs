@@ -7,15 +7,15 @@
 
 use std::rc::Rc;
 
-use cayenchat_storage::{
-    CredentialStore, SecretKey, TranslationBackend, TranslationDevice, bind_translation_key,
-};
+use cayenchat_storage::{CredentialStore, SecretKey, TranslationBackend, bind_translation_key};
+use cayenchat_translate::daemon::Update;
 use cayenchat_translate::download::{self, DownloadError, Phase, Progress};
 use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA, ModelStore};
 use cayenchat_translate::openai::{self, ServerUrlError};
 use cayenchat_translate::{CancelToken, ModelId};
 use cayenchat_translate_ui::copy_helper;
 use cayenchat_translate_ui::kit::{self, KeyControls, ServerRows, ServerState};
+use cayenchat_translate_ui::service::{self, Shared};
 use cayenchat_translate_ui::settings::{
     ModelActionHandler, ModelEntry, ModelRowLabels, ModelState, ModelStatusTexts, ServerField,
     ServerKeyStatus, ServerSettings, model_row, model_status, size_text,
@@ -48,6 +48,9 @@ pub struct SettingsView {
     recording: Option<KeyRecording>,
     /// The copy helper the settings ask for is not running.
     helper_failed: bool,
+    /// The default model and the device, which the daemon keeps and
+    /// CayenChat shows too (D131).
+    service: Shared,
     /// The window's own focus, so Tab has somewhere to start from.
     focus: FocusHandle,
     _activation: Subscription,
@@ -203,9 +206,39 @@ impl SettingsView {
                 cx,
             ),
             feedback: None,
+            service: Shared::default(),
             focus,
             app,
         }
+        .reading_service(cx)
+    }
+
+    /// Reads the daemon's settings, which the other product may have changed
+    /// since this one last looked.
+    fn reading_service(mut self, cx: &mut Context<Self>) -> Self {
+        self.ask_service(Update::default(), cx);
+        self
+    }
+
+    /// Sends `update` to the daemon and, with its answer, the app's own copy
+    /// of the model and the device (what its window and command translate with
+    /// until the next look).
+    fn ask_service(&mut self, update: Update, cx: &mut Context<Self>) {
+        let Some((client, _)) = backend::daemon() else {
+            return;
+        };
+        service::ask(
+            self,
+            client,
+            update,
+            |this| &mut this.service,
+            |this, settings, cx| {
+                let _ = this
+                    .app
+                    .update(cx, |app, cx| app.apply_service(settings, cx));
+            },
+            cx,
+        );
     }
 
     fn i18n(&self, cx: &App) -> Text {
@@ -474,7 +507,14 @@ impl SettingsView {
                     .unwrap_or(false);
                 let _ = self.app.update(cx, |app, cx| app.refresh_models(cx));
                 if none_before {
-                    self.change(false, |settings| settings.set_model(model), cx);
+                    // The daemon keeps the default; CayenChat sees it too.
+                    self.ask_service(
+                        Update {
+                            model: Some(model),
+                            device: None,
+                        },
+                        cx,
+                    );
                 }
             }
             Err(DownloadError::Cancelled) => {
@@ -812,33 +852,32 @@ impl SettingsView {
         if backend::daemon_program().is_none() {
             items.push(Self::note(this, i18n.text("cayenslate_no_daemon"), true));
         }
-        items.push(Self::choice_row(
-            this,
-            i18n.text("cayenslate_model_default"),
-            i18n.text("cayenslate_model_default_hint"),
-            ModelId::ALL
-                .map(|model| (model, model_name(i18n, model)))
-                .to_vec(),
-            Settings::model,
-            Settings::set_model,
-            false,
-        ));
-        items.push(Self::choice_row(
-            this,
-            i18n.text("translation_device"),
-            i18n.text("translation_device_hint"),
-            vec![
-                (TranslationDevice::Cpu, i18n.text("translation_device_cpu")),
-                (
-                    TranslationDevice::Auto,
-                    i18n.text("translation_device_auto"),
-                ),
-                (TranslationDevice::Gpu, i18n.text("translation_device_gpu")),
-            ],
-            |settings| settings.device,
-            |settings, device| settings.device = device,
-            false,
-        ));
+        // The daemon keeps the model and the device; without it there is
+        // nothing to show or change.
+        if backend::daemon().is_some() {
+            items.extend(service::items(
+                this,
+                service::Host {
+                    shared: |this: &Self| &this.service,
+                    change: Self::ask_service,
+                },
+                service::Labels {
+                    shared_note: i18n.text("translation_shared_note"),
+                    model_title: i18n.text("cayenslate_model_default"),
+                    model_hint: i18n.text("cayenslate_model_default_hint"),
+                    device_title: i18n.text("translation_device"),
+                    device_hint: i18n.text("translation_device_hint"),
+                    models: ModelId::ALL
+                        .map(|model| (model, model_name(i18n, model)))
+                        .to_vec(),
+                    devices: [
+                        i18n.text("translation_device_cpu"),
+                        i18n.text("translation_device_auto"),
+                        i18n.text("translation_device_gpu"),
+                    ],
+                },
+            ));
+        }
         items.push(Self::note(this, i18n.text("translation_model_hint"), false));
         for model in ModelId::ALL {
             items.push(kit::field_item(

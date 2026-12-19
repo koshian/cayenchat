@@ -116,6 +116,10 @@ pub struct TranslatePair {
     /// The model the requests name (#1189). Starts as the setting of the
     /// use the pair is for; a change here is this pair's only.
     pub model: ModelId,
+    /// `model` was named (by the user here, a request or a use's own
+    /// setting): requests name it. Otherwise they name none, so the daemon's
+    /// default of the moment applies (D131) and `model` only shows it.
+    pub chosen: bool,
     pub source: Entity<TextInput>,
     pub translated: Entity<TextInput>,
     /// The texts last seen in the fields, to tell a change of text from a
@@ -170,6 +174,7 @@ impl TranslatePair {
             from,
             into,
             model,
+            chosen: false,
             source,
             translated,
             seen_source,
@@ -398,7 +403,8 @@ pub fn run<H: Host>(host: &mut H, cx: &mut Context<H>) {
     pair.cancel_running();
     pair.error = None;
     let text = pair.request_text(pair.source.read(cx).text());
-    let (from, into, model) = (pair.from, pair.into, pair.model);
+    let (from, into) = (pair.from, pair.into);
+    let model = pair.chosen.then_some(pair.model);
     let token = CancelToken::new();
     if text.len() > MAX_INPUT_BYTES {
         // Over the limit however it would be handled: never copied over.
@@ -432,7 +438,7 @@ pub fn run<H: Host>(host: &mut H, cx: &mut Context<H>) {
         text,
         source: from,
         target: into,
-        model: Some(model),
+        model,
     };
     let submitted = translator.submit(request, token.clone(), move |result| {
         let _ = done.send(result);
@@ -553,7 +559,7 @@ pub fn load<H: Host>(
     text: &str,
     from: Option<Language>,
     into: Option<Language>,
-    model: ModelId,
+    model: Option<ModelId>,
     cx: &mut Context<H>,
 ) {
     let Some(pair) = host.pair() else {
@@ -561,7 +567,11 @@ pub fn load<H: Host>(
     };
     pair.from = from;
     pair.into = into;
-    pair.model = model;
+    // A model the request names is the window's choice from now on.
+    if let Some(model) = model {
+        pair.model = model;
+        pair.chosen = true;
+    }
     pair.manual = false;
     pair.delay = None;
     // What another program sends is not trusted to display: control
@@ -629,12 +639,25 @@ pub fn set_model<H: Host>(host: &mut H, model: ModelId, cx: &mut Context<H>) {
     let Some(pair) = host.pair() else {
         return;
     };
+    // Picking the model that is shown still names it.
+    pair.chosen = true;
     if pair.model == model {
         return;
     }
     pair.model = model;
     pair.picker = None;
     again(host, cx);
+}
+
+impl TranslatePair {
+    /// The daemon's default model changed. What is shown follows it unless a
+    /// model was named; nothing is translated again (the next request names
+    /// none, so the daemon's default applies to it).
+    pub fn follow_default(&mut self, model: ModelId) {
+        if !self.chosen {
+            self.model = model;
+        }
+    }
 }
 
 /// The two languages after "swap", or `None` when swapping would mean

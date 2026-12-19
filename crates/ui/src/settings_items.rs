@@ -19,8 +19,7 @@ use cayenchat_storage::{
     ChannelNumberModifier, DEFAULT_LINE_HEIGHT_PERCENT, LinuxDisplay, MAX_BACKGROUND_BLUR_RADIUS,
     MAX_LINE_HEIGHT_PERCENT, MIN_BACKGROUND_BLUR_RADIUS, MIN_LINE_HEIGHT_PERCENT, MIN_PANE_OPACITY,
     MIN_URL_TOOLTIP_OPACITY, NoticeKey, SendKey, Settings, TextKeyTheme, ThemeMode,
-    TranslateSendKey, TranslationBackend, TranslationDevice, TranslationModel, TranslationTarget,
-    UnreadLogPosition,
+    TranslateSendKey, TranslationBackend, TranslationModel, TranslationTarget, UnreadLogPosition,
 };
 use gpui::{prelude::*, *};
 
@@ -566,6 +565,49 @@ pub(crate) const EXPERIMENTAL: &[Item] = &[
     Item::note("auto-phrase-hint", Key::AutoPhraseHint),
 ];
 
+/// The loopback-only, read-only HTTP boundary for the WebUI.
+pub(crate) const EXPERIMENTAL_WEBUI: &[Item] = &[
+    Item::toggle(
+        "webui-enabled",
+        Key::WebuiEnabled,
+        |s| s.experimental.webui_enabled,
+        |s, on| s.experimental.webui_enabled = on,
+    ),
+    Item::note("webui-local-warning", Key::WebuiLocalWarning),
+    Item::text(
+        "webui-port",
+        Key::WebuiPort,
+        Key::WebuiPortPlaceholder,
+        |s| s.experimental.webui_port.to_string(),
+        |s, text| {
+            let port = text
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or_else(|| "ポート番号は1〜65535で指定してください".to_owned())?;
+            s.experimental.webui_port = port;
+            Ok(())
+        },
+    )
+    .hint(Key::WebuiPortHint),
+    Item::text(
+        "webui-proxy-origins",
+        Key::WebuiProxyOrigins,
+        Key::WebuiProxyOriginsPlaceholder,
+        |s| s.experimental.webui_proxy_origins.clone(),
+        |s, text| {
+            let origins = text.trim();
+            cayenchat_webui_server::parse_proxy_origins(origins).map_err(|_| {
+                "http(s)://host[:port] 形式のOriginをカンマ区切りで指定してください".to_owned()
+            })?;
+            s.experimental.webui_proxy_origins = origins.to_owned();
+            Ok(())
+        },
+    )
+    .hint(Key::WebuiProxyOriginsHint),
+];
+
 /// What translates (#1390): the model on this computer or an external
 /// server. Shown first, also before any model is there and in a build
 /// without the engine.
@@ -584,29 +626,6 @@ pub(crate) const EXPERIMENTAL_TRANSLATION_BACKEND: &[Item] = &[Item::select(
     ],
 )
 .hint(Key::TranslationBackendHint)];
-
-/// Where the local model runs (#1468): shown only for the local model and in
-/// a build with the engine. The device the model actually uses is its own row
-/// (`translation_settings`).
-pub(crate) const EXPERIMENTAL_TRANSLATION_DEVICE: &[Item] = &[Item::select(
-    "translation-device",
-    Key::TranslationDevice,
-    &[
-        option!(
-            Key::TranslationDeviceCpu,
-            experimental.translation_device = TranslationDevice::Cpu
-        ),
-        option!(
-            Key::TranslationDeviceAuto,
-            experimental.translation_device = TranslationDevice::Auto
-        ),
-        option!(
-            Key::TranslationDeviceGpu,
-            experimental.translation_device = TranslationDevice::Gpu
-        ),
-    ],
-)
-.hint(Key::TranslationDeviceHint)];
 
 /// The external server's address and model ID (#1390). Kept as typed
 /// (trimmed); whether the address can be used is said below them and
@@ -662,32 +681,6 @@ pub(crate) const EXPERIMENTAL_TRANSLATION: &[Item] = &[Item::select(
 )
 .hint(Key::TranslationTargetHint)
 .enabled_when(|s| s.experimental.translation)];
-
-/// The model that translates received messages (#1189), which the other two
-/// uses follow unless they name their own. Only for the local model.
-pub(crate) const EXPERIMENTAL_TRANSLATION_MODEL: &[Item] = &[Item::select(
-    "translation-default-model",
-    Key::TranslationDefaultModel,
-    &[
-        option!(
-            Key::TranslationModelName08b,
-            experimental.translation_model = TranslationModel::Plamo0_8b
-        ),
-        option!(
-            Key::TranslationModelName2b,
-            experimental.translation_model = TranslationModel::Plamo2b
-        ),
-        option!(
-            Key::TranslationModelName8b,
-            experimental.translation_model = TranslationModel::Plamo8b
-        ),
-        option!(
-            Key::TranslationModelName31b,
-            experimental.translation_model = TranslationModel::Plamo31b
-        ),
-    ],
-)
-.hint(Key::TranslationDefaultModelHint)];
 
 /// The default languages of "translate and send" (#1167), separate from the
 /// target of received messages. The dialog opens with them and its own
@@ -944,10 +937,10 @@ const TABLES: &[&[Item]] = &[
     NOTIFICATIONS_DESKTOP,
     NOTIFICATIONS_KEYWORDS,
     EXPERIMENTAL,
+    EXPERIMENTAL_WEBUI,
     EXPERIMENTAL_TRANSLATION_BACKEND,
     EXPERIMENTAL_TRANSLATION_SERVER,
     EXPERIMENTAL_TRANSLATION,
-    EXPERIMENTAL_TRANSLATION_MODEL,
     EXPERIMENTAL_TRANSLATE_SEND,
     EXPERIMENTAL_TRANSLATE_SEND_MODEL,
     EXPERIMENTAL_TRANSLATE_PANEL,

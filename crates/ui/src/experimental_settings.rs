@@ -124,6 +124,35 @@ impl SettingsWindow {
                 .child(status.clone())
                 .into_any_element()
         });
+        let webui_status = element_item(this, move |this, _, cx| {
+            let status = this
+                .owner
+                .read_with(cx, |chat, _| chat.webui_status())
+                .ok()
+                .flatten();
+            let (text, warning) = if status.is_none() {
+                (this.i18n.text(Key::WebuiStatusDisabled), false)
+            } else if let Some(Ok(url)) = status {
+                (
+                    this.i18n
+                        .format(Key::WebuiStatusListening, &[("url", &url)]),
+                    false,
+                )
+            } else {
+                (this.i18n.text(Key::WebuiStatusFailed), true)
+            };
+            let palette = settings_theme::palette(cx);
+            div()
+                .text_color(if warning {
+                    palette.warning
+                } else {
+                    palette.text_secondary
+                })
+                .child(text)
+                .into_any_element()
+        });
+        let mut webui_items = self.kit_table(crate::settings_items::EXPERIMENTAL_WEBUI, this);
+        webui_items.push(webui_status);
         page(
             title,
             [
@@ -150,6 +179,11 @@ impl SettingsWindow {
                     i18n.text(Key::GroupExpDebugLog),
                     Some(i18n.text(Key::DebugLogHint)),
                     vec![switch, file, status],
+                ),
+                group(
+                    i18n.text(Key::GroupExpWebui),
+                    Some(i18n.text(Key::WebuiGroupHint)),
+                    webui_items,
                 ),
                 Group::untitled(footer_item(this, SettingsTab::Experimental)),
             ],

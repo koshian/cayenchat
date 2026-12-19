@@ -45,6 +45,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | No periodic timers while idle | registration progress/timeout timers stop at 001; the watchdog ends once connected; menu-bar hover polling runs only while the bar is hover-revealed | Idle CPU and wakeups stay near zero. The link still sends its own PING every 180 s per connection. |
 | All credential-store access (Keychain, Credential Manager, Secret Service, local file) runs on one `credential-store` thread, one job at a time; the UI thread only queues a job and receives the result as an event | `ui::secrets::run`, `Worker` (D087) | A permission dialog or a slow D-Bus answer cannot stop the window, and two threads cannot stop it by taking turns at the backend's lock (#638). The queue is unbounded but holds one job per user action or connection attempt; nothing polls. `a_slow_store_does_not_stop_the_window` gates a read and checks that the window keeps working. |
 | Per-channel log cap: 2,000 lines, trimmed to 1,000 when exceeded; server log the same | `app` `push_bounded` | Memory per log is bounded; trimming in chunks amortizes the shift. |
+| Shared event subscriptions: at most 8; at most 4,096 queued changes and an estimated 4 MiB of queued changes plus followed values per subscriber; the receiver holds no changes back (they queue after the sync end); sync snapshots up to 8 MiB, 2,000 conversations, 16 detailed conversations and 500 lines per detail | `app::stream::Hub`, `AppState::subscribe`, `AppState::follow`, `stream::Replica` | A slow subscriber loses its queue at once and its next poll says the subscription ended (no record of it is kept); it cannot back up event application or another subscriber. Member and line values are copied only when a subscriber follows that conversation. |
 | Diagnostics transcript: lines of the server log, whose limit it shares (`MAX_RETAINED`, 2,000 per server) | `AppState::append_diagnostic_message`, `push_bounded` | While the connection diagnostics are on every IRC line is recorded, so it must be bounded; the oldest 1,000 are dropped in one step past the limit. Wire lines may push out older server notices (D080). |
 | IRC lines reach the transcript only during registration or while the debug transcript is on | `irc-core` `Transcript`, `Connection::set_transcript` | An established session does no per-line formatting, allocation or extra event for the transcript, which halves the worker→UI events of incoming traffic. |
 | combined log: newest 1,000 lines held by other channels (any provenance or activity), rebuilt only when the last message sequence, the log revision (history insertions and edits) or the selection changes, by merging conversation tails newest-first | `ui` `SUB_LOG_LIMIT`, `sync_log_lists`, `newest_lines` | Keystrokes do not rebuild it, and the rebuild does not grow with every retained line when there are many conversations. |
@@ -2347,3 +2348,18 @@ before the unrelated translation helper merge.
 
 The event median fell and its p95 rose. This single debug run is a smoke
 check only. Release performance and large channel lists remain unmeasured.
+
+## Shared event subscription fan-out (#1628)
+
+Release-mode app probe, Linux x86_64 (6.12, rustc 1.99.1), three runs per
+case and three invocations; reported values are the median of the invocation
+medians. Each run appended 10,000 retained activity lines to one conversation.
+The no-subscriber case is the idle-stream baseline; the other cases
+drained and applied each change to one or two `Replica`s before processing the
+next line. After the re-sync and scope fixes in PR #1698, the median across
+the three invocation medians was 1,462 µs with no subscribers, 4,731 µs with
+one, and 7,004 µs with two. That is 3.2× and 4.8× the no-subscriber time,
+respectively, or 2.11 million and 1.43 million lines per second including receiver
+application. The absolute fan-out cost was 3.27 ms and 5.54 ms per 10,000
+lines. This isolates the app event and replica paths;
+it does not measure IRC transport, serialization or rendering.

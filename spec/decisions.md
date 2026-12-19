@@ -96,6 +96,36 @@ were; one that is unreadable or holds an unknown value gives the default, item
 by item. The settings are not migrated from the clients' own: the daemon
 starts from the defaults.
 
+The settings rows (#1707) are one shared part (`translate-ui::service`) in the
+existing translation settings of both clients, with a note that they are the
+same in CayenChat and Cayenslate. A window reads the daemon when its tab or
+window opens, shows the last answer, and sends a change as the one item it
+names. A window sends one request at a time and joins what is asked meanwhile
+into the next one (a later value of an item wins), so its answers come in the
+order the daemon made them and the last is the latest; a failed one leaves the
+answer before it. Switching to the local model reads again, since the rows are
+not read while an external server is chosen.
+
+The devices of both clients' translations are the daemon's (they use
+`Translator::daemon_defaults`, as the command lines do), and so is the model
+of a translation that names none: a window sends the model only when one was
+named for it (the user's pick in the window, a request that names one, or the
+model a use's own setting names), and CayenChat's received messages and
+`translate` requests name none. So a change in the other client is used by the
+next translation, whatever each client has read since. Each client keeps a
+copy of the default model in its settings file and in the windows that show
+it; the copy follows the daemon's answers (the settings rows, CayenChat's
+main window brought to the front, Cayenslate opening its translation window)
+and only decides what is shown and whether an explicitly named model is usable.
+A following window is not translated again, and a model the user picked in it
+stays. A stale client copy never decides whether an unnamed request can use
+the daemon's current default; the daemon checks that model when it handles the
+translation. This holds for each way in: CayenChat's socket requests, received
+messages, "translate and send" (its dialog is not closed for the copy) and the
+shared window's missing-model note look at the model only when one is named;
+the switch, an external server's set-up and the daemon's presence are still
+checked.
+
 ## D003 — LimeChat as behavioral reference
 
 **Status:** Accepted
@@ -6670,6 +6700,43 @@ window state、attachment bytes、IRC parser / wire type を含めない。ネ�
 `spec/webui-wasm-research-2026-12-11.md` に記す。共有型の利用に projection は
 必須ではない。現行 GPUI pin では wasm renderer の成立を仮定せず、制約と未検証項目は
 `spec/webui-wasm-research-2026-12-11.md` に従う。
+
+## D132 — ローカル専用 WebUI HTTP 境界 (#1570)
+
+HTTP API は独立した `webui-server` transport crate に置き、既定では停止する。
+有効時も `127.0.0.1` のみで待ち受け、`GET /api/snapshot` だけを提供する。
+認証は設けず、設定画面で同じコンピューター上の他プロセスが会話ログを読める
+ことを知らせる。reverse proxy は利用者が設定した厳密な `http://` または
+`https://` Origin だけを許可する。CORS grant を返さず、すべての応答に
+`Cache-Control: no-store` を付ける。読み取り専用は初期リリースの機能制限であり、
+書き込み要求は HTTP の入口で拒否する。共通のイベント購読には持ち込まない。
+
+応答本文は WebUI 専用の snapshot モデルを持たず、D128 の共通ストリームを購読した
+ときに最初に届く現在値（同期）をそのまま符号化する。GET ごとに短い購読を開いて
+同期を受け取り、閉じる。件数・バイトの上限と、所属ネットワークを持たない会話を
+送らない規則はストリームのものを使う。ネットワーク名だけは接続先ホストを含むため、
+ホストが表示名か汎用名に置き換える。ホスト設定、credential、パス、account
+metadata、attachment bytes、IRC wire 型は購読の対象外で、本文にも入らない。
+
+`Host`、`Origin`、絶対形式の要求先、設定した reverse proxy は、一つの解析
+（`Origin`: scheme・小文字のホスト・実効ポート）を通して同じ値として比較する。
+`host`、`host:port`、`[ipv6]`、`[ipv6]:port` 以外（ユーザー情報、符号付きや空のポート、
+括弧の後ろの余分な文字）は値を持たず、どの経路でも受理されない。
+
+## D133 — Live WebUI updates as snapshot events (#1572)
+
+Live updates reuse D132's body. `GET /api/events` opens one subscription of the
+common stream per connection and writes the JSON of the values a `Replica`
+holds as a `snapshot` event whenever they change, at most every 250 ms. Chosen
+over per-change deltas: a delta format would need a second wire encoding of
+`Change` and of the lines, and a browser-side replica to apply it, for a view
+that already builds its state from the snapshot JSON. The cost is bandwidth
+(bounded by the 8 MiB cap, only while a browser is connected) and a rebuild of
+the view per event. Revisit with deltas if measurements ask for it. Resync is
+a reconnect: the browser's `EventSource` opens a new subscription whose first
+event replaces everything. The stream's wake hook (`watch_subscription`) is the
+only change to `app`: it signals, so the host stays event driven. See
+`spec/architecture.md`, "Live WebUI updates".
 
 ## D126 — Cayenslate's own window and command (#1586, part of #1568)
 

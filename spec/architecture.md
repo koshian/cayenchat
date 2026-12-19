@@ -85,6 +85,40 @@ it does not depend on a UI or browser transport. Host-specific operations
 (network connection, persistence, credentials, file selection, notifications
 and window/runtime integration) stay in the host layer.
 
+### Local read-only WebUI HTTP service (#1570)
+
+`webui-server` is the GPUI-free transport boundary. It is disabled by default
+and, when enabled, binds only to IPv4 loopback. `GET /api/snapshot` returns the
+current values a subscriber of the [common stream](chat-stream.md) (D128)
+receives on subscription: the host opens a short subscription on `AppState`,
+takes its sync (the first conversations carry members and lines) and closes it,
+and the JSON is written from that sync by a `stream::Replica` on a background
+executor. There is no snapshot model of the server's own, and the stream's
+bounds and its rule that a conversation is sent only with its network apply.
+The stream names a network by its connection host, so the host replaces the name
+with the profile's display name, or `Network` when none is set. Configuration,
+credentials, paths, account metadata and protocol types are not part of the
+stream. The JSON response is capped at 8 MiB, uses `Cache-Control: no-store` and
+does not grant CORS access. Writing methods are refused at the HTTP entry; the
+stream itself is not read-only.
+
+`Host`, an `Origin` if present, the absolute-form request target and the
+configured reverse-proxy origins are all read by one parser (`Origin`: scheme,
+lower-cased host, effective port) and compared as values. All of the request's
+values must equal one allowed origin: the loopback endpoint or a proxy origin.
+An omitted default port equals the explicit one. Only `host`, `host:port`,
+`[ipv6]` and `[ipv6]:port` have a value; user information, signs, empty or
+non-digit ports and text after a bracketed host are refused, in the settings
+and in requests alike. Duplicate headers are refused. The proxy setting accepts
+exact `http://` or `https://` origins. It does not make the service listen on a
+non-loopback address or provide authentication. Enabling the service warns that
+other processes on the same computer can read the conversation snapshot. One
+host path (`ui::webui::WebuiService`) starts, replaces and stops the listener
+for the settings and reports its applied address or startup/runtime failure to
+the settings page. Header reads are limited to five seconds and every
+connection ends within thirty seconds, freeing its bounded connection slot even
+when a peer stalls.
+
 The desktop and browser work in #1597 and #1598 established the shared
 presentation types. The [chat stream contract](chat-stream.md) (D128)
 defines the next step for #1239. Both frontends consume the same current
@@ -92,6 +126,78 @@ values and changes. The backend adapter assigns conversation IDs. The
 host supplies initial values on subscription and handles resynchronization
 on that same stream. The existing backend events and `AppState::apply`
 describe the current implementation. D128 specifies the migration target.
+
+The browser loader requests this endpoint from the same origin before starting
+the GPUI view. The WebUI maps the response's host-assigned network and
+conversation IDs, connection status, conversation details, members and lines
+into the existing `AppState` / model types. The WebUI's deserialization structs
+are limited to the HTTP response format and are not presentation state.
+Because the response's display time is a `HH:MM` string, the browser parses it
+while loading the snapshot and includes it in a conversation-keyed cache of
+safe GPUI display lines. It formats those bounded initial lines once; later
+frames reuse the cache and build only visible list rows. It caps the rendered
+member labels at 100 and reports the remaining count.
+
+### Live WebUI updates (#1572)
+
+`GET /api/events` is a Server-Sent Events stream, checked by the same
+Host/Origin rules as the snapshot, GET only, `no-store`, no CORS grant. One
+connection is one subscription of the [common stream](chat-stream.md) (D128),
+the stream the snapshot is the first sync of. Its parts:
+
+- **Host** (`ui::webui::serve_events`, on the UI thread): subscribes with the
+  snapshot's scope (`webui_server::subscribe`: members and lines of the first 16
+  conversations), registers `AppState::watch_subscription` and answers. The wake
+  hook only signals (`tokio::sync::Notify`), so the host waits for news rather
+  than polling on a timer. After a signal it waits 250 ms so a burst becomes one
+  update, drains the queue (`poll`, which also replaces the network name as the
+  snapshot does) and hands the items to the connection. The UI thread does a
+  bounded queue drain and nothing else. The host runs on GPUI's executor, not
+  in a Tokio runtime, so what it calls on the feed (`news`, `send`) uses no
+  Tokio timer. `poll` also widens the subscription (`AppState::follow`, which
+  wakes it) to each conversation that appears after the sync, so a joined
+  channel or a new private chat carries members and lines like the first 16;
+  past that limit it is listed without them.
+- **Connection** (HTTP thread): a `stream::Replica`, the code the desktop's
+  copy uses, applies the items in order. When what it holds changes it writes
+  one `snapshot` event whose `data` is the same JSON as `GET /api/snapshot`
+  (the one `snapshot::encode`, capped at 8 MiB). An unchanged value is not sent
+  again; `: keep-alive` comments are sent every 20 s; the first line sets
+  `retry: 3000`. The format is "all current values", not deltas, so a browser
+  that replaces its values with each event cannot miss or repeat a change, and
+  there is nothing to reconcile after a reconnect.
+- **Browser** (`webui::BrowserChat::replace_snapshot`): the loader fetches the
+  snapshot for the first paint, opens an `EventSource`, and passes each event to
+  `update`. The view builds its `AppState` from the event as it does for the
+  snapshot, keeps the selected conversation while it exists and the log's place
+  (or its end, if it was there), and shows a notice while the stream is down.
+  The log is spliced, not rebuilt: lines still shared with the previous event
+  keep their measured height, and when the oldest lines were trimmed the line
+  being read stays at the top (found by its rendered text). A log that fits
+  the view, or is at its end, keeps following the end.
+
+Resynchronization is a new subscription. When the host falls behind
+(D128 §5: 4,096 changes or 4 MiB queued) the subscription is cut off, the host
+ends the feed, the response ends, and the browser's `EventSource` reconnects
+and receives a fresh first event with the newest 500 lines per detail
+conversation. A line outside that window is not shown, and the WebUI does not
+show a gap marker for it.
+
+Bounds and release: at most 4 live streams (the state allows 8
+subscriptions; the rest remain for snapshots), 4 batches and 2 frames queued
+between the parts, a peer that does not read for 30 s is dropped, with its
+connection. The deadline is on the socket itself (every connection's writes
+go through `WriteDeadline`, which fails a write blocked for 30 s), so it
+holds whatever the stream is doing, even when it has already ended (a cut-off
+or the size cap) while a large frame is still unsent; the socket closes and
+the slot among the 16 is freed. A stream has no total deadline (the 30 s
+limit stays for other requests). Whatever ends
+a connection (the browser closing it, a write stall, the size cap, the server
+stopping, a cut-off) ends the host's task, which calls `unsubscribe` and frees
+the queue. A WebUI connection never touches IRC sessions or the desktop's own
+state: only the subscription's queue is its cost. The live window of a
+conversation is not capped at 500 lines: that is the size of the first sync,
+and lines added since then stay in the values until the stream is reconnected.
 
 Verify the transport allowlist, bounds and exclusion of host and protocol
 data at the boundary. Serving, Host/Origin validation and authentication
@@ -687,6 +793,7 @@ goes through its gate; a change that cannot should say why.
 | Accessible names of the auto-join list's checkboxes (typed or imported channel names) | `model::display::shown_line(name, Some(100))` where the name is built (#1237) | Done |
 | Dialogs, desktop notifications, window title | `model::display::os_title` / `os_body` (bidirectional and other controls, IRC formatting, length): every `Window::prompt` and `set_window_title` goes through `ui::os_text`, notifications through `Notifier::show`; Linux notification markup is also escaped there. Clippy enforces the gates: `clippy.toml` disallows `Window::prompt`, `Window::set_window_title` and `Notification::show`, and only `os_text.rs` and `notifier.rs` allow them | Done (#558) |
 | One line of untrusted text drawn in the app | `model::display::shown_line(text, limit)`: controls become spaces, bidirectional controls U+200B, optional cut ending in `…`. Used by the rows below and by `ctcp::plain` (after `strip_formatting`) for the server log | Done (#1038) |
+| WebUI snapshot log lines | `BrowserChat::render_conversation_lines` applies `strip_formatting` then `shown_line` once when snapshot data enters the GPUI display cache; channel/member/sender labels use `shown_line` with a length bound | Done (#1571) |
 | Settings import and result dialogs | Imported server values and result lines (including refusal errors) are sanitized and bounded when drawn (`settings_transfer`, through `shown_line`) | Done (#552, #691) |
 | Avatar settings status and feedback lines (server `FAIL METADATA`, upload service errors) | `ircv3_settings::feedback_line` (`shown_line`) on the failure text in `outcome_text` and where `avatar_feedback` is drawn; `upload::http::display_message` is `shown_line` with a limit | Done (#714) |
 | Theme names (`.cayentheme` files, the theme library index) drawn on the Appearance tab | `storage::theme_file::clean_theme_name` on import and in `library_list` (an empty name drops the entry); `model::display::neutralize_bidi` where the name is drawn (#962) | Done |

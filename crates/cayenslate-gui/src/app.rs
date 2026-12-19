@@ -7,9 +7,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cayenchat_translate::daemon::{Settings as DaemonSettings, Update};
 use cayenchat_translate::ipc::{Command, Listening, Reason};
 use cayenchat_translate::model::ModelStore;
 use cayenchat_translate::{CancelToken, ModelId, Request, Translator};
+use cayenchat_translate_ui::service::{self, Shared};
 use cayenchat_translate_ui::{PanelHost, TextCatalog, TextKey, copy_helper, panel::Panel};
 use cayenchat_ui_common::key_recorder;
 use cayenchat_ui_common::theme::UiTheme;
@@ -53,6 +55,8 @@ pub struct Cayenslate {
     /// What `copy_helper` was started for: `None` off, `Some(None)` the
     /// double copy, `Some(Some(key))` that key.
     copy_helper_want: Option<Option<String>>,
+    /// What this app knows of the daemon's default model and device (D131).
+    service: Shared,
 }
 
 impl Drop for Cayenslate {
@@ -105,6 +109,7 @@ impl Cayenslate {
             _listening: None,
             copy_helper: None,
             copy_helper_want: None,
+            service: Shared::default(),
         };
         this.listen(cx);
         this.sync_copy_helper();
@@ -132,6 +137,7 @@ impl Cayenslate {
             _listening: None,
             copy_helper: None,
             copy_helper_want: None,
+            service: Shared::default(),
         }
     }
 
@@ -235,31 +241,38 @@ impl Cayenslate {
             let _ = answer.send(Err(Reason::Disabled));
             return;
         };
-        // The model the request names, else the one of the window the text
-        // goes into, else the settings'. One that is not downloaded is an
-        // error, never another model in its place (#1189).
-        let model = request.model.unwrap_or_else(|| self.panel_model(cx));
-        // A model the other product (CayenChat shares the directory, D129)
-        // downloaded or deleted since the last look: look again when the
-        // disk and the cache disagree about the requested one, before the
-        // request is accepted or refused.
-        if !self.server_active() {
+        // An unnamed request uses the daemon's current default. Check a
+        // model here only if the request or an existing panel explicitly
+        // names one; this app's saved copy can be stale after the other
+        // product changed the shared default. The daemon checks its default
+        // when it handles the translation.
+        let model = request.model.or_else(|| self.chosen_panel_model(cx));
+        if self.server_active() {
+            if !self.model_usable(None) {
+                let _ = answer.send(Err(Reason::Server));
+                return;
+            }
+        } else if let Some(model) = model {
+            // A model the other product (CayenChat shares the directory,
+            // D129) downloaded or deleted since the last look: refresh the
+            // cache before checking the explicitly requested model.
             let there = models_on_disk().contains(&model);
             if self.model_installed(model) && !there {
                 self.model_lost(model, cx);
             } else if !self.model_installed(model) && there {
                 self.refresh_models(cx);
             }
-        }
-        if !self.model_usable(model) {
-            let reason = if self.server_active() {
-                Reason::Server
-            } else if backend::daemon_program().is_some() {
-                Reason::NoModel
-            } else {
-                Reason::Unavailable
-            };
-            let _ = answer.send(Err(reason));
+            if !self.model_usable(Some(model)) {
+                let reason = if backend::daemon_program().is_some() {
+                    Reason::NoModel
+                } else {
+                    Reason::Unavailable
+                };
+                let _ = answer.send(Err(reason));
+                return;
+            }
+        } else if backend::daemon_program().is_none() {
+            let _ = answer.send(Err(Reason::Unavailable));
             return;
         }
         let now = Instant::now();
@@ -277,13 +290,14 @@ impl Cayenslate {
         let _ = answer.send(Ok(String::new()));
     }
 
-    /// The model a text from outside that names none is translated with: the
-    /// selection of the window it goes into, else the settings'.
-    fn panel_model(&self, cx: &App) -> ModelId {
+    /// The model an unnamed text from outside will use if the open panel has
+    /// an explicit selection. Otherwise the daemon's current default applies.
+    fn chosen_panel_model(&self, cx: &App) -> Option<ModelId> {
         self.panel
             .and_then(|handle| handle.read(cx).ok())
             .filter(|panel| !panel.holds_user_work(cx))
-            .map_or_else(|| self.settings.model(), |panel| panel.pair.model)
+            .filter(|panel| panel.pair.chosen)
+            .map(|panel| panel.pair.model)
     }
 
     // ----- settings -----
@@ -401,7 +415,54 @@ impl Cayenslate {
 
     // ----- windows -----
 
+    /// Reads the daemon's default model and device, which CayenChat may have
+    /// changed, and makes this app's copy follow: the translation window
+    /// that is open too, unless its user chose a model. Only for the local
+    /// model, since the read starts the daemon.
+    pub fn follow_service(&mut self, cx: &mut Context<Self>) {
+        if self.server().is_none() {
+            self.ask_service(Update::default(), cx);
+        }
+    }
+
+    /// Sends `update` (the default one only reads) to the daemon, which
+    /// keeps the default model and the device, and applies each answer.
+    pub fn ask_service(&mut self, update: Update, cx: &mut Context<Self>) {
+        let Some((client, _)) = backend::daemon() else {
+            return;
+        };
+        service::ask(
+            self,
+            client,
+            update,
+            |this| &mut this.service,
+            |this, settings, cx| this.apply_service(settings, cx),
+            cx,
+        );
+    }
+
+    /// The daemon's settings as the last answer gave them: this app's copy,
+    /// which its translations name, follows.
+    pub fn apply_service(&mut self, service: DaemonSettings, cx: &mut Context<Self>) {
+        let device = backend::device_setting(service.device);
+        if self.settings.model() == service.model && self.settings.device == device {
+            return;
+        }
+        let _ = self.change_settings(
+            false,
+            |settings| {
+                settings.set_model(service.model);
+                settings.device = device;
+            },
+            cx,
+        );
+        if let Some(handle) = self.panel {
+            let _ = handle.update(cx, |panel, _, cx| panel.follow_model(service.model, cx));
+        }
+    }
+
     pub fn open_panel(&mut self, text: Option<Request>, cx: &mut Context<Self>) {
+        self.follow_service(cx);
         if text.is_none()
             && let Some(handle) = self.panel
             && raise(handle, &text, cx)
@@ -558,10 +619,13 @@ impl PanelHost for Cayenslate {
         cayenchat_ui_common::theme::current(cx).selected.into()
     }
 
-    fn model_usable(&self, model: ModelId) -> bool {
+    fn model_usable(&self, model: Option<ModelId>) -> bool {
         match self.server() {
             Some(server) => server.is_set_up(),
-            None => backend::daemon_program().is_some() && self.installed.contains(&model),
+            None => {
+                backend::daemon_program().is_some()
+                    && model.is_none_or(|model| self.installed.contains(&model))
+            }
         }
     }
 

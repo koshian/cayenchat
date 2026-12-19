@@ -407,7 +407,17 @@ impl SettingsWindow {
                 if let Control::Choice(options) | Control::Select(options) = &item.control {
                     let _ = this.update(cx, |this, cx| {
                         if let Some(option) = options.get(index) {
+                            let local = |this: &Self| {
+                                this.settings.values.experimental.translation_backend
+                                    == cayenchat_storage::TranslationBackend::Local
+                            };
+                            let was_local = local(this);
                             (option.select)(&mut this.settings.values);
+                            if local(this) && !was_local {
+                                // The rows of the daemon's settings were not
+                                // read while another backend was chosen.
+                                this.ask_service(Default::default(), cx);
+                            }
                             this.feedback = None;
                             cx.notify();
                         }

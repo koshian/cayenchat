@@ -1349,7 +1349,9 @@ fn recorded(models: &Arc<Mutex<Vec<Option<ModelId>>>>) -> Vec<Option<ModelId>> {
 }
 
 #[gpui::test]
-fn each_use_asks_for_the_model_of_its_own_setting(cx: &mut TestAppContext) {
+fn unnamed_use_settings_leave_the_model_to_daemon_and_named_settings_override(
+    cx: &mut TestAppContext,
+) {
     use cayenchat_storage::TranslationModel as M;
     use cayenchat_translate::ipc::Command;
     let models = Arc::default();
@@ -1368,20 +1370,17 @@ fn each_use_asks_for_the_model_of_its_own_setting(cx: &mut TestAppContext) {
                 .map(crate::translation::model_id),
         );
     });
-    // Translate and send follows the default model: the 0.8B.
+    // An unnamed translate-and-send setting leaves the choice to the daemon.
     press(cx, "alt-enter");
     settle(&chat, cx);
-    assert_eq!(recorded(&models), [Some(ModelId::Plamo0_8b)]);
+    assert_eq!(recorded(&models), [None]);
     // The window follows its own setting: the 8B, also for a text from
     // another program that names no model (the copy helper's, cayenslate
     // --panel).
     ipc_answer(&chat, Command::Panel(ipc_request("外から")), cx).unwrap();
     let panel = chat.read_with(cx, |chat, _| chat.translate_panel).unwrap();
     settle_panel(panel, cx);
-    assert_eq!(
-        recorded(&models),
-        [Some(ModelId::Plamo0_8b), Some(ModelId::Plamo8b)]
-    );
+    assert_eq!(recorded(&models), [None, Some(ModelId::Plamo8b)]);
     // A command that names a model gets it, whatever the settings say.
     let mut named = ipc_request("named");
     named.model = Some(ModelId::Plamo2b);
@@ -1389,12 +1388,9 @@ fn each_use_asks_for_the_model_of_its_own_setting(cx: &mut TestAppContext) {
         ipc_answer(&chat, Command::Translate(named), cx).as_deref(),
         Ok("en:named")
     );
-    // And one that does not gets the default model.
+    // An unnamed command also leaves the default to the daemon.
     ipc_answer(&chat, Command::Translate(ipc_request("plain")), cx).unwrap();
-    assert_eq!(
-        recorded(&models)[2..],
-        [Some(ModelId::Plamo2b), Some(ModelId::Plamo0_8b)]
-    );
+    assert_eq!(recorded(&models)[2..], [Some(ModelId::Plamo2b), None]);
 }
 
 #[gpui::test]
@@ -1628,7 +1624,7 @@ fn only_a_text_from_outside_lights_up_the_original(cx: &mut TestAppContext) {
                     &request.text,
                     None,
                     Some(Language::English),
-                    ModelId::default(),
+                    None,
                     cx,
                 )
             })
@@ -1664,14 +1660,7 @@ fn a_highlight_keeps_the_accent_it_started_with(cx: &mut TestAppContext) {
     let from_outside = |cx: &mut VisualTestContext| {
         panel
             .update(cx, |panel, _, cx| {
-                translate_pair::load(
-                    panel,
-                    "same",
-                    None,
-                    Some(Language::English),
-                    ModelId::default(),
-                    cx,
-                )
+                translate_pair::load(panel, "same", None, Some(Language::English), None, cx)
             })
             .unwrap();
     };
@@ -1777,6 +1766,63 @@ fn the_window_changes_its_model_alone_and_translates_again(cx: &mut TestAppConte
             ModelId::Plamo2b
         );
     });
+}
+
+#[gpui::test]
+fn the_window_uses_the_latest_default_until_its_user_picks_a_model(cx: &mut TestAppContext) {
+    use cayenchat_storage::TranslationModel as M;
+    use cayenchat_translate::ipc::Command;
+    let models = Arc::default();
+    let settings = model_settings(M::Plamo0_8b, None, None);
+    let (chat, cx) = open_chat_recording(cx, settings, Arc::default(), Arc::clone(&models));
+
+    // The panel's displayed starting model is only a copy; an unnamed
+    // translation lets the daemon choose the model at submission time.
+    ipc_answer(&chat, Command::Panel(ipc_request("最初")), cx).unwrap();
+    let panel = chat.read_with(cx, |chat, _| chat.translate_panel).unwrap();
+    settle_panel(panel, cx);
+    assert_eq!(recorded(&models), [None]);
+
+    // A daemon answer updates the open panel without translating the text or
+    // naming that model on its next request.
+    panel
+        .update(cx, |panel, _, cx| panel.follow_model(ModelId::Plamo2b, cx))
+        .unwrap();
+    ipc_answer(&chat, Command::Panel(ipc_request("次")), cx).unwrap();
+    settle_panel(panel, cx);
+    assert_eq!(recorded(&models), [None, None]);
+    panel
+        .read_with(cx, |panel, _| {
+            assert_eq!(panel.pair_for_test().model, ModelId::Plamo2b);
+            assert!(!panel.pair_for_test().chosen);
+        })
+        .unwrap();
+
+    // An explicit pick remains the panel's choice after later default
+    // changes, and subsequent requests name that choice.
+    panel
+        .update(cx, |panel, _, cx| {
+            panel.set_model_for_test(ModelId::Plamo8b, cx)
+        })
+        .unwrap();
+    settle_panel(panel, cx);
+    panel
+        .update(cx, |panel, _, cx| {
+            panel.follow_model(ModelId::Plamo0_8b, cx)
+        })
+        .unwrap();
+    ipc_answer(&chat, Command::Panel(ipc_request("明示選択")), cx).unwrap();
+    settle_panel(panel, cx);
+    assert_eq!(
+        recorded(&models),
+        [None, None, Some(ModelId::Plamo8b), Some(ModelId::Plamo8b)]
+    );
+    panel
+        .read_with(cx, |panel, _| {
+            assert_eq!(panel.pair_for_test().model, ModelId::Plamo8b);
+            assert!(panel.pair_for_test().chosen);
+        })
+        .unwrap();
 }
 
 #[gpui::test]
@@ -1900,6 +1946,57 @@ fn a_model_that_is_not_downloaded_is_refused_not_replaced(cx: &mut TestAppContex
     );
 }
 
+/// Cayenslate changed the shared default from the 8B to the 2B while this
+/// window was in the background: its copy still says 8B, which is not
+/// downloaded. A request that names no model goes to the daemon as it is; one
+/// that names the 8B is still refused (D131).
+#[gpui::test]
+fn a_stale_default_does_not_refuse_a_request_that_names_no_model(cx: &mut TestAppContext) {
+    use cayenchat_storage::TranslationModel as M;
+    use cayenchat_translate::ipc::{Command, Reason};
+    let models = Arc::default();
+    let (chat, cx) = open_chat_recording(
+        cx,
+        model_settings(M::Plamo8b, None, None),
+        Arc::default(),
+        Arc::clone(&models),
+    );
+    chat.update(cx, |chat, _| {
+        chat.translation
+            .force_installed([ModelId::Plamo2b].into_iter().collect());
+        assert!(chat.translation.ready());
+    });
+    for command in [
+        Command::Translate(ipc_request("a")),
+        Command::Panel(ipc_request("b")),
+    ] {
+        ipc_answer(&chat, command, cx).unwrap();
+    }
+    let panel = chat.read_with(cx, |chat, _| chat.translate_panel).unwrap();
+    settle_panel(panel, cx);
+    assert_eq!(recorded(&models), [None, None]);
+
+    let mut asked = ipc_request("c");
+    asked.model = Some(ModelId::Plamo8b);
+    for command in [Command::Translate(asked.clone()), Command::Panel(asked)] {
+        assert_eq!(ipc_answer(&chat, command, cx), Err(Reason::NoModel));
+    }
+    assert_eq!(recorded(&models), [None, None]);
+
+    // The panel does not say the model is missing, and an open "translate
+    // and send" dialog is not closed for the copy's sake.
+    panel
+        .read_with(cx, |panel, _| {
+            assert!(!panel.pair_for_test().chosen);
+        })
+        .unwrap();
+    chat.update(cx, |chat, cx| {
+        chat.translation_model_changed(cx);
+        assert!(chat.translation.usable(None));
+        assert!(!chat.translation.usable(Some(ModelId::Plamo8b)));
+    });
+}
+
 #[gpui::test]
 fn a_model_deleted_by_the_other_product_is_refused(cx: &mut TestAppContext) {
     use cayenchat_translate::ipc::{Command, Reason};
@@ -1973,7 +2070,7 @@ fn losing_a_model_ends_only_the_requests_that_use_it(cx: &mut TestAppContext) {
         assert!(!door.is_cancelled());
         assert!(chat.translation.has_translator());
         assert!(chat.translation.ready());
-        assert!(!chat.translation.usable(ModelId::Plamo2b));
+        assert!(!chat.translation.usable(Some(ModelId::Plamo2b)));
     });
 }
 

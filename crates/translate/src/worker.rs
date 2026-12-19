@@ -367,8 +367,8 @@ impl Translator {
         Self::remote(client, directory, false)
     }
 
-    /// Like [`Translator::daemon`] for a command that has no settings of its
-    /// own for the engine (D131): the model and the device a request does not
+    /// Like [`Translator::daemon`] for a client that keeps no setting of its
+    /// own for the device (D131): the model and the device a request does not
     /// name are the daemon's settings, and which model is installed is for
     /// the daemon to say. [`Translator::set_device`] has no effect.
     pub fn daemon_defaults(client: Arc<daemon::Client>, directory: impl Into<PathBuf>) -> Self {
