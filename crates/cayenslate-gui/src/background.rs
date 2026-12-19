@@ -131,12 +131,11 @@ pub fn run_resident(system: &'static dyn System) -> i32 {
             }
         }
     });
-    copy_helper::run(&watch, key.as_deref(), |text| {
-        // Looked at again for each text: one turned off or given another key
-        // since the last look delivers nothing.
-        if !settings::load().is_ok_and(|settings| still_wanted(&settings, system, &key)) {
-            return;
-        }
+    // Looked at again at each double copy or key press, before the clipboard
+    // is read: one turned off or given another key since the last look reads
+    // nothing.
+    let allowed = || settings::load().is_ok_and(|settings| still_wanted(&settings, system, &key));
+    copy_helper::run(&watch, key.as_deref(), allowed, |text| {
         // The road of `cayenslate --panel`: the window is started when it is
         // not running, and a text it refuses is not sent anywhere else.
         let _ = panel::open_panel(
@@ -379,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn a_background_helper_delivers_only_what_is_still_asked_for() {
+    fn a_background_helper_reads_only_what_is_still_asked_for() {
         let fake = Fake::default();
         let key = None;
         assert!(still_wanted(&settings(true, true), &fake, &key));

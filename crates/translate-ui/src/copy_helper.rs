@@ -177,20 +177,33 @@ fn usable(text: &str) -> bool {
 }
 
 /// Watches `source` and calls `fire` with the text of each double copy. The
-/// text is read only then.
-pub(crate) fn watch(source: &mut (impl Source + ?Sized), mut fire: impl FnMut(String)) {
+/// text is read only then, and only if `allowed` still says so.
+pub(crate) fn watch(
+    source: &mut (impl Source + ?Sized),
+    mut allowed: impl FnMut() -> bool,
+    mut fire: impl FnMut(String),
+) {
     while source.next_double_copy() {
-        if let Some(text) = source.read().filter(|text| usable(text)) {
+        if allowed()
+            && let Some(text) = source.read().filter(|text| usable(text))
+        {
             fire(text);
         }
     }
 }
 
 /// Waits for the hotkey and calls `fire` with the text on the clipboard at
-/// each press. The text is read only then.
-pub(crate) fn watch_key(source: &mut (impl Source + ?Sized), mut fire: impl FnMut(String)) {
+/// each press. The text is read only then, and only if `allowed` still says
+/// so.
+pub(crate) fn watch_key(
+    source: &mut (impl Source + ?Sized),
+    mut allowed: impl FnMut() -> bool,
+    mut fire: impl FnMut(String),
+) {
     while source.next_change().is_some() {
-        if let Some(text) = source.read().filter(|text| usable(text)) {
+        if allowed()
+            && let Some(text) = source.read().filter(|text| usable(text))
+        {
             fire(text);
         }
     }
@@ -263,9 +276,15 @@ pub fn panel_request(text: String) -> Request {
 }
 
 /// Takes the watch at `lock` (waiting for another helper to end), then calls
-/// `fire` with the text of each double copy, or of each press of `key`. Must
-/// run on the main thread. The result is the exit status.
-pub fn run(lock: &Path, key: Option<&str>, fire: impl FnMut(String)) -> i32 {
+/// `fire` with the text of each double copy, or of each press of `key`.
+/// `allowed` is asked at each, before the clipboard is read. Must run on the
+/// main thread. The result is the exit status.
+pub fn run(
+    lock: &Path,
+    key: Option<&str>,
+    allowed: impl FnMut() -> bool,
+    fire: impl FnMut(String),
+) -> i32 {
     let key = key.and_then(Hotkey::parse);
     let _watch = match take_the_watch(lock, TAKEOVER_POLL) {
         Ok(file) => file,
@@ -286,9 +305,9 @@ pub fn run(lock: &Path, key: Option<&str>, fire: impl FnMut(String)) -> i32 {
         }
     };
     if key.is_some() {
-        watch_key(&mut *source, fire);
+        watch_key(&mut *source, allowed, fire);
     } else {
-        watch(&mut *source, fire);
+        watch(&mut *source, allowed, fire);
     }
     0
 }
@@ -343,7 +362,13 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
         std::process::exit(0);
     });
     // Only now: a helper that waits for the watch ends with its app too.
-    run(&lock, key.as_deref(), |text| open_panel(&door, text))
+    // Its app ends it as soon as the settings no longer ask for it.
+    run(
+        &lock,
+        key.as_deref(),
+        || true,
+        |text| open_panel(&door, text),
+    )
 }
 
 /// The key the helper is to wait for: `key` when it can be registered, else

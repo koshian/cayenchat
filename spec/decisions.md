@@ -7079,7 +7079,8 @@ watching while Cayenslate is not running, only when the user turns it on.
 - **One process follows the settings.** The background helper
   (`copy-helper --resident`) reads the settings file and the system's
   registration every second and ends itself when they no longer ask for it or
-  ask for another key; it reads them again before it hands a text on. The
+  ask for another key; it reads them again at each double copy or key press,
+  before it reads the clipboard. The
   window never has to find or kill it. A lock of its own keeps one of them.
   Cost, accepted: a small file and the registration are read once a second
   while it runs.
