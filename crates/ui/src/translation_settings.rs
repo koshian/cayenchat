@@ -74,11 +74,10 @@ pub(crate) struct TranslationSettings {
     service: Shared,
     /// How this window looks at the daemon's models.
     following: Follow,
-    /// Models this window asked the daemon to get and has not seen end, and
-    /// whether the daemon has accepted the request: only those can turn the
-    /// switch on (#1232). An accepted one that is no longer being downloaded
-    /// is over, however it ended (Cayenslate can stop it).
-    asked: HashMap<ModelId, bool>,
+    /// Models this window asked the daemon to get, with the number of the
+    /// download once the daemon answered it: only the install by that
+    /// download can turn the switch on (#1232), not one begun after it ended.
+    asked: HashMap<ModelId, Option<u64>>,
 }
 
 fn slot(model: ModelId) -> usize {
@@ -229,26 +228,9 @@ impl SettingsWindow {
 
     /// The file of `model` has just been downloaded, verified and named. The
     /// daemon makes the first model on the machine its default, which is read
-    /// back here; the switch goes on the first time ever only when this
-    /// window asked for the download and no other model was there (#1232,
-    /// D106).
-    fn model_obtained(
-        &mut self,
-        model: ModelId,
-        asked_here: bool,
-        other_installed: bool,
-        cx: &mut Context<Self>,
-    ) {
+    /// back here.
+    fn model_obtained(&mut self, model: ModelId, cx: &mut Context<Self>) {
         self.translation.entry_mut(model).installed = true;
-        let experimental = &mut self.settings.values.experimental;
-        if asked_here {
-            if !experimental.translation_set_up && !other_installed {
-                experimental.translation = true;
-            }
-            experimental.translation_set_up = true;
-            self.save_translation(cx);
-        }
-        // The daemon's default, which this download may have set.
         self.ask_service(Update::default(), cx);
         let _ = self
             .owner
@@ -277,22 +259,30 @@ impl SettingsWindow {
         }
     }
 
-    /// What the daemon says of the models. A model that was being downloaded
-    /// (or that this window asked for) and is there now has just been
-    /// obtained; one that was there and is not has been removed. Returns
-    /// whether a download is running.
+    /// What the daemon says of the models. A model that was being downloaded,
+    /// or that a download of this window installed, has just been obtained;
+    /// one that was there and is not has been removed. The first of this
+    /// window's installs ever turns the switch on unless another model was
+    /// there (D106). Returns whether a download is running.
     fn models_answered(&mut self, statuses: Vec<ModelStatus>, cx: &mut Context<Self>) -> bool {
-        let (mut obtained, mut removed, mut appeared) = (Vec::new(), Vec::new(), false);
+        let (mut obtained, mut mine) = (Vec::new(), Vec::new());
+        let (mut removed, mut appeared) = (Vec::new(), false);
         for status in &statuses {
             let i18n = &self.i18n;
-            let asked_here = self.translation.asked.contains_key(&status.model);
+            let asked = self.translation.asked.get(&status.model);
+            let is_mine = status.installed_by.is_some() && asked == Some(&status.installed_by);
             let entry = self.translation.entry_mut(status.model);
             let (was_downloading, was_installed) = (entry.is_downloading(), entry.installed);
             entry.apply(status, &|failure| i18n.text(failure_key(failure)));
+            if is_mine {
+                mine.push(status.model);
+            }
             match (was_installed, entry.installed) {
-                (false, true) if was_downloading || asked_here => obtained.push(status.model),
+                (false, true) if was_downloading || is_mine => obtained.push(status.model),
                 (false, true) => appeared = true,
                 (true, false) => removed.push(status.model),
+                // Seen installed a look before the daemon named who did it.
+                _ if is_mine => obtained.push(status.model),
                 _ => {}
             }
         }
@@ -300,20 +290,23 @@ impl SettingsWindow {
             self.models_removed(cx);
         }
         // A model that was there besides those this window has just got.
-        let other_installed = ModelId::ALL.into_iter().any(|model| {
-            self.translation.entry(model).installed
-                && !(obtained.contains(&model) && self.translation.asked.contains_key(&model))
-        });
-        for &model in &obtained {
-            let asked_here = self.translation.asked.contains_key(&model);
-            self.model_obtained(model, asked_here, other_installed, cx);
+        let other_installed = ModelId::ALL
+            .into_iter()
+            .any(|model| self.translation.entry(model).installed && !mine.contains(&model));
+        if !mine.is_empty() {
+            let experimental = &mut self.settings.values.experimental;
+            if !experimental.translation_set_up && !other_installed {
+                experimental.translation = true;
+            }
+            experimental.translation_set_up = true;
+            self.save_translation(cx);
         }
-        // What this window asked for has come to an end.
-        let entries = &self.translation.entries;
-        self.translation.asked.retain(|&model, accepted| {
-            let entry = &entries[slot(model)];
-            !entry.installed && (!*accepted || entry.is_downloading())
-        });
+        for &model in &obtained {
+            self.model_obtained(model, cx);
+        }
+        for model in mine {
+            self.translation.asked.remove(&model);
+        }
         if obtained.is_empty() && appeared {
             let _ = self
                 .owner
@@ -345,7 +338,7 @@ impl SettingsWindow {
                         total: model.spec().bytes,
                     },
                 };
-                self.translation.asked.insert(model, false);
+                self.translation.asked.insert(model, None);
             }
             Operation::Cancel => {
                 self.translation.asked.remove(&model);
@@ -377,7 +370,7 @@ impl SettingsWindow {
         &mut self,
         operation: Operation,
         model: ModelId,
-        result: Result<(), ModelError>,
+        result: Result<Option<u64>, ModelError>,
         _cx: &mut Context<Self>,
     ) {
         let failed = result
@@ -385,10 +378,15 @@ impl SettingsWindow {
             .err()
             .map(|error| self.i18n.text(refusal_key(error)));
         if operation == Operation::Fetch {
-            if failed.is_some() {
-                self.translation.asked.remove(&model);
-            } else if let Some(accepted) = self.translation.asked.get_mut(&model) {
-                *accepted = true;
+            match result {
+                Ok(Some(job)) => {
+                    self.translation
+                        .asked
+                        .entry(model)
+                        .and_modify(|asked| *asked = Some(job));
+                }
+                // Refused, or there already: no download of this window.
+                _ => drop(self.translation.asked.remove(&model)),
             }
         }
         let entry = self.translation.entry_mut(model);
@@ -1225,6 +1223,8 @@ mod tests {
         sent: Mutex<Vec<(Operation, ModelId)>>,
         refusals: Mutex<VecDeque<ModelError>>,
         looks: Mutex<usize>,
+        /// The number of the last download started.
+        jobs: Mutex<u64>,
     }
 
     impl FakeModels {
@@ -1235,6 +1235,7 @@ mod tests {
                     model,
                     installed: false,
                     partial: 0,
+                    installed_by: None,
                     work: Work::Idle,
                 })
                 .to_vec();
@@ -1246,8 +1247,17 @@ mod tests {
                 model,
                 installed,
                 partial,
+                installed_by: None,
                 work,
             };
+        }
+
+        /// The last download started puts the file of `model` there.
+        fn install(&self, model: ModelId) {
+            put_test_model(model, true);
+            self.say(model, true, 0, Work::Idle);
+            self.statuses.lock().unwrap()[slot(model)].installed_by =
+                Some(*self.jobs.lock().unwrap());
         }
 
         fn sent(&self) -> Vec<(Operation, ModelId)> {
@@ -1261,7 +1271,7 @@ mod tests {
             Ok(self.statuses.lock().unwrap().clone())
         }
 
-        fn operate(&self, operation: Operation, model: ModelId) -> Result<(), ModelError> {
+        fn operate(&self, operation: Operation, model: ModelId) -> Result<Option<u64>, ModelError> {
             self.sent.lock().unwrap().push((operation, model));
             if let Some(refusal) = self.refusals.lock().unwrap().pop_front() {
                 return Err(refusal);
@@ -1281,7 +1291,12 @@ mod tests {
                 Operation::Cancel => self.say(model, false, partial.max(1), Work::Idle),
                 Operation::Remove => self.say(model, false, 0, Work::Idle),
             }
-            Ok(())
+            if operation != Operation::Fetch {
+                return Ok(None);
+            }
+            let mut jobs = self.jobs.lock().unwrap();
+            *jobs += 1;
+            Ok(Some(*jobs))
         }
     }
 
@@ -1299,6 +1314,7 @@ mod tests {
                     model,
                     installed: entry.installed,
                     partial: u64::from(entry.partial),
+                    installed_by: None,
                     work: match &entry.state {
                         Model::Downloading { progress } => Work::Downloading(*progress),
                         _ => Work::Idle,
@@ -1317,10 +1333,23 @@ mod tests {
         work: Work,
         cx: &mut Context<SettingsWindow>,
     ) {
+        said_by(form, model, installed, partial, None, work, cx);
+    }
+
+    fn said_by(
+        form: &mut SettingsWindow,
+        model: ModelId,
+        installed: bool,
+        partial: u64,
+        installed_by: Option<u64>,
+        work: Work,
+        cx: &mut Context<SettingsWindow>,
+    ) {
         let mut all = statuses(form);
         all[slot(model)] = ModelStatus {
             model,
             installed,
+            installed_by,
             partial,
             work,
         };
@@ -1376,7 +1405,7 @@ mod tests {
 
     /// A download this window asked for, as the daemon reports it.
     fn downloading(form: &mut SettingsWindow, model: ModelId, cx: &mut Context<SettingsWindow>) {
-        form.translation.asked.insert(model, true);
+        form.translation.asked.insert(model, Some(1));
         let partial = u64::from(form.translation.entry(model).partial);
         said(form, model, false, partial, progress(), cx);
     }
@@ -1400,7 +1429,7 @@ mod tests {
             Ended::Installed => {
                 // The daemon named the file: it is on this test's disk.
                 put_test_model(model, true);
-                said(form, model, true, 0, Work::Idle, cx);
+                said_by(form, model, true, 0, Some(1), Work::Idle, cx);
             }
             Ended::Failed(failure) => said(form, model, false, 1, Work::Failed(failure), cx),
             Ended::Stopped => said(form, model, false, 1, Work::Idle, cx),
@@ -1623,13 +1652,12 @@ mod tests {
         with_models(&fake);
         let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
         ask_for(&form, ModelId::Plamo2b, cx);
-        // Cayenslate stops it, and later gets the same model itself.
-        fake.say(ModelId::Plamo2b, false, 1, Work::Idle);
+        // Cayenslate stops it and gets the same model itself at once: no look
+        // of this window falls between the two.
+        fake.operate(Operation::Cancel, ModelId::Plamo2b).unwrap();
+        fake.operate(Operation::Fetch, ModelId::Plamo2b).unwrap();
         look(&form, cx);
-        fake.say(ModelId::Plamo2b, false, 1, progress());
-        look(&form, cx);
-        put_test_model(ModelId::Plamo2b, true);
-        fake.say(ModelId::Plamo2b, true, 0, Work::Idle);
+        fake.install(ModelId::Plamo2b);
         look(&form, cx);
         form.read_with(cx, |form, _| {
             assert!(form.translation.entry(ModelId::Plamo2b).installed);
@@ -1648,8 +1676,7 @@ mod tests {
         fake.say(ModelId::Plamo8b, true, 0, Work::Idle);
         look(&form, cx);
         ask_for(&form, ModelId::Plamo2b, cx);
-        put_test_model(ModelId::Plamo2b, true);
-        fake.say(ModelId::Plamo2b, true, 0, Work::Idle);
+        fake.install(ModelId::Plamo2b);
         look(&form, cx);
         form.read_with(cx, |form, _| {
             assert_eq!(choice(form), (false, M::Plamo0_8b));
@@ -1663,8 +1690,14 @@ mod tests {
         with_models(&fake);
         let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
         ask_for(&form, ModelId::Plamo2b, cx);
+        // A look may see the file before the daemon names who installed it.
         put_test_model(ModelId::Plamo2b, true);
         fake.say(ModelId::Plamo2b, true, 0, Work::Idle);
+        look(&form, cx);
+        form.read_with(cx, |form, _| {
+            assert_eq!(choice(form), (false, M::Plamo0_8b))
+        });
+        fake.install(ModelId::Plamo2b);
         look(&form, cx);
         form.read_with(cx, |form, _| {
             assert_eq!(choice(form), (true, M::Plamo0_8b));

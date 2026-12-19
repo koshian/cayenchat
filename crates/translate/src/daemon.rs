@@ -29,12 +29,15 @@
 //! client. Nothing here writes a text anywhere.
 //!
 //! The daemon also owns the model files (D131, [`models`]). `models` answers
-//! one line per model: `<model> <installed 0|1> <partial bytes> <work>` with
+//! one line per model: `<model> <installed 0|1> <partial bytes>
+//! <installed by|-> <work>` with
 //! `-`, `downloading <done> <total>`, `verifying <done> <total>` or
 //! `failed <network|io|mismatch>` as the work. `fetch` starts the download on
 //! a thread of the daemon and answers at once; the daemon does not exit while
-//! one runs. `cancel` stops it, and `remove` stops it, releases the model and
-//! deletes its files, refusing with `in-use` (nothing removed) or `storage`.
+//! one runs. It answers the number of the download (nothing when the model is
+//! there), which `models` names as `installed by` when that one installed it.
+//! `cancel` stops it, and `remove` stops it, releases the model and deletes
+//! its files, refusing with `in-use` (nothing removed) or `storage`.
 
 use std::ffi::OsString;
 use std::io::{self, Read};
@@ -229,18 +232,15 @@ impl Daemon {
         }
     }
 
-    /// A request about one model's files, answered with nothing.
+    /// A request about one model's files, answered with the text of `act`.
     fn on_model<'a>(
         &'a self,
         model: &str,
-        act: impl FnOnce(&'a Self, ModelId) -> Result<(), Reason> + 'a,
+        act: impl FnOnce(&'a Self, ModelId) -> Result<String, Reason> + 'a,
     ) -> Result<Reply<'a>, Reason> {
         let model = ModelId::from_code(model).ok_or(Reason::BadInput)?;
         Ok(Box::new(move |_: &Peer| {
-            act(self, model).map(|()| Answer {
-                tag: None,
-                text: String::new(),
-            })
+            act(self, model).map(|text| Answer { tag: None, text })
         }))
     }
 
@@ -289,16 +289,18 @@ impl Service for Daemon {
                     text: models::statuses_to_text(&self.models.statuses()),
                 })
             }))),
-            [PROTOCOL, "fetch", model] => {
-                Ok(self.on_model(model, |this, model| this.models.fetch(model)))
-            }
+            [PROTOCOL, "fetch", model] => Ok(self.on_model(model, |this, model| {
+                let job = this.models.fetch(model)?;
+                Ok(job.map_or_else(String::new, |job| job.to_string()))
+            })),
             [PROTOCOL, "cancel", model] => Ok(self.on_model(model, |this, model| {
                 this.models.cancel(model);
-                Ok(())
+                Ok(String::new())
             })),
             [PROTOCOL, "remove", model] => Ok(self.on_model(model, |this, model| {
                 this.models
-                    .remove(model, |limit| this.release_within(model, Some(limit)))
+                    .remove(model, |limit| this.release_within(model, Some(limit)))?;
+                Ok(String::new())
             })),
             [PROTOCOL, "settings", model, device] => Ok(
                 match (
@@ -650,25 +652,36 @@ impl Client {
     /// done. Returns as soon as the work has begun; [`Client::models`] shows
     /// its progress. A model that is being got is not got twice, and an
     /// interrupted or failed download is continued.
-    pub fn fetch_model(&self, model: ModelId) -> Result<(), ModelError> {
-        self.on_model("fetch", model)
+    /// Returns the number of the download (the running one when it joined
+    /// it), which [`ModelStatus::installed_by`] names once it installed the
+    /// model; `None` when the model is there already.
+    pub fn fetch_model(&self, model: ModelId) -> Result<Option<u64>, ModelError> {
+        let answer = self.on_model("fetch", model)?;
+        if answer.is_empty() {
+            return Ok(None);
+        }
+        answer.parse().map(Some).map_err(|_| {
+            ModelError::Daemon(Error::Engine(
+                "the translation daemon's answer was not understood".into(),
+            ))
+        })
     }
 
     /// Stops the download of `model`. What was fetched stays.
     pub fn cancel_model(&self, model: ModelId) -> Result<(), ModelError> {
-        self.on_model("cancel", model)
+        self.on_model("cancel", model).map(drop)
     }
 
     /// Deletes the files of `model` (a partial one too) once the daemon has
     /// let go of it. [`ModelError::InUse`] says that nothing was removed.
     pub fn remove_model(&self, model: ModelId) -> Result<(), ModelError> {
-        self.on_model("remove", model)
+        self.on_model("remove", model).map(drop)
     }
 
-    fn on_model(&self, operation: &str, model: ModelId) -> Result<(), ModelError> {
+    fn on_model(&self, operation: &str, model: ModelId) -> Result<String, ModelError> {
         let message = format!("{PROTOCOL} {operation} {}\n", model.code());
         self.exchange_raw(message.as_bytes(), &CancelToken::new(), None)
-            .map(drop)
+            .map(|received| received.text)
             .map_err(Called::into_model_error)
     }
 

@@ -36,7 +36,9 @@ pub enum Operation {
 /// The daemon's model calls, so that a host's tests can stand in for it.
 pub trait Service: Send + Sync + 'static {
     fn models(&self) -> Result<Vec<ModelStatus>, Error>;
-    fn operate(&self, operation: Operation, model: ModelId) -> Result<(), ModelError>;
+    /// A [`Operation::Fetch`] answers the number of the download
+    /// ([`Client::fetch_model`]), the others `None`.
+    fn operate(&self, operation: Operation, model: ModelId) -> Result<Option<u64>, ModelError>;
 }
 
 impl Service for Client {
@@ -44,11 +46,11 @@ impl Service for Client {
         Client::models(self)
     }
 
-    fn operate(&self, operation: Operation, model: ModelId) -> Result<(), ModelError> {
+    fn operate(&self, operation: Operation, model: ModelId) -> Result<Option<u64>, ModelError> {
         match operation {
             Operation::Fetch => self.fetch_model(model),
-            Operation::Cancel => self.cancel_model(model),
-            Operation::Remove => self.remove_model(model),
+            Operation::Cancel => self.cancel_model(model).map(|()| None),
+            Operation::Remove => self.remove_model(model).map(|()| None),
         }
     }
 }
@@ -62,9 +64,6 @@ pub struct Follow {
     again: bool,
     /// A timer for the next look of a running download is set.
     waiting: bool,
-    /// A request was answered while the look on its way ran: that look may
-    /// show the models as they were before it, and is dropped.
-    outdated: bool,
     /// Per model, when the last request of this window to the daemon is over:
     /// the next one waits for it, so they reach the daemon in the order they
     /// were made (a stop right after a start must not get there first).
@@ -124,11 +123,8 @@ fn looked<V: 'static>(
     let follow = (host.follow)(this);
     follow.in_flight = false;
     let again = std::mem::take(&mut follow.again);
-    let outdated = std::mem::take(&mut follow.outdated);
     let mut watching = false;
     match result {
-        // Another look follows (`again`).
-        Ok(_) if outdated => {}
         Ok(statuses) => {
             watching = (host.apply)(this, statuses, cx);
             cx.notify();
@@ -158,6 +154,10 @@ fn watch<V: 'static>(this: &mut V, service: Arc<dyn Service>, host: Host<V>, cx:
     .detach();
 }
 
+/// The host's end of a request: what was asked and the daemon's answer
+/// ([`Service::operate`]).
+pub type Done<V> = fn(&mut V, Operation, ModelId, Result<Option<u64>, ModelError>, &mut Context<V>);
+
 /// Sends `operation` for `model` on a thread of the executor, after this
 /// window's earlier requests for the model, then calls `done` with the outcome
 /// and looks at the daemon again.
@@ -167,7 +167,7 @@ pub fn operate<V: 'static>(
     operation: Operation,
     model: ModelId,
     host: Host<V>,
-    done: fn(&mut V, Operation, ModelId, Result<(), ModelError>, &mut Context<V>),
+    done: Done<V>,
     cx: &mut Context<V>,
 ) {
     let (over, next) = oneshot::channel();
@@ -187,8 +187,6 @@ pub fn operate<V: 'static>(
             log::warn!("translation model {operation:?} {}: {error}", model.code());
         }
         let _ = this.update(cx, |this, cx| {
-            let follow = (host.follow)(this);
-            follow.outdated = follow.in_flight;
             done(this, operation, model, result, cx);
             cx.notify();
             refresh(this, service, host, cx);
@@ -215,9 +213,9 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn operate(&self, operation: Operation, model: ModelId) -> Result<(), ModelError> {
+        fn operate(&self, operation: Operation, model: ModelId) -> Result<Option<u64>, ModelError> {
             self.sent.lock().unwrap().push((operation, model));
-            Ok(())
+            Ok(None)
         }
     }
 
@@ -236,57 +234,6 @@ mod tests {
             follow: |view| &mut view.follow,
             apply: |_, _, _| false,
         }
-    }
-
-    /// After a request is answered, only looks that began after the daemon
-    /// had it are shown: a window relies on that to tell that an accepted
-    /// download is over.
-    #[gpui::test]
-    fn a_look_from_before_a_request_is_not_shown_after_its_answer(cx: &mut TestAppContext) {
-        struct Counting {
-            follow: Follow,
-            shown: usize,
-        }
-        impl gpui::Render for Counting {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
-                gpui::div()
-            }
-        }
-        let service: Arc<dyn Service> = Arc::new(Slow {
-            sent: Mutex::default(),
-        });
-        let (view, cx) = cx.add_window_view(|_: &mut Window, _| Counting {
-            follow: Follow::default(),
-            shown: 0,
-        });
-        let host = Host::<Counting> {
-            follow: |view| &mut view.follow,
-            apply: |view, _, _| {
-                view.shown += 1;
-                false
-            },
-        };
-        // A look is on its way while the request is answered.
-        view.update(cx, |view, cx| {
-            view.follow.in_flight = true;
-            operate(
-                view,
-                service.clone(),
-                Operation::Fetch,
-                ModelId::ALL[0],
-                host,
-                |_, _, _, _, _| {},
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        // It comes back: not shown, and the one that follows is.
-        view.update(cx, |view, cx| {
-            looked(view, Ok(Vec::new()), service.clone(), host, cx);
-            assert_eq!(view.shown, 0);
-        });
-        cx.run_until_parked();
-        view.read_with(cx, |view, _| assert_eq!(view.shown, 1));
     }
 
     #[gpui::test(iterations = 40)]

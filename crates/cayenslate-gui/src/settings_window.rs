@@ -308,7 +308,7 @@ impl SettingsView {
         &mut self,
         operation: Operation,
         model: ModelId,
-        result: Result<(), ModelError>,
+        result: Result<Option<u64>, ModelError>,
         cx: &mut Context<Self>,
     ) {
         let i18n = self.i18n(cx);
@@ -320,8 +320,8 @@ impl SettingsView {
         match result {
             Err(error) => entry.state = ModelState::RemovalFailed(i18n.text(refusal_key(&error))),
             // What was refused before is settled.
-            Ok(()) if operation != Operation::Fetch => entry.state = ModelState::Idle,
-            Ok(()) => {}
+            Ok(_) if operation != Operation::Fetch => entry.state = ModelState::Idle,
+            Ok(_) => {}
         }
     }
 

@@ -19,7 +19,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::CancelToken;
 use crate::download::{self, DownloadError, Phase, Progress, Verified};
@@ -74,6 +74,9 @@ pub struct ModelStatus {
     pub installed: bool,
     /// Bytes of an interrupted download that a new one continues.
     pub partial: u64,
+    /// The number [`Client::fetch_model`](super::Client::fetch_model)
+    /// answered for the download of this daemon that installed the file.
+    pub installed_by: Option<u64>,
     pub work: Work,
 }
 
@@ -92,16 +95,18 @@ impl ModelStatus {
             Work::Failed(failure) => format!("failed {}", failure.code()),
         };
         format!(
-            "{} {} {} {work}\n",
+            "{} {} {} {} {work}\n",
             self.model.code(),
             u8::from(self.installed),
-            self.partial
+            self.partial,
+            self.installed_by
+                .map_or_else(|| "-".to_owned(), |job| job.to_string()),
         )
     }
 
     fn from_line(line: &str) -> Option<Self> {
         let fields: Vec<&str> = line.split(' ').collect();
-        let [model, installed, partial, work @ ..] = &fields[..] else {
+        let [model, installed, partial, installed_by, work @ ..] = &fields[..] else {
             return None;
         };
         let progress = |phase, done: &str, total: &str| {
@@ -126,6 +131,10 @@ impl ModelStatus {
                 _ => return None,
             },
             partial: partial.parse().ok()?,
+            installed_by: match *installed_by {
+                "-" => None,
+                job => Some(job.parse().ok()?),
+            },
             work,
         })
     }
@@ -213,6 +222,8 @@ struct Jobs {
     entries: HashMap<ModelId, Entry>,
     /// Models whose files are being removed: nothing else starts on them.
     removing: HashSet<ModelId>,
+    /// The last download that installed each model.
+    installed_by: HashMap<ModelId, u64>,
 }
 
 impl Jobs {
@@ -240,10 +251,19 @@ pub(super) struct Models {
 
 impl Models {
     pub(super) fn new(directory: PathBuf, source: Source) -> Self {
+        // Downloads are numbered from the time the daemon started, so a
+        // number a window kept does not name one of a later daemon.
+        let next = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos() as u64);
+        let jobs = Jobs {
+            next,
+            ..Jobs::default()
+        };
         Self {
             directory,
             source,
-            jobs: Mutex::default(),
+            jobs: Mutex::new(jobs),
             busy: OnceLock::new(),
         }
     }
@@ -267,10 +287,12 @@ impl Models {
             .into_iter()
             .map(|model| {
                 let store = self.store(model);
+                let installed = store.is_installed();
                 ModelStatus {
                     model,
-                    installed: store.is_installed(),
+                    installed,
                     partial: store.partial_bytes(),
+                    installed_by: jobs.installed_by.get(&model).copied().filter(|_| installed),
                     work: jobs.entries.get(&model).map_or(Work::Idle, |e| e.work),
                 }
             })
@@ -280,22 +302,24 @@ impl Models {
     /// Starts getting `model` on a thread of its own, unless it is there or
     /// being got already (a second request joins the first: one download).
     /// A failed earlier one is started again, from the partial file.
-    pub(super) fn fetch(self: &Arc<Self>, model: ModelId) -> Result<(), Reason> {
+    /// Returns the number of the download, none when the model is there.
+    pub(super) fn fetch(self: &Arc<Self>, model: ModelId) -> Result<Option<u64>, Reason> {
         let store = self.store(model);
         let total = store.spec().bytes;
         let mut jobs = self.jobs();
         if jobs.removing.contains(&model) {
             return Err(Reason::InUse);
         }
-        if matches!(
-            jobs.entries.get(&model),
-            Some(Entry {
-                work: Work::Downloading(_),
-                ..
-            })
-        ) || store.is_installed()
+        if let Some(Entry {
+            id,
+            work: Work::Downloading(_),
+            ..
+        }) = jobs.entries.get(&model)
         {
-            return Ok(());
+            return Ok(Some(*id));
+        }
+        if store.is_installed() {
+            return Ok(None);
         }
         let id = jobs.next;
         jobs.next += 1;
@@ -324,7 +348,7 @@ impl Models {
             jobs.entries.remove(&model);
             return Err(Reason::Storage);
         }
-        Ok(())
+        Ok(Some(id))
     }
 
     /// Runs `act` unless the files of `model` are being removed, which
@@ -389,7 +413,12 @@ impl Models {
             return;
         }
         match result {
-            Ok(()) | Err(DownloadError::Cancelled) => {
+            // Told only now, with the default model saved.
+            Ok(()) => {
+                jobs.installed_by.insert(model, id);
+                jobs.entries.remove(&model);
+            }
+            Err(DownloadError::Cancelled) => {
                 jobs.entries.remove(&model);
             }
             Err(error) => {

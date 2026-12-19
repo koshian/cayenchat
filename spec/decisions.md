@@ -109,10 +109,10 @@ not read while an external server is chosen.
 Stage 2 (#1692, the model files): the daemon also gets, checks and removes
 the model files, so both products ask one place and neither touches the files.
 `models` answers one line per model (is the finished file there, bytes of a
-partial one, and the daemon's own work: `-`, `downloading`, `verifying` or
-`failed network|io|mismatch`), read from the directory each time, so a file
-made or removed by the other product, an older build or by hand is seen at
-once. `fetch <model>` (after the user agreed to the license in a GUI) starts
+partial one, the number of the download that installed it, and the daemon's
+own work: `-`, `downloading`, `verifying` or `failed network|io|mismatch`),
+read from the directory each time, so a file made or removed by the other
+product, an older build or by hand is seen at once. `fetch <model>` (after the user agreed to the license in a GUI) starts
 `download::download` on a thread of the daemon and answers at once; a second
 `fetch` of a model being got joins it (one download, one progress), an
 interrupted or failed one is continued with a `Range` request, and the file
@@ -137,9 +137,12 @@ text stay in the GUIs. The first model installed on the machine becomes the
 daemon's default model when its download ends, decided once under the install
 lock whether or not a window watches; the GUIs read it back. The first
 setup's switch stays in CayenChat's settings and goes on only for a download
-that CayenChat itself asked for while no other model is installed (D106); its
-request ends when an accepted download is no longer running, however it ended,
-so a window drops a look that was on its way when a request was answered. Not
+that CayenChat itself asked for while no other model is installed (D106).
+`fetch` answers the number of the download (the running one when it joins it,
+nothing when the model is there; numbers start from the daemon's start time),
+and `models` names it once that download installed the file and the default
+model is saved. A window takes only that number as its own, so a download
+that was stopped and begun again elsewhere between two looks is not. Not
 done: moving the settings of an external server.
 
 The devices of both clients' translations are the daemon's (they use

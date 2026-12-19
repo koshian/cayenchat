@@ -320,6 +320,7 @@ mod tests {
             model: cayenchat_translate::ModelId::Plamo0_8b,
             installed,
             partial,
+            installed_by: None,
             work,
         }
     }

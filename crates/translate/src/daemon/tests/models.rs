@@ -169,6 +169,7 @@ fn the_model_list_is_read_back_whole() {
             model,
             installed: i == 1,
             partial: i as u64 * 7,
+            installed_by: (i == 1).then_some(u64::MAX),
             work: match i {
                 0 => Work::Idle,
                 1 => Work::Downloading(download::Progress {
@@ -185,10 +186,10 @@ fn the_model_list_is_read_back_whole() {
     assert_eq!(statuses_from_text(&text), Some(statuses));
     for bad in [
         "",
-        "0.8b 1 0 -\n",
-        "0.8b 2 0 -\n2b 0 0 -\n8b 0 0 -\n31b 0 0 -\n",
-        "0.8b 0 0 failed oops\n2b 0 0 -\n8b 0 0 -\n31b 0 0 -\n",
-        "0.8b 0 0 -\n0.8b 0 0 -\n8b 0 0 -\n31b 0 0 -\n",
+        "0.8b 1 0 - -\n",
+        "0.8b 2 0 - -\n2b 0 0 - -\n8b 0 0 - -\n31b 0 0 - -\n",
+        "0.8b 0 0 - failed oops\n2b 0 0 - -\n8b 0 0 - -\n31b 0 0 - -\n",
+        "0.8b 0 0 - -\n0.8b 0 0 - -\n8b 0 0 - -\n31b 0 0 - -\n",
     ] {
         assert_eq!(statuses_from_text(bad), None, "{bad:?}");
     }
@@ -206,6 +207,7 @@ fn a_model_is_downloaded_verified_and_installed_by_the_daemon() {
             model: MODEL,
             installed: false,
             partial: 0,
+            installed_by: None,
             work: Work::Idle
         }
     );
@@ -224,13 +226,14 @@ fn clients_getting_the_same_model_share_one_download() {
     let gate = Arc::new(Gate::default());
     let daemon = serving(&gate, KEPT);
     let (first, second) = (daemon.client(), daemon.client());
-    first.fetch_model(MODEL).unwrap();
+    let job = first.fetch_model(MODEL).unwrap();
     until(|| matches!(status(&second).work, Work::Downloading(p) if p.done > 0));
     // The other product asks while it runs, and sees its progress.
-    second.fetch_model(MODEL).unwrap();
+    assert_eq!(second.fetch_model(MODEL).unwrap(), job);
     assert!(matches!(status(&second).work, Work::Downloading(_)));
     gate.open();
     until(|| installed(&first) && installed(&second));
+    until(|| status(&first).installed_by == job);
     assert_eq!(gate.requests.load(Ordering::SeqCst), 1);
     assert_eq!(fs::read(store(&daemon).path()).unwrap(), body());
 }
@@ -282,7 +285,7 @@ fn a_cancelled_download_keeps_what_it_got_and_is_resumed() {
     let gate = Arc::new(Gate::default());
     let daemon = serving(&gate, KEPT);
     let client = daemon.client();
-    client.fetch_model(MODEL).unwrap();
+    let first = client.fetch_model(MODEL).unwrap();
     until(|| status(&client).partial > 100);
     client.cancel_model(MODEL).unwrap();
     let stopped = status(&client);
@@ -297,8 +300,10 @@ fn a_cancelled_download_keeps_what_it_got_and_is_resumed() {
     let kept = status(&client).partial;
     assert!(kept > 0 && kept < SIZE as u64);
     gate.open();
-    client.fetch_model(MODEL).unwrap();
-    until(|| installed(&client));
+    let second = client.fetch_model(MODEL).unwrap();
+    assert_ne!(first, second, "a new download has a number of its own");
+    until(|| status(&client).installed_by == second);
+    assert_eq!(client.fetch_model(MODEL).unwrap(), None);
     assert_eq!(fs::read(store(&daemon).path()).unwrap(), body());
     let starts = gate.starts.lock().unwrap().clone();
     assert_eq!(starts.len(), 2);
