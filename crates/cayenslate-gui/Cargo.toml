@@ -23,6 +23,7 @@ assets = [
   ["target/release/cayenslate", "usr/lib/cayenslate/", "755"],
   ["target/release/cayenslated", "usr/lib/cayenslate/", "755"],
   ["../../assets/linux/cayenslate.desktop", "usr/share/applications/", "644"],
+  ["../../assets/icons/cayenslate.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
   ["../../LICENSE", "usr/share/doc/cayenslate/", "644"],
   ["../../THIRD_PARTY_NOTICES.md", "usr/share/doc/cayenslate/", "644"],
   ["../../THIRD_PARTY_LICENSES.html", "usr/share/doc/cayenslate/", "644"],
@@ -38,6 +39,7 @@ assets = [
   ["target/release/cayenslate", "usr/lib/cayenslate/", "755"],
   ["target/release/cayenslated", "usr/lib/cayenslate/", "755"],
   ["../../assets/linux/cayenslate.desktop", "usr/share/applications/", "644"],
+  ["../../assets/icons/cayenslate.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
   ["../../LICENSE", "usr/share/doc/cayenslate-test/", "644"],
   ["../../THIRD_PARTY_NOTICES.md", "usr/share/doc/cayenslate-test/", "644"],
   ["../../THIRD_PARTY_LICENSES.html", "usr/share/doc/cayenslate-test/", "644"],
@@ -67,6 +69,8 @@ gpui-component = { version = "=0.9.1", default-features = false }
 gpui-kit-assets = { version = "=0.9.1", default-features = false }
 futures-channel = "0.3"
 futures-util.workspace = true
+# Decodes the X11 window icon.
+image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
 
 [target.'cfg(target_os = "freebsd")'.dependencies]
@@ -78,6 +82,9 @@ gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 gpui = { workspace = true, features = ["windows-manifest"] }
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+embed-resource = "3"
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

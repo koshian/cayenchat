@@ -42,6 +42,11 @@ additionally under the MIT License. The upstream LICENSE, with both texts, is
 retained verbatim in `licenses/LUCIDE-ISC.txt`; the icons in use are listed in
 `assets/icons/ui/README.md`.
 
+Cayenslate's app icon (`assets/icons/cayenslate.svg` and the images generated
+from it, in every Cayenslate package) includes the glyph of Lucide's
+`languages` icon, under the ISC License (`licenses/LUCIDE-ISC.txt`). This icon
+is not among those derived from Feather.
+
 The experimental translation (in every package, run by the daemon
 `cayenslated`) links [llama.cpp](https://github.com/ggml-org/llama.cpp) through
 the `llama-cpp-2` and `llama-cpp-sys-2` crates, which compile it. llama.cpp is

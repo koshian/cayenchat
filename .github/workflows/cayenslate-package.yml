@@ -145,7 +145,7 @@ jobs:
           done
           # Nothing of CayenChat's: the package must install beside it.
           contents=$(dpkg-deb -c "$PACKAGE.deb")
-          for wanted in ./usr/lib/cayenslate/cayenslate ./usr/lib/cayenslate/cayenslate-gui ./usr/lib/cayenslate/cayenslated; do
+          for wanted in ./usr/lib/cayenslate/cayenslate ./usr/lib/cayenslate/cayenslate-gui ./usr/lib/cayenslate/cayenslated ./usr/share/icons/hicolor/scalable/apps/cayenslate.svg; do
             grep -q " $wanted\$" <<<"$contents" || { echo "::error::the package has no $wanted"; exit 1; }
           done
           if grep -E ' \./usr/(bin|share/cayenchat|lib/cayenchat)/' <<<"$contents"; then
@@ -424,6 +424,7 @@ jobs:
           done
           cp LICENSE THIRD_PARTY_NOTICES.md THIRD_PARTY_LICENSES.html "$APP/Contents/Resources/"
           cp -R licenses "$APP/Contents/Resources/licenses"
+          cp crates/cayenslate-gui/resources/macos/Cayenslate.icns "$APP/Contents/Resources/"
 
           cat > "$APP/Contents/Info.plist" <<EOF_PLIST
           <?xml version="1.0" encoding="UTF-8"?>
@@ -438,6 +439,8 @@ jobs:
             <string>${IDENTIFIER}</string>
             <key>CFBundleExecutable</key>
             <string>cayenslate-gui</string>
+            <key>CFBundleIconFile</key>
+            <string>Cayenslate</string>
             <key>CFBundlePackageType</key>
             <string>APPL</string>
             <key>CFBundleShortVersionString</key>
