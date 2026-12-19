@@ -65,6 +65,13 @@ pub fn poll(
             Item::Value(Value::Network(info))
             | Item::Change(Change::Set(Value::Network(info)))
             | Item::Change(Change::NetworkAdded(info)) => info.name = label(info.id),
+            // A conversation that appears later (a join, a new private
+            // chat) gets the same members and lines as the first ones; its
+            // current values are queued after this batch. Over the detail
+            // limit it stays without them.
+            Item::Change(Change::ConversationAdded(info)) => {
+                state.follow(subscription, info.id, MAX_SYNC_LINES);
+            }
             _ => {}
         }
     }

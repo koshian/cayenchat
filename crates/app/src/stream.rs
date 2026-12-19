@@ -559,6 +559,7 @@ impl Hub {
                 item: Item::Value(value),
                 counted: true,
             }));
+        subscriber.wake_up();
         true
     }
 
@@ -2127,6 +2128,19 @@ mod tests {
         ));
         // The sync that is already queued is not news.
         assert_eq!(woken.load(Ordering::SeqCst), 0);
+        // Widening to a conversation queues its values: news.
+        let narrow = state.subscribe(&Scope::default()).unwrap();
+        let counter = woken.clone();
+        state.watch_subscription(
+            narrow,
+            std::sync::Arc::new(move || {
+                counter.fetch_add(10, Ordering::SeqCst);
+            }),
+        );
+        assert!(state.follow(narrow, CHANNEL, 1));
+        assert_eq!(woken.load(Ordering::SeqCst), 10);
+        state.unsubscribe(narrow);
+        woken.store(0, Ordering::SeqCst);
         state.set_topic_for(NETWORK, CHANNEL, "topic");
         assert!(woken.load(Ordering::SeqCst) > 0);
         // Never polled, the queue overflows: it is cut off, and told so.
