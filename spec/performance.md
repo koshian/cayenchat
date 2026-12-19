@@ -195,6 +195,16 @@ is skipped by the existing logging gate; it checks that carrying the resolved
 ID adds no cost to the default receive path. The opt-in log path is covered by
 the file-output regression tests, not by this timing.
 
+### Shared session runtime (#1720)
+
+Three headless release runs of the same test on Linux x86_64 with
+`rustc 1.99.1` measured the 256-event batch at 2,622.1, 1,738.1 and
+1,745.3 µs (median of run medians 1,745.3 µs). Two runs fall within the
+previous 1,707.6–1,806.4 µs range; the first was higher. This is not paired
+against a fresh parent build, so the first-run spread remains unexplained.
+The batch limit and event order are unchanged; these runs check the extracted
+runtime receive path against the existing event-batch baseline.
+
 ### Scenarios and load
 
 Defaults: 10 channels (`#perf00`–`#perf09`), 50 NAMES entries each, 10 s
