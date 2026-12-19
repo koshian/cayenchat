@@ -3001,7 +3001,7 @@ fn a_reconnect_recovers_missed_lines_after_the_disconnect_line(cx: &mut TestAppC
                 "A",
                 "Disconnected: connection reset",
                 "D",
-                super::HISTORY_GAP_NOTE,
+                cayenchat_runtime::events::HISTORY_GAP_NOTE,
                 "alice: while you were away",
             ]
         );

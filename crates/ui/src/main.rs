@@ -131,8 +131,8 @@ use cayenchat_app::{
 };
 use cayenchat_irc_core::{
     CaseMapping, ChannelActivityKind, Connection, ConnectionConfig, Event, HistoryMessage,
-    HistoryResume, MemberCommand, MessageReference, OpRegainStatus, RealNameFailure, WhoisInfo,
-    WireDirection, valid_channel,
+    MemberCommand, MessageReference, OpRegainStatus, RealNameFailure, WhoisInfo, WireDirection,
+    valid_channel,
 };
 use cayenchat_model::{
     ConversationId, Member, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display, names,
@@ -141,6 +141,7 @@ use cayenchat_runtime::connection::{
     channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options, nick_collision,
     sasl_mechanism, saved_connection_secrets,
 };
+use cayenchat_runtime::host::{startup_profiles, superseded_rosters};
 use cayenchat_runtime::session::AfterEnd;
 use cayenchat_storage::{
     Appearance, ChannelLook, ChannelNumberModifier, CredentialError, CredentialStore, Language,
@@ -272,29 +273,6 @@ fn join_command_channels(command: &str) -> Vec<&str> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// Positions in `batch` of member lists that a later member list of the same
-/// channel in the batch replaces. A change of case mapping can make the same
-/// name another conversation, so no member list is dropped across one.
-fn superseded_rosters(batch: &[Event]) -> std::collections::HashSet<usize> {
-    let mut later = std::collections::HashSet::new();
-    let mut superseded = std::collections::HashSet::new();
-    for (index, event) in batch.iter().enumerate().rev() {
-        match event {
-            Event::Roster(cayenchat_irc_core::RosterEvent::Names { channel, .. }) => {
-                if !later.insert(channel.as_str()) {
-                    superseded.insert(index);
-                }
-            }
-            Event::Connection(cayenchat_irc_core::ConnectionEvent::NameRule(_))
-            | Event::Connection(cayenchat_irc_core::ConnectionEvent::TransportConnected) => {
-                later.clear()
-            }
-            _ => {}
-        }
-    }
-    superseded
 }
 
 actions!(
@@ -517,17 +495,6 @@ fn saved_connection_config_read(
     })
 }
 
-/// The IDs of the servers marked to connect at startup, in tree order. The
-/// credential store is not read here: that waits until the window has been
-/// drawn (`connect_at_startup`).
-fn startup_connections(settings: &Settings) -> Vec<String> {
-    settings
-        .ordered_servers()
-        .filter(|profile| profile.connect_on_startup)
-        .map(|profile| profile.id.clone())
-        .collect()
-}
-
 /// The keys of the secrets saved for profiles that no longer exist. New
 /// profiles have fresh IDs even if cleanup fails or a removal has not been
 /// saved yet.
@@ -674,34 +641,16 @@ impl ChatWindow {
                     })
                     .is_some();
                 let action = kind.is_action().then(|| shown.to_owned());
-                TimelineLine {
+                cayenchat_runtime::events::history_timeline_line(
+                    message,
+                    action,
+                    found.ranges,
                     attention,
-                    action: action.is_some(),
-                    text: match action {
-                        Some(action) => action,
-                        None if message.notice => format!("[NOTICE] {}", message.text),
-                        None => message.text,
-                    },
-                    sender: message.sender,
-                    notice: message.notice,
-                    meta: MessageMeta {
-                        highlights: found.ranges,
-                        ..irc_message_meta(
-                            message.server_time,
-                            message.msgid.as_deref(),
-                            message.account.as_deref(),
-                            Provenance::Replayed,
-                        )
-                    },
-                }
+                )
             })
             .collect()
     }
 }
-
-/// Shown where a reconnect recovered only the most recent missed lines of a
-/// channel; like other channel activity, in English.
-const HISTORY_GAP_NOTE: &str = "Some messages sent while disconnected are not shown.";
 
 /// Message rows between the top of the channel log and the first visible row
 /// within which scrolling asks for older history.
@@ -1397,35 +1346,22 @@ impl ChatWindow {
         let i18n = Localizer::new(saved.language);
         cx.set_global(input::menu_labels(&i18n));
         // Every configured server is a network in the tree, connected or not.
-        let mut sessions = HashMap::new();
-        let mut networks = Vec::new();
-        for (index, profile) in saved.ordered_servers().enumerate() {
-            let id = NetworkId(index as u32 + 1);
-            sessions.insert(id, ServerSession::new(profile.id.clone()));
-            networks.push(NetworkConfig {
-                id,
-                name: profile.host.clone(),
-                channels: profile.channels(),
-                name_rule: CaseMapping::default().rule(),
-            });
-        }
-        let next_network_id = networks.len() as u32 + 1;
+        let cayenchat_runtime::host::Configured {
+            sessions,
+            state,
+            conversation_ids,
+        } = cayenchat_runtime::host::configured_networks(&saved);
+        let next_network_id = sessions.len() as u32 + 1;
         let network_of = |profile_id: &str| {
             sessions
                 .iter()
                 .find(|(_, session)| session.profile_id == profile_id)
                 .map(|(id, _)| *id)
         };
-        let startup_connections = startup_connections(&saved)
+        let startup_connections = startup_profiles(&saved)
             .into_iter()
             .filter_map(|profile| network_of(&profile))
             .collect();
-        let mut conversation_ids = irc_events::ConversationIds::empty();
-        let channel_ids = networks
-            .iter()
-            .flat_map(|net| conversation_ids.initial_channels(net))
-            .collect();
-        let state = AppState::with_networks_and_ids(networks, channel_ids);
         let placeholder = draft_placeholder(&i18n, saved.send_key);
         let selection = state.selection();
         let draft_input =
@@ -1723,34 +1659,17 @@ impl ChatWindow {
         let networks: Vec<_> = self.sessions.keys().copied().collect();
         let mut closing = Vec::new();
         for network in networks {
-            // Logged before the channels are left, with the QUIT text sent.
-            let reason = self.sessions.get(&network).and_then(|session| {
-                session
-                    .active_config
-                    .as_ref()
-                    .map(ConnectionConfig::wire_quit_message)
-            });
-            let registered = self.state.is_online(network);
-            if let Some(connection) = self
-                .sessions
-                .get_mut(&network)
-                .and_then(ServerSession::close)
-            {
-                if registered && let Some(reason) = reason {
-                    self.log_own_quit(network, &reason);
-                }
-                closing.push(connection);
+            let Some(quitting) = self.sessions.get_mut(&network).and_then(|session| {
+                cayenchat_runtime::host::close_for_quit(session, &self.state, network)
+            }) else {
+                continue;
+            };
+            if let Some(reason) = &quitting.logged_reason {
+                self.log_own_quit(network, reason);
             }
+            closing.push(quitting.connection);
         }
-        // The UI no longer drains events and the queues may be full, so ask
-        // the workers directly.
-        for connection in &closing {
-            connection.shutdown();
-        }
-        let deadline = std::time::Instant::now() + cayenchat_irc_core::QUIT_WAIT;
-        for connection in closing {
-            connection.wait_closed(deadline.saturating_duration_since(std::time::Instant::now()));
-        }
+        cayenchat_runtime::host::flush_quits(&closing);
     }
 
     /// Remembers where the window is, for the next layout write.
@@ -3187,23 +3106,13 @@ impl ChatWindow {
     fn reconnect_config(&self, network: NetworkId) -> Option<ConnectionConfig> {
         let session = self.sessions.get(&network)?;
         let mut config = session.active_config.clone()?;
-        config.history_targets_since = session.disconnected_at;
-        config.resume_history = self
-            .state
-            .history_resume(network)
-            .into_iter()
-            .map(|resume| HistoryResume {
-                channel: self
-                    .conversation_ids
-                    .resume_name(network, resume.conversation)
-                    .unwrap_or(&resume.name)
-                    .to_owned(),
-                after: MessageReference {
-                    msgid: resume.native_id.map(|id| id.as_str().to_owned()),
-                    time: resume.timestamp.map(Timestamp::to_system_time),
-                },
-            })
-            .collect();
+        cayenchat_runtime::host::resume_history(
+            &mut config,
+            session,
+            &self.state,
+            &self.conversation_ids,
+            network,
+        );
         Some(config)
     }
 

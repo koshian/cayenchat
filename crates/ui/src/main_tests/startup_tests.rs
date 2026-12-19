@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{connection_config, forget_removed_profiles, startup_connections};
+use super::{connection_config, forget_removed_profiles, startup_profiles};
 use cayenchat_storage::{
     CredentialBackendKind, CredentialStore, Secret, SecretKey, Settings, credentials::MemoryBackend,
 };
@@ -16,7 +16,7 @@ fn startup_uses_only_saved_credentials() {
     settings.add_server(cayenchat_storage::PRESETS[0].host);
     settings.selected_profile_mut().unwrap().nickname = "alice".into();
     settings.selected_profile_mut().unwrap().username = "ident".into();
-    assert!(startup_connections(&settings).is_empty());
+    assert!(startup_profiles(&settings).is_empty());
     let config_of = |settings: &Settings| {
         super::saved_connection_config(
             settings.selected_profile().unwrap(),
@@ -53,7 +53,7 @@ fn startup_uses_only_saved_credentials() {
     profile.set_server_password_saved(true);
     profile.set_sasl_password_saved(true);
     assert_eq!(
-        startup_connections(&settings),
+        startup_profiles(&settings),
         [settings.selected_server.clone()]
     );
     let (config, missing) = config_of(&settings).unwrap();
@@ -84,7 +84,7 @@ fn every_server_marked_for_startup_connects_with_its_own_identity() {
     preset.connect_on_startup = true;
     let store = memory_store();
     // Tree order: the order the servers were added.
-    let hosts: Vec<_> = startup_connections(&settings)
+    let hosts: Vec<_> = startup_profiles(&settings)
         .iter()
         .map(|id| {
             let profile = settings.profile(id).unwrap();
