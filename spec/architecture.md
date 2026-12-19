@@ -192,6 +192,7 @@ holds whatever the stream is doing, even when it has already ended (a cut-off
 or the size cap) while a large frame is still unsent; the socket closes and
 the slot among the 16 is freed. A stream has no total deadline (the 30 s
 limit stays for other requests). Whatever ends
+a connection (the browser closing it, a write stall, the size cap, the server
 stopping, a cut-off) ends the host's task, which calls `unsubscribe` and frees
 the queue. A WebUI connection never touches IRC sessions or the desktop's own
 state: only the subscription's queue is its cost. The live window of a
