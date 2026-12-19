@@ -199,6 +199,27 @@ state: only the subscription's queue is its cost. The live window of a
 conversation is not capped at 500 lines: that is the size of the first sync,
 and lines added since then stay in the values until the stream is reconnected.
 
+### Browser screen (#1386)
+
+`webui::BrowserChat` draws the desktop's four panes with GPUI: the selected
+conversation's log (with its server, status and topic) over an input pane on
+the left, and the member list over the channel tree on the right. It is
+read-only: the input pane only says that nothing can be sent. The tree is
+`AppState::display_tree` (each server with its status, then its conversations;
+the host's channel groups are not in the snapshot), and the pane boundaries are
+`ui-common::splitter`. The member list is a virtual list of all members. The
+desktop's pane views stay in `ui`, which depends on GPUI Kit and cannot be
+built for wasm32.
+
+The selected conversation, scroll positions and pane sizes live only in the
+browser; nothing is sent back, so they and the desktop's selection never move
+each other. Servers cannot be selected (the snapshot has no server log).
+
+`cayenchat-webui`'s screen tests build the view natively in GPUI's test window
+from what a real `webui-server` listener answers over HTTP for a host
+`AppState`, and check the four panes (also in small windows), switching by
+click and the independence of the two selections.
+
 Verify the transport allowlist, bounds and exclusion of host and protocol
 data at the boundary. Serving, Host/Origin validation and authentication
 remain separate from the presentation model. The desktop UI
