@@ -118,6 +118,10 @@ impl Running {
 }
 
 const KEPT: Duration = Duration::from_secs(120);
+/// The idle time of a daemon that is to leave during its test. The first
+/// request must arrive within it, also on a slow machine: a daemon that has
+/// left is started again, and there is no program to start here.
+const SHORT: Duration = Duration::from_secs(2);
 
 fn request(text: &str) -> Request {
     Request {
@@ -313,13 +317,14 @@ fn an_idle_daemon_exits_and_frees_the_endpoint() {
 #[test]
 fn a_running_request_keeps_the_daemon() {
     let seen = Arc::new(Seen::default());
-    let daemon = run(upper(seen.clone()), Duration::from_millis(100));
+    let daemon = run(upper(seen.clone()), SHORT);
     let client = daemon.client();
     let cancel = CancelToken::new();
     let stop = cancel.clone();
+    let longer = SHORT + Duration::from_millis(500);
     let canceller = thread::spawn(move || {
         until(|| seen.waiting.load(Ordering::SeqCst) == 1);
-        thread::sleep(Duration::from_millis(600));
+        thread::sleep(longer);
         stop.cancel();
     });
     let started = Instant::now();
@@ -327,7 +332,7 @@ fn a_running_request_keeps_the_daemon() {
         client.translate(&request("wait"), Device::Cpu, &cancel),
         Err(Error::Cancelled)
     );
-    assert!(started.elapsed() >= Duration::from_millis(600));
+    assert!(started.elapsed() >= longer);
     canceller.join().unwrap();
     daemon
         .ended
@@ -376,10 +381,7 @@ fn gated(open: Arc<AtomicBool>, seen: Arc<Seen>) -> Translator {
 fn a_daemon_that_is_leaving_keeps_its_lock_and_release_waits_for_the_model() {
     let open = Arc::new(AtomicBool::new(false));
     let seen = Arc::new(Seen::default());
-    let daemon = run(
-        gated(open.clone(), seen.clone()),
-        Duration::from_millis(100),
-    );
+    let daemon = run(gated(open.clone(), seen.clone()), SHORT);
     let cancel = CancelToken::new();
     let stop = cancel.clone();
     let canceller = thread::spawn(move || {
@@ -395,7 +397,7 @@ fn a_daemon_that_is_leaving_keeps_its_lock_and_release_waits_for_the_model() {
     canceller.join().unwrap();
     // No connection now: the daemon stops taking clients, and then waits for
     // the model it cannot let go of yet.
-    thread::sleep(Duration::from_secs(1));
+    thread::sleep(SHORT + Duration::from_secs(1));
     assert!(platform::is_held(&daemon.endpoint).unwrap());
     // Requests that find it leaving start no daemon beside it (there is no
     // program here) and count no failed start.
