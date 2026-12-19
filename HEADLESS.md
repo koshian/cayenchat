@@ -92,9 +92,17 @@ To write it by hand (`libera` is the server's `id`):
 The names are `connection/<id>/server-password`,
 `connection/<id>/sasl-password`, `connection/<id>/sasl-key` and
 `connection/<id>/channel-key/<channel name in lowercase>`. Also note in the
-server's settings what is saved: `"server_saved": true` for a server password;
-`"sasl_enabled": true`, `"sasl_username": "..."` and `"sasl_saved": true` for
-SASL.
+server's settings what is saved:
+
+- Server password: `"server_saved": true`.
+- SASL with a password: `"sasl_enabled": true`, `"sasl_username": "..."` and
+  `"sasl_saved": true`. The mechanism is PLAIN by default; for SCRAM set
+  `"sasl_mechanism"` to `"scram_sha1"`, `"scram_sha256"` or `"scram_sha512"`.
+- SASL with a key (ECDSA-NIST256P-CHALLENGE): `"sasl_enabled": true`,
+  `"sasl_username": "..."`,
+  `"sasl_mechanism": "ecdsa_nist256p_challenge"` and `"sasl_key_saved": true`.
+  Do not write the key by hand: create or import it in the desktop app with the
+  local file as the store, and copy `credentials.json`.
 
 ```sh
 chmod 600 ~/.config/cayenchat/credentials.json

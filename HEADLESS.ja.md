@@ -92,9 +92,18 @@ Secret Service がないことが多いので、`credential_backend` は `local_
 
 名前は `connection/<id>/server-password`、`connection/<id>/sasl-password`、
 `connection/<id>/sasl-key`、`connection/<id>/channel-key/<小文字のチャンネル名>`
-です。あわせて、設定のサーバー項目に保存済みの印を付けます:
-サーバーパスワードは `"server_saved": true`、SASL は `"sasl_enabled": true`、
-`"sasl_username": "..."`、`"sasl_saved": true`。
+です。あわせて、設定のサーバー項目に保存済みの印を付けます。
+
+- サーバーパスワード: `"server_saved": true`
+- SASL (パスワード方式): `"sasl_enabled": true`、`"sasl_username": "..."`、
+  `"sasl_saved": true`。方式は既定が PLAIN で、SCRAM を使う場合は
+  `"sasl_mechanism"` に `"scram_sha1"`、`"scram_sha256"`、`"scram_sha512"`
+  のいずれかを指定します。
+- SASL (鍵方式、ECDSA-NIST256P-CHALLENGE): `"sasl_enabled": true`、
+  `"sasl_username": "..."`、
+  `"sasl_mechanism": "ecdsa_nist256p_challenge"`、`"sasl_key_saved": true`。
+  鍵は手で書かず、デスクトップ版で作成または読み込んで保存先をローカル
+  ファイルにし、`credentials.json` をコピーしてください。
 
 ```sh
 chmod 600 ~/.config/cayenchat/credentials.json
