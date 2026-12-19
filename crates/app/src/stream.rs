@@ -290,6 +290,21 @@ struct Subscriber {
     /// Its sync left conversations out, so it already knows its list is
     /// not complete.
     incomplete: bool,
+    /// Called when something is queued for it or it is cut off, so a
+    /// consumer can wait for news instead of polling on a timer.
+    wake: Option<Wake>,
+}
+
+/// Wakes a subscription's consumer. It runs inside the state update, so it
+/// must only signal (it must not touch the state).
+pub type Wake = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+impl Subscriber {
+    fn wake_up(&self) {
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+    }
 }
 
 struct Queued {
@@ -354,6 +369,7 @@ impl Hub {
                 queued_items: 0,
                 bytes: 0,
                 incomplete,
+                wake: None,
             },
         );
         self.next += 1;
@@ -386,6 +402,9 @@ impl Hub {
                 if added && subscriber.conversations.len() >= MAX_SYNC_CONVERSATIONS {
                     // A list that was complete no longer can be: it syncs
                     // again and learns what was left out.
+                    if !subscriber.incomplete {
+                        subscriber.wake_up();
+                    }
                     return subscriber.incomplete;
                 }
                 if !added && !subscriber.conversations.contains(&id) {
@@ -405,6 +424,7 @@ impl Hub {
             if subscriber.queued_items >= MAX_QUEUED_CHANGES
                 || subscriber.bytes.saturating_add(cost) > MAX_QUEUED_BYTES
             {
+                subscriber.wake_up();
                 return false;
             }
             subscriber.queued_items += 1;
@@ -414,6 +434,7 @@ impl Hub {
                 bytes: cost,
                 counted: true,
             });
+            subscriber.wake_up();
             if let Change::ConversationAdded(info) = &change {
                 subscriber.conversations.insert(info.id);
             }
@@ -453,6 +474,16 @@ impl Hub {
 
     pub(crate) fn close(&mut self, id: SubscriptionId) {
         self.subscribers.remove(&id);
+    }
+
+    /// Has `id` call `wake` whenever it gets news or is cut off. Whether `id`
+    /// is open.
+    pub(crate) fn watch(&mut self, id: SubscriptionId, wake: Wake) -> bool {
+        let Some(subscriber) = self.subscribers.get_mut(&id) else {
+            return false;
+        };
+        subscriber.wake = Some(wake);
+        true
     }
 
     /// Adds `conversation` to what `id` follows and queues its current
@@ -508,6 +539,7 @@ impl Hub {
         if subscriber.queued_items.saturating_add(values.len()) > MAX_QUEUED_CHANGES
             || subscriber.bytes.saturating_add(cost) > MAX_QUEUED_BYTES
         {
+            subscriber.wake_up();
             self.subscribers.remove(&id);
             return false;
         }
@@ -985,6 +1017,14 @@ impl crate::AppState {
         limit: usize,
     ) -> Option<Vec<Item>> {
         self.stream.take(subscription, limit)
+    }
+
+    /// Has `subscription` call `wake` when something is queued for it or it
+    /// is cut off, so the consumer waits for that signal instead of polling
+    /// on a timer. `wake` runs inside the state update and must only signal.
+    /// Whether the subscription is open.
+    pub fn watch_subscription(&mut self, subscription: SubscriptionId, wake: Wake) -> bool {
+        self.stream.watch(subscription, wake)
     }
 
     /// Ends a subscription and frees what it had waiting.
@@ -2063,6 +2103,41 @@ mod tests {
         replica.feed(current, Item::SyncEnd(Omitted::default()));
         assert!(!replica.needs_resync());
         assert_eq!(replica.networks().next().unwrap().name, "network");
+    }
+
+    #[test]
+    fn a_watched_subscription_is_woken_by_news_and_by_being_cut_off() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut state = state();
+        let id = state
+            .subscribe(&Scope {
+                detail: vec![CHANNEL],
+                lines: MAX_SYNC_LINES,
+                ..Scope::default()
+            })
+            .unwrap();
+        let woken = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = woken.clone();
+        assert!(state.watch_subscription(
+            id,
+            std::sync::Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        ));
+        // The sync that is already queued is not news.
+        assert_eq!(woken.load(Ordering::SeqCst), 0);
+        state.set_topic_for(NETWORK, CHANNEL, "topic");
+        assert!(woken.load(Ordering::SeqCst) > 0);
+        // Never polled, the queue overflows: it is cut off, and told so.
+        let before = woken.load(Ordering::SeqCst);
+        for index in 0..MAX_QUEUED_CHANGES + 1 {
+            state.set_topic_for(NETWORK, CHANNEL, &format!("topic {index}"));
+        }
+        assert!(woken.load(Ordering::SeqCst) > before);
+        assert!(state.poll_subscription(id, usize::MAX).is_none());
+        // Closed subscriptions cannot be watched.
+        assert!(!state.watch_subscription(id, std::sync::Arc::new(|| {})));
     }
 
     #[test]
