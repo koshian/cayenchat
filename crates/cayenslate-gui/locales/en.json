@@ -1,7 +1,7 @@
 {
   "cayenslate_panel_title": "Cayenslate",
   "cayenslate_settings_title": "Cayenslate Settings",
-  "cayenslate_settings_hint": "Translates text on this computer with PLaMo 3 Translate, or on an external server. The same models and translation service are used by other programs of this user, such as CayenChat. The default model and the device below are shared with CayenChat; the other settings are Cayenslate's own.",
+  "cayenslate_settings_hint": "Translates text on this computer with PLaMo 3 Translate, or on an external server. The same models and translation service are used by other programs of this user, such as CayenChat. The default model, the device and the external server below are shared with CayenChat; the other settings are Cayenslate's own.",
   "cayenslate_settings_unreadable": "Cayenslate's settings file could not be read, so changes are not saved: {error}",
   "cayenslate_settings_not_saved": "The settings could not be saved: {error}",
   "cayenslate_no_model_hint": "Open the settings ({key}) and download a model.",

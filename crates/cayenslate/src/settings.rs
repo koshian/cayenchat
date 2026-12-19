@@ -34,7 +34,8 @@ pub struct Settings {
     pub target: TranslationTarget,
     pub server_url: String,
     pub server_model: String,
-    /// Whether the credential store holds an API key, and for which address.
+    /// What an earlier version noted of its own API key (the translation
+    /// service holds the key now, D131). Kept, not read.
     pub server_key_saved: bool,
     pub server_key_url: String,
     /// Where the API key is kept.
@@ -93,12 +94,6 @@ impl Settings {
 
     pub fn target_language(&self) -> Language {
         language(self.target)
-    }
-
-    /// The address the saved API key was saved for; `None` without a key.
-    pub fn key_url(&self) -> Option<String> {
-        self.server_key_saved
-            .then(|| self.server_key_url.trim().to_owned())
     }
 }
 

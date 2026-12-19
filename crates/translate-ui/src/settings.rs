@@ -240,6 +240,8 @@ pub enum ServerKeyStatus {
     Missing,
     ForCurrentUrl,
     ForOtherUrl,
+    /// The credential store could not be read, so saved state is unknown.
+    Unavailable,
 }
 
 /// Translation backend choice shown by the shared settings UI.
@@ -493,6 +495,7 @@ mod view_tests {
                     key_missing: "No key".into(),
                     key_current: "Key saved".into(),
                     key_other: "Key for another address".into(),
+                    key_unavailable: "Key status is unavailable".into(),
                     field_width: px(280.),
                     state: Rc::new(|_, _| ServerState {
                         settings: ServerSettings::default(),

@@ -22,7 +22,8 @@ futures-channel = "0.3"
 log = "0.4"
 
 [dev-dependencies]
-gpui = { workspace = true, features = ["test-support"] }
+cayenchat-storage = { path = "../storage" }
+gpui ={ workspace = true, features = ["test-support"] }
 tempfile = "3"
 
 # The copy-twice helper's clipboard watchers (D102, moved here for #1587).

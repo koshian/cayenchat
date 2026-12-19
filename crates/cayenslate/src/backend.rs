@@ -6,12 +6,10 @@
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use cayenchat_storage::{
-    CredentialStore, Secret, SecretKey, TranslationBackend, TranslationDevice, translation_key_for,
-};
+use cayenchat_storage::{TranslationBackend, TranslationDevice};
 use cayenchat_translate::daemon::{Client, DeviceChoice};
-use cayenchat_translate::openai::{self, OpenAiBackend};
-use cayenchat_translate::{CancelToken, Device, Error, Translator};
+use cayenchat_translate::openai;
+use cayenchat_translate::{Device, Error, Translator};
 
 use crate::settings::Settings;
 
@@ -78,8 +76,6 @@ pub struct Server {
     pub url: String,
     pub model: String,
     usable: bool,
-    /// The address the saved API key was saved for, if one is saved.
-    key_url: Option<String>,
 }
 
 impl Server {
@@ -89,12 +85,7 @@ impl Server {
             let url = settings.server_url.trim().to_owned();
             let model = settings.server_model.trim().to_owned();
             let usable = !model.is_empty() && openai::check_server_url(&url).is_ok();
-            Self {
-                url,
-                model,
-                usable,
-                key_url: settings.key_url(),
-            }
+            Self { url, model, usable }
         })
     }
 
@@ -102,61 +93,24 @@ impl Server {
     pub fn is_set_up(&self) -> bool {
         self.usable
     }
-
-    /// Whether the saved key goes to it: only to the address it was saved
-    /// for, never to one the address was changed to afterwards.
-    fn sends_key(&self) -> bool {
-        self.key_url.as_deref() == Some(self.url.as_str())
-    }
-}
-
-/// A translator for `server`. Without a key saved for its address nothing is
-/// read from the store. With one, the key is read each time the worker
-/// connects, off the caller's thread, and sent only if it was saved for this
-/// address.
-fn server_translator(
-    server: &Server,
-    read_key: impl Fn(&CancelToken) -> Result<Option<Secret>, Error> + Send + 'static,
-) -> Translator {
-    let sends_key = server.sends_key();
-    let Server { url, model, .. } = server.clone();
-    if !sends_key {
-        return Translator::external(move |_| Ok(OpenAiBackend::new(&url, model.clone(), None)));
-    }
-    Translator::external(move |cancel| {
-        let secret = read_key(cancel)?;
-        let key = secret
-            .as_ref()
-            .and_then(|secret| translation_key_for(secret, &url))
-            .map(str::to_owned);
-        Ok(OpenAiBackend::new(&url, model.clone(), key))
-    })
 }
 
 /// The translator of the backend the settings choose. A local translation
 /// leaves the device, and the model a request does not name, to the daemon's
-/// settings, which both products change (D131). Errors name why there is
-/// none: a server that is not set up, or no daemon.
+/// settings, which both products change (D131). The server's translator names
+/// the address of these settings as the one this product allows; the daemon
+/// sends only if that is its own. Errors name why there is none: a server
+/// that is not set up, or no daemon.
 pub fn translator(settings: &Settings) -> Result<Translator, Error> {
-    let translator = match Server::of(settings) {
-        Some(server) => {
-            if !server.is_set_up() {
-                return Err(Error::Server);
-            }
-            let backend = settings.credential_backend;
-            server_translator(&server, move |_| {
-                CredentialStore::open(backend)
-                    .get(&SecretKey::CayenslateServerKey)
-                    .map_err(|_| Error::Server)
-            })
-        }
-        None => {
-            let (client, models) = daemon().ok_or(Error::Unavailable)?;
-            return Ok(Translator::daemon_defaults(client, models));
-        }
-    };
-    translator.set_device(engine_device(settings.device));
-    Ok(translator)
+    let server = Server::of(settings);
+    if server.as_ref().is_some_and(|server| !server.is_set_up()) {
+        return Err(Error::Server);
+    }
+    let (client, models) = daemon().ok_or(Error::Unavailable)?;
+    Ok(match server {
+        Some(server) => Translator::daemon_server(client, server.url),
+        None => Translator::daemon_defaults(client, models),
+    })
 }
 
 #[cfg(test)]
@@ -182,24 +136,6 @@ mod tests {
         // http to another computer is never accepted.
         settings.server_url = "http://example.com".into();
         assert!(!Server::of(&settings).unwrap().is_set_up());
-    }
-
-    #[test]
-    fn a_key_goes_only_to_the_address_it_was_saved_for() {
-        let mut settings = Settings {
-            backend: TranslationBackend::External,
-            server_url: "https://a.example/v1".into(),
-            server_model: "m".into(),
-            server_key_saved: true,
-            server_key_url: "https://a.example/v1".into(),
-            ..Settings::default()
-        };
-        assert!(Server::of(&settings).unwrap().sends_key());
-        settings.server_url = "https://b.example/v1".into();
-        assert!(!Server::of(&settings).unwrap().sends_key());
-        settings.server_key_saved = false;
-        settings.server_url = "https://a.example/v1".into();
-        assert!(!Server::of(&settings).unwrap().sends_key());
     }
 
     #[test]

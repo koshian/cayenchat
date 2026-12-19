@@ -249,6 +249,7 @@ pub struct ServerRows<V> {
     pub key_missing: SharedString,
     pub key_current: SharedString,
     pub key_other: SharedString,
+    pub key_unavailable: SharedString,
     pub field_width: Pixels,
     pub state: ServerStateReader<V>,
     /// The key field and its buttons. The key is the host's to write; the
@@ -266,6 +267,7 @@ pub fn server_items<V: 'static>(this: &WeakEntity<V>, rows: ServerRows<V>) -> Ve
         key_missing,
         key_current,
         key_other,
+        key_unavailable,
         field_width,
         state,
         key_controls,
@@ -298,6 +300,7 @@ pub fn server_items<V: 'static>(this: &WeakEntity<V>, rows: ServerRows<V>) -> Ve
             ServerKeyStatus::Missing => key_missing.clone(),
             ServerKeyStatus::ForCurrentUrl => key_current.clone(),
             ServerKeyStatus::ForOtherUrl => key_other.clone(),
+            ServerKeyStatus::Unavailable => key_unavailable.clone(),
         };
         let controls = key_controls(this, &settings, window, cx);
         div()
