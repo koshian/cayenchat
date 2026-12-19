@@ -290,8 +290,8 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod daemon_tests {
-    use std::sync::Arc;
-    use std::time::Duration;
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
 
     use cayenchat_translate::daemon::{Client, DeviceChoice, Settings, Update, serve};
     use cayenchat_translate::{ModelId, Translator, openai};
@@ -337,17 +337,37 @@ mod daemon_tests {
         let (at, kept) = (endpoint.clone(), models.clone());
         let translator =
             Translator::external(|_| Ok(openai::OpenAiBackend::new("", String::new(), None)));
-        std::thread::spawn(move || serve(&at, translator, &kept, Duration::from_secs(60)));
-        let client = Arc::new(Client::new(&endpoint, "cayenslated-not-there", &models));
-        // Until it listens: the client has no program to start.
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while client.change_settings(Update::default()).is_err() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the daemon did not start"
-            );
+        let (started, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = serve(&at, translator, &kept, Duration::from_secs(60));
+            let _ = started.send(result);
+        });
+        // Wait until the socket is actually listening before asking the
+        // client to connect. The client has no daemon program to start, and
+        // probing it before serve acquires the endpoint lock can count as a
+        // failed daemon start.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match std::os::unix::net::UnixStream::connect(&endpoint) {
+                Ok(stream) => {
+                    drop(stream);
+                    break;
+                }
+                Err(_) => {
+                    match result.try_recv() {
+                        Ok(Err(error)) => panic!("the daemon failed to start: {error}"),
+                        Ok(Ok(())) => panic!("the daemon stopped before listening"),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            panic!("the daemon thread ended before listening")
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                    assert!(Instant::now() < deadline, "the daemon did not listen");
+                }
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
+        let client = Arc::new(Client::new(&endpoint, "cayenslated-not-there", &models));
         let (first, second) = (cx.new(|_| Window::default()), cx.new(|_| Window::default()));
         // Another product changes the device while this one holds the older
         // view of the model.
