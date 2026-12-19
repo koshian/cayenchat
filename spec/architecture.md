@@ -130,14 +130,74 @@ describe the current implementation. D128 specifies the migration target.
 The browser loader requests this endpoint from the same origin before starting
 the GPUI view. The WebUI maps the response's host-assigned network and
 conversation IDs, connection status, conversation details, members and lines
-into the existing `AppState` / model types. It owns no live subscription or
-resynchronization; that is a later step. The WebUI's deserialization structs
+into the existing `AppState` / model types. The WebUI's deserialization structs
 are limited to the HTTP response format and are not presentation state.
 Because the response's display time is a `HH:MM` string, the browser parses it
 while loading the snapshot and includes it in a conversation-keyed cache of
 safe GPUI display lines. It formats those bounded initial lines once; later
 frames reuse the cache and build only visible list rows. It caps the rendered
 member labels at 100 and reports the remaining count.
+
+### Live WebUI updates (#1572)
+
+`GET /api/events` is a Server-Sent Events stream, checked by the same
+Host/Origin rules as the snapshot, GET only, `no-store`, no CORS grant. One
+connection is one subscription of the [common stream](chat-stream.md) (D128),
+the stream the snapshot is the first sync of. Its parts:
+
+- **Host** (`ui::webui::serve_events`, on the UI thread): subscribes with the
+  snapshot's scope (`webui_server::subscribe`: members and lines of the first 16
+  conversations), registers `AppState::watch_subscription` and answers. The wake
+  hook only signals (`tokio::sync::Notify`), so the host waits for news rather
+  than polling on a timer. After a signal it waits 250 ms so a burst becomes one
+  update, drains the queue (`poll`, which also replaces the network name as the
+  snapshot does) and hands the items to the connection. The UI thread does a
+  bounded queue drain and nothing else. The host runs on GPUI's executor, not
+  in a Tokio runtime, so what it calls on the feed (`news`, `send`) uses no
+  Tokio timer. `poll` also widens the subscription (`AppState::follow`, which
+  wakes it) to each conversation that appears after the sync, so a joined
+  channel or a new private chat carries members and lines like the first 16;
+  past that limit it is listed without them.
+- **Connection** (HTTP thread): a `stream::Replica`, the code the desktop's
+  copy uses, applies the items in order. When what it holds changes it writes
+  one `snapshot` event whose `data` is the same JSON as `GET /api/snapshot`
+  (the one `snapshot::encode`, capped at 8 MiB). An unchanged value is not sent
+  again; `: keep-alive` comments are sent every 20 s; the first line sets
+  `retry: 3000`. The format is "all current values", not deltas, so a browser
+  that replaces its values with each event cannot miss or repeat a change, and
+  there is nothing to reconcile after a reconnect.
+- **Browser** (`webui::BrowserChat::replace_snapshot`): the loader fetches the
+  snapshot for the first paint, opens an `EventSource`, and passes each event to
+  `update`. The view builds its `AppState` from the event as it does for the
+  snapshot, keeps the selected conversation while it exists and the log's place
+  (or its end, if it was there), and shows a notice while the stream is down.
+  The log is spliced, not rebuilt: lines still shared with the previous event
+  keep their measured height, and when the oldest lines were trimmed the line
+  being read stays at the top (found by its rendered text). A log that fits
+  the view, or is at its end, keeps following the end.
+
+Resynchronization is a new subscription. When the host falls behind
+(D128 §5: 4,096 changes or 4 MiB queued) the subscription is cut off, the host
+ends the feed, the response ends, and the browser's `EventSource` reconnects
+and receives a fresh first event with the newest 500 lines per detail
+conversation. A line outside that window is not shown, and the WebUI does not
+show a gap marker for it.
+
+Bounds and release: at most 4 live streams (the state allows 8
+subscriptions; the rest remain for snapshots), 4 batches and 2 frames queued
+between the parts, a peer that does not read for 30 s is dropped, with its
+connection. The deadline is on the socket itself (every connection's writes
+go through `WriteDeadline`, which fails a write blocked for 30 s), so it
+holds whatever the stream is doing, even when it has already ended (a cut-off
+or the size cap) while a large frame is still unsent; the socket closes and
+the slot among the 16 is freed. A stream has no total deadline (the 30 s
+limit stays for other requests). Whatever ends
+a connection (the browser closing it, a write stall, the size cap, the server
+stopping, a cut-off) ends the host's task, which calls `unsubscribe` and frees
+the queue. A WebUI connection never touches IRC sessions or the desktop's own
+state: only the subscription's queue is its cost. The live window of a
+conversation is not capped at 500 lines: that is the size of the first sync,
+and lines added since then stay in the values until the stream is reconnected.
 
 Verify the transport allowlist, bounds and exclusion of host and protocol
 data at the boundary. Serving, Host/Origin validation and authentication

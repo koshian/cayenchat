@@ -3,10 +3,20 @@
 //! replaces and stops it from the settings, and answers its requests.
 
 use cayenchat_storage::Experimental;
-use cayenchat_webui_server::{Server, SnapshotRequests, capture, parse_proxy_origins};
+use std::time::Duration;
+
+use cayenchat_model::NetworkId;
+use cayenchat_webui_server::{
+    Batch, EventRequests, Server, SnapshotRequests, capture, event_channel, parse_proxy_origins,
+    poll, subscribe,
+};
 use gpui::{AppContext as _, Context, Task};
 
 use crate::ChatWindow;
+
+/// Live updates are batched: what arrives within this time of the first
+/// change goes out together.
+const UPDATE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The listener the settings ask for and how it fares. Settings and the
 /// listener's own failure both end up in [`WebuiService::status`].
@@ -63,7 +73,8 @@ impl WebuiService {
         }
         let proxy_origins = parse_proxy_origins(&settings.webui_proxy_origins)?;
         let (client, requests) = cayenchat_webui_server::snapshot_channel();
-        let mut server = Server::bind(settings.webui_port, client, proxy_origins)
+        let (events, event_requests) = event_channel();
+        let mut server = Server::bind(settings.webui_port, client, events, proxy_origins)
             .map_err(|error| error.to_string())?;
         if let Some(failure) = server.take_failure_receiver() {
             let generation = self.generation;
@@ -82,6 +93,7 @@ impl WebuiService {
             }));
         }
         self.tasks.push(serve_requests(requests, cx));
+        self.tasks.push(serve_events(event_requests, cx));
         self.server = Some(server);
         Ok(())
     }
@@ -109,19 +121,8 @@ fn serve_requests(mut requests: SnapshotRequests, cx: &mut Context<ChatWindow>) 
     cx.spawn(async move |chat, cx| {
         while let Some(reply) = requests.recv().await {
             let encoding = chat.update(cx, |chat, cx| {
-                let sessions = &chat.sessions;
-                let saved = &chat.saved;
-                // The stream names a network by its connection host; the
-                // public name is the profile's display name, or a generic one.
-                let capture = capture(&mut chat.state, |id| {
-                    sessions
-                        .get(&id)
-                        .and_then(|session| saved.profile(&session.profile_id))
-                        .map(|profile| profile.display_name.trim())
-                        .filter(|name| !name.is_empty())
-                        .unwrap_or("Network")
-                        .to_owned()
-                })?;
+                let (sessions, saved) = (&chat.sessions, &chat.saved);
+                let capture = capture(&mut chat.state, |id| public_name(sessions, saved, id))?;
                 Some(cx.background_spawn(async move { capture.encode() }))
             });
             let snapshot = match encoding {
@@ -135,6 +136,90 @@ fn serve_requests(mut requests: SnapshotRequests, cx: &mut Context<ChatWindow>) 
                 _ => Err(()),
             };
             let _ = reply.send(snapshot);
+        }
+    })
+}
+
+/// The stream names a network by its connection host; the public name is the
+/// profile's display name, or a generic one.
+fn public_name(
+    sessions: &std::collections::HashMap<NetworkId, crate::ServerSession>,
+    saved: &cayenchat_storage::Settings,
+    id: NetworkId,
+) -> String {
+    sessions
+        .get(&id)
+        .and_then(|session| saved.profile(&session.profile_id))
+        .map(|profile| profile.display_name.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Network")
+        .to_owned()
+}
+
+/// Gives each `GET /api/events` connection a subscription (D128) of its own.
+/// A task per connection waits for the subscription's signal, takes what
+/// waits on the UI thread (a drain of a bounded queue; the JSON is written
+/// on the HTTP thread) and ends the subscription when the connection goes,
+/// is too slow, or the subscription is cut off for falling behind.
+fn serve_events(mut requests: EventRequests, cx: &mut Context<ChatWindow>) -> Task<()> {
+    cx.spawn(async move |chat, cx| {
+        while let Some(request) = requests.recv().await {
+            let opened = chat.update(cx, |chat, _| {
+                let id = subscribe(&mut chat.state)?;
+                chat.state
+                    .watch_subscription(id, request.feed().waker())
+                    .then_some(id)?;
+                let (sessions, saved) = (&chat.sessions, &chat.saved);
+                let items = poll(&mut chat.state, id, |network| {
+                    public_name(sessions, saved, network)
+                });
+                items.map(|items| (id, items))
+            });
+            let Ok(Some((subscription, items))) = opened else {
+                request.respond(false);
+                continue;
+            };
+            // Room for the sync is always free in the new feed's queue.
+            request
+                .feed()
+                .send(Batch {
+                    subscription,
+                    items,
+                })
+                .await;
+            let feed = request.respond(true);
+            let chat = chat.clone();
+            cx.spawn(async move |cx| {
+                while feed.news().await {
+                    // Let a burst of changes become one update.
+                    cx.background_executor().timer(UPDATE_INTERVAL).await;
+                    let Ok(items) = chat.update(cx, |chat, _| {
+                        let (sessions, saved) = (&chat.sessions, &chat.saved);
+                        poll(&mut chat.state, subscription, |network| {
+                            public_name(sessions, saved, network)
+                        })
+                    }) else {
+                        return;
+                    };
+                    match items {
+                        Some(items) if items.is_empty() => {}
+                        Some(items) => {
+                            if !feed
+                                .send(Batch {
+                                    subscription,
+                                    items,
+                                })
+                                .await
+                            {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                let _ = chat.update(cx, |chat, _| chat.state.unsubscribe(subscription));
+            })
+            .detach();
         }
     })
 }
