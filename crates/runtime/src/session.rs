@@ -7,8 +7,9 @@ use std::{
 };
 
 use cayenchat_app::{AppState, lifecycle::Lifecycle, own_avatar::OwnAvatar};
-use cayenchat_irc_core::{Connection, ConnectionConfig, ConnectionEvent};
+use cayenchat_irc_core::{ChannelEvent, Connection, ConnectionConfig, ConnectionEvent};
 use cayenchat_model::NetworkId;
+use cayenchat_model::names::NameRule;
 use cayenchat_storage::Secret;
 
 /// A connection stage log line with the elapsed time since it started.
@@ -156,6 +157,15 @@ impl Session {
             ConnectionEvent::FileHost(endpoint) => self.filehost.clone_from(endpoint),
             _ => {}
         }
+    }
+
+    /// Clears per-channel PART tracking when the server confirms a departure.
+    pub fn observe_channel_event(&mut self, event: &ChannelEvent, rule: NameRule) {
+        let channel = match event {
+            ChannelEvent::Parted { channel } | ChannelEvent::OwnParted { channel, .. } => channel,
+            _ => return,
+        };
+        self.pending_parts.remove(&rule.fold(channel));
     }
 
     /// Writes a diagnostic to the network's server log.

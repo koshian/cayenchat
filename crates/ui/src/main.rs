@@ -607,21 +607,12 @@ fn irc_message_meta(
     account: Option<&str>,
     provenance: Provenance,
 ) -> MessageMeta {
-    MessageMeta {
-        server_time,
-        native_id: msgid.and_then(cayenchat_model::NativeMessageId::new),
-        account: account.and_then(cayenchat_model::ServicesAccount::new),
-        ..MessageMeta::with_provenance(provenance)
-    }
+    cayenchat_runtime::events::message_meta(server_time, msgid, account, provenance)
 }
 
 /// The provenance of an event's `replayed` flag.
 fn event_provenance(replayed: bool) -> Provenance {
-    if replayed {
-        Provenance::Replayed
-    } else {
-        Provenance::Live
-    }
+    cayenchat_runtime::events::event_provenance(replayed)
 }
 
 /// What leads a message's text in the log: `alice: ` before a message,
@@ -649,13 +640,7 @@ fn copied_log_line(time: Option<TimeOfDay>, prefix: &str, body: &str) -> String 
 /// PRIVMSG that is a CTCP ACTION (`/me`) is told apart here, once, and shown
 /// by its action text. A NOTICE is never an action.
 fn received_kind(text: &str, notice: bool) -> (Kind, &str) {
-    if notice {
-        return (Kind::Notice, text);
-    }
-    match cayenchat_irc_core::text::action_text(text) {
-        Some(action) => (Kind::Action, action),
-        None => (Kind::Message, text),
-    }
+    cayenchat_runtime::events::received_kind(text, notice)
 }
 
 impl ChatWindow {

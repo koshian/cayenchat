@@ -51,6 +51,92 @@ pub trait HistoryContext {
     fn gap_note(&self) -> String;
 }
 
+pub trait ConnectionContext {
+    fn transport_connected_line(&self) -> String;
+    fn registered_line(&self, nickname: &str) -> String;
+    fn real_name_changed_line(&self, realname: &str) -> String;
+    fn real_name_failed_line(&self, failure: cayenchat_irc_core::RealNameFailure) -> String;
+    fn nickname_rejected_line(&self, nickname: &str) -> String;
+}
+
+pub trait ChannelContext {
+    fn op_regain_line(&self, channel: &str, status: cayenchat_irc_core::OpRegainStatus) -> String;
+}
+
+/// Converts shared channel facts; pending PART bookkeeping is recorded by
+/// `Session::observe_channel_event` before translation.
+pub fn translate_channel_event(
+    event: cayenchat_irc_core::ChannelEvent,
+    context: &impl ChannelContext,
+) -> Option<app::Event> {
+    use cayenchat_irc_core::ChannelEvent as E;
+    Some(match event {
+        E::Joined { channel } => app::Event::Joined {
+            channel,
+            replayed: false,
+        },
+        E::ChannelModes { channel, label } => app::Event::ChannelModes { channel, label },
+        E::OpRegain { channel, status } => {
+            app::Event::ServerNotice(context.op_regain_line(&channel, status))
+        }
+        E::Parted { channel } => app::Event::Parted { channel },
+        E::OwnParted {
+            channel,
+            actor,
+            reason,
+            server_time,
+        } => app::Event::OwnParted {
+            channel,
+            actor,
+            reason,
+            meta: MessageMeta::at(server_time),
+        },
+        E::Topic {
+            channel,
+            topic,
+            changed_by,
+            server_time,
+        } => app::Event::Topic {
+            channel,
+            topic,
+            changed_by,
+            server_time,
+        },
+    })
+}
+
+/// Converts connection status events into the app's shared status and log
+/// values. Connection lifecycle facts are recorded by `Session` first.
+pub fn translate_connection_event(
+    event: cayenchat_irc_core::ConnectionEvent,
+    context: &impl ConnectionContext,
+) -> Option<app::Event> {
+    use cayenchat_irc_core::ConnectionEvent as E;
+    Some(match event {
+        E::NameRule(rule) => app::Event::NameRule(rule),
+        E::FileHost(_) => return None,
+        E::TransportConnected => app::Event::SigningIn {
+            name_rule: cayenchat_irc_core::CaseMapping::default().rule(),
+            line: context.transport_connected_line(),
+        },
+        E::Registered { nickname } => app::Event::Online {
+            line: context.registered_line(&nickname),
+            nickname,
+        },
+        E::NickChanged { nickname } => app::Event::NickChanged { nickname },
+        E::RealNameChanged { realname } => {
+            app::Event::ServerNotice(context.real_name_changed_line(&realname))
+        }
+        E::RealNameFailed(failure) => {
+            app::Event::ServerNotice(context.real_name_failed_line(failure))
+        }
+        E::NicknameRejected { nickname } => {
+            app::Event::ServerNotice(context.nickname_rejected_line(&nickname))
+        }
+        E::Disconnected(_) | E::Closed(_) | E::Refused(_) => return None,
+    })
+}
+
 /// Converts IRCv3 history events into the shared application event model.
 pub fn translate_history_event(
     network: NetworkId,
@@ -234,10 +320,10 @@ pub fn translate_message_event(
             msgid,
             replayed,
         } => {
-            let (kind, text) = message_content(&text, notice);
+            let (kind, text) = received_kind(&text, notice);
             app::Event::OwnPrivateMessage {
                 target,
-                text,
+                text: text.to_owned(),
                 kind,
                 meta: message_meta(
                     server_time,
@@ -293,7 +379,7 @@ pub fn translate_message_event(
     }
 }
 
-fn event_provenance(replayed: bool) -> Provenance {
+pub fn event_provenance(replayed: bool) -> Provenance {
     if replayed {
         Provenance::Replayed
     } else {
@@ -301,7 +387,7 @@ fn event_provenance(replayed: bool) -> Provenance {
     }
 }
 
-fn message_meta(
+pub fn message_meta(
     server_time: Option<std::time::SystemTime>,
     msgid: Option<&str>,
     account: Option<&str>,
@@ -315,13 +401,13 @@ fn message_meta(
     }
 }
 
-fn message_content(text: &str, notice: bool) -> (Kind, String) {
+pub fn received_kind(text: &str, notice: bool) -> (Kind, &str) {
     if notice {
-        (Kind::Notice, text.to_owned())
+        (Kind::Notice, text)
     } else if let Some(action) = cayenchat_irc_core::text::action_text(text) {
-        (Kind::Action, action.to_owned())
+        (Kind::Action, action)
     } else {
-        (Kind::Message, text.to_owned())
+        (Kind::Message, text)
     }
 }
 
@@ -432,10 +518,10 @@ mod tests {
             account: Option<&str>,
             replayed: bool,
         ) -> app::Incoming {
-            let (kind, text) = message_content(&text, notice);
+            let (kind, text) = received_kind(&text, notice);
             app::Incoming {
                 sender,
-                text,
+                text: text.to_owned(),
                 kind,
                 meta: message_meta(server_time, msgid, account, event_provenance(replayed)),
                 mentioned: false,
@@ -449,6 +535,30 @@ mod tests {
 
         fn failed_notice(&self, reason: String) -> String {
             format!("failed {reason}")
+        }
+    }
+
+    struct TestConnectionContext;
+
+    impl ConnectionContext for TestConnectionContext {
+        fn transport_connected_line(&self) -> String {
+            "connected".into()
+        }
+
+        fn registered_line(&self, nickname: &str) -> String {
+            format!("registered {nickname}")
+        }
+
+        fn real_name_changed_line(&self, realname: &str) -> String {
+            format!("real name {realname}")
+        }
+
+        fn real_name_failed_line(&self, _: cayenchat_irc_core::RealNameFailure) -> String {
+            "real name failed".into()
+        }
+
+        fn nickname_rejected_line(&self, nickname: &str) -> String {
+            format!("nickname rejected {nickname}")
         }
     }
 
@@ -556,6 +666,21 @@ mod tests {
             routed.as_slice(),
             [SessionEffect::Log(LogAction::Received(message)), SessionEffect::Host(HostEffect::Received(_))]
                 if message.text == "hello" && message.log
+        ));
+    }
+
+    #[test]
+    fn translated_connection_status_is_a_shared_app_event() {
+        let event = translate_connection_event(
+            cayenchat_irc_core::ConnectionEvent::Registered {
+                nickname: "me".into(),
+            },
+            &TestConnectionContext,
+        );
+        assert!(matches!(
+            event,
+            Some(app::Event::Online { nickname, line })
+                if nickname == "me" && line == "registered me"
         ));
     }
 

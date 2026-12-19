@@ -6832,10 +6832,12 @@ The reusable host operations used by the desktop live in the MPL-2.0
 `cayenchat-runtime` crate. It owns profile-to-connection configuration,
 per-profile connection and lifecycle state, credential reads, connection
 startup and bounded event batches, IRC conversation identity routing into
-`AppState`, selection of persistence actions from app effects, and asynchronous
-conversation log persistence. Saved channel keys and missing-credential state
-are prepared from the profile and credential store. GPUI remains the desktop
-executor and handles presentation effects and UI scheduling. Keep
+`AppState`, translation of IRC connection, roster, message and history events,
+selection of persistence actions from app effects, and asynchronous
+conversation log persistence. The host supplies localized wording and its
+mention policy. Saved channel keys and missing-credential state are prepared
+from the profile and credential store. GPUI remains the desktop executor and
+handles presentation effects and UI scheduling. Keep
 the runtime dependency graph free of GPUI and native UI crates. See
 `spec/architecture.md`, "Shared presentation state and host boundary".
 

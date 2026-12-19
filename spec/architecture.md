@@ -88,8 +88,10 @@ and window/runtime integration) stay in the host layer. The GPUI-free
 settings, stores each profile's connection and lifecycle state, maps server
 profiles to IRC connection configuration, reads only credentials marked as
 saved, starts connections and drains their events in bounded batches, applies
-IRC conversation identity updates and translated app events to `AppState`,
-selects file-log actions from the resulting effects, and owns the asynchronous
+translates IRC connection, roster, message and history events into shared app
+events (with localization and mention policy supplied by the host), applies
+IRC conversation identity updates and those events to `AppState`, selects
+file-log actions from the resulting effects, and owns the asynchronous
 conversation-log writer. Saved channel keys and password completeness are
 prepared by the runtime from the profile and credential store. The desktop's
 GPUI driver keeps timers and

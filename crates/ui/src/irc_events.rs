@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! The IRC boundary of the chat window: translates `irc-core` events into
-//! [`cayenchat_app::events`], and carries out the effects applying them
-//! returns. What concerns only this window or the connection (dialogs, the
-//! session's connection fields) is handled here.
+//! The desktop adapter for IRC session events. Shared translation, app-state
+//! application and persistence routing live in `cayenchat-runtime`; dialogs,
+//! notifications and window effects stay here.
 
 use super::*;
 use cayenchat_app::events::{
@@ -460,46 +459,17 @@ impl ChatWindow {
         if let Some(session) = self.sessions.get_mut(&network) {
             session.observe_connection_event(&event);
         }
-
-        Some(match event {
-            E::NameRule(rule) => app::Event::NameRule(rule),
-            E::FileHost(_) => return None,
-            E::TransportConnected => {
-                // A new connection compares names as RFC 1459 until the
-                // server advertises otherwise.
-                app::Event::SigningIn {
-                    name_rule: CaseMapping::default().rule(),
-                    line: self.i18n.text(Key::EventTransportConnected),
-                }
-            }
-            E::Registered { nickname } => app::Event::Online {
-                line: self.i18n.event_registered(&nickname),
-                nickname,
-            },
-            E::NickChanged { nickname } => app::Event::NickChanged { nickname },
-            E::RealNameChanged { realname } => {
-                app::Event::ServerNotice(self.i18n.event_realname_changed(&realname))
-            }
-            E::RealNameFailed(failure) => app::Event::ServerNotice(match failure {
-                RealNameFailure::Unsupported => self.i18n.text(Key::EventRealnameUnsupported),
-                RealNameFailure::Busy => self.i18n.text(Key::EventRealnameBusy),
-                RealNameFailure::Rejected(reason) => {
-                    let reason = failure_reason::localized(&self.i18n, reason);
-                    self.i18n.event_realname_rejected(&reason)
-                }
-            }),
-            E::NicknameRejected { nickname } => {
-                app::Event::ServerNotice(self.i18n.event_nick_rejected(&nickname))
-            }
+        match event {
             E::Disconnected(reason) | E::Closed(reason) => {
                 self.connection_ended(network, reason, false, cx);
-                return None;
+                None
             }
             E::Refused(reason) => {
                 self.connection_ended(network, reason, true, cx);
-                return None;
+                None
             }
-        })
+            event => cayenchat_runtime::events::translate_connection_event(event, self),
+        }
     }
 
     fn connection_ended(
@@ -541,72 +511,10 @@ impl ChatWindow {
         network: NetworkId,
         event: cayenchat_irc_core::ChannelEvent,
     ) -> Option<app::Event> {
-        use cayenchat_irc_core::ChannelEvent as E;
-
-        Some(match event {
-            E::Joined { channel } => app::Event::Joined {
-                channel,
-                replayed: false,
-            },
-            E::ChannelModes { channel, label } => app::Event::ChannelModes { channel, label },
-            E::OpRegain { channel, status } => {
-                let key = match status {
-                    OpRegainStatus::Rejoining => Key::EventOpRegainRejoining,
-                    OpRegainStatus::Regained { modes, topic } => match (modes, topic) {
-                        (true, true) => Key::EventOpRegainedModesTopic,
-                        (true, false) => Key::EventOpRegainedModes,
-                        (false, true) => Key::EventOpRegainedTopic,
-                        (false, false) => Key::EventOpRegained,
-                    },
-                    OpRegainStatus::RestoreFailed { modes, topic } => match (modes, topic) {
-                        (true, true) => Key::EventOpRestoreFailedModesTopic,
-                        (true, false) => Key::EventOpRestoreFailedModes,
-                        _ => Key::EventOpRestoreFailedTopic,
-                    },
-                    OpRegainStatus::TopicTooLong => Key::EventOpTopicTooLong,
-                    OpRegainStatus::NotRegained => Key::EventOpNotRegained,
-                    OpRegainStatus::RejoinFailed => Key::EventOpRejoinFailed,
-                };
-                app::Event::ServerNotice(self.i18n.format(key, &[("channel", &channel)]))
-            }
-            E::Parted { channel } => {
-                let folded = self.state.name_rule(network).fold(&channel);
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    session.pending_parts.remove(&folded);
-                }
-                app::Event::Parted { channel }
-            }
-            E::OwnParted {
-                channel,
-                actor,
-                reason,
-                server_time,
-            } => {
-                let folded = self.state.name_rule(network).fold(&channel);
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    session.pending_parts.remove(&folded);
-                }
-                // The server tab's own "left" note is told apart in
-                // `handle_event`: it is words, not part of the fact.
-                app::Event::OwnParted {
-                    channel,
-                    actor,
-                    reason,
-                    meta: MessageMeta::at(server_time),
-                }
-            }
-            E::Topic {
-                channel,
-                topic,
-                changed_by,
-                server_time,
-            } => app::Event::Topic {
-                channel,
-                topic,
-                changed_by,
-                server_time,
-            },
-        })
+        if let Some(session) = self.sessions.get_mut(&network) {
+            session.observe_channel_event(&event, self.state.name_rule(network));
+        }
+        cayenchat_runtime::events::translate_channel_event(event, self)
     }
 
     fn message_event(
@@ -741,5 +649,57 @@ impl cayenchat_runtime::events::HistoryContext for ChatWindow {
 
     fn gap_note(&self) -> String {
         HISTORY_GAP_NOTE.to_owned()
+    }
+}
+
+impl cayenchat_runtime::events::ConnectionContext for ChatWindow {
+    fn transport_connected_line(&self) -> String {
+        self.i18n.text(Key::EventTransportConnected)
+    }
+
+    fn registered_line(&self, nickname: &str) -> String {
+        self.i18n.event_registered(nickname)
+    }
+
+    fn real_name_changed_line(&self, realname: &str) -> String {
+        self.i18n.event_realname_changed(realname)
+    }
+
+    fn real_name_failed_line(&self, failure: RealNameFailure) -> String {
+        match failure {
+            RealNameFailure::Unsupported => self.i18n.text(Key::EventRealnameUnsupported),
+            RealNameFailure::Busy => self.i18n.text(Key::EventRealnameBusy),
+            RealNameFailure::Rejected(reason) => {
+                let reason = failure_reason::localized(&self.i18n, reason);
+                self.i18n.event_realname_rejected(&reason)
+            }
+        }
+    }
+
+    fn nickname_rejected_line(&self, nickname: &str) -> String {
+        self.i18n.event_nick_rejected(nickname)
+    }
+}
+
+impl cayenchat_runtime::events::ChannelContext for ChatWindow {
+    fn op_regain_line(&self, channel: &str, status: OpRegainStatus) -> String {
+        let key = match status {
+            OpRegainStatus::Rejoining => Key::EventOpRegainRejoining,
+            OpRegainStatus::Regained { modes, topic } => match (modes, topic) {
+                (true, true) => Key::EventOpRegainedModesTopic,
+                (true, false) => Key::EventOpRegainedModes,
+                (false, true) => Key::EventOpRegainedTopic,
+                (false, false) => Key::EventOpRegained,
+            },
+            OpRegainStatus::RestoreFailed { modes, topic } => match (modes, topic) {
+                (true, true) => Key::EventOpRestoreFailedModesTopic,
+                (true, false) => Key::EventOpRestoreFailedModes,
+                _ => Key::EventOpRestoreFailedTopic,
+            },
+            OpRegainStatus::TopicTooLong => Key::EventOpTopicTooLong,
+            OpRegainStatus::NotRegained => Key::EventOpNotRegained,
+            OpRegainStatus::RejoinFailed => Key::EventOpRejoinFailed,
+        };
+        self.i18n.format(key, &[("channel", channel)])
     }
 }
