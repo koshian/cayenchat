@@ -1334,6 +1334,7 @@
   "translation_backend_external": "外部サーバ（OpenAI 互換）",
   "translation_device": "実行する場所",
   "translation_device_hint": "このコンピュータのモデルを動かす場所です。「自動」と「GPU」は、この CayenChat に GPU モジュールがあり、使える GPU があるときは GPU を使い、なければ CPU で動きます。変更は次の翻訳から反映されます。",
+  "translation_shared_note": "モデルとデバイスの設定は CayenChat と Cayenslate に共通です。どちらで変えても、もう一方に同じ値が表示されます。",
   "translation_device_cpu": "CPU",
   "translation_device_auto": "自動",
   "translation_device_gpu": "GPU（使えなければ CPU）",

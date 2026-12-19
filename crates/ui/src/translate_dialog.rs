@@ -41,9 +41,9 @@ pub(crate) struct TranslateDialog {
 }
 
 impl TranslateDialog {
-    /// The model its translations are made with.
-    pub(crate) fn model(&self) -> cayenchat_translate::ModelId {
-        self.content.pair.model
+    /// The model the dialog names in its requests; none: the daemon's default.
+    pub(crate) fn named_model(&self) -> Option<cayenchat_translate::ModelId> {
+        self.content.pair.chosen.then_some(self.content.pair.model)
     }
 
     pub(crate) fn network(&self) -> cayenchat_model::NetworkId {
@@ -118,7 +118,11 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         let model = self.translation.model_for(Use::Send);
-        if !self.translation.usable(model) || self.dialog_open() {
+        if !self
+            .translation
+            .usable(self.translation.named_model(Use::Send))
+            || self.dialog_open()
+        {
             return;
         }
         let selection = self.state.selection();
@@ -147,7 +151,14 @@ impl ChatWindow {
         self.translate_dialog = Some(TranslateDialog {
             selection,
             network,
-            content: cayenchat_translate_ui::dialog::Dialog::new(&text, from, into, model, cx),
+            content: cayenchat_translate_ui::dialog::Dialog::new(
+                &text,
+                from,
+                into,
+                model,
+                self.translation.names_model(Use::Send),
+                cx,
+            ),
             cancel: cx.focus_handle().tab_stop(true),
             confirm: cx.focus_handle().tab_stop(true),
             previous: window.focused(cx),

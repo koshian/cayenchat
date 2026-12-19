@@ -96,6 +96,36 @@ were; one that is unreadable or holds an unknown value gives the default, item
 by item. The settings are not migrated from the clients' own: the daemon
 starts from the defaults.
 
+The settings rows (#1707) are one shared part (`translate-ui::service`) in the
+existing translation settings of both clients, with a note that they are the
+same in CayenChat and Cayenslate. A window reads the daemon when its tab or
+window opens, shows the last answer, and sends a change as the one item it
+names. A window sends one request at a time and joins what is asked meanwhile
+into the next one (a later value of an item wins), so its answers come in the
+order the daemon made them and the last is the latest; a failed one leaves the
+answer before it. Switching to the local model reads again, since the rows are
+not read while an external server is chosen.
+
+The devices of both clients' translations are the daemon's (they use
+`Translator::daemon_defaults`, as the command lines do), and so is the model
+of a translation that names none: a window sends the model only when one was
+named for it (the user's pick in the window, a request that names one, or the
+model a use's own setting names), and CayenChat's received messages and
+`translate` requests name none. So a change in the other client is used by the
+next translation, whatever each client has read since. Each client keeps a
+copy of the default model in its settings file and in the windows that show
+it; the copy follows the daemon's answers (the settings rows, CayenChat's
+main window brought to the front, Cayenslate opening its translation window)
+and only decides what is shown and whether an explicitly named model is usable.
+A following window is not translated again, and a model the user picked in it
+stays. A stale client copy never decides whether an unnamed request can use
+the daemon's current default; the daemon checks that model when it handles the
+translation. This holds for each way in: CayenChat's socket requests, received
+messages, "translate and send" (its dialog is not closed for the copy) and the
+shared window's missing-model note look at the model only when one is named;
+the switch, an external server's set-up and the daemon's presence are still
+checked.
+
 ## D003 — LimeChat as behavioral reference
 
 **Status:** Accepted

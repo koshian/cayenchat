@@ -1334,6 +1334,7 @@
   "translation_backend_external": "External server (OpenAI compatible)",
   "translation_device": "Run on",
   "translation_device_hint": "Where the model on this computer runs. Automatic and GPU use a GPU only when this build has a GPU module and the computer has a usable GPU; otherwise the CPU runs. A change applies to the next translation.",
+  "translation_shared_note": "The model and the device are the same settings in CayenChat and Cayenslate. Change them in either and the other shows the same values.",
   "translation_device_cpu": "CPU",
   "translation_device_auto": "Automatic",
   "translation_device_gpu": "GPU (CPU if none is usable)",

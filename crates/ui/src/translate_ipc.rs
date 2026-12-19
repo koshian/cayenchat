@@ -184,23 +184,25 @@ impl ChatWindow {
             let _ = answer.send(Err(Reason::Disabled));
             return;
         }
-        // The model the request names, else for `panel` the one of the window
-        // the text goes into and for `translate` the default of the settings.
-        // One that is not downloaded is an error, never another model in its
+        // The model the request names, else for `panel` the one the window or
+        // the settings name. None: the daemon's current default applies and
+        // is checked there, not by this copy of the settings (D131). A named
+        // one that is not downloaded is an error, never another model in its
         // place (#1189).
         let (purpose, request) = match command {
             Command::Panel(request) => (Use::Panel, request),
             Command::Translate(request) => (Use::Received, request),
         };
-        let model = request.model.unwrap_or_else(|| match purpose {
+        let model = request.model.or_else(|| match purpose {
             Use::Panel => self.translate_panel_model(cx),
-            _ => self.translation.model_for(purpose),
+            _ => self.translation.named_model(purpose),
         });
         // A model the other product (Cayenslate shares the directory, D129)
         // downloaded or deleted since the last look: look again when the
         // disk and the cache disagree about the requested one, before the
         // request is accepted or refused.
-        if self.translation.enabled()
+        if let Some(model) = model
+            && self.translation.enabled()
             && self.translation.server().is_none()
             && translate_daemon::available()
             && self.translation.is_installed(model)
@@ -237,10 +239,7 @@ impl ChatWindow {
                 let _ = answer.send(Ok(String::new()));
             }
             _ => {
-                let request = Request {
-                    model: Some(model),
-                    ..request
-                };
+                // A request that names no model gets the daemon's default.
                 self.translate_for_ipc(request, cancel, answer, cx);
             }
         }
