@@ -952,8 +952,8 @@ that conversation (`CombinedOrders`), and the rows are a merge of the newest
 ends. Channel activity (JOIN, PART, QUIT, NICK and MODE) shares
 the channel arrival sequence, renders in English as a timestamped line without
 a nickname regardless of the UI language, does not mark the channel
-unread, and appears only in its channel's channel log, never in the combined
-combined log. QUIT and NICK (ours included) are logged only in channels whose last
+unread, and appears in its channel's log and, while that channel is not selected,
+in the combined log. QUIT and NICK (ours included) are logged only in channels whose last
 published roster contained the nickname. Activity text uses configurable green (`#007D00`) by
 default. A channel message is laid out as `time | [avatar] | nick: text`: the time is
 its own monospaced column and the nickname (nickname color, no fixed or
@@ -2630,8 +2630,7 @@ Four behaviors look alike and are kept apart:
 
 The last three share the per-server option, `irc-core::history`'s queue
 and the duplicate filter, and produce `Provenance::Requested` lines, which
-never notify, highlight or mark unread and stay out of the combined
-combined log.
+never notify or mark unread. The combined log shows them at their own time.
 
 ### Recent history on join
 
@@ -2650,7 +2649,7 @@ app::AppState::history_requested (record: a reply is expected)
 app::AppState::push_history_line (hold the line)
 app::AppState::finish_history_for (server-time order, dedupe, append at the end)
         v
-channel log (same rows); not in the combined log; no notification
+channel log (same rows) and combined log (by time); no notification
 ```
 
 Negotiation: with the per-server option on, `draft/chathistory` is
