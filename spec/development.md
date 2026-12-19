@@ -694,7 +694,8 @@ it on while Cayenslate is not running", and check:
 
 The registration is the launch agent
 `Contents/Library/LaunchAgents/com.cayenchat.cayenslate.copy-helper.plist` on
-macOS (`launchctl print gui/$UID/com.cayenchat.cayenslate.copy-helper`) and
+macOS (`launchctl print gui/$UID/com.cayenchat.cayenslate.copy-helper`; in a
+test package the label is `com.cayenchat.cayenslate.test.copy-helper`) and
 the value `Cayenslate` under
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows. To remove it,
 turn the switch off before deleting the app; after deleting it first, delete
