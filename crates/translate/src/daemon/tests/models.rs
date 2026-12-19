@@ -1,0 +1,479 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Getting, checking and removing models through the daemon (D131), against a
+//! local server that serves a small stand-in for a model, in a temporary
+//! directory.
+
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+
+use sha2::{Digest, Sha256};
+
+use super::*;
+use crate::daemon::models::{statuses_from_text, statuses_to_text};
+use crate::download;
+use crate::model::{ModelSpec, ModelStore};
+
+const SIZE: usize = 40_000;
+const MODEL: ModelId = ModelId::Plamo0_8b;
+
+fn body() -> Vec<u8> {
+    (0..SIZE).map(|i| (i % 251) as u8).collect()
+}
+
+fn sha256(bytes: &[u8]) -> &'static str {
+    let digest: String = Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Box::leak(digest.into_boxed_str())
+}
+
+fn good_spec(model: ModelId) -> ModelSpec {
+    static SHA: OnceLock<&'static str> = OnceLock::new();
+    ModelSpec {
+        bytes: SIZE as u64,
+        sha256: SHA.get_or_init(|| sha256(&body())),
+        ..model.spec()
+    }
+}
+
+/// The publisher's file is not the one the spec pins.
+fn wrong_spec(model: ModelId) -> ModelSpec {
+    ModelSpec {
+        sha256: sha256(b"another file"),
+        ..good_spec(model)
+    }
+}
+
+/// What the server has done. While it is closed the server sends the model
+/// slowly (so a download stays in progress and does not time out); open, it
+/// sends the rest at once.
+#[derive(Default)]
+struct Gate {
+    open: AtomicBool,
+    requests: AtomicUsize,
+    /// The first byte each request asked for.
+    starts: Mutex<Vec<usize>>,
+}
+
+impl Gate {
+    fn open(&self) {
+        self.open.store(true, Ordering::SeqCst);
+    }
+}
+
+fn serve_model(gate: Arc<Gate>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/model.gguf", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            let gate = gate.clone();
+            thread::spawn(move || {
+                let _ = answer(stream, &gate);
+            });
+        }
+    });
+    url
+}
+
+fn answer(mut stream: std::net::TcpStream, gate: &Gate) -> io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut start = 0usize;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some(rest) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+            start = rest.trim().trim_end_matches('-').parse().unwrap();
+        }
+    }
+    gate.requests.fetch_add(1, Ordering::SeqCst);
+    gate.starts.lock().unwrap().push(start);
+    let body = body();
+    let rest = &body[start..];
+    let status = if start > 0 {
+        "206 Partial Content"
+    } else {
+        "200 OK"
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        rest.len()
+    )?;
+    let mut sent = 0;
+    while sent < rest.len() {
+        let step = if gate.open.load(Ordering::SeqCst) {
+            rest.len() - sent
+        } else {
+            16.min(rest.len() - sent)
+        };
+        stream.write_all(&rest[sent..sent + step])?;
+        sent += step;
+        if !gate.open.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Ok(())
+}
+
+fn source_of(url: String, spec: fn(ModelId) -> ModelSpec) -> Source {
+    Source {
+        spec,
+        fetch: Arc::new(move |store, cancel, progress| {
+            download::download_from(&url, false, store, cancel, progress)
+        }),
+        release_within: Duration::from_secs(5),
+    }
+}
+
+/// A daemon that gets its models from a local server.
+fn serving(gate: &Arc<Gate>, idle: Duration) -> Running {
+    run_from(
+        upper(Arc::default()),
+        idle,
+        source_of(serve_model(gate.clone()), good_spec),
+    )
+}
+
+fn store(daemon: &Running) -> ModelStore {
+    ModelStore::with_spec(&daemon.models, good_spec(MODEL))
+}
+
+fn status(client: &Client) -> ModelStatus {
+    client.models().unwrap()[0]
+}
+
+fn installed(client: &Client) -> bool {
+    status(client).installed
+}
+
+/// Puts the finished file there, as another process would.
+fn install_by_hand(store: &ModelStore) {
+    fs::create_dir_all(store.directory()).unwrap();
+    fs::write(store.path(), body()).unwrap();
+}
+
+#[test]
+fn the_model_list_is_read_back_whole() {
+    let statuses: Vec<ModelStatus> = ModelId::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(i, model)| ModelStatus {
+            model,
+            installed: i == 1,
+            partial: i as u64 * 7,
+            work: match i {
+                0 => Work::Idle,
+                1 => Work::Downloading(download::Progress {
+                    phase: download::Phase::Verifying,
+                    done: 3,
+                    total: 9,
+                }),
+                2 => Work::Failed(Failure::Mismatch),
+                _ => Work::Failed(Failure::Network),
+            },
+        })
+        .collect();
+    let text = statuses_to_text(&statuses);
+    assert_eq!(statuses_from_text(&text), Some(statuses));
+    for bad in [
+        "",
+        "0.8b 1 0 -\n",
+        "0.8b 2 0 -\n2b 0 0 -\n8b 0 0 -\n31b 0 0 -\n",
+        "0.8b 0 0 failed oops\n2b 0 0 -\n8b 0 0 -\n31b 0 0 -\n",
+        "0.8b 0 0 -\n0.8b 0 0 -\n8b 0 0 -\n31b 0 0 -\n",
+    ] {
+        assert_eq!(statuses_from_text(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn a_model_is_downloaded_verified_and_installed_by_the_daemon() {
+    let gate = Arc::new(Gate::default());
+    gate.open();
+    let daemon = serving(&gate, KEPT);
+    let client = daemon.client();
+    assert_eq!(
+        status(&client),
+        ModelStatus {
+            model: MODEL,
+            installed: false,
+            partial: 0,
+            work: Work::Idle
+        }
+    );
+    client.fetch_model(MODEL).unwrap();
+    until(|| installed(&client));
+    let done = status(&client);
+    assert_eq!((done.partial, done.work), (0, Work::Idle));
+    assert_eq!(fs::read(store(&daemon).path()).unwrap(), body());
+    // Nothing to get now: no second request to the server.
+    client.fetch_model(MODEL).unwrap();
+    assert_eq!(gate.requests.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn clients_getting_the_same_model_share_one_download() {
+    let gate = Arc::new(Gate::default());
+    let daemon = serving(&gate, KEPT);
+    let (first, second) = (daemon.client(), daemon.client());
+    first.fetch_model(MODEL).unwrap();
+    until(|| matches!(status(&second).work, Work::Downloading(p) if p.done > 0));
+    // The other product asks while it runs, and sees its progress.
+    second.fetch_model(MODEL).unwrap();
+    assert!(matches!(status(&second).work, Work::Downloading(_)));
+    gate.open();
+    until(|| installed(&first) && installed(&second));
+    assert_eq!(gate.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(fs::read(store(&daemon).path()).unwrap(), body());
+}
+
+#[test]
+fn a_file_that_does_not_match_is_not_installed_and_is_reported() {
+    let gate = Arc::new(Gate::default());
+    gate.open();
+    let daemon = run_from(
+        upper(Arc::default()),
+        KEPT,
+        source_of(serve_model(gate), wrong_spec),
+    );
+    let client = daemon.client();
+    client.fetch_model(MODEL).unwrap();
+    until(|| status(&client).work == Work::Failed(Failure::Mismatch));
+    let failed = status(&client);
+    assert!(!failed.installed);
+    assert_eq!(failed.partial, 0, "the file that did not match is deleted");
+    assert!(!store(&daemon).path().exists());
+    // The report goes when the user asks again (a retry) or dismisses it.
+    client.cancel_model(MODEL).unwrap();
+    assert_eq!(status(&client).work, Work::Idle);
+}
+
+#[test]
+fn a_download_that_fails_is_reported_and_can_be_retried() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counted = attempts.clone();
+    let source = Source {
+        spec: good_spec,
+        fetch: Arc::new(move |_, _, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(download::DownloadError::Network("down".into()))
+        }),
+        release_within: Duration::from_secs(5),
+    };
+    let daemon = run_from(upper(Arc::default()), KEPT, source);
+    let client = daemon.client();
+    client.fetch_model(MODEL).unwrap();
+    until(|| status(&client).work == Work::Failed(Failure::Network));
+    client.fetch_model(MODEL).unwrap();
+    until(|| attempts.load(Ordering::SeqCst) == 2);
+    until(|| status(&client).work == Work::Failed(Failure::Network));
+}
+
+#[test]
+fn a_cancelled_download_keeps_what_it_got_and_is_resumed() {
+    let gate = Arc::new(Gate::default());
+    let daemon = serving(&gate, KEPT);
+    let client = daemon.client();
+    client.fetch_model(MODEL).unwrap();
+    until(|| status(&client).partial > 100);
+    client.cancel_model(MODEL).unwrap();
+    let stopped = status(&client);
+    assert_eq!(stopped.work, Work::Idle);
+    assert!(!stopped.installed);
+    // The client left: the cancelled download stops at its next read.
+    until(|| {
+        let before = status(&client).partial;
+        thread::sleep(Duration::from_millis(100));
+        before == status(&client).partial
+    });
+    let kept = status(&client).partial;
+    assert!(kept > 0 && kept < SIZE as u64);
+    gate.open();
+    client.fetch_model(MODEL).unwrap();
+    until(|| installed(&client));
+    assert_eq!(fs::read(store(&daemon).path()).unwrap(), body());
+    let starts = gate.starts.lock().unwrap().clone();
+    assert_eq!(starts.len(), 2);
+    assert!(starts[1] > 0, "continued from the partial file: {starts:?}");
+}
+
+#[test]
+fn what_another_process_does_to_the_files_is_seen_without_a_restart() {
+    let gate = Arc::new(Gate::default());
+    let daemon = serving(&gate, KEPT);
+    let client = daemon.client();
+    let store = store(&daemon);
+    install_by_hand(&store);
+    assert!(installed(&client));
+    fs::remove_file(store.path()).unwrap();
+    assert!(!installed(&client));
+    fs::write(store.partial_path(), b"12345").unwrap();
+    assert_eq!(status(&client).partial, 5);
+    // And the other way: a removal by the daemon is seen by the file.
+    client.remove_model(MODEL).unwrap();
+    assert!(!store.partial_path().exists());
+}
+
+#[test]
+fn a_removal_stops_what_translates_with_the_model_and_deletes_it() {
+    let gate = Arc::new(Gate::default());
+    let daemon = serving(&gate, KEPT);
+    let client = daemon.client();
+    let store = store(&daemon);
+    install_by_hand(&store);
+    let waiting = {
+        let client = daemon.client();
+        thread::spawn(move || ask(&client, "wait"))
+    };
+    // The worker is inside the request.
+    thread::sleep(Duration::from_millis(300));
+    client.remove_model(MODEL).unwrap();
+    assert_eq!(waiting.join().unwrap(), Err(Error::Cancelled));
+    assert!(!store.path().exists());
+    assert!(!installed(&client));
+}
+
+#[test]
+fn a_model_the_engine_does_not_let_go_of_stays_on_disk() {
+    let open = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(Seen::default());
+    let gate = Arc::new(Gate::default());
+    let source = Source {
+        release_within: Duration::from_millis(300),
+        ..source_of(serve_model(gate), good_spec)
+    };
+    let daemon = run_from(gated(open.clone(), seen.clone()), KEPT, source);
+    let client = daemon.client();
+    let store = store(&daemon);
+    install_by_hand(&store);
+    fs::write(store.partial_path(), b"12345").unwrap();
+    let waiting = {
+        let client = daemon.client();
+        thread::spawn(move || ask(&client, "wait"))
+    };
+    until(|| seen.waiting.load(Ordering::SeqCst) == 1);
+    // It cannot be released while the request runs, so nothing is removed.
+    assert_eq!(client.remove_model(MODEL), Err(ModelError::InUse));
+    assert!(store.path().exists() && store.partial_path().exists());
+    assert!(installed(&client));
+    open.store(true, Ordering::SeqCst);
+    waiting.join().unwrap().unwrap();
+    client.remove_model(MODEL).unwrap();
+    assert!(!store.path().exists() && !store.partial_path().exists());
+}
+
+#[test]
+fn another_process_downloading_keeps_the_files_in_place() {
+    let gate = Arc::new(Gate::default());
+    let daemon = serving(&gate, KEPT);
+    let client = daemon.client();
+    let store = store(&daemon);
+    install_by_hand(&store);
+    fs::write(store.partial_path(), b"12345").unwrap();
+    // The lock another process (an older CayenChat, a daemon of another
+    // endpoint) holds while it writes this model's files.
+    let lock = File::create(store.directory().join(format!("{}.lock", store.spec().file_name)))
+        .unwrap();
+    lock.lock().unwrap();
+    assert_eq!(client.remove_model(MODEL), Err(ModelError::InUse));
+    assert!(store.path().exists() && store.partial_path().exists());
+    assert!(installed(&client));
+    lock.unlock().unwrap();
+    client.remove_model(MODEL).unwrap();
+    assert!(!store.path().exists() && !store.partial_path().exists());
+}
+
+#[test]
+fn removing_while_downloading_leaves_nothing_behind() {
+    let gate = Arc::new(Gate::default());
+    // It leaves when the download thread is done: the idle exit waits for it.
+    let daemon = serving(&gate, Duration::from_millis(400));
+    let client = daemon.client();
+    client.fetch_model(MODEL).unwrap();
+    until(|| status(&client).partial > 100);
+    client.remove_model(MODEL).unwrap();
+    let after = status(&client);
+    assert_eq!((after.installed, after.partial), (false, 0));
+    assert_eq!(after.work, Work::Idle);
+    // Let the server finish: the cancelled download must not name the file.
+    gate.open();
+    daemon
+        .ended
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
+    let store = store(&daemon);
+    assert!(!store.path().exists());
+    assert!(!store.partial_path().exists());
+}
+
+#[test]
+fn a_download_and_a_removal_of_one_model_do_not_start_on_each_other() {
+    let directory = tempdir();
+    let gate = Arc::new(Gate::default());
+    let models = Arc::new(Models::new(
+        directory.path().to_owned(),
+        source_of(serve_model(gate), good_spec),
+    ));
+    let during = models.clone();
+    models
+        .remove(MODEL, |_| {
+            // Asked for while the files are being removed.
+            assert_eq!(during.fetch(MODEL), Err(Reason::InUse));
+            assert_eq!(during.remove(MODEL, |_| true), Err(Reason::InUse));
+            true
+        })
+        .unwrap();
+    // Not for ever: the model can be got when the removal is over.
+    models.fetch(MODEL).unwrap();
+    models.cancel(MODEL);
+    // And a removal that was refused did not leave the model locked.
+    assert_eq!(models.remove(MODEL, |_| false), Err(Reason::InUse));
+    models.remove(MODEL, |_| true).unwrap();
+}
+
+#[test]
+fn the_daemon_stays_while_a_download_runs_and_leaves_when_it_is_done() {
+    let gate = Arc::new(Gate::default());
+    let daemon = serving(&gate, Duration::from_millis(300));
+    let client = daemon.client();
+    client.fetch_model(MODEL).unwrap();
+    // No connection for much longer than the idle time.
+    thread::sleep(Duration::from_millis(1500));
+    assert!(daemon.ended.try_recv().is_err(), "left during the download");
+    gate.open();
+    let ended = daemon
+        .ended
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the daemon did not leave after the download");
+    ended.unwrap();
+    // It finished what it was doing before it left.
+    assert_eq!(fs::read(store(&daemon).path()).unwrap(), body());
+    assert!(!platform::is_held(&daemon.endpoint).unwrap());
+}
+
+#[test]
+fn a_model_that_is_not_named_is_refused() {
+    let gate = Arc::new(Gate::default());
+    let daemon = serving(&gate, KEPT);
+    for message in [
+        "cayenslated/2 fetch 99b\n",
+        "cayenslated/2 remove\n",
+        "cayenslated/2 models extra\n",
+    ] {
+        let mut stream = platform::connect(&daemon.endpoint, Instant::now() + KEPT).unwrap();
+        let error = ipc::send(stream.as_mut(), message.as_bytes()).unwrap_err();
+        assert!(
+            matches!(error, ipc::ClientError::Refused(Reason::BadInput)),
+            "{message:?}: {error:?}"
+        );
+    }
+}

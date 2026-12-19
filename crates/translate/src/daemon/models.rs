@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The model files of the daemon (D131): getting, checking and removing them.
+//!
+//! Both products ask the daemon for these, so there is one place that
+//! downloads a model, one that deletes it, and the files are seen the same
+//! way by both. The work is [`crate::download`] (resume, SHA-256, rename),
+//! [`ModelStore`] and the lock files they share; this module only runs it on
+//! threads of the daemon, keeps what each model's work is doing, and keeps the
+//! daemon from leaving while any runs.
+//!
+//! What is shown of a model is read from the directory each time (a file made
+//! or removed by another process is seen at once) together with what the
+//! daemon's own work is doing. Work is kept per model and per request:
+//! whatever ends a download (a removal, a cancel, a newer download) takes its
+//! entry away, and a download that finds its entry gone drops its result.
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+use crate::CancelToken;
+use crate::download::{self, DownloadError, Phase, Progress, Verified};
+use crate::ipc::{Busy, Reason};
+use crate::model::{ModelSpec, ModelStore};
+use crate::{Error, ModelId};
+
+/// Why a download did not finish (a cancelled one is not a failure).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The server could not be reached or sent something unusable.
+    Network,
+    /// A file could not be written.
+    Io,
+    /// The finished file's SHA-256 differs; it was deleted.
+    Mismatch,
+}
+
+impl Failure {
+    const fn code(self) -> &'static str {
+        match self {
+            Failure::Network => "network",
+            Failure::Io => "io",
+            Failure::Mismatch => "mismatch",
+        }
+    }
+
+    fn from_code(code: &str) -> Option<Self> {
+        [Failure::Network, Failure::Io, Failure::Mismatch]
+            .into_iter()
+            .find(|failure| failure.code() == code)
+    }
+}
+
+/// What the daemon is doing for a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Work {
+    Idle,
+    Downloading(Progress),
+    /// The last download failed; a new one resumes it.
+    Failed(Failure),
+}
+
+/// One model as the daemon sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelStatus {
+    pub model: ModelId,
+    /// The finished file is there, with its size. Whether its content is
+    /// right is checked when it is loaded, as before.
+    pub installed: bool,
+    /// Bytes of an interrupted download that a new one continues.
+    pub partial: u64,
+    pub work: Work,
+}
+
+impl ModelStatus {
+    /// One line of the answer to `models`.
+    fn line(&self) -> String {
+        let work = match self.work {
+            Work::Idle => "-".to_owned(),
+            Work::Downloading(Progress { phase, done, total }) => {
+                let phase = match phase {
+                    Phase::Downloading => "downloading",
+                    Phase::Verifying => "verifying",
+                };
+                format!("{phase} {done} {total}")
+            }
+            Work::Failed(failure) => format!("failed {}", failure.code()),
+        };
+        format!(
+            "{} {} {} {work}\n",
+            self.model.code(),
+            u8::from(self.installed),
+            self.partial
+        )
+    }
+
+    fn from_line(line: &str) -> Option<Self> {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let [model, installed, partial, work @ ..] = &fields[..] else {
+            return None;
+        };
+        let progress = |phase, done: &str, total: &str| {
+            Some(Work::Downloading(Progress {
+                phase,
+                done: done.parse().ok()?,
+                total: total.parse().ok()?,
+            }))
+        };
+        let work = match work {
+            ["-"] => Some(Work::Idle),
+            ["downloading", done, total] => progress(Phase::Downloading, done, total),
+            ["verifying", done, total] => progress(Phase::Verifying, done, total),
+            ["failed", failure] => Failure::from_code(failure).map(Work::Failed),
+            _ => None,
+        }?;
+        Some(Self {
+            model: ModelId::from_code(model)?,
+            installed: match *installed {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            },
+            partial: partial.parse().ok()?,
+            work,
+        })
+    }
+}
+
+/// The answer to `models`: one line per model, in [`ModelId::ALL`] order.
+pub(super) fn statuses_to_text(statuses: &[ModelStatus]) -> String {
+    statuses.iter().map(ModelStatus::line).collect()
+}
+
+/// Reads the answer to `models`; `None` unless it names every model once.
+pub(super) fn statuses_from_text(text: &str) -> Option<Vec<ModelStatus>> {
+    let statuses: Vec<ModelStatus> = text
+        .lines()
+        .map(ModelStatus::from_line)
+        .collect::<Option<_>>()?;
+    let models: Vec<ModelId> = statuses.iter().map(|status| status.model).collect();
+    (models == ModelId::ALL).then_some(statuses)
+}
+
+/// Why a request about a model's files was not carried out.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ModelError {
+    /// The files are in use: another process downloads the model, or a
+    /// removal is under way, or the engine did not let go of it in time.
+    /// Nothing was changed.
+    InUse,
+    /// A file could not be written or removed.
+    Storage,
+    /// The daemon could not be asked.
+    Daemon(Error),
+}
+
+impl std::fmt::Display for ModelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ModelError::InUse => f.write_str("the translation model is in use"),
+            ModelError::Storage => {
+                f.write_str("the translation model file could not be written or removed")
+            }
+            ModelError::Daemon(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ModelError {}
+
+/// How a model is downloaded and how long a removal waits for the engine.
+/// The daemon of a release uses [`Source::official`]; a test serves its own.
+#[derive(Clone)]
+pub(crate) struct Source {
+    pub(crate) spec: fn(ModelId) -> ModelSpec,
+    pub(crate) fetch: Fetch,
+    /// Longest wait for the engine to let go of a model before its removal.
+    pub(crate) release_within: Duration,
+}
+
+pub(crate) type Fetch = Arc<
+    dyn Fn(&ModelStore, &CancelToken, &mut dyn FnMut(Progress)) -> Result<Verified, DownloadError>
+        + Send
+        + Sync,
+>;
+
+impl Source {
+    pub(crate) fn official() -> Self {
+        Self {
+            spec: ModelId::spec,
+            fetch: Arc::new(download::download),
+            release_within: Duration::from_secs(60),
+        }
+    }
+}
+
+/// The work of one model: its request's number (so a result is told from an
+/// older request's) and what it is doing.
+struct Entry {
+    id: u64,
+    cancel: CancelToken,
+    work: Work,
+}
+
+#[derive(Default)]
+struct Jobs {
+    next: u64,
+    entries: HashMap<ModelId, Entry>,
+    /// Models whose files are being removed: nothing else starts on them.
+    removing: HashSet<ModelId>,
+}
+
+impl Jobs {
+    fn is_current(&self, model: ModelId, id: u64) -> bool {
+        self.entries.get(&model).is_some_and(|entry| entry.id == id)
+    }
+
+    /// Ends the work of `model`, if any, so that it applies nothing.
+    fn drop_entry(&mut self, model: ModelId) {
+        if let Some(entry) = self.entries.remove(&model) {
+            entry.cancel.cancel();
+        }
+    }
+}
+
+pub(super) struct Models {
+    directory: PathBuf,
+    source: Source,
+    jobs: Mutex<Jobs>,
+    /// Counts the work against the daemon's idle time; set once the server
+    /// is there. Work started before that (a test without a server) is not
+    /// counted.
+    busy: OnceLock<Busy>,
+}
+
+impl Models {
+    pub(super) fn new(directory: PathBuf, source: Source) -> Self {
+        Self {
+            directory,
+            source,
+            jobs: Mutex::default(),
+            busy: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn set_busy(&self, busy: Busy) {
+        let _ = self.busy.set(busy);
+    }
+
+    fn store(&self, model: ModelId) -> ModelStore {
+        ModelStore::with_spec(&self.directory, (self.source.spec)(model))
+    }
+
+    fn jobs(&self) -> MutexGuard<'_, Jobs> {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Every model, read from the directory and the daemon's own work.
+    pub(super) fn statuses(&self) -> Vec<ModelStatus> {
+        let jobs = self.jobs();
+        ModelId::ALL
+            .into_iter()
+            .map(|model| {
+                let store = self.store(model);
+                ModelStatus {
+                    model,
+                    installed: store.is_installed(),
+                    partial: store.partial_bytes(),
+                    work: jobs.entries.get(&model).map_or(Work::Idle, |e| e.work),
+                }
+            })
+            .collect()
+    }
+
+    /// Starts getting `model` on a thread of its own, unless it is there or
+    /// being got already (a second request joins the first: one download).
+    /// A failed earlier one is started again, from the partial file.
+    pub(super) fn fetch(self: &Arc<Self>, model: ModelId) -> Result<(), Reason> {
+        let store = self.store(model);
+        let total = store.spec().bytes;
+        let mut jobs = self.jobs();
+        if jobs.removing.contains(&model) {
+            return Err(Reason::InUse);
+        }
+        if matches!(
+            jobs.entries.get(&model),
+            Some(Entry {
+                work: Work::Downloading(_),
+                ..
+            })
+        ) || store.is_installed()
+        {
+            return Ok(());
+        }
+        let id = jobs.next;
+        jobs.next += 1;
+        let cancel = CancelToken::new();
+        jobs.entries.insert(
+            model,
+            Entry {
+                id,
+                cancel: cancel.clone(),
+                work: Work::Downloading(Progress {
+                    phase: Phase::Downloading,
+                    done: store.partial_bytes().min(total),
+                    total,
+                }),
+            },
+        );
+        let counted = self.busy.get().map(Busy::begin);
+        let this = self.clone();
+        let spawned = thread::Builder::new()
+            .name("translate-model".into())
+            .spawn(move || {
+                this.run(model, id, &store, &cancel);
+                drop(counted);
+            });
+        if spawned.is_err() {
+            jobs.entries.remove(&model);
+            return Err(Reason::Storage);
+        }
+        Ok(())
+    }
+
+    fn run(&self, model: ModelId, id: u64, store: &ModelStore, cancel: &CancelToken) {
+        let result = (self.source.fetch)(store, cancel, &mut |progress| {
+            if let Some(entry) = self.jobs().entries.get_mut(&model)
+                && entry.id == id
+            {
+                entry.work = Work::Downloading(progress);
+            }
+        })
+        .and_then(|verified| {
+            // The file gets its name only while this request is still the
+            // model's work: a removal that took it away has deleted the files
+            // and must not find the model back.
+            let jobs = self.jobs();
+            if !jobs.is_current(model, id) {
+                return Err(DownloadError::Cancelled);
+            }
+            let installed = verified.install(cancel);
+            drop(jobs);
+            installed
+        });
+        let mut jobs = self.jobs();
+        if !jobs.is_current(model, id) {
+            return;
+        }
+        match result {
+            Ok(()) | Err(DownloadError::Cancelled) => {
+                jobs.entries.remove(&model);
+            }
+            Err(error) => {
+                log::warn!("translation model download failed: {error}");
+                let failure = match error {
+                    DownloadError::Mismatch => Failure::Mismatch,
+                    DownloadError::Io(_) => Failure::Io,
+                    DownloadError::Network(_) | DownloadError::Cancelled => Failure::Network,
+                };
+                if let Some(entry) = jobs.entries.get_mut(&model) {
+                    entry.work = Work::Failed(failure);
+                }
+            }
+        }
+    }
+
+    /// Stops the download of `model`; what was fetched stays, to be continued
+    /// or removed. A failure that was shown is cleared.
+    pub(super) fn cancel(&self, model: ModelId) {
+        self.jobs().drop_entry(model);
+    }
+
+    /// Deletes the files of `model`: stops its download, has `release` let go
+    /// of it (it gets the longest wait; false means the engine still holds
+    /// it), and removes the finished and the partial file. When it cannot
+    /// let go, or another process is downloading the model, nothing is
+    /// removed. Requests for the model are refused meanwhile.
+    pub(super) fn remove(
+        &self,
+        model: ModelId,
+        release: impl FnOnce(Duration) -> bool,
+    ) -> Result<(), Reason> {
+        {
+            let mut jobs = self.jobs();
+            if !jobs.removing.insert(model) {
+                return Err(Reason::InUse);
+            }
+            jobs.drop_entry(model);
+        }
+        let result = if release(self.source.release_within) {
+            self.store(model).remove().map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    Reason::InUse
+                } else {
+                    log::warn!("translation model removal failed: {error}");
+                    Reason::Storage
+                }
+            })
+        } else {
+            Err(Reason::InUse)
+        };
+        self.jobs().removing.remove(&model);
+        result
+    }
+}
