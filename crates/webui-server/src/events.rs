@@ -1,0 +1,560 @@
+// SPDX-License-Identifier: MPL-2.0
+//! `GET /api/events`: live updates as Server-Sent Events (#1572).
+//!
+//! One connection is one subscription of the common stream (D128). The host
+//! opens it on the thread that owns the state and hands the items it polls to
+//! this module in order; a [`Replica`] on the HTTP thread applies them (the
+//! same code as the desktop's copy) and every change of what it holds is
+//! written as one `snapshot` event, the same JSON as `GET /api/snapshot`.
+//! The browser replaces its values with each event, so it cannot miss or
+//! repeat a change. Nothing is kept for a closed connection: the host sees
+//! the feed closed and ends the subscription with its queue.
+
+use std::{convert::Infallible, pin::Pin, sync::Arc, task::Poll, time::Duration};
+
+use cayenchat_app::stream::{Item, Replica, SubscriptionId, Wake};
+use hyper::body::{Body, Bytes, Frame};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+
+use crate::snapshot::encode;
+
+/// Live streams open at once. The state allows eight subscriptions in all;
+/// the rest stay free for `GET /api/snapshot`.
+const MAX_STREAMS: usize = 4;
+/// Batches the host may have waiting for the HTTP thread.
+const FEED_BATCHES: usize = 4;
+/// Frames waiting for the socket.
+const OUTPUT_FRAMES: usize = 2;
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// A peer that stops reading is given up after this long.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const KEEP_ALIVE: Duration = Duration::from_secs(20);
+/// What `EventSource` waits before it connects again.
+const RETRY_MS: u32 = 3_000;
+
+pub(crate) const CONTENT_TYPE: &str = "text/event-stream";
+
+/// What one poll of a subscription gave: its items, oldest first.
+pub struct Batch {
+    pub subscription: SubscriptionId,
+    pub items: Vec<Item>,
+}
+
+/// The host's end of one connection. Dropping it closes the connection;
+/// the connection closing is seen by [`EventFeed::news`] and
+/// [`EventFeed::send`].
+pub struct EventFeed {
+    batches: mpsc::Sender<Batch>,
+    news: Arc<Notify>,
+}
+
+impl EventFeed {
+    /// For `AppState::watch_subscription`: signals [`EventFeed::news`].
+    pub fn waker(&self) -> Wake {
+        let news = self.news.clone();
+        Arc::new(move || news.notify_one())
+    }
+
+    /// Waits until the subscription has news (or the connection is gone,
+    /// `false`). Several signals count as one.
+    pub async fn news(&self) -> bool {
+        tokio::select! {
+            _ = self.news.notified() => true,
+            _ = self.batches.closed() => false,
+        }
+    }
+
+    /// Hands over items, in order. `false` when the connection is gone or
+    /// takes them too slowly to be waited for.
+    pub async fn send(&self, batch: Batch) -> bool {
+        matches!(
+            tokio::time::timeout(WRITE_TIMEOUT, self.batches.send(batch)).await,
+            Ok(Ok(()))
+        )
+    }
+}
+
+/// A request to open a subscription: the host answers whether it did.
+pub struct EventOpen {
+    feed: EventFeed,
+    reply: oneshot::Sender<bool>,
+}
+
+impl EventOpen {
+    pub fn feed(&self) -> &EventFeed {
+        &self.feed
+    }
+
+    /// Accepts the connection (its first batch is already in the feed) or
+    /// refuses it.
+    pub fn respond(self, opened: bool) -> EventFeed {
+        let _ = self.reply.send(opened);
+        self.feed
+    }
+}
+
+pub struct EventRequests(mpsc::Receiver<EventOpen>);
+
+impl EventRequests {
+    pub async fn recv(&mut self) -> Option<EventOpen> {
+        self.0.recv().await
+    }
+}
+
+/// How the server asks the host for a live subscription.
+#[derive(Clone)]
+pub struct EventClient {
+    requests: mpsc::Sender<EventOpen>,
+    slots: Arc<Semaphore>,
+}
+
+pub fn event_channel() -> (EventClient, EventRequests) {
+    let (sender, receiver) = mpsc::channel(4);
+    (
+        EventClient {
+            requests: sender,
+            slots: Arc::new(Semaphore::new(MAX_STREAMS)),
+        },
+        EventRequests(receiver),
+    )
+}
+
+impl EventClient {
+    /// The body of a new stream, or `None` when all slots are taken or the
+    /// host did not open a subscription in time.
+    pub(crate) async fn open(&self) -> Option<EventBody> {
+        let slot = self.slots.clone().try_acquire_owned().ok()?;
+        let (batches, feed) = mpsc::channel(FEED_BATCHES);
+        let (reply, response) = oneshot::channel();
+        let open = EventOpen {
+            feed: EventFeed {
+                batches,
+                news: Arc::new(Notify::new()),
+            },
+            reply,
+        };
+        tokio::time::timeout(OPEN_TIMEOUT, self.requests.send(open))
+            .await
+            .ok()?
+            .ok()?;
+        tokio::time::timeout(OPEN_TIMEOUT, response)
+            .await
+            .ok()?
+            .ok()
+            .filter(|opened| *opened)?;
+        let (frames, body) = mpsc::channel(OUTPUT_FRAMES);
+        tokio::spawn(pump(feed, frames, slot));
+        Some(EventBody(body))
+    }
+}
+
+/// The response body: frames as the pump writes them. Dropped with the
+/// connection, which ends the pump.
+pub(crate) struct EventBody(mpsc::Receiver<Bytes>);
+
+impl Body for EventBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        self.0
+            .poll_recv(cx)
+            .map(|frame| frame.map(|bytes| Ok(Frame::data(bytes))))
+    }
+}
+
+async fn write(frames: &mpsc::Sender<Bytes>, bytes: Bytes) -> bool {
+    matches!(
+        tokio::time::timeout(WRITE_TIMEOUT, frames.send(bytes)).await,
+        Ok(Ok(()))
+    )
+}
+
+/// Applies the host's batches to a replica and writes each change of its
+/// JSON. Ends, and with it the subscription, when the host ends the feed,
+/// the peer is gone or stalls, or the values no longer fit the size cap.
+async fn pump(
+    mut feed: mpsc::Receiver<Batch>,
+    frames: mpsc::Sender<Bytes>,
+    _slot: OwnedSemaphorePermit,
+) {
+    let mut replica = Replica::default();
+    let mut last: Option<Arc<[u8]>> = None;
+    let mut keep_alive = tokio::time::interval(KEEP_ALIVE);
+    keep_alive.tick().await;
+    if !write(&frames, format!("retry: {RETRY_MS}\n\n").into()).await {
+        return;
+    }
+    loop {
+        tokio::select! {
+            batch = feed.recv() => {
+                let Some(batch) = batch else { return };
+                for item in batch.items {
+                    replica.feed(batch.subscription, item);
+                }
+                if replica.is_syncing() {
+                    continue;
+                }
+                let Ok(json) = encode(&replica) else { return };
+                if last.as_deref() == Some(&*json) {
+                    continue;
+                }
+                let mut frame = Vec::with_capacity(json.len() + 32);
+                frame.extend_from_slice(b"event: snapshot\ndata: ");
+                frame.extend_from_slice(&json);
+                frame.extend_from_slice(b"\n\n");
+                if !write(&frames, frame.into()).await {
+                    return;
+                }
+                last = Some(json);
+            }
+            _ = keep_alive.tick() => {
+                if !write(&frames, Bytes::from_static(b": keep-alive\n\n")).await {
+                    return;
+                }
+            }
+            _ = frames.closed() => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        cell::RefCell,
+        io::{BufRead, BufReader, Write},
+        net::TcpStream,
+        rc::Rc,
+        sync::atomic::{AtomicUsize, Ordering},
+        thread,
+    };
+
+    use cayenchat_app::{
+        AppState, ConnectionStatus, Kind, NetworkConfig, stream::MAX_QUEUED_CHANGES,
+    };
+    use cayenchat_model::{NetworkId, Provenance};
+
+    use super::*;
+    use crate::{Server, poll, snapshot_channel, subscribe};
+
+    const NETWORK: NetworkId = NetworkId(1);
+    const LABEL: &str = "Public label";
+
+    type Job = Box<dyn FnOnce(&mut AppState) + Send>;
+
+    /// The host side the way the desktop runs it: the state on one thread,
+    /// one task per live connection that waits for news, polls and hands
+    /// the items over, and ends the subscription when the connection goes.
+    struct Host {
+        jobs: mpsc::UnboundedSender<Job>,
+        open: Arc<AtomicUsize>,
+    }
+
+    impl Host {
+        fn start(state: AppState) -> (Self, EventClient) {
+            let (client, mut requests) = event_channel();
+            let (jobs, mut queue) = mpsc::unbounded_channel::<Job>();
+            let open = Arc::new(AtomicUsize::new(0));
+            let counted = open.clone();
+            thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let local = tokio::task::LocalSet::new();
+                local.block_on(&runtime, async move {
+                    let state = Rc::new(RefCell::new(state));
+                    let mut serving = true;
+                    loop {
+                        tokio::select! {
+                            request = requests.recv(), if serving => {
+                                // The server may stop while connections are
+                                // still being cleaned up here.
+                                let Some(request) = request else {
+                                    serving = false;
+                                    continue;
+                                };
+                                tokio::task::spawn_local(serve(
+                                    state.clone(),
+                                    request,
+                                    counted.clone(),
+                                ));
+                            }
+                            job = queue.recv() => {
+                                let Some(job) = job else { break };
+                                job(&mut state.borrow_mut());
+                            }
+                        }
+                    }
+                });
+            });
+            (Self { jobs, open }, client)
+        }
+
+        fn run(&self, job: impl FnOnce(&mut AppState) + Send + 'static) {
+            self.jobs.send(Box::new(job)).unwrap();
+        }
+    }
+
+    async fn serve(state: Rc<RefCell<AppState>>, request: EventOpen, open: Arc<AtomicUsize>) {
+        let label = |_| LABEL.to_owned();
+        let subscription = {
+            let mut state = state.borrow_mut();
+            let Some(id) = subscribe(&mut state) else {
+                request.respond(false);
+                return;
+            };
+            state.watch_subscription(id, request.feed().waker());
+            id
+        };
+        let items = poll(&mut state.borrow_mut(), subscription, label).unwrap();
+        request
+            .feed()
+            .send(Batch {
+                subscription,
+                items,
+            })
+            .await;
+        let feed = request.respond(true);
+        open.fetch_add(1, Ordering::SeqCst);
+        while feed.news().await {
+            let Some(items) = poll(&mut state.borrow_mut(), subscription, label) else {
+                break;
+            };
+            if !items.is_empty()
+                && !feed
+                    .send(Batch {
+                        subscription,
+                        items,
+                    })
+                    .await
+            {
+                break;
+            }
+        }
+        state.borrow_mut().unsubscribe(subscription);
+        open.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn state() -> AppState {
+        let mut state = AppState::with_networks(vec![NetworkConfig {
+            id: NETWORK,
+            name: "private.server.invalid".into(),
+            channels: vec!["#test".into()],
+            name_rule: Default::default(),
+        }]);
+        say(&mut state, "hello");
+        state
+    }
+
+    fn say(state: &mut AppState, text: &str) {
+        state.append_channel_message(
+            NETWORK,
+            "#test",
+            "alice",
+            text,
+            Kind::Message,
+            Provenance::Live,
+        );
+    }
+
+    struct Stream(BufReader<TcpStream>);
+
+    impl Stream {
+        fn connect(server: &Server) -> Self {
+            let stream = TcpStream::connect(server.address()).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut stream = Self(BufReader::new(stream));
+            write!(
+                stream.0.get_mut(),
+                "GET /api/events HTTP/1.1\r\nHost: {}\r\n\r\n",
+                server.address()
+            )
+            .unwrap();
+            stream
+        }
+
+        /// The status line, with the headers read.
+        fn status(&mut self) -> String {
+            let mut status = String::new();
+            self.0.read_line(&mut status).unwrap();
+            loop {
+                let mut line = String::new();
+                self.0.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    return status;
+                }
+            }
+        }
+
+        /// The JSON of the next `snapshot` event; `None` at the end of the
+        /// stream.
+        fn next(&mut self) -> Option<serde_json::Value> {
+            loop {
+                let mut line = String::new();
+                if self.0.read_line(&mut line).ok()? == 0 {
+                    return None;
+                }
+                if let Some(json) = line.strip_prefix("data: ") {
+                    return serde_json::from_str(json).ok();
+                }
+            }
+        }
+    }
+
+    fn texts(json: &serde_json::Value) -> Vec<String> {
+        json["conversations"][0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["text"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[track_caller]
+    fn wait_until(condition: impl Fn() -> bool) {
+        for _ in 0..100 {
+            if condition() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!(
+            "the condition did not come true at {}",
+            std::panic::Location::caller()
+        );
+    }
+
+    fn server(state: AppState) -> (Host, Server) {
+        let (host, events) = Host::start(state);
+        let server = Server::bind(0, snapshot_channel().0, events, vec![]).unwrap();
+        (host, server)
+    }
+
+    #[test]
+    fn the_first_event_is_the_sync_and_changes_follow_without_gaps_or_repeats() {
+        let (host, server) = server(state());
+        let mut stream = Stream::connect(&server);
+        assert!(stream.status().contains("200"));
+        let first = stream.next().unwrap();
+        assert_eq!(first["networks"][0]["name"], LABEL);
+        assert_eq!(first["networks"][0]["status"]["state"], "disconnected");
+        assert_eq!(texts(&first), ["hello"]);
+        assert!(!first.to_string().contains("private.server.invalid"));
+
+        host.run(|state| {
+            for text in ["one", "two", "three"] {
+                say(state, text);
+            }
+            state.set_status(NETWORK, ConnectionStatus::Online);
+        });
+        let mut last = first;
+        // Changes may arrive in one event or several; the last one holds
+        // them all, once and in order.
+        while last["networks"][0]["status"]["state"] != "online" {
+            last = stream.next().unwrap();
+        }
+        assert_eq!(texts(&last), ["hello", "one", "two", "three"]);
+
+        host.run(|state| {
+            state.set_topic_for(NETWORK, state.conversations()[0].id, "new topic");
+            state.set_members(
+                NETWORK,
+                "#test",
+                vec![cayenchat_model::Member::plain("bob")],
+            );
+        });
+        while last["conversations"][0]["topic"] != "new topic" {
+            last = stream.next().unwrap();
+        }
+        while last["conversations"][0]["members"][0] != "bob" {
+            last = stream.next().unwrap();
+        }
+        assert_eq!(texts(&last), ["hello", "one", "two", "three"]);
+    }
+
+    #[test]
+    fn closing_the_connection_ends_the_subscription() {
+        let (host, server) = server(state());
+        let mut stream = Stream::connect(&server);
+        stream.next().unwrap();
+        wait_until(|| host.open.load(Ordering::SeqCst) == 1);
+        drop(stream);
+        wait_until(|| host.open.load(Ordering::SeqCst) == 0);
+        // The slot and the subscription are free again.
+        let mut again = Stream::connect(&server);
+        assert_eq!(texts(&again.next().unwrap()), ["hello"]);
+    }
+
+    #[test]
+    fn stopping_the_server_ends_every_subscription() {
+        let (host, server) = server(state());
+        let mut streams: Vec<_> = (0..2).map(|_| Stream::connect(&server)).collect();
+        for stream in &mut streams {
+            stream.next().unwrap();
+        }
+        wait_until(|| host.open.load(Ordering::SeqCst) == 2);
+        drop(server);
+        wait_until(|| host.open.load(Ordering::SeqCst) == 0);
+    }
+
+    #[test]
+    fn live_streams_are_limited_and_free_their_slot() {
+        let (host, server) = server(state());
+        let mut streams: Vec<_> = (0..MAX_STREAMS).map(|_| Stream::connect(&server)).collect();
+        for stream in &mut streams {
+            stream.next().unwrap();
+        }
+        let mut refused = Stream::connect(&server);
+        assert!(refused.status().contains("503"));
+        drop(streams.pop());
+        wait_until(|| host.open.load(Ordering::SeqCst) == MAX_STREAMS - 1);
+        let mut accepted = Stream::connect(&server);
+        assert!(accepted.status().contains("200"));
+    }
+
+    #[test]
+    fn a_subscriber_that_falls_behind_is_cut_off_and_its_connection_ends() {
+        let (host, server) = server(state());
+        let mut stream = Stream::connect(&server);
+        stream.next().unwrap();
+        // One job makes more changes than a queue holds before the
+        // subscription is polled again.
+        host.run(|state| {
+            let id = state.conversations()[0].id;
+            for index in 0..=MAX_QUEUED_CHANGES {
+                state.set_topic_for(NETWORK, id, &format!("topic {index}"));
+            }
+        });
+        assert!(stream.next().is_none());
+        wait_until(|| host.open.load(Ordering::SeqCst) == 0);
+        // A new connection syncs again from the current values.
+        let mut again = Stream::connect(&server);
+        let json = again.next().unwrap();
+        assert_eq!(
+            json["conversations"][0]["topic"],
+            format!("topic {MAX_QUEUED_CHANGES}")
+        );
+    }
+
+    #[test]
+    fn other_paths_and_a_missing_host_do_not_open_a_subscription() {
+        let (host, server) = server(state());
+        let mut stream = TcpStream::connect(server.address()).unwrap();
+        write!(
+            stream,
+            "GET /api/events?x=1 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            server.address()
+        )
+        .unwrap();
+        let mut response = String::new();
+        std::io::Read::read_to_string(&mut stream, &mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 404"));
+        assert_eq!(host.open.load(Ordering::SeqCst), 0);
+    }
+}

@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Local-only read API for the browser frontend.
+//! Local-only read API for the browser frontend: a snapshot and live
+//! updates of the common stream.
 
+mod events;
 mod origin;
 mod snapshot;
 
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::{Arc, mpsc as std_mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc as std_mpsc,
+    },
     thread::{self, JoinHandle},
 };
 
@@ -19,10 +25,12 @@ use tokio::{
     sync::{Semaphore, mpsc, oneshot},
 };
 
+pub use events::{Batch, EventClient, EventFeed, EventOpen, EventRequests, event_channel};
 pub use origin::{Origin, parse_proxy_origins};
-pub use snapshot::{Capture, capture};
+pub use snapshot::{Capture, capture, poll, subscribe};
 
 const SNAPSHOT_PATH: &str = "/api/snapshot";
+const EVENTS_PATH: &str = "/api/events";
 const SNAPSHOT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -77,6 +85,7 @@ impl Server {
     pub fn bind(
         port: u16,
         snapshots: SnapshotClient,
+        events: EventClient,
         proxy_origins: Vec<Origin>,
     ) -> io::Result<Self> {
         let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
@@ -110,7 +119,7 @@ impl Server {
                         };
                         let _ = ready_tx.send(Ok(address));
                         if let Err(error) =
-                            accept_loop(listener, snapshots, proxy_origins, stop_rx).await
+                            accept_loop(listener, snapshots, events, proxy_origins, stop_rx).await
                         {
                             let _ = failure_tx.send(error.to_string());
                         }
@@ -158,6 +167,7 @@ impl Drop for Server {
 async fn accept_loop(
     listener: TcpListener,
     snapshots: SnapshotClient,
+    events: EventClient,
     proxy_origins: Vec<Origin>,
     mut stop: oneshot::Receiver<()>,
 ) -> io::Result<()> {
@@ -178,16 +188,30 @@ async fn accept_loop(
                     continue;
                 };
                 let snapshots = snapshots.clone();
+                let events = events.clone();
                 let allowed = allowed.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let service = service_fn(move |request| {
-                        let snapshots = snapshots.clone();
-                        let allowed = allowed.clone();
-                        async move {
-                            Ok::<_, std::convert::Infallible>(
-                                handle_request(request, &snapshots, &allowed).await,
-                            )
+                    // Set once the connection carries a live stream, which
+                    // has no deadline of its own (it ends with its peer).
+                    let streaming = Arc::new(AtomicBool::new(false));
+                    let service = service_fn({
+                        let streaming = streaming.clone();
+                        move |request| {
+                            let snapshots = snapshots.clone();
+                            let events = events.clone();
+                            let allowed = allowed.clone();
+                            let streaming = streaming.clone();
+                            async move {
+                                let response =
+                                    handle_request(request, &snapshots, &events, &allowed).await;
+                                if response.headers().get(header::CONTENT_TYPE).is_some_and(
+                                    |value| value == events::CONTENT_TYPE,
+                                ) {
+                                    streaming.store(true, Ordering::Release);
+                                }
+                                Ok::<_, std::convert::Infallible>(response)
+                            }
                         }
                     });
                     let mut builder = hyper::server::conn::http1::Builder::new();
@@ -195,7 +219,15 @@ async fn accept_loop(
                         .timer(hyper_util::rt::TokioTimer::new())
                         .header_read_timeout(HEADER_READ_TIMEOUT);
                     let connection = builder.serve_connection(TokioIo::new(stream), service);
-                    let _ = tokio::time::timeout(CONNECTION_TIMEOUT, connection).await;
+                    let mut connection = std::pin::pin!(connection);
+                    tokio::select! {
+                        _ = &mut connection => {}
+                        _ = tokio::time::sleep(CONNECTION_TIMEOUT) => {
+                            if streaming.load(Ordering::Acquire) {
+                                let _ = connection.await;
+                            }
+                        }
+                    }
                 });
             }
         }
@@ -234,11 +266,14 @@ fn from_allowed_origin<B>(request: &Request<B>, allowed: &[Origin]) -> bool {
     })
 }
 
+type Body = http_body_util::combinators::BoxBody<hyper::body::Bytes, std::convert::Infallible>;
+
 async fn handle_request<B>(
     request: Request<B>,
     snapshots: &SnapshotClient,
+    events: &EventClient,
     allowed: &[Origin],
-) -> Response<http_body_util::Full<hyper::body::Bytes>> {
+) -> Response<Body> {
     let (status, body) = if !from_allowed_origin(&request, allowed) {
         (StatusCode::FORBIDDEN, "forbidden".as_bytes().to_vec())
     } else if request.method() != Method::GET {
@@ -246,8 +281,23 @@ async fn handle_request<B>(
             StatusCode::METHOD_NOT_ALLOWED,
             b"method not allowed".to_vec(),
         )
-    } else if request.uri().path() != SNAPSHOT_PATH || request.uri().query().is_some() {
+    } else if ![SNAPSHOT_PATH, EVENTS_PATH].contains(&request.uri().path())
+        || request.uri().query().is_some()
+    {
         (StatusCode::NOT_FOUND, b"not found".to_vec())
+    } else if request.uri().path() == EVENTS_PATH {
+        return match events.open().await {
+            Some(stream) => finish(
+                StatusCode::OK,
+                Some(events::CONTENT_TYPE),
+                http_body_util::BodyExt::boxed(stream),
+            ),
+            None => finish(
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+                full(b"live updates unavailable".to_vec()),
+            ),
+        };
     } else {
         match snapshots.get().await {
             Some(snapshot) => (StatusCode::OK, snapshot.to_vec()),
@@ -258,7 +308,16 @@ async fn handle_request<B>(
         }
     };
 
-    let mut response = Response::new(http_body_util::Full::new(body.into()));
+    let content_type = (status == StatusCode::OK).then_some("application/json; charset=utf-8");
+    finish(status, content_type, full(body))
+}
+
+fn full(body: Vec<u8>) -> Body {
+    http_body_util::BodyExt::boxed(http_body_util::Full::new(body.into()))
+}
+
+fn finish(status: StatusCode, content_type: Option<&'static str>, body: Body) -> Response<Body> {
+    let mut response = Response::new(body);
     *response.status_mut() = status;
     response.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -268,10 +327,10 @@ async fn handle_request<B>(
         header::X_CONTENT_TYPE_OPTIONS,
         http::HeaderValue::from_static("nosniff"),
     );
-    if status == StatusCode::OK {
+    if let Some(content_type) = content_type {
         response.headers_mut().insert(
             header::CONTENT_TYPE,
-            http::HeaderValue::from_static("application/json; charset=utf-8"),
+            http::HeaderValue::from_static(content_type),
         );
     }
     response
@@ -352,16 +411,17 @@ mod tests {
         run(request, &client(state()), proxies).status()
     }
 
-    fn run(
-        request: Request<()>,
-        client: &SnapshotClient,
-        proxies: &[&str],
-    ) -> Response<http_body_util::Full<hyper::body::Bytes>> {
+    fn run(request: Request<()>, client: &SnapshotClient, proxies: &[&str]) -> Response<Body> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(handle_request(request, client, &allowed(proxies)))
+            .block_on(handle_request(
+                request,
+                client,
+                &event_channel().0,
+                &allowed(proxies),
+            ))
     }
 
     fn get(host: &str, origin: Option<&str>) -> Request<()> {
@@ -516,6 +576,7 @@ mod tests {
                 .block_on(handle_request(
                     get(host, Some(origin)),
                     &client(state()),
+                    &event_channel().0,
                     &allowed,
                 ))
                 .status()
@@ -554,7 +615,7 @@ mod tests {
 
     #[test]
     fn server_binds_only_to_loopback() {
-        let server = Server::bind(0, client(state()), vec![]).unwrap();
+        let server = Server::bind(0, client(state()), event_channel().0, vec![]).unwrap();
         assert!(server.address().ip().is_loopback());
         assert_ne!(server.address().port(), 0);
     }
@@ -565,7 +626,7 @@ mod tests {
         use std::net::TcpStream;
         use std::time::Duration;
 
-        let server = Server::bind(0, client(state()), vec![]).unwrap();
+        let server = Server::bind(0, client(state()), event_channel().0, vec![]).unwrap();
         let mut stream = TcpStream::connect(server.address()).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -593,7 +654,7 @@ mod tests {
         use std::net::TcpStream;
         use std::time::Duration;
 
-        let server = Server::bind(0, client(state()), vec![]).unwrap();
+        let server = Server::bind(0, client(state()), event_channel().0, vec![]).unwrap();
         let mut stream = TcpStream::connect(server.address()).unwrap();
         stream
             .set_read_timeout(Some(HEADER_READ_TIMEOUT + Duration::from_secs(3)))
