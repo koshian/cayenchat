@@ -22,6 +22,7 @@ use cayenchat_storage::{
     Experimental, Secret, SecretKey, TranslationBackend, TranslationDevice, TranslationModel,
     TranslationTarget,
 };
+use cayenchat_translate::daemon::{DeviceChoice, Update};
 #[cfg(not(test))]
 use cayenchat_translate::model::ModelStore;
 use cayenchat_translate::{
@@ -36,6 +37,7 @@ use crate::tooltip::TextTooltip;
 use crate::translate_daemon;
 use cayenchat_translate_ui::ReceivedTranslations;
 use cayenchat_translate_ui::copy_helper;
+use cayenchat_translate_ui::service::{self, Shared};
 pub(crate) use cayenchat_translate_ui::{Key, Pressed, View};
 
 /// The group of a message row: its button shows while the row is hovered.
@@ -133,6 +135,15 @@ pub(crate) fn model_setting(model: ModelId) -> TranslationModel {
         ModelId::Plamo2b => TranslationModel::Plamo2b,
         ModelId::Plamo8b => TranslationModel::Plamo8b,
         ModelId::Plamo31b => TranslationModel::Plamo31b,
+    }
+}
+
+/// The device of the daemon's settings as the settings file names it.
+pub(crate) fn device_setting(device: DeviceChoice) -> TranslationDevice {
+    match device {
+        DeviceChoice::Cpu => TranslationDevice::Cpu,
+        DeviceChoice::Auto => TranslationDevice::Auto,
+        DeviceChoice::Gpu => TranslationDevice::Gpu,
     }
 }
 
@@ -234,6 +245,9 @@ pub(crate) struct Translations {
     /// The longest the translation window's update effects take (#1188).
     animation_ms: u32,
     received: ReceivedTranslations,
+    /// What the main window knows of the daemon's default model and device
+    /// (D131), which it reads when it is brought to the front.
+    service: Shared,
 }
 
 impl Translations {
@@ -252,6 +266,7 @@ impl Translations {
             translator: None,
             animation_ms: cayenchat_storage::TRANSLATE_ANIMATION_DEFAULT_MS,
             received: ReceivedTranslations::new(),
+            service: Shared::default(),
         }
     }
 
@@ -273,18 +288,21 @@ impl Translations {
     /// Whether the button and the menu item of a received message are
     /// offered: the switch is on and the model of received messages is there.
     pub(crate) fn ready(&self) -> bool {
-        self.usable(self.model)
+        self.usable(None)
     }
 
-    /// Whether `model` can translate now: the switch is on and the model is
+    /// Whether a translation can run now: the switch is on and the model is
     /// there (and this build can run it, see `refresh_translation_model`).
+    /// `None`: the request names no model, so the daemon picks its current
+    /// default and checks it; this copy of the settings may be stale (D131).
     /// With an external server, whatever the model: the switch is on and the
     /// server is set up.
-    pub(crate) fn usable(&self, model: ModelId) -> bool {
+    pub(crate) fn usable(&self, model: Option<ModelId>) -> bool {
         self.enabled
-            && match &self.server {
-                Some(server) => server.is_set_up(),
-                None => self.installed.contains(&model),
+            && match (&self.server, model) {
+                (Some(server), _) => server.is_set_up(),
+                (None, Some(model)) => self.installed.contains(&model),
+                (None, None) => translate_daemon::available(),
             }
     }
 
@@ -347,6 +365,20 @@ impl Translations {
     /// Whether the file of `model` is there.
     pub(crate) fn is_installed(&self, model: ModelId) -> bool {
         self.installed.contains(&model)
+    }
+
+    /// The settings name a model for `purpose` itself; otherwise its
+    /// requests name none and the daemon's default applies (D131).
+    pub(crate) fn named_model(&self, purpose: Use) -> Option<ModelId> {
+        match purpose {
+            Use::Received => None,
+            Use::Send => self.send_model,
+            Use::Panel => self.panel_model,
+        }
+    }
+
+    pub(crate) fn names_model(&self, purpose: Use) -> bool {
+        self.named_model(purpose).is_some()
     }
 
     /// The model the settings name for `purpose`.
@@ -589,18 +621,6 @@ pub(crate) fn backend_translator(
     }
 }
 
-/// [`backend_translator`] for the command line: a local translation leaves
-/// the model and the device it does not name to the daemon's settings (D131).
-pub(crate) fn command_translator(
-    server: Option<&Server>,
-    read_key: impl Fn(&CancelToken) -> Result<Option<Secret>, Error> + Send + 'static,
-) -> Option<Translator> {
-    match server {
-        Some(_) => backend_translator(server, read_key),
-        None => translate_daemon::command_translator(),
-    }
-}
-
 /// Reads the saved API key through the app's store thread (D087).
 fn app_key_reader(cx: &App) -> impl Fn(&CancelToken) -> Result<Option<Secret>, Error> + use<> {
     let reader = crate::secrets::Reader::new(cx);
@@ -729,6 +749,49 @@ impl ChatWindow {
         self.redraw_channel_log(cx);
     }
 
+    /// Reads the daemon's default model and device, which Cayenslate may have
+    /// changed, and makes this window's copy of them in the settings follow:
+    /// the model of the uses that name none is what the next translation
+    /// asks for. Only while a local translation is on, since the read starts
+    /// the daemon.
+    pub(crate) fn follow_translation_service(&mut self, cx: &mut Context<Self>) {
+        let local = self.saved.experimental.translation_backend == TranslationBackend::Local;
+        if !(local && self.translation.enabled() && translate_daemon::available()) {
+            return;
+        }
+        let Some((client, _)) = translate_daemon::daemon() else {
+            return;
+        };
+        service::ask(
+            self,
+            client,
+            Update::default(),
+            |this| &mut this.translation.service,
+            |this, settings, cx| {
+                let model = model_setting(settings.model);
+                let device = device_setting(settings.device);
+                let kept = &this.saved.experimental;
+                if (kept.translation_model, kept.translation_device) == (model, device) {
+                    return;
+                }
+                let follow = |settings: &mut cayenchat_storage::Settings| {
+                    settings.experimental.translation_model = model;
+                    settings.experimental.translation_device = device;
+                };
+                this.save_view_setting(follow, cx);
+                follow(&mut this.saved);
+                let experimental = this.saved.experimental.clone();
+                this.apply_translation_settings(&experimental, cx);
+                // What the open translation window shows follows too.
+                let shown = this.translation.model_for(Use::Panel);
+                if let Some(handle) = this.translate_panel {
+                    let _ = handle.update(cx, |panel, _, cx| panel.follow_model(shown, cx));
+                }
+            },
+            cx,
+        );
+    }
+
     /// What is on screen for a translation that cannot run any more: the
     /// window goes with the switch, and what waits for a model that is gone
     /// (the model the window or the dialog itself uses, not the settings')
@@ -741,7 +804,9 @@ impl ChatWindow {
         }
         // Turned off or its model gone: the dialog's translation is too.
         let gone = self.translate_dialog.as_ref().is_some_and(|dialog| {
-            !self.translation.usable(dialog.model()) || lost.contains(&dialog.model())
+            // Only a model the dialog names itself can be lost or missing.
+            let named = dialog.named_model();
+            !self.translation.usable(named) || named.is_some_and(|model| lost.contains(&model))
         });
         if gone {
             self.translate_dialog = None;
@@ -857,17 +922,17 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         let target = self.translation.target();
-        let model = self.translation.model_for(Use::Received);
         let Some(translator) = self.shared_translator(cx) else {
             self.translation_finished(key, &token, Err(Error::NoModel), cx);
             return;
         };
         let (done, result) = futures_channel::oneshot::channel();
+        // Names no model: the daemon's default of the moment applies (D131).
         let request = Request {
             text,
             source: None,
             target: Some(target),
-            model: Some(model),
+            model: None,
         };
         let submitted = translator.submit(request, token.clone(), move |result| {
             let _ = done.send(result);
@@ -1195,7 +1260,7 @@ mod device_tests {
 }
 
 #[cfg(all(test, unix))]
-mod retry_tests {
+mod default_device_tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::UnixListener;
     use std::sync::{Arc, mpsc};
@@ -1206,14 +1271,13 @@ mod retry_tests {
 
     use super::{Translations, backend_translator};
 
-    /// The daemon keeps a GPU failure until it is told the user chose again,
-    /// also between "auto" and "GPU", which are the same device to it.
+    /// The device is the daemon's setting, which the other product may have
+    /// changed: a translation never names the one this app last knew (D131).
     #[test]
-    fn choosing_the_device_again_asks_the_daemon_to_retry_the_gpu() {
+    fn a_translation_leaves_the_device_to_the_daemon() {
         let directory = crate::support::tempdir().unwrap();
         let endpoint = directory.path().join("daemon.sock");
         let listener = UnixListener::bind(&endpoint).unwrap();
-        // Answers every request and tells which device it asked for.
         let (asked, devices) = mpsc::channel();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -1223,7 +1287,7 @@ mod retry_tests {
                 let fields: Vec<String> = header.trim_end().split(' ').map(Into::into).collect();
                 let mut body = vec![0; fields[6].parse().unwrap()];
                 stream.read_exact(&mut body).unwrap();
-                stream.get_mut().write_all(b"ok 1 cpu-fallback\ny").unwrap();
+                stream.get_mut().write_all(b"ok 1 cpu\ny").unwrap();
                 asked.send(fields[5].clone()).unwrap();
             }
         });
@@ -1231,17 +1295,21 @@ mod retry_tests {
         crate::support::put_model(directory.path(), ModelId::default());
         crate::translate_daemon::set_daemon(Some((Arc::new(client), directory.path().into())));
         let mut translations = Translations::new();
-        translations.set_device(TranslationDevice::Auto);
         let translator = translations
             .translator(|server| backend_translator(server, |_| Ok(None)))
             .unwrap();
-        let ask = || {
+        for device in [
+            TranslationDevice::Cpu,
+            TranslationDevice::Gpu,
+            TranslationDevice::Auto,
+        ] {
+            translations.set_device(device);
             let (done, result) = mpsc::channel();
             let request = Request {
                 text: "x".into(),
                 source: None,
                 target: None,
-                model: None,
+                model: Some(ModelId::default()),
             };
             translator
                 .submit(request, CancelToken::new(), move |translated| {
@@ -1249,17 +1317,8 @@ mod retry_tests {
                 })
                 .unwrap();
             result.recv().unwrap().unwrap();
-            devices.recv().unwrap()
-        };
-        assert_eq!(ask(), "gpu-retry");
-        assert_eq!(ask(), "gpu");
-        translations.set_device(TranslationDevice::Gpu);
-        assert_eq!(ask(), "gpu-retry");
-        assert_eq!(ask(), "gpu");
-        translations.set_device(TranslationDevice::Cpu);
-        assert_eq!(ask(), "cpu");
-        translations.set_device(TranslationDevice::Auto);
-        assert_eq!(ask(), "gpu-retry");
+            assert_eq!(devices.recv().unwrap(), "-");
+        }
         crate::translate_daemon::set_daemon(None);
     }
 }

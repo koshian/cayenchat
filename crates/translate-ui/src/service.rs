@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The engine settings both products show and `cayenslated` keeps (D131): the
+//! default model and the device. The daemon is the one place that holds them;
+//! a settings window only shows the answer of its last request, and sends a
+//! change as the one item it names, so that an item changed in the other
+//! product is never put back by an older view.
+
+use std::sync::Arc;
+
+use cayenchat_translate::daemon::{Client, DeviceChoice, Settings, Update};
+use cayenchat_translate::{Error, ModelId};
+use gpui::{App, AppContext as _, Context, SharedString};
+use gpui_component::setting::SettingItem;
+
+use crate::kit;
+
+/// What a window knows of the daemon's settings.
+#[derive(Debug, Default)]
+pub struct Shared {
+    value: Option<Settings>,
+    /// A request is on its way. The window sends one at a time, so the
+    /// answers come in the order the daemon made them and the last one is
+    /// the daemon's latest.
+    in_flight: bool,
+    /// What was asked meanwhile, as one request: a later item wins.
+    queued: Option<Update>,
+}
+
+impl Shared {
+    /// The settings as the last answer gave them; `None` before one.
+    pub fn value(&self) -> Option<Settings> {
+        self.value
+    }
+
+    /// Whether every request has been answered.
+    pub fn idle(&self) -> bool {
+        !self.in_flight && self.queued.is_none()
+    }
+
+    /// Takes in a request; returns it when it is to be sent now.
+    fn submit(&mut self, update: Update) -> Option<Update> {
+        if self.in_flight {
+            let queued = self.queued.get_or_insert_with(Update::default);
+            queued.model = update.model.or(queued.model);
+            queued.device = update.device.or(queued.device);
+            return None;
+        }
+        self.in_flight = true;
+        Some(update)
+    }
+
+    /// Takes in the answer of the request in flight; returns the settings it
+    /// gave and the request to send next, if one was asked meanwhile.
+    fn settle(&mut self, result: Result<Settings, Error>) -> (Option<Settings>, Option<Update>) {
+        let settings = result.ok().map(|settings| *self.value.insert(settings));
+        self.in_flight = self.queued.is_some();
+        (settings, self.queued.take())
+    }
+}
+
+/// Sends `update` (the default one reads) to the daemon on a thread of the
+/// executor, after the requests of this window sent before it, and calls
+/// `done` with the settings of each answer. A daemon that cannot be reached
+/// leaves what is shown as it is.
+pub fn ask<V: 'static>(
+    this: &mut V,
+    client: Arc<Client>,
+    update: Update,
+    shared: fn(&mut V) -> &mut Shared,
+    done: fn(&mut V, Settings, &mut Context<V>),
+    cx: &mut Context<V>,
+) {
+    if let Some(update) = shared(this).submit(update) {
+        send(client, update, shared, done, cx);
+    }
+}
+
+fn send<V: 'static>(
+    client: Arc<Client>,
+    update: Update,
+    shared: fn(&mut V) -> &mut Shared,
+    done: fn(&mut V, Settings, &mut Context<V>),
+    cx: &mut Context<V>,
+) {
+    let again = client.clone();
+    let answer = cx.background_spawn(async move { client.change_settings(update) });
+    cx.spawn(async move |this, cx| {
+        let result = answer.await;
+        if let Err(error) = &result {
+            log::warn!("translation daemon: {error}");
+        }
+        let _ = this.update(cx, |this, cx| {
+            let (settings, next) = shared(this).settle(result);
+            if let Some(settings) = settings {
+                done(this, settings, cx);
+                cx.notify();
+            }
+            if let Some(next) = next {
+                send(again, next, shared, done, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// The words of the rows, in the host's language.
+pub struct Labels {
+    /// That the rows are the same in CayenChat and Cayenslate.
+    pub shared_note: String,
+    pub model_title: String,
+    pub model_hint: String,
+    pub device_title: String,
+    pub device_hint: String,
+    pub models: Vec<(ModelId, String)>,
+    /// CPU, automatic, GPU.
+    pub devices: [String; 3],
+}
+
+/// The host's end of the rows: where its window keeps [`Shared`] and what it
+/// does with a change.
+pub struct Host<V> {
+    pub shared: fn(&V) -> &Shared,
+    pub change: fn(&mut V, Update, &mut Context<V>),
+}
+
+impl<V> Clone for Host<V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<V> Copy for Host<V> {}
+
+/// The rows: a note that they are shared, the default model and the device.
+/// Exactly three items, in that order.
+pub fn items<V: 'static>(
+    this: &gpui::WeakEntity<V>,
+    host: Host<V>,
+    labels: Labels,
+) -> Vec<SettingItem> {
+    let Labels {
+        shared_note,
+        model_title,
+        model_hint,
+        device_title,
+        device_hint,
+        models,
+        devices,
+    } = labels;
+    let note = kit::element_item(this, move |_, _, cx| {
+        use gpui::{IntoElement as _, ParentElement as _, Styled as _, div};
+        use gpui_component::ActiveTheme as _;
+        div()
+            .text_color(cx.theme().muted_foreground)
+            .child(shared_note.clone())
+            .into_any_element()
+    });
+    let model = row(
+        this,
+        host,
+        model_title,
+        model_hint,
+        models
+            .into_iter()
+            .map(|(model, label)| (model.code(), label))
+            .collect(),
+        |settings| settings.model.code(),
+        |code| {
+            ModelId::from_code(code).map(|model| Update {
+                model: Some(model),
+                device: None,
+            })
+        },
+    );
+    let device = row(
+        this,
+        host,
+        device_title,
+        device_hint,
+        [DeviceChoice::Cpu, DeviceChoice::Auto, DeviceChoice::Gpu]
+            .into_iter()
+            .map(|choice| choice.code())
+            .zip(devices)
+            .collect(),
+        |settings| settings.device.code(),
+        |code| {
+            DeviceChoice::from_code(code).map(|device| Update {
+                model: None,
+                device: Some(device),
+            })
+        },
+    );
+    vec![note, model, device]
+}
+
+fn row<V: 'static>(
+    this: &gpui::WeakEntity<V>,
+    host: Host<V>,
+    title: String,
+    hint: String,
+    options: Vec<(&'static str, String)>,
+    code: fn(&Settings) -> &'static str,
+    update: fn(&str) -> Option<Update>,
+) -> SettingItem {
+    let options = options
+        .into_iter()
+        .map(|(code, label)| (SharedString::from(code), SharedString::from(label)))
+        .collect();
+    let read = {
+        let this = this.clone();
+        move |cx: &App| {
+            let shown = this
+                .read_with(cx, |this, _| (host.shared)(this).value().map(|s| code(&s)))
+                .ok()
+                .flatten();
+            SharedString::from(shown.unwrap_or_default())
+        }
+    };
+    let write = {
+        let this = this.clone();
+        move |chosen: SharedString, cx: &mut App| {
+            let Some(update) = update(&chosen) else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| (host.change)(this, update, cx));
+        }
+    };
+    kit::choice_item(title, hint, options, read, write)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gpu() -> Settings {
+        Settings {
+            device: DeviceChoice::Gpu,
+            ..Settings::default()
+        }
+    }
+
+    fn device(device: DeviceChoice) -> Update {
+        Update {
+            model: None,
+            device: Some(device),
+        }
+    }
+
+    #[test]
+    fn requests_asked_while_one_is_on_its_way_are_sent_after_it_as_one() {
+        let mut shared = Shared::default();
+        assert_eq!(shared.submit(Update::default()), Some(Update::default()));
+        // Nothing is sent until the answer: the daemon would see them in the
+        // order the threads happen to run.
+        assert_eq!(shared.submit(device(DeviceChoice::Auto)), None);
+        let model = Update {
+            model: Some(ModelId::Plamo2b),
+            device: None,
+        };
+        assert_eq!(shared.submit(model), None);
+        assert_eq!(shared.submit(device(DeviceChoice::Gpu)), None);
+        assert!(!shared.idle());
+        let next = Update {
+            model: Some(ModelId::Plamo2b),
+            device: Some(DeviceChoice::Gpu),
+        };
+        assert_eq!(
+            shared.settle(Ok(Settings::default())),
+            (Some(Settings::default()), Some(next))
+        );
+        assert!(!shared.idle());
+        assert_eq!(shared.settle(Ok(gpu())), (Some(gpu()), None));
+        assert!(shared.idle());
+    }
+
+    #[test]
+    fn a_failed_last_request_keeps_the_answer_before_it() {
+        let mut shared = Shared::default();
+        shared.submit(device(DeviceChoice::Gpu));
+        shared.submit(device(DeviceChoice::Auto));
+        assert_eq!(
+            shared.settle(Ok(gpu())),
+            (Some(gpu()), Some(device(DeviceChoice::Auto)))
+        );
+        assert_eq!(shared.settle(Err(Error::Unavailable)), (None, None));
+        assert_eq!(shared.value(), Some(gpu()));
+        assert!(shared.idle());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod daemon_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use cayenchat_translate::daemon::{Client, DeviceChoice, Settings, Update, serve};
+    use cayenchat_translate::{ModelId, Translator, openai};
+    use gpui::{AppContext as _, Context, TestAppContext};
+
+    use super::{Shared, ask};
+
+    /// One product's settings window.
+    #[derive(Default)]
+    struct Window {
+        shared: Shared,
+    }
+
+    fn change(window: &mut Window, client: &Arc<Client>, update: Update, cx: &mut Context<Window>) {
+        ask(
+            window,
+            client.clone(),
+            update,
+            |window| &mut window.shared,
+            |_, _, _| {},
+            cx,
+        );
+    }
+
+    /// Waits for every request of `window` to be answered.
+    fn settled(window: &gpui::Entity<Window>, cx: &mut TestAppContext) -> Option<Settings> {
+        for _ in 0..4000 {
+            cx.run_until_parked();
+            if window.read_with(cx, |window, _| window.shared.idle()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        window.read_with(cx, |window, _| window.shared.value())
+    }
+
+    #[gpui::test]
+    fn items_changed_one_after_another_in_two_windows_all_stay(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        let endpoint = directory.path().join("daemon.sock");
+        let models = directory.path().join("models");
+        let (at, kept) = (endpoint.clone(), models.clone());
+        let translator =
+            Translator::external(|_| Ok(openai::OpenAiBackend::new("", String::new(), None)));
+        std::thread::spawn(move || serve(&at, translator, &kept, Duration::from_secs(60)));
+        let client = Arc::new(Client::new(&endpoint, "cayenslated-not-there", &models));
+        // Until it listens: the client has no program to start.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while client.change_settings(Update::default()).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the daemon did not start"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (first, second) = (cx.new(|_| Window::default()), cx.new(|_| Window::default()));
+        // Another product changes the device while this one holds the older
+        // view of the model.
+        first.update(cx, |window, cx| {
+            change(window, &client, Update::default(), cx)
+        });
+        assert_eq!(settled(&first, cx), Some(Settings::default()));
+        second.update(cx, |window, cx| {
+            let device = Some(DeviceChoice::Auto);
+            change(
+                window,
+                &client,
+                Update {
+                    model: None,
+                    device,
+                },
+                cx,
+            )
+        });
+        first.update(cx, |window, cx| {
+            let model = Some(ModelId::Plamo2b);
+            change(
+                window,
+                &client,
+                Update {
+                    model,
+                    device: None,
+                },
+                cx,
+            )
+        });
+        let expected = Settings {
+            model: ModelId::Plamo2b,
+            device: DeviceChoice::Auto,
+        };
+        // Both are done; each window reads what the daemon holds now.
+        settled(&second, cx);
+        for window in [&first, &second] {
+            window.update(cx, |window, cx| {
+                change(window, &client, Update::default(), cx)
+            });
+            assert_eq!(settled(window, cx), Some(expected));
+        }
+    }
+}
