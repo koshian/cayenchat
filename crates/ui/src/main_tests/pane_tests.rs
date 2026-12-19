@@ -2331,7 +2331,8 @@ fn requested_history_is_inserted_quietly_before_newer_lines(cx: &mut TestAppCont
 }
 
 /// History that arrives late for one conversation is older than what other
-/// conversations already said, and stays above it in the combined log.
+/// conversations already said, and stays above it in the combined log,
+/// whichever conversation's reply arrives first.
 #[gpui::test]
 fn the_combined_log_orders_late_history_by_its_time(cx: &mut TestAppContext) {
     use cayenchat_irc_core::{Event, HistoryMessage, MessageEvent};
@@ -2379,32 +2380,53 @@ fn the_combined_log_orders_late_history_by_its_time(cx: &mut TestAppContext) {
                 Worker::Running,
                 cx,
             );
-            let mut history: Vec<_> = [("noon", 86_400), ("evening", 72_000)]
-                .map(|(text, ago)| HistoryMessage {
-                    sender: "carol".into(),
-                    text: text.into(),
-                    notice: false,
-                    server_time: at(ago),
-                    msgid: None,
-                    account: None,
-                })
-                .into();
+            let reply = |channel: &str, lines: &[(&str, u64)]| {
+                let lines = lines
+                    .iter()
+                    .map(|&(text, ago)| HistoryMessage {
+                        sender: "carol".into(),
+                        text: text.into(),
+                        notice: false,
+                        server_time: at(ago),
+                        msgid: None,
+                        account: None,
+                    })
+                    .collect();
+                let mut events = vec![Event::History(
+                    cayenchat_irc_core::HistoryEvent::HistoryRequested {
+                        channel: channel.into(),
+                        resumed: false,
+                    },
+                )];
+                events.extend(latest_reply(channel, lines, false));
+                events
+            };
+            // Each channel has its own request (a connection has one at a
+            // time). One is answered between the live lines and the
+            // activity, the other after everything else.
+            let mut replies = [
+                reply("#a", &[("afternoon", 80_000)]),
+                reply("#b", &[("noon", 86_400), ("evening", 72_000)]),
+            ];
             if reversed {
-                history.reverse();
+                replies.reverse();
             }
-            let mut reply = vec![Event::History(
-                cayenchat_irc_core::HistoryEvent::HistoryRequested {
-                    channel: "#b".into(),
-                    resumed: false,
-                },
-            )];
-            reply.extend(latest_reply("#b", history, false));
-            chat.handle_events(NetworkId(1), reply, Worker::Running, cx);
+            let [earlier, later] = replies;
+            chat.handle_events(NetworkId(1), earlier, Worker::Running, cx);
             chat.state
                 .append_conversation_activity(c, "activity".into());
             chat.handle_events(NetworkId(1), vec![said("last", None)], Worker::Running, cx);
+            chat.handle_events(NetworkId(1), later, Worker::Running, cx);
 
-            let wanted = ["noon", "evening", "first", "second", "activity", "last"];
+            let wanted = [
+                "noon",
+                "afternoon",
+                "evening",
+                "first",
+                "second",
+                "activity",
+                "last",
+            ];
             let text = |id, index: usize| {
                 chat.state.conversation(id).unwrap().messages[index]
                     .text
@@ -2422,7 +2444,7 @@ fn the_combined_log_orders_late_history_by_its_time(cx: &mut TestAppContext) {
                 .iter()
                 .map(|&(_, id, index)| text(id, index))
                 .collect();
-            assert_eq!(newest, wanted[4..]);
+            assert_eq!(newest, wanted[5..]);
             chat.sync_log_lists(cx);
             let shown: Vec<_> = chat
                 .combined_log
