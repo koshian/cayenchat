@@ -7,7 +7,7 @@
 
 use std::ffi::OsString;
 
-use cayenchat_storage::{CredentialStore, Experimental, SecretKey, Settings, TranslationTarget};
+use cayenchat_storage::{Experimental, Settings, TranslationTarget};
 use cayenchat_translate::ipc;
 use cayenchat_translate::{CancelToken, Error, Language, Request};
 
@@ -69,7 +69,8 @@ fn defaults(settings: Option<&Settings>) -> Defaults {
     }
 }
 
-/// Translates `request` with CayenChat's configured backend and credential.
+/// Translates `request` through CayenChat's selected backend. External keys
+/// are held and read by the shared service.
 fn translate_by(settings: &Settings, request: Request) -> Result<String, String> {
     let experimental = &settings.experimental;
     // The daemon cannot see the switch, so each of its clients honors it
@@ -84,13 +85,7 @@ fn translate_by(settings: &Settings, request: Request) -> Result<String, String>
     if server.is_none() && !translate_daemon::available() {
         return Err(Error::Unavailable.to_string());
     }
-    let backend = settings.credential_backend;
-    let read_key = move |_: &CancelToken| {
-        CredentialStore::open(backend)
-            .get(&SecretKey::TranslationServerKey)
-            .map_err(|_| Error::Server)
-    };
-    let translator = translation::backend_translator(server.as_ref(), read_key)
+    let translator = translation::backend_translator(server.as_ref())
         .ok_or("could not find the translation daemon's directories")?;
     let (done, result) = std::sync::mpsc::channel();
     translator

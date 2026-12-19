@@ -134,25 +134,34 @@ control character, is `bad-input` and nothing of that change is applied). The
 key is in the credential store of the daemon under its own entry
 (`SecretKey::TranslationServiceKey`), together with the address it was saved for
 (`bind_translation_key`); `server-key save` accepts only the address the
-service holds at that moment, and the answers carry only `none`, `saved` or
-`other-url`, never the key. The store is the one the user chose in the client
-that starts the daemon (`--credentials`, `Client::with_credentials`); a
-daemon already running keeps its own. A saved server sends nothing. Each product
-saves the destination it allows in its own settings and names it in every
-request (`translate-server`, `Translator::daemon_server`); the daemon compares
-it, written one way (`openai::destination`), with the address it holds when the
-request arrives, and refuses (`server`, nothing sent) on no match, no model or
-no address. It takes the address, model and key together at that moment and
-keeps them for the request, so a change meanwhile does not redirect it and a
-key saved for another address is not sent. A failure of the local model never
-leads to the server, nor the reverse. Older per-product values are not read by
-the daemon: a client gives them to `decide_migration`, which keeps a server the
-service already has, moves a single (or identical) one and, when they differ,
-returns the choices for the user whatever the order the products started in;
-`Client::adopt_server` applies the chosen one with that product's key only if
-it was saved for that address. Older settings, keys and IRC credentials are
-left as they are. The settings rows of both clients and the products' own
-permission settings move to these calls in a following change.
+service holds at that moment, and the answers carry only `none`, `saved`,
+`other-url` or `unavailable` (the store cannot be read), never the key. The
+store is the one chosen in the client that saves the key (`server-key save
+<system|local-file>`); the daemon notes it in the settings file and reads and
+deletes there, so which product started the daemon changes nothing. With no
+key saved no store is opened. `server-key delete` names the address the client
+shows and is refused when the service holds another.
+
+A saved server sends nothing. Each product keeps the destination it allows in
+its own settings and names it in every request (`translate-server`,
+`Translator::daemon_server`), in the app, the panel and both command lines; no
+product makes an `OpenAiBackend` of its own. The daemon compares that address,
+written one way (`openai::destination`), with the one it holds when the request
+arrives, and refuses (`server`, nothing sent) on no match, no model or no
+address. It takes the address, model and key together then and keeps them for
+the request, so a change meanwhile does not redirect it and a key saved for
+another address is not sent. A failure of the local model never leads to the
+server, nor the reverse. Answers are decoded as the local model's are
+(`entities::decode`). An exchange with the server cannot be interrupted, so it
+holds one of `MAX_QUEUED` slots until it ends, also after its client left;
+beyond that a request is `busy`.
+
+"Apply" and "Save Key" in either settings window (`Client::apply_server`) are
+where the user chooses the shared server, and allow it for that product.
+Nothing is migrated by itself: older per-product addresses stay in the
+products' settings (as what they allow), and older keys stay in the credential
+store, unused. An automatic move would have to compare settings that one
+product cannot read of the other, or else take whichever started first.
 
 ## D003 — LimeChat as behavioral reference
 

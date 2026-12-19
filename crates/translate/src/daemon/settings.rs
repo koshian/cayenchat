@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use cayenchat_storage::CredentialBackendKind;
 use serde_json::{Value, json};
 
 use crate::{Device, ModelId};
@@ -87,6 +88,9 @@ pub struct ServerSettings {
     /// The address as typed (trimmed); empty when none is set.
     pub url: String,
     pub model: String,
+    /// The credential store the saved key is in; `None` without a key. The
+    /// daemon's own note: it is not in the answer to a client.
+    pub(super) key_store: Option<CredentialBackendKind>,
 }
 
 /// A change of the server: what is `None` is left as it is.
@@ -127,6 +131,7 @@ impl ServerSettings {
         Self {
             url: update.url.unwrap_or(self.url),
             model: update.model.unwrap_or(self.model),
+            key_store: self.key_store,
         }
     }
 
@@ -154,6 +159,8 @@ pub enum KeyStatus {
     ForCurrentUrl,
     /// One is saved, for another address: it is not sent to this one.
     ForOtherUrl,
+    /// The credential store could not be read; saved state is unknown.
+    Unavailable,
 }
 
 impl KeyStatus {
@@ -162,13 +169,19 @@ impl KeyStatus {
             KeyStatus::None => "none",
             KeyStatus::ForCurrentUrl => "saved",
             KeyStatus::ForOtherUrl => "other-url",
+            KeyStatus::Unavailable => "unavailable",
         }
     }
 
     fn from_code(code: &str) -> Option<Self> {
-        [Self::None, Self::ForCurrentUrl, Self::ForOtherUrl]
-            .into_iter()
-            .find(|status| status.code() == code)
+        [
+            Self::None,
+            Self::ForCurrentUrl,
+            Self::ForOtherUrl,
+            Self::Unavailable,
+        ]
+        .into_iter()
+        .find(|status| status.code() == code)
     }
 }
 
@@ -195,6 +208,7 @@ impl ServerState {
             server: ServerSettings {
                 url: url?,
                 model: model?,
+                key_store: None,
             },
             key: key?,
         })
@@ -298,6 +312,7 @@ impl Store {
         if let Some(model) = text("server_model").filter(|model| usable_model(model)) {
             server.model = model.to_owned();
         }
+        server.key_store = text("server_key_store").and_then(super::store_from_code);
         (settings, server)
     }
 
@@ -323,6 +338,15 @@ impl Store {
         }
         self.modify(|settings, server| (settings, server.with(update)))
             .map(|(_, server)| Some(server))
+    }
+
+    /// Notes which credential store the saved key is in, `None` for no key.
+    pub(super) fn set_key_store(&self, store: Option<CredentialBackendKind>) -> io::Result<()> {
+        self.modify(|settings, mut server| {
+            server.key_store = store;
+            (settings, server)
+        })
+        .map(drop)
     }
 
     /// Changes what the file says now by `change` and saves the result when
@@ -359,6 +383,7 @@ impl Store {
             "device": settings.device.code(),
             "server_url": server.url,
             "server_model": server.model,
+            "server_key_store": server.key_store.map(super::store_code),
         })
         .to_string();
         let partial = self.path.with_extension("json.part");

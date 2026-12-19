@@ -7,12 +7,29 @@
 
 use std::sync::Arc;
 
-use cayenchat_translate::daemon::{Client, DeviceChoice, Settings, Update};
+use cayenchat_translate::daemon::{Client, DeviceChoice, ServerState, Settings, Update};
 use cayenchat_translate::{Error, ModelId};
 use gpui::{App, AppContext as _, Context, SharedString};
 use gpui_component::setting::SettingItem;
 
 use crate::kit;
+
+/// Runs one server operation away from the UI thread and applies its answer
+/// to the window that requested it.
+pub fn server_request<V: 'static>(
+    client: Arc<Client>,
+    request: impl FnOnce(&Client) -> Result<ServerState, Error> + Send + 'static,
+    done: impl FnOnce(&mut V, Result<ServerState, Error>, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) {
+    let weak = cx.entity().downgrade();
+    let result = cx.background_spawn(async move { request(&client) });
+    cx.spawn(async move |_, cx| {
+        let result = result.await;
+        let _ = weak.update(cx, |this, cx| done(this, result, cx));
+    })
+    .detach();
+}
 
 /// What a window knows of the daemon's settings.
 #[derive(Debug, Default)]
@@ -293,7 +310,7 @@ mod daemon_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use cayenchat_translate::daemon::{self, Client, DeviceChoice, Settings, Update, serve};
+    use cayenchat_translate::daemon::{Client, DeviceChoice, Settings, Update, serve};
     use cayenchat_translate::{ModelId, Translator, openai};
     use gpui::{AppContext as _, Context, TestAppContext};
 
@@ -343,7 +360,8 @@ mod daemon_tests {
                 translator,
                 &kept,
                 Duration::from_secs(60),
-                daemon::credentials_in(Default::default()),
+                // No key is saved, so no store is opened.
+                Arc::new(cayenchat_storage::CredentialStore::open),
             )
         });
         let client = Arc::new(Client::new(&endpoint, "cayenslated-not-there", &models));

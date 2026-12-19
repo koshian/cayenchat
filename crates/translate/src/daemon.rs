@@ -10,8 +10,8 @@
 //! cayenslated/2 release <model>\n
 //! cayenslated/2 settings <model|-> <cpu|auto|gpu|->\n
 //! cayenslated/2 server <bytes>\n<url=…\nmodel=…\n>
-//! cayenslated/2 server-key save <bytes>\n<url>\n<key>
-//! cayenslated/2 server-key delete\n
+//! cayenslated/2 server-key save <system|local-file> <bytes>\n<url>\n<key>
+//! cayenslated/2 server-key delete <bytes>\n<url the client shows>
 //! cayenslated/2 translate-server <source|-> <target|-> <bytes>\n<allowed url>\n<text>
 //! ok <bytes>[ <cpu|gpu|cpu-fallback>]\n<text>
 //! err <reason> <bytes>\n<message>
@@ -30,8 +30,10 @@
 //! The external server (D131) is the service's too: `server` changes the
 //! address (checked as D116/D117 do) and the model, `server-key` saves or
 //! deletes the API key in the credential store, bound to the address it was
-//! saved for. Both answer `url=…\nmodel=…\nkey=<none|saved|other-url>\n`, never
-//! the key. `translate-server` carries the address the product allowed; the
+//! saved for. The store is the one the client that saves names; the daemon
+//! notes it beside the settings and reads and deletes there, whoever started
+//! it. Both answer `url=…\nmodel=…\nkey=<none|saved|other-url|unavailable>\n`,
+//! never the key. `translate-server` carries the address the product allowed; the
 //! daemon sends only when it is the address it holds when the request
 //! arrives, takes the model and key together then, and keeps them for that
 //! request. It never replaces the local model nor is replaced by it.
@@ -44,6 +46,7 @@ use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -61,9 +64,7 @@ use cayenchat_storage::{
     translation_key_for,
 };
 
-mod migration;
 mod settings;
-pub use migration::{Decision, LegacyServer, decide_migration};
 pub use settings::{
     DeviceChoice, KeyStatus, ServerSettings, ServerState, ServerUpdate, Settings, Update,
 };
@@ -73,9 +74,27 @@ use settings::{MAX_MODEL_BYTES, MAX_URL_BYTES};
 /// request besides the text to translate: an address, a model or a key.
 const MAX_SERVER_BODY: usize = MAX_URL_BYTES + MAX_MODEL_BYTES + 4096;
 
-/// Opens the credential store the API key is in, for each use (a store can
-/// be locked, or gone, from one use to the next).
-pub type OpenCredentials = Arc<dyn Fn() -> CredentialStore + Send + Sync>;
+/// Opens the credential store of a kind, for each use (a store can be locked,
+/// or gone, from one use to the next). `cayenslated` serves with
+/// [`CredentialStore::open`].
+pub type OpenCredentials = Arc<dyn Fn(CredentialBackendKind) -> CredentialStore + Send + Sync>;
+
+/// The name of a store on the wire and in the settings file.
+const fn store_code(kind: CredentialBackendKind) -> &'static str {
+    match kind {
+        CredentialBackendKind::System => "system",
+        CredentialBackendKind::LocalFile => "local-file",
+    }
+}
+
+fn store_from_code(code: &str) -> Option<CredentialBackendKind> {
+    [
+        CredentialBackendKind::System,
+        CredentialBackendKind::LocalFile,
+    ]
+    .into_iter()
+    .find(|kind| store_code(*kind) == code)
+}
 
 /// The version is also part of the endpoint's name: another format gets
 /// another name, and its daemon runs beside this one.
@@ -90,6 +109,9 @@ const MAX_CONNECTIONS: usize = 2 * MAX_QUEUED;
 
 /// How often a waiting request looks whether its client has gone.
 const PEER_POLL: Duration = Duration::from_millis(20);
+
+/// Detached external exchanges retain a slot until their HTTP work ends.
+const MAX_SERVER_REQUESTS: usize = MAX_QUEUED;
 
 /// How long a client waits for a daemon it starts to listen.
 const START_WAIT: Duration = Duration::from_secs(10);
@@ -148,6 +170,7 @@ struct Daemon {
     /// request takes up its destination and key, so that a request is sent
     /// with a pair that was set together and a change cannot fall between.
     server: Mutex<()>,
+    server_requests: Arc<AtomicUsize>,
 }
 
 struct DeviceSeen {
@@ -248,19 +271,25 @@ impl Daemon {
         }
     }
 
-    /// The server and whether a key is saved for it. A key that cannot be
-    /// read counts as none saved: the status never says more than the store.
+    /// The server and whether a key is saved for it. A store that cannot be
+    /// read is said so, not taken for one without a key.
     fn server_state(&self) -> ServerState {
         let server = self.store.load_server();
-        let key = match self.saved_key() {
+        let key = match self.saved_key(&server) {
             Ok(Some(secret)) => key_status(&secret, &server.url),
-            _ => KeyStatus::None,
+            Ok(None) => KeyStatus::None,
+            Err(_) => KeyStatus::Unavailable,
         };
         ServerState { server, key }
     }
 
-    fn saved_key(&self) -> Result<Option<Secret>, Reason> {
-        (self.credentials)()
+    /// The saved key, from the store it was saved in. With none saved no
+    /// store is opened, so a server without a key needs no credential store.
+    fn saved_key(&self, server: &ServerSettings) -> Result<Option<Secret>, Reason> {
+        let Some(kind) = server.key_store else {
+            return Ok(None);
+        };
+        (self.credentials)(kind)
             .get(&SecretKey::TranslationServiceKey)
             .map_err(|_| Reason::Server)
     }
@@ -278,27 +307,53 @@ impl Daemon {
 
     /// Saves `key` for `url`, which must be the address the service holds
     /// now: a client that last saw another one does not bind its key to it.
-    fn save_key(&self, url: &str, key: String) -> Result<ServerState, Reason> {
+    /// It goes to the store `kind`, the choice of the user in the client that
+    /// saves it, which is noted: whoever starts a later daemon, the key is
+    /// read and deleted there.
+    fn save_key(
+        &self,
+        url: &str,
+        key: String,
+        kind: CredentialBackendKind,
+    ) -> Result<ServerState, Reason> {
         let _held = self.server.lock().unwrap_or_else(|e| e.into_inner());
         let server = self.store.load_server();
         let destination = match_destination(url, &server).ok_or(Reason::Server)?;
         if key.is_empty() || key.contains(['\n', '\r']) {
             return Err(Reason::BadInput);
         }
-        (self.credentials)()
+        (self.credentials)(kind)
             .set(
                 &SecretKey::TranslationServiceKey,
                 &bind_translation_key(&destination, &key),
             )
             .map_err(|_| Reason::Server)?;
+        self.store
+            .set_key_store(Some(kind))
+            .map_err(|_| Reason::Engine)?;
+        // The key saved before in the other store is not read again; remove
+        // it where that store still answers.
+        if let Some(before) = server.key_store.filter(|before| *before != kind) {
+            let _ = (self.credentials)(before).delete(&SecretKey::TranslationServiceKey);
+        }
         Ok(self.server_state())
     }
 
-    fn delete_key(&self) -> Result<ServerState, Reason> {
+    /// Deletes the key, for a client whose view has the address the service
+    /// holds now: an out of date screen does not delete the key of a server
+    /// it does not show.
+    fn delete_key(&self, expected_url: &str) -> Result<ServerState, Reason> {
         let _held = self.server.lock().unwrap_or_else(|e| e.into_inner());
-        (self.credentials)()
-            .delete(&SecretKey::TranslationServiceKey)
-            .map_err(|_| Reason::Server)?;
+        let server = self.store.load_server();
+        if expected_url != server.url {
+            return Err(Reason::Server);
+        }
+        if let Some(kind) = server.key_store {
+            (self.credentials)(kind)
+                .delete(&SecretKey::TranslationServiceKey)
+                .map_err(|_| Reason::Server)?;
+            self.store.set_key_store(None).map_err(|_| Reason::Engine)?;
+        }
         Ok(self.server_state())
     }
 
@@ -313,7 +368,11 @@ impl Daemon {
         allowed: &str,
         peer: &Peer,
     ) -> Result<Answer, Reason> {
-        let backend = {
+        if !self.take_server_slot() {
+            return Err(Reason::Busy);
+        }
+        let slot = ServerRequestGuard(self.server_requests.clone());
+        let (destination, model, key) = {
             let _held = self.server.lock().unwrap_or_else(|e| e.into_inner());
             let server = self.store.load_server();
             if server.model.is_empty() {
@@ -321,26 +380,34 @@ impl Daemon {
             }
             let destination = match_destination(allowed, &server).ok_or(Reason::Server)?;
             // Read only for the destination the product allowed.
-            let key = match self.saved_key()? {
+            let key = match self.saved_key(&server)? {
                 Some(secret) => translation_key_for(&secret, &destination).map(str::to_owned),
                 None => None,
             };
-            OpenAiBackend::new(&destination, server.model, key)
+            (destination, server.model, key)
         };
+        // HTTP client construction can load system certificates; keep it out
+        // of the settings lock so another request can take its own snapshot.
+        let backend = OpenAiBackend::new(&destination, model, key);
         let cancel = CancelToken::new();
         let (done, result) = mpsc::channel();
         let token = cancel.clone();
         thread::Builder::new()
             .name("translate-server".into())
             .spawn(move || {
-                let _ = done.send(backend.translate(&request, &token));
+                let result = backend.translate(&request, &token);
+                let _ = done.send(result);
+                drop(slot);
             })
             .map_err(|_| Reason::WorkerStart)?;
         loop {
             match result.recv_timeout(PEER_POLL) {
                 Ok(translated) => {
                     return translated
-                        .map(|text| Answer { tag: None, text })
+                        .map(|text| Answer {
+                            tag: None,
+                            text: crate::entities::decode(&text),
+                        })
                         .map_err(|error| Reason::from(&error));
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -362,6 +429,32 @@ impl Daemon {
         });
         // An error means the worker ended, which also dropped the model.
         let _ = released.recv();
+    }
+
+    fn take_server_slot(&self) -> bool {
+        let mut active = self.server_requests.load(Ordering::Acquire);
+        loop {
+            if active >= MAX_SERVER_REQUESTS {
+                return false;
+            }
+            match self.server_requests.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(current) => active = current,
+            }
+        }
+    }
+}
+
+struct ServerRequestGuard(Arc<AtomicUsize>);
+
+impl Drop for ServerRequestGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -406,24 +499,29 @@ impl Service for Daemon {
                     None => Err(Reason::BadInput),
                 })
             }
-            [PROTOCOL, "server-key", "save", length] => {
+            [PROTOCOL, "server-key", "save", store, length] => {
                 let Some(body) = read_body(stream, length, MAX_SERVER_BODY)? else {
                     return Ok(Err(Reason::BadInput));
                 };
                 // The address the key is for, then the key.
-                Ok(match body.split_once('\n') {
-                    Some((url, key)) => {
+                Ok(match (store_from_code(store), body.split_once('\n')) {
+                    (Some(kind), Some((url, key))) => {
                         let (url, key) = (url.to_owned(), key.to_owned());
                         Ok(Box::new(move |_: &Peer| {
-                            self.save_key(&url, key).map(server_answer)
+                            self.save_key(&url, key, kind).map(server_answer)
                         }))
                     }
-                    None => Err(Reason::BadInput),
+                    _ => Err(Reason::BadInput),
                 })
             }
-            [PROTOCOL, "server-key", "delete"] => Ok(Ok(Box::new(move |_: &Peer| {
-                self.delete_key().map(server_answer)
-            }))),
+            [PROTOCOL, "server-key", "delete", length] => {
+                let Some(url) = read_body(stream, length, MAX_URL_BYTES)? else {
+                    return Ok(Err(Reason::BadInput));
+                };
+                Ok(Ok(Box::new(move |_: &Peer| {
+                    self.delete_key(&url).map(server_answer)
+                })))
+            }
             [PROTOCOL, "translate-server", source, target, length] => {
                 let (Ok(source), Ok(target)) =
                     (ipc::language_field(source), ipc::language_field(target))
@@ -560,11 +658,6 @@ fn optional<T>(field: &str, parse: impl FnOnce(&str) -> Option<T>) -> Option<Opt
     }
 }
 
-/// The store of `kind`, opened for each use: what `cayenslated` serves with.
-pub fn credentials_in(kind: CredentialBackendKind) -> OpenCredentials {
-    Arc::new(move || CredentialStore::open(kind))
-}
-
 /// Serves `translator` at `endpoint` until no client has connected for
 /// `idle`, then lets go of its model and returns. The settings are kept in
 /// `models`, the directory the translator reads. The endpoint's lock is held
@@ -588,6 +681,7 @@ pub fn serve(
         store,
         credentials,
         server: Mutex::new(()),
+        server_requests: Arc::new(AtomicUsize::new(0)),
     });
     let server = Server::start_service(endpoint, daemon.clone(), MAX_CONNECTIONS)?;
     server.run_until_idle(idle, || {
@@ -607,17 +701,13 @@ pub fn is_taken(error: &io::Error) -> bool {
 }
 
 /// The command line of the daemon: `--endpoint <path> --models <directory>`
-/// and optionally `--idle-ms <milliseconds>` and
-/// `--credentials <system|local-file>`. Its client writes it; both paths are
-/// absolute.
+/// and optionally `--idle-ms <milliseconds>`. Its client writes it; both paths
+/// are absolute.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Arguments {
     pub endpoint: PathBuf,
     pub models: PathBuf,
     pub idle: Duration,
-    /// Where the external server's API key is kept: the store of the user's
-    /// choice in the client that starts the daemon (`system`, `local-file`).
-    pub credentials: CredentialBackendKind,
 }
 
 impl Arguments {
@@ -626,20 +716,12 @@ impl Arguments {
     pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Option<Self> {
         let mut arguments = arguments.into_iter();
         let (mut endpoint, mut models, mut idle) = (None, None, IDLE_EXIT);
-        let mut credentials = CredentialBackendKind::System;
         while let Some(name) = arguments.next() {
             let value = arguments.next()?;
             match name.to_str()? {
                 "--endpoint" => endpoint = Some(PathBuf::from(value)),
                 "--models" => models = Some(PathBuf::from(value)),
                 "--idle-ms" => idle = Duration::from_millis(value.to_str()?.parse().ok()?),
-                "--credentials" => {
-                    credentials = match value.to_str()? {
-                        "system" => CredentialBackendKind::System,
-                        "local-file" => CredentialBackendKind::LocalFile,
-                        _ => return None,
-                    }
-                }
                 _ => return None,
             }
         }
@@ -647,7 +729,6 @@ impl Arguments {
             endpoint: endpoint?,
             models: models.filter(|models| models.is_absolute())?,
             idle,
-            credentials,
         })
     }
 }
@@ -702,7 +783,6 @@ pub struct Client {
     program: PathBuf,
     models: PathBuf,
     idle: Duration,
-    credentials: CredentialBackendKind,
     starts: Mutex<Starts>,
     /// [`START_WAIT`], shorter in a test.
     start_wait: Duration,
@@ -721,17 +801,9 @@ impl Client {
             program: program.into(),
             models: models.into(),
             idle: IDLE_EXIT,
-            credentials: CredentialBackendKind::System,
             starts: Mutex::default(),
             start_wait: START_WAIT,
         }
-    }
-
-    /// Where a daemon this client starts keeps the external server's API key:
-    /// the credential store the user chose in this client.
-    pub fn with_credentials(mut self, credentials: CredentialBackendKind) -> Self {
-        self.credentials = credentials;
-        self
     }
 
     /// The idle time of a daemon this client starts, for tests.
@@ -864,23 +936,58 @@ impl Client {
         self.server_exchange(&message)
     }
 
+    /// What a product's "apply" of its server form does: the address and
+    /// model become the service's, then `key`, if one was typed, is saved for
+    /// that address in its store.
+    pub fn apply_server(
+        &self,
+        url: &str,
+        model: &str,
+        key: Option<(&str, CredentialBackendKind)>,
+    ) -> Result<ServerState, Error> {
+        let state = self.change_server(ServerUpdate {
+            url: Some(url.to_owned()),
+            model: Some(model.to_owned()),
+        })?;
+        match key {
+            Some((key, store)) => self.save_server_key(url, key, store),
+            None => Ok(state),
+        }
+    }
+
     /// Saves `key` for `url`, which must be the address the service holds
-    /// now (otherwise [`Error::Server`] and nothing is saved). The key goes
-    /// to the credential store of the daemon, which sends it only to this
-    /// address.
-    pub fn save_server_key(&self, url: &str, key: &str) -> Result<ServerState, Error> {
+    /// now (otherwise [`Error::Server`] and nothing is saved), in the
+    /// credential store `store`. The daemon sends it only to this address.
+    pub fn save_server_key(
+        &self,
+        url: &str,
+        key: &str,
+        store: CredentialBackendKind,
+    ) -> Result<ServerState, Error> {
         if url.contains(['\n', '\r']) || key.is_empty() || key.contains(['\n', '\r']) {
             return Err(Error::BadInput);
         }
         let body = format!("{url}\n{key}");
-        let mut message = format!("{PROTOCOL} server-key save {}\n", body.len()).into_bytes();
+        let mut message = format!(
+            "{PROTOCOL} server-key save {} {}\n",
+            store_code(store),
+            body.len()
+        )
+        .into_bytes();
         message.extend_from_slice(body.as_bytes());
         self.server_exchange(&message)
     }
 
-    /// Deletes the saved key.
-    pub fn delete_server_key(&self) -> Result<ServerState, Error> {
-        self.server_exchange(format!("{PROTOCOL} server-key delete\n").as_bytes())
+    /// Deletes the saved key, if `url` is still the address the service holds
+    /// (otherwise [`Error::Server`]).
+    pub fn delete_server_key(&self, url: &str) -> Result<ServerState, Error> {
+        if url.contains(['\n', '\r']) || url.len() > MAX_URL_BYTES {
+            return Err(Error::BadInput);
+        }
+        let body = url.as_bytes();
+        let mut message = format!("{PROTOCOL} server-key delete {}\n", body.len()).into_bytes();
+        message.extend_from_slice(body);
+        self.server_exchange(&message)
     }
 
     fn server_exchange(&self, message: &[u8]) -> Result<ServerState, Error> {
@@ -1083,11 +1190,6 @@ impl Client {
             .arg(&self.models)
             .arg("--idle-ms")
             .arg(self.idle.as_millis().to_string())
-            .arg("--credentials")
-            .arg(match self.credentials {
-                CredentialBackendKind::System => "system",
-                CredentialBackendKind::LocalFile => "local-file",
-            })
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

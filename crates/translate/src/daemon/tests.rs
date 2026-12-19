@@ -57,12 +57,21 @@ fn memory() -> (Arc<MemoryBackend>, OpenCredentials) {
     let shared = backend.clone();
     (
         backend,
-        Arc::new(move || CredentialStore::with_backend(shared.clone())),
+        Arc::new(move |_| CredentialStore::with_backend(shared.clone())),
     )
 }
 
 fn run(translator: Translator, idle: Duration) -> Running {
     let (credentials, opener) = memory();
+    run_with(translator, idle, credentials, opener)
+}
+
+fn run_with(
+    translator: Translator,
+    idle: Duration,
+    credentials: Arc<MemoryBackend>,
+    opener: OpenCredentials,
+) -> Running {
     let directory = tempdir();
     let endpoint = endpoint(directory.path());
     let models = directory.path().join("models");
@@ -505,35 +514,11 @@ fn the_command_line_is_read() {
             endpoint: "e".into(),
             models: models.into(),
             idle: Duration::from_millis(20),
-            credentials: CredentialBackendKind::System,
         })
     );
     assert_eq!(
         parse(&["--endpoint", "e", "--models", models]).map(|a| a.idle),
         Some(IDLE_EXIT)
-    );
-    assert_eq!(
-        parse(&[
-            "--endpoint",
-            "e",
-            "--models",
-            models,
-            "--credentials",
-            "local-file"
-        ])
-        .map(|a| a.credentials),
-        Some(CredentialBackendKind::LocalFile)
-    );
-    assert_eq!(
-        parse(&[
-            "--endpoint",
-            "e",
-            "--models",
-            models,
-            "--credentials",
-            "other"
-        ]),
-        None
     );
     assert_eq!(parse(&["--endpoint", "e"]), None);
     assert_eq!(parse(&["--endpoint", "e", "--models", "relative"]), None);
@@ -890,6 +875,7 @@ fn requests_at_the_same_time_try_the_gpu_again_only_once() {
         store,
         credentials: memory().1,
         server: Mutex::new(()),
+        server_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
     let choose = |device| {
         daemon
