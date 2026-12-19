@@ -130,20 +130,25 @@ Stage 2 (#1694, the external server): the service holds the address, the model
 and the API key of the external OpenAI-compatible server (D116, D117), and does
 the sending. The address and model are in the same settings file, changed under
 the same lock (`server`; an address `check_server_url` refuses, or one with a
-control character, is `bad-input` and nothing of that change is applied). The
+control character, is `bad-input`; so is a missing one, which would stop the
+other product's working server). `server` only reads; `server-apply` changes the
+address and model and, when a key came with them, saves it, as one change: a key
+that cannot be stored leaves the settings as they were. The
 key is in the credential store of the daemon under its own entry
 (`SecretKey::TranslationServiceKey`), together with the address it was saved for
-(`bind_translation_key`); `server-key save` accepts only the address the
-service holds at that moment, and the answers carry only `none`, `saved`,
+(`bind_translation_key`), and the answers carry only `none`, `saved`,
 `other-url` or `unavailable` (the store cannot be read), never the key. The
-store is the one chosen in the client that saves the key (`server-key save
+store is the one chosen in the client that saves the key (`server-apply
 <system|local-file>`); the daemon notes it in the settings file and reads and
 deletes there, so which product started the daemon changes nothing. With no
-key saved no store is opened. `server-key delete` names the address the client
-shows and is refused when the service holds another.
+key saved no store is opened. `server-key delete` names the address and the key
+state the client shows and is refused when the service has another of either, so
+an old screen does not delete a key saved since it showed another address's.
 
 A saved server sends nothing. Each product keeps the destination it allows in
-its own settings and names it in every request (`translate-server`,
+its own settings, written only by a successful apply (CayenChat's
+`translation_server_allowed_url`; the address field itself is a draft saved
+while it is typed), and names it in every request (`translate-server`,
 `Translator::daemon_server`), in the app, the panel and both command lines; no
 product makes an `OpenAiBackend` of its own. The daemon compares that address,
 written one way (`openai::destination`), with the one it holds when the request
@@ -159,8 +164,9 @@ beyond that a request is `busy`.
 "Apply" and "Save Key" in either settings window (`Client::apply_server`) are
 where the user chooses the shared server, and allow it for that product.
 Nothing is migrated by itself: older per-product addresses stay in the
-products' settings (as what they allow), and older keys stay in the credential
-store, unused. An automatic move would have to compare settings that one
+products' settings (Cayenslate's, which only its apply button wrote, as what it
+allows; CayenChat's as the field's text, which allows nothing until applied),
+and older keys stay in the credential store, unused. An automatic move would have to compare settings that one
 product cannot read of the other, or else take whichever started first.
 
 ## D003 — LimeChat as behavioral reference
