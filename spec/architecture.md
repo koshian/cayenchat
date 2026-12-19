@@ -656,11 +656,13 @@ or `ui`. They share the daemon's destination and the model directory with
 CayenChat and have a settings file and a `panel` socket of their own.
 
 `copy_helper.rs` of `translate-ui` (with `copy_helper/macos.rs` and
-`copy_helper/windows.rs`) is `copy-helper`, the clipboard watcher that CayenChat
-(`cayenchat copy-helper`) and Cayenslate (`cayenslate-gui copy-helper`) each
-start as a child process (#1179, D102, D129): it hands the text to the door of
-the product that started it only, and one helper of the user watches at a time
-(a lock file). The clipboard of each system is a
+`copy_helper/windows.rs`) is `copy-helper`, the clipboard watcher that
+Cayenslate (`cayenslate-gui copy-helper`) starts as a child process (#1179,
+D102, D131): it hands the text to Cayenslate's door only, and one helper of the
+user watches at a time (a lock file). With `--resident` it outlives the window
+and starts at login (`cayenslate-gui`'s `background`, D136); the login
+registration calls both products use are `ui-common`'s `login_item`. The
+clipboard of each system is a
 `Source`, and no content is read before a double copy. That decision is
 `DoubleCopy` on macOS (two changes of the clipboard's count within 500 ms) and
 `DoubleCtrlC` (`copy_helper/ctrl_c.rs`, #1271) on Windows (two changes with
