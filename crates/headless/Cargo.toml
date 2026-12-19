@@ -1,0 +1,23 @@
+[package]
+name = "cayenchat-headless"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+publish.workspace = true
+license = "MPL-2.0"
+
+[[bin]]
+name = "cayenchatd"
+path = "src/main.rs"
+
+[dependencies]
+cayenchat-app.workspace = true
+cayenchat-irc-core.workspace = true
+cayenchat-model.workspace = true
+cayenchat-runtime.workspace = true
+cayenchat-storage = { path = "../storage" }
+cayenchat-webui-server = { path = "../webui-server" }
+tokio = { workspace = true, features = ["rt", "macros", "signal", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
