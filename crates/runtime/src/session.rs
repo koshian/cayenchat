@@ -28,24 +28,76 @@ pub struct PeerAvatarConnection {
     pub answering: Option<String>,
 }
 
-/// The host action after an IRC connection ends.
+/// A refusal the user can answer with a password.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EndDisposition {
-    Retry,
-    Refused,
-    PasswordRefused,
+pub enum Refusal {
+    /// 464. `sent`: a server password had been sent, so it was wrong.
+    Server { sent: bool },
+    /// SASL authentication failed; the SASL password was wrong.
+    Sasl,
 }
 
-/// Password refusals are answered by the credential flow; other refusals
-/// stop automatic retries to avoid repeated credential attempts.
-pub fn end_disposition(refused: bool, password_refused: bool) -> EndDisposition {
-    if password_refused {
-        EndDisposition::PasswordRefused
-    } else if refused {
-        EndDisposition::Refused
-    } else {
-        EndDisposition::Retry
+impl Refusal {
+    /// The refusal a `Refused` event's reason stands for, if a password
+    /// answers it. `server_password_sent`: the connection sent one.
+    pub fn of(reason: &str, server_password_sent: bool) -> Option<Self> {
+        if reason == cayenchat_irc_core::PASSWORD_REFUSED {
+            Some(Self::Server {
+                sent: server_password_sent,
+            })
+        } else if reason == cayenchat_irc_core::SASL_FAILED {
+            Some(Self::Sasl)
+        } else {
+            None
+        }
     }
+
+    /// The password of the refusal was given and wrong.
+    pub fn rejected(self) -> bool {
+        matches!(self, Self::Server { sent: true } | Self::Sasl)
+    }
+}
+
+/// How an IRC connection ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionEnd {
+    /// As the connection reported it, not localized.
+    pub reason: String,
+    /// The server refused us, so it is not retried by itself.
+    pub refused: bool,
+    /// Set when a password would answer the refusal.
+    pub password: Option<Refusal>,
+}
+
+impl SessionEnd {
+    /// `None` for an event that does not end the connection.
+    pub fn of(event: &ConnectionEvent, server_password_sent: bool) -> Option<Self> {
+        let (reason, refused) = match event {
+            ConnectionEvent::Disconnected(reason) | ConnectionEvent::Closed(reason) => {
+                (reason, false)
+            }
+            ConnectionEvent::Refused(reason) => (reason, true),
+            _ => return None,
+        };
+        Some(Self {
+            reason: reason.clone(),
+            refused,
+            password: refused
+                .then(|| Refusal::of(reason, server_password_sent))
+                .flatten(),
+        })
+    }
+}
+
+/// What the host does once the events of an ended connection are applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterEnd {
+    /// Run the retry, when there is one to run.
+    Retry(Option<cayenchat_app::lifecycle::Effect>),
+    /// Retrying rejected credentials risks account lockout or a ban.
+    Refused,
+    /// Not retried by itself, but the user can give the password.
+    PasswordRefused(Refusal),
 }
 
 /// A channel JOIN waiting for the server's answer.
@@ -144,7 +196,10 @@ impl Session {
     }
 
     /// Keeps the GPUI-free session facts synchronized with connection events.
-    pub fn observe_connection_event(&mut self, event: &ConnectionEvent) {
+    /// An event that ends the connection also records that it is over, and
+    /// that we closed it, and is returned for the host to apply
+    /// ([`crate::events::apply_session_end`]).
+    pub fn observe_connection_event(&mut self, event: &ConnectionEvent) -> Option<SessionEnd> {
         match event {
             ConnectionEvent::TransportConnected => {
                 self.lifecycle.transport_up();
@@ -153,9 +208,43 @@ impl Session {
             ConnectionEvent::Registered { .. } => {
                 self.lifecycle.registered();
                 self.disconnected_at = None;
+                // Registered: no refusal can follow, so sent passwords are
+                // not needed again.
+                self.sent_secrets = (None, None);
             }
             ConnectionEvent::FileHost(endpoint) => self.filehost.clone_from(endpoint),
+            ConnectionEvent::Closed(_) => self.lifecycle.closed_by_us(),
             _ => {}
+        }
+        let end = SessionEnd::of(event, self.server_password_used)?;
+        self.ended();
+        self.filehost = None;
+        self.own_avatar.connection_ended();
+        Some(end)
+    }
+
+    /// Records that the connection ended, or could not be started.
+    pub fn ended(&mut self) {
+        self.lifecycle.ended();
+        self.disconnected_at.get_or_insert_with(SystemTime::now);
+        self.pending_whois.clear();
+    }
+
+    /// Releases the worker of an ended connection and decides what follows,
+    /// once per batch of its last events. `refused` and `password` are those
+    /// of the [`SessionEnd`]s seen.
+    pub fn finish_connection(&mut self, refused: bool, password: Option<Refusal>) -> AfterEnd {
+        self.irc = None;
+        self.filehost = None;
+        // Only a refused password uses them again.
+        if let Some(refusal) = password {
+            return AfterEnd::PasswordRefused(refusal);
+        }
+        self.sent_secrets = (None, None);
+        if refused {
+            AfterEnd::Refused
+        } else {
+            AfterEnd::Retry(self.schedule_retry())
         }
     }
 
@@ -204,13 +293,6 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn retry_policy_keeps_auth_refusals_distinct_from_transport_ends() {
-        assert_eq!(end_disposition(false, false), EndDisposition::Retry);
-        assert_eq!(end_disposition(true, false), EndDisposition::Refused);
-        assert_eq!(end_disposition(true, true), EndDisposition::PasswordRefused);
-    }
 
     #[test]
     fn connection_events_update_session_lifecycle_and_filehost_state() {

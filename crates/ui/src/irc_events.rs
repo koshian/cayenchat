@@ -4,68 +4,42 @@
 //! notifications and window effects stay here.
 
 use super::*;
-use cayenchat_app::events::{
-    self as app, EventContext, Incoming, LogKind as NoteKind, LogLine, OwnMessage, Received,
-};
+use cayenchat_app::events::{self as app, EventContext, Incoming, Received};
 #[cfg(test)]
 use cayenchat_app::events::{Effect, Place};
 
 pub(crate) use cayenchat_runtime::ConversationIds;
+use cayenchat_runtime::{events::DisconnectWording, session::SessionEnd};
+
+use crate::conversation_log::LogSource;
 
 #[cfg(test)]
 #[path = "irc_events/conversation_ids_tests.rs"]
 mod conversation_ids_tests;
 
-pub(crate) enum BatchConnectionEvent {
-    Other,
-    Disconnected,
-    Refused(Option<connect_auth::Refusal>),
-}
-
 impl ChatWindow {
     /// Handles connection side effects that must happen before the event is
-    /// translated and applied, while returning what the batch aggregates.
+    /// translated and applied.
     pub(crate) fn handle_connection_batch_event(
         &mut self,
         network: NetworkId,
         event: &Event,
         cx: &mut Context<Self>,
-    ) -> BatchConnectionEvent {
+    ) {
         use cayenchat_irc_core::ConnectionEvent as E;
 
         match event {
-            Event::Connection(E::Disconnected(_)) => BatchConnectionEvent::Disconnected,
-            Event::Connection(E::Closed(_)) => {
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    session.lifecycle.closed_by_us();
-                }
-                BatchConnectionEvent::Disconnected
-            }
-            Event::Connection(E::Refused(reason)) => {
-                let sent = self
-                    .sessions
-                    .get(&network)
-                    .is_some_and(|session| session.server_password_used);
-                BatchConnectionEvent::Refused(connect_auth::Refusal::of(reason, sent))
-            }
             Event::Connection(E::NicknameRejected { nickname }) => {
                 self.show_nick_prompt(network, nickname.clone(), cx);
-                BatchConnectionEvent::Other
             }
             Event::Connection(E::Registered { .. }) => {
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    // Registered: no refusal can follow, so sent passwords
-                    // are not needed again.
-                    session.sent_secrets = (None, None);
-                }
                 self.nick_prompts.retain(|prompt| prompt.network != network);
                 // Connected, so a password dialog left open is stale.
                 self.credential_prompts
                     .retain(|prompt| prompt.network != network);
                 self.start_key_tracking(network, cx);
-                BatchConnectionEvent::Other
             }
-            _ => BatchConnectionEvent::Other,
+            _ => {}
         }
     }
 
@@ -113,153 +87,53 @@ impl ChatWindow {
             event,
             &context,
         );
-        for effect in cayenchat_runtime::events::route_effects(effects) {
-            match effect {
-                cayenchat_runtime::events::SessionEffect::Log(action) => {
-                    self.run_log_action(network, action)
-                }
-                cayenchat_runtime::events::SessionEffect::Host(effect) => {
-                    self.run_effect(network, effect, cx)
-                }
-            }
+        self.run_effects(network, effects, cx);
+    }
+
+    /// Logs what the effects ask for, then does the rest of them here.
+    fn run_effects(&mut self, network: NetworkId, effects: Vec<app::Effect>, cx: &mut App) {
+        for effect in effects {
+            let source = LogSource {
+                ids: &self.conversation_ids,
+                state: &self.state,
+                servers: &self.saved.servers,
+                profile_id: self
+                    .sessions
+                    .get(&network)
+                    .map(|session| session.profile_id.as_str()),
+            };
+            self.conversation_logs.persist(&source, network, &effect);
+            self.run_effect(network, effect, cx);
         }
     }
 
-    fn run_log_action(&mut self, network: NetworkId, action: cayenchat_runtime::events::LogAction) {
-        use cayenchat_runtime::events::LogAction as L;
-        match action {
-            L::Received(received) => {
-                let (scope, conversation) = match &received.channel {
-                    Some(channel) => (Scope::Channel, channel.as_str()),
-                    None => (Scope::Private, received.sender.as_str()),
-                };
-                self.log_message(
-                    network,
-                    scope,
-                    conversation,
-                    received.channel_id,
-                    &received.sender,
-                    &received.text,
-                    received.kind,
-                    received.server_time,
-                );
-            }
-            L::Line(line) => self.write_log_line(network, line),
-            L::OwnMessage(message) => self.log_own_message(network, message),
-            L::ReleaseOwnMessage {
-                local_id,
-                text,
-                action,
-                server_time,
-            } => self.release_own_message(
-                network,
-                local_id,
-                text.as_deref(),
-                action.as_deref(),
-                server_time,
-            ),
-            L::DropOwnMessage { local_id } => self.drop_own_message(network, local_id),
-            L::DropOwnMessages => self.drop_own_messages(network),
-        }
-    }
-
-    fn run_effect(
-        &mut self,
-        network: NetworkId,
-        effect: cayenchat_runtime::events::HostEffect,
-        cx: &mut App,
-    ) {
+    fn run_effect(&mut self, network: NetworkId, effect: app::Effect, cx: &mut App) {
         match effect {
-            cayenchat_runtime::events::HostEffect::Received(received) => {
-                self.announce(network, received)
-            }
-            cayenchat_runtime::events::HostEffect::MembersChanged(id) => {
-                self.retain_chosen_members(network, id, cx)
-            }
-            cayenchat_runtime::events::HostEffect::Parted(id) => {
-                self.member_list.update(cx, |list, _| {
-                    if list.selection.forget_conversation(id) {
-                        list.selection_revision = list.selection_revision.wrapping_add(1);
-                    }
-                })
-            }
-            cayenchat_runtime::events::HostEffect::JoinSelected { view, conversation } => {
+            app::Effect::Received(received) => self.announce(received),
+            app::Effect::MembersChanged(id) => self.retain_chosen_members(network, id, cx),
+            app::Effect::Parted(id) => self.member_list.update(cx, |list, _| {
+                if list.selection.forget_conversation(id) {
+                    list.selection_revision = list.selection_revision.wrapping_add(1);
+                }
+            }),
+            app::Effect::JoinSelected { view, conversation } => {
                 if view == cayenchat_app::ViewId::PRIMARY {
                     self.join_selected = Some(conversation);
                 }
             }
+            // Only for the conversation logs.
+            app::Effect::Log(_)
+            | app::Effect::OwnMessage(_)
+            | app::Effect::ReleaseOwnMessage { .. }
+            | app::Effect::DropOwnMessage { .. }
+            | app::Effect::DropOwnMessages => {}
         }
     }
 
-    pub(crate) fn write_log_line(&self, network: NetworkId, line: LogLine) {
-        let scope = if line.private {
-            Scope::Private
-        } else {
-            Scope::Channel
-        };
-        let kind = match line.kind {
-            NoteKind::Text(kind) => {
-                self.log_message(
-                    network,
-                    scope,
-                    &line.conversation,
-                    line.channel_id,
-                    &line.nick,
-                    &line.body,
-                    kind,
-                    line.time,
-                );
-                return;
-            }
-            NoteKind::Join => LogKind::Join,
-            NoteKind::Part => LogKind::Part,
-            NoteKind::Quit => LogKind::Quit,
-            NoteKind::Nick => LogKind::Nick,
-            NoteKind::Kick => LogKind::Kick,
-            NoteKind::Mode => LogKind::Mode,
-            NoteKind::Topic => LogKind::Topic,
-        };
-        self.log_event(
-            network,
-            scope,
-            &line.conversation,
-            line.channel_id,
-            kind,
-            &line.nick,
-            &line.body,
-            line.time,
-        );
-    }
-
-    /// Logs a received message and shows its desktop notification.
-    fn announce(&mut self, _network: NetworkId, received: Received) {
+    /// Shows the desktop notification a received message asks for.
+    fn announce(&mut self, received: Received) {
         if let Some(trigger) = received.notify {
             self.notify_message(trigger, &received);
-        }
-    }
-
-    /// Our line is logged once the server's echo confirms it, or at once
-    /// when the server sends none.
-    fn log_own_message(&mut self, network: NetworkId, message: OwnMessage) {
-        let scope = if message.private {
-            Scope::Private
-        } else {
-            Scope::Channel
-        };
-        let record = self.own_message_record(
-            network,
-            scope,
-            &message.conversation,
-            message.channel_id,
-            &message.own_nickname,
-            &message.text,
-            message.notice,
-            message.action.as_deref(),
-        );
-        match (message.local_id, record) {
-            (Some(local_id), Some(record)) => self.hold_own_message(network, local_id, record),
-            (None, record) => self.write_own_message(record),
-            _ => {}
         }
     }
 
@@ -454,42 +328,47 @@ impl ChatWindow {
         event: cayenchat_irc_core::ConnectionEvent,
         cx: &mut Context<Self>,
     ) -> Option<app::Event> {
-        use cayenchat_irc_core::ConnectionEvent as E;
-
         if let Some(session) = self.sessions.get_mut(&network) {
             session.observe_connection_event(&event);
         }
-        match event {
-            E::Disconnected(reason) | E::Closed(reason) => {
-                self.connection_ended(network, reason, false, cx);
-                None
-            }
-            E::Refused(reason) => {
-                self.connection_ended(network, reason, true, cx);
-                None
-            }
-            event => cayenchat_runtime::events::translate_connection_event(event, self),
+        if let Some(end) = SessionEnd::of(&event, self.server_password_used(network)) {
+            self.connection_ended(network, end, cx);
+            return None;
         }
+        cayenchat_runtime::events::translate_connection_event(event, self)
     }
 
-    fn connection_ended(
-        &mut self,
-        network: NetworkId,
-        reason: String,
-        refused: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn server_password_used(&self, network: NetworkId) -> bool {
+        self.sessions
+            .get(&network)
+            .is_some_and(|session| session.server_password_used)
+    }
+
+    fn connection_ended(&mut self, network: NetworkId, end: SessionEnd, cx: &mut Context<Self>) {
         // Only a refusal (no automatic reconnect) needs the user; a
         // connection that ended by itself is reconnected and logged.
         // A refused password is answered by its dialog instead.
-        let announce = refused && connect_auth::Refusal::of(&reason, false).is_none();
+        let announce = end.refused && end.password.is_none();
         // A refused key has no dialog to ask again; the error says what to check.
-        let reason = if reason == cayenchat_irc_core::SASL_KEY_REFUSED {
+        let reason = if end.reason == cayenchat_irc_core::SASL_KEY_REFUSED {
             self.i18n.text(Key::SaslKeyRefused)
         } else {
-            reason
+            end.reason
         };
-        self.apply_event(network, app::Event::SessionEnded, cx);
+        let wording = self.disconnect_wording(reason);
+        let line = wording.line.clone();
+        let context = EventContext {
+            notifications: &self.notification_rules,
+            window_active: self.window_active,
+        };
+        let effects = cayenchat_runtime::events::apply_session_end(
+            &mut self.conversation_ids,
+            &mut self.state,
+            network,
+            wording,
+            &context,
+        );
+        self.run_effects(network, effects, cx);
         let selected_dm = self.state.selected_channel().is_some_and(|channel| {
             channel.network == network && channel.is_private() && self.avatars_shown(network)
         });
@@ -499,11 +378,30 @@ impl ChatWindow {
             });
             App::notify(cx, self.member_list.entity_id());
         }
-        if let Some(session) = self.sessions.get_mut(&network) {
-            session.filehost = None;
+        self.announce_disconnect(network, line, announce, cx);
+    }
+
+    pub(crate) fn disconnect_wording(&self, reason: String) -> DisconnectWording {
+        let localized = failure_reason::localized(&self.i18n, reason.clone());
+        DisconnectWording {
+            line: self.i18n.status_disconnected(&localized),
+            diagnostic_reason: reason,
+            reason: localized,
         }
-        self.update_own_avatar(network, OwnAvatar::connection_ended);
-        self.record_disconnect(network, reason, announce, cx);
+    }
+
+    /// Raises the end of the selected server's connection as a notice when
+    /// `announce`; another server's is shown in its tree row and log only.
+    pub(crate) fn announce_disconnect(
+        &mut self,
+        network: NetworkId,
+        line: String,
+        announce: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if announce && self.selected_network_id() == Some(network) {
+            self.raise_error(Some(network), line, notices::Origin::Background, cx);
+        }
     }
 
     fn channel_event(

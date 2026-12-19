@@ -87,16 +87,21 @@ and window/runtime integration) stay in the host layer. The GPUI-free
 `cayenchat-runtime` crate is the reusable part of that layer: it loads saved
 settings, stores each profile's connection and lifecycle state, maps server
 profiles to IRC connection configuration, reads only credentials marked as
-saved, starts connections and drains their events in bounded batches, applies
+saved, starts connections and drains their events in bounded batches,
 translates IRC connection, roster, message and history events into shared app
-events (with localization and mention policy supplied by the host), applies
-IRC conversation identity updates and those events to `AppState`, selects
-file-log actions from the resulting effects, and owns the asynchronous
-conversation-log writer. Saved channel keys and password completeness are
-prepared by the runtime from the profile and credential store. The desktop's
-GPUI driver keeps timers and
-presentation effects, and uses these runtime operations rather than
-implementing a second connection/configuration/logging path.
+events (with localization and mention policy supplied by the host), and applies
+IRC conversation identity updates and those events to `AppState`. A host
+passes every resulting `app::Effect` to `logs::ConversationLogs::persist`, which
+alone decides what is written, held for the server's confirmation or dropped,
+and then acts on the effects that concern its frontend. An ended connection is
+given to `Session::observe_connection_event` (records a close of ours and
+classifies a refusal), `events::apply_session_end` (state) and, once the batch
+is applied, `Session::finish_connection` (retry, give up, or ask for a
+password). Saved channel keys and password completeness are prepared by the
+runtime from the profile and credential store. The desktop's GPUI driver keeps
+dialogs, wording, timers and presentation effects, and uses these runtime
+operations rather than implementing a second connection/configuration/logging
+path.
 
 ### Local read-only WebUI HTTP service (#1570)
 
@@ -3769,7 +3774,7 @@ characters, and are `%XX`-escaped in conversation names by `path_component`;
 servers whose display name (else host) is the same when lowercased are all
 given the profile ID suffix, as case-insensitive file systems would otherwise
 merge their folders; and a server time more than 24 hours from the moment the
-line is received (for `log_record` and the echo in `release_own_message`) is
+line is received (`runtime::logs`, also for the echo of our own message) is
 replaced by the received time, so a wrong or hostile clock cannot make any
 number of day files.
 

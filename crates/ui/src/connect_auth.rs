@@ -147,36 +147,7 @@ pub(crate) fn while_incomplete<R>(
     cayenchat_runtime::connection::while_missing_sasl(config, check)
 }
 
-/// Why the last connection ended in a refusal the dialog answers (instead of
-/// an error notice).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Refusal {
-    /// 464. `sent`: a server password had been sent, so it was wrong.
-    Server { sent: bool },
-    /// SASL authentication failed; the SASL password was wrong.
-    Sasl,
-}
-
-impl Refusal {
-    /// The refusal a `Refused` event's reason stands for, if the dialog
-    /// answers it. `server_password_sent`: the connection sent a password.
-    pub(crate) fn of(reason: &str, server_password_sent: bool) -> Option<Self> {
-        if reason == cayenchat_irc_core::PASSWORD_REFUSED {
-            Some(Self::Server {
-                sent: server_password_sent,
-            })
-        } else if reason == cayenchat_irc_core::SASL_FAILED {
-            Some(Self::Sasl)
-        } else {
-            None
-        }
-    }
-
-    /// The password of the refusal was given and wrong.
-    fn rejected(self) -> bool {
-        matches!(self, Self::Server { sent: true } | Self::Sasl)
-    }
-}
+pub(crate) use cayenchat_runtime::session::Refusal;
 
 /// How the connection continues once the dialog is answered.
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -141,7 +141,7 @@ use cayenchat_runtime::connection::{
     channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options, nick_collision,
     sasl_mechanism, saved_connection_secrets,
 };
-use cayenchat_storage::chatlog::{Kind as LogKind, Scope};
+use cayenchat_runtime::session::AfterEnd;
 use cayenchat_storage::{
     Appearance, ChannelLook, ChannelNumberModifier, CredentialError, CredentialStore, Language,
     NoticeKey, Notifications, Secret, SecretKey, SendKey, ServerProfile, Settings, TextKeyTheme,
@@ -3215,10 +3215,8 @@ impl ChatWindow {
         self.run_lifecycle(network, retry, cx);
     }
 
-    /// Records that `network`'s connection ended. `announce` raises the
-    /// selected server's end as a notice; it is set for a refusal and a
-    /// failed user-made connect. A connection that ended by itself, a failed
-    /// automatic retry and an end the user asked for are only logged.
+    /// Records that `network`'s connection could not be started. `announce`
+    /// raises it as a notice; it is set for a failed user-made connect.
     fn record_disconnect(
         &mut self,
         network: NetworkId,
@@ -3227,28 +3225,16 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         if let Some(session) = self.sessions.get_mut(&network) {
-            session.lifecycle.ended();
-            session
-                .disconnected_at
-                .get_or_insert_with(std::time::SystemTime::now);
-            session.pending_whois.clear();
+            session.ended();
         }
-        let diagnostic = format!("Disconnected: {reason}");
-        let reason = failure_reason::localized(&self.i18n, reason);
-        let message = self.i18n.status_disconnected(&reason);
+        let wording = self.disconnect_wording(reason);
+        let line = wording.line.clone();
         self.apply_event(
             network,
-            cayenchat_app::events::Event::Disconnected {
-                diagnostic,
-                reason,
-                line: message.clone(),
-            },
+            cayenchat_runtime::events::disconnected(wording),
             cx,
         );
-        // Another server's disconnect is shown in its tree row and log only.
-        if announce && self.selected_network_id() == Some(network) {
-            self.raise_error(Some(network), message, notices::Origin::Background, cx);
-        }
+        self.announce_disconnect(network, line, announce, cx);
     }
 
     /// Just before the machine sleeps: sends QUIT with the sleep message on
@@ -5368,13 +5354,17 @@ impl ChatWindow {
             }
             // These side effects run before translation and preserve event
             // order; the batch still owns its disconnect/retry summary.
-            match self.handle_connection_batch_event(network, &event, cx) {
-                irc_events::BatchConnectionEvent::Other => {}
-                irc_events::BatchConnectionEvent::Disconnected => disconnected = true,
-                irc_events::BatchConnectionEvent::Refused(refusal) => {
-                    disconnected = true;
-                    refused = true;
-                    password_refusal = refusal;
+            self.handle_connection_batch_event(network, &event, cx);
+            if let Event::Connection(connection) = &event
+                && let Some(end) = cayenchat_runtime::session::SessionEnd::of(
+                    connection,
+                    self.server_password_used(network),
+                )
+            {
+                disconnected = true;
+                refused |= end.refused;
+                if end.refused {
+                    password_refusal = end.password;
                 }
             }
             if self.handle_join_batch_event(network, &event, cx) {
@@ -5429,30 +5419,21 @@ impl ChatWindow {
         }
         if disconnected || worker_closed {
             self.state.set_join_switch(network, None);
-            if let Some(session) = self.sessions.get_mut(&network) {
-                session.irc = None;
-                session.filehost = None;
-                // Only a refused password uses them again (taken there).
-                if password_refusal.is_none() {
-                    session.sent_secrets = (None, None);
-                }
-            }
+            let after = self
+                .sessions
+                .get_mut(&network)
+                .map(|session| session.finish_connection(refused, password_refusal));
             self.end_key_tracking(network);
-            match cayenchat_runtime::session::end_disposition(refused, password_refusal.is_some()) {
-                cayenchat_runtime::session::EndDisposition::PasswordRefused => {
-                    // Not retried by itself, but the user can give the password.
-                    if let Some(refusal) = password_refusal {
-                        self.password_refused(network, refusal, cx);
-                    }
+            match after {
+                Some(AfterEnd::PasswordRefused(refusal)) => {
+                    self.password_refused(network, refusal, cx);
                 }
-                cayenchat_runtime::session::EndDisposition::Refused => {
-                    // Retrying rejected credentials risks account lockout or a ban.
+                Some(AfterEnd::Refused) => {
                     self.state
                         .append_server_message(network, self.i18n.text(Key::EventRetryRefused));
                 }
-                cayenchat_runtime::session::EndDisposition::Retry => {
-                    self.schedule_retry(network, cx);
-                }
+                Some(AfterEnd::Retry(retry)) => self.run_lifecycle(network, retry, cx),
+                None => {}
             }
             return false;
         }

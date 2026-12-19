@@ -989,6 +989,7 @@ dependencies = [
  "cayenchat-irc-core",
  "cayenchat-model",
  "cayenchat-storage",
+ "tempfile",
 ]
 
 [[package]]

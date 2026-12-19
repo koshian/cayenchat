@@ -18,6 +18,46 @@ pub fn apply_event(
     ids.apply_event(state, network, event, context, &mut |_| {})
 }
 
+/// Why a connection is over, as the host words it.
+pub struct DisconnectWording {
+    /// The reason for the diagnostic line.
+    pub diagnostic_reason: String,
+    /// The reason the user reads.
+    pub reason: String,
+    /// The line saying that the server is disconnected.
+    pub line: String,
+}
+
+/// The event that marks a network disconnected, also for a connection that
+/// could not be started.
+pub fn disconnected(wording: DisconnectWording) -> app::Event {
+    app::Event::Disconnected {
+        diagnostic: format!("Disconnected: {}", wording.diagnostic_reason),
+        reason: wording.reason,
+        line: wording.line,
+    }
+}
+
+/// Applies the end of a connection that was started: what the server never
+/// confirmed is failed, then the network is marked disconnected.
+pub fn apply_session_end(
+    ids: &mut ConversationIds,
+    state: &mut AppState,
+    network: NetworkId,
+    wording: DisconnectWording,
+    context: &app::EventContext<'_>,
+) -> Vec<app::Effect> {
+    let mut effects = apply_event(ids, state, network, app::Event::SessionEnded, context);
+    effects.extend(apply_event(
+        ids,
+        state,
+        network,
+        disconnected(wording),
+        context,
+    ));
+    effects
+}
+
 /// UI-dependent inputs needed while translating an IRC message into an app
 /// event. Mention rules and localized wording remain with the host.
 pub trait MessageContext {
@@ -411,94 +451,18 @@ pub fn received_kind(text: &str, notice: bool) -> (Kind, &str) {
     }
 }
 
-/// File persistence work selected by applying one session event.
-pub enum LogAction {
-    Received(app::Received),
-    Line(app::LogLine),
-    OwnMessage(app::OwnMessage),
-    ReleaseOwnMessage {
-        local_id: u64,
-        text: Option<String>,
-        action: Option<String>,
-        server_time: Option<std::time::SystemTime>,
-    },
-    DropOwnMessage {
-        local_id: u64,
-    },
-    DropOwnMessages,
-}
-
-/// Effects that remain for a frontend after persistence work is extracted.
-pub enum HostEffect {
-    Received(app::Received),
-    MembersChanged(cayenchat_model::ConversationId),
-    Parted(cayenchat_model::ConversationId),
-    JoinSelected {
-        view: cayenchat_app::ViewId,
-        conversation: cayenchat_model::ConversationId,
-    },
-}
-
-/// One effect in the order produced by `AppState`.
-pub enum SessionEffect {
-    Host(HostEffect),
-    Log(LogAction),
-}
-
-/// Separates persistence work from effects that need a frontend. The
-/// `Received::log` bit is decided by `AppState` from live versus replayed
-/// provenance, so hosts cannot accidentally persist history.
-pub fn route_effects(effects: Vec<app::Effect>) -> Vec<SessionEffect> {
-    let mut routed = Vec::with_capacity(effects.len());
-    for effect in effects {
-        match effect {
-            app::Effect::Received(received) => {
-                if received.log {
-                    routed.push(SessionEffect::Log(LogAction::Received(received.clone())));
-                }
-                routed.push(SessionEffect::Host(HostEffect::Received(received)));
-            }
-            app::Effect::Log(line) => routed.push(SessionEffect::Log(LogAction::Line(line))),
-            app::Effect::OwnMessage(message) => {
-                routed.push(SessionEffect::Log(LogAction::OwnMessage(message)))
-            }
-            app::Effect::ReleaseOwnMessage {
-                local_id,
-                text,
-                action,
-                server_time,
-            } => routed.push(SessionEffect::Log(LogAction::ReleaseOwnMessage {
-                local_id,
-                text,
-                action,
-                server_time,
-            })),
-            app::Effect::DropOwnMessage { local_id } => {
-                routed.push(SessionEffect::Log(LogAction::DropOwnMessage { local_id }))
-            }
-            app::Effect::DropOwnMessages => {
-                routed.push(SessionEffect::Log(LogAction::DropOwnMessages))
-            }
-            app::Effect::MembersChanged(id) => {
-                routed.push(SessionEffect::Host(HostEffect::MembersChanged(id)))
-            }
-            app::Effect::Parted(id) => routed.push(SessionEffect::Host(HostEffect::Parted(id))),
-            app::Effect::JoinSelected { view, conversation } => {
-                routed.push(SessionEffect::Host(HostEffect::JoinSelected {
-                    view,
-                    conversation,
-                }))
-            }
-        }
-    }
-    routed
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cayenchat_app::{Kind, MessageMeta, NetworkConfig};
-    use cayenchat_model::{Provenance, names::NameRule};
+    use crate::{
+        Session,
+        logs::{ConversationLogs, LogSource},
+        session::{AfterEnd, Refusal},
+    };
+    use cayenchat_app::{ConnectionStatus, NetworkConfig};
+    use cayenchat_irc_core::ConnectionEvent;
+    use cayenchat_model::names::NameRule;
+    use cayenchat_storage::Secret;
 
     struct TestMessageContext;
 
@@ -563,113 +527,6 @@ mod tests {
     }
 
     #[test]
-    fn live_message_updates_app_state_and_requests_persistence() {
-        let network = NetworkId(1);
-        let notifications = cayenchat_app::notifications::NotificationRules::default();
-        let context = app::EventContext {
-            notifications: &notifications,
-            window_active: false,
-        };
-        let mut state = AppState::with_networks_and_ids(
-            vec![NetworkConfig {
-                id: network,
-                name: "test".into(),
-                channels: Vec::new(),
-                name_rule: NameRule::ascii_caseless(&[]),
-            }],
-            Vec::new(),
-        );
-        let mut ids = ConversationIds::empty();
-
-        apply_event(
-            &mut ids,
-            &mut state,
-            network,
-            app::Event::Joined {
-                channel: "#room".into(),
-                replayed: false,
-            },
-            &context,
-        );
-        let effects = apply_event(
-            &mut ids,
-            &mut state,
-            network,
-            app::Event::ChannelMessage {
-                channel: "#room".into(),
-                message: app::Incoming {
-                    sender: "alice".into(),
-                    text: "hello".into(),
-                    kind: Kind::Message,
-                    meta: MessageMeta::live(),
-                    mentioned: false,
-                    keyword: false,
-                },
-            },
-            &context,
-        );
-
-        assert!(state.conversations().iter().any(|row| row.name == "#room"));
-        assert!(matches!(
-            route_effects(effects).as_slice(),
-            [
-                SessionEffect::Log(LogAction::Received(_)),
-                SessionEffect::Host(HostEffect::Received(_))
-            ]
-        ));
-    }
-
-    #[test]
-    fn translated_irc_message_updates_app_and_selects_file_persistence() {
-        let network = NetworkId(1);
-        let notifications = cayenchat_app::notifications::NotificationRules::default();
-        let context = app::EventContext {
-            notifications: &notifications,
-            window_active: false,
-        };
-        let mut state = AppState::with_networks_and_ids(
-            vec![NetworkConfig {
-                id: network,
-                name: "test".into(),
-                channels: Vec::new(),
-                name_rule: NameRule::ascii_caseless(&[]),
-            }],
-            Vec::new(),
-        );
-        let mut ids = ConversationIds::empty();
-        apply_event(
-            &mut ids,
-            &mut state,
-            network,
-            app::Event::Joined {
-                channel: "#room".into(),
-                replayed: false,
-            },
-            &context,
-        );
-        let event = cayenchat_irc_core::MessageEvent::ChannelMessage {
-            channel: "#room".into(),
-            sender: "alice".into(),
-            text: "hello".into(),
-            notice: false,
-            server_time: None,
-            msgid: Some("message-1".into()),
-            account: None,
-            replayed: false,
-        };
-        let translated = translate_message_event(network, event, &TestMessageContext);
-        let routed = route_effects(apply_event(
-            &mut ids, &mut state, network, translated, &context,
-        ));
-
-        assert!(matches!(
-            routed.as_slice(),
-            [SessionEffect::Log(LogAction::Received(message)), SessionEffect::Host(HostEffect::Received(_))]
-                if message.text == "hello" && message.log
-        ));
-    }
-
-    #[test]
     fn translated_connection_status_is_a_shared_app_event() {
         let event = translate_connection_event(
             cayenchat_irc_core::ConnectionEvent::Registered {
@@ -684,52 +541,187 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn replayed_message_updates_state_without_requesting_file_log() {
-        let network = NetworkId(1);
-        let notifications = cayenchat_app::notifications::NotificationRules::default();
-        let context = app::EventContext {
-            notifications: &notifications,
-            window_active: false,
-        };
-        let mut state = AppState::with_networks_and_ids(
-            vec![NetworkConfig {
-                id: network,
-                name: "test".into(),
-                channels: Vec::new(),
-                name_rule: NameRule::ascii_caseless(&[]),
-            }],
-            Vec::new(),
-        );
-        let mut ids = ConversationIds::empty();
-        apply_event(
-            &mut ids,
-            &mut state,
-            network,
-            app::Event::Joined {
+    const NETWORK: NetworkId = NetworkId(1);
+
+    /// A session with a configuration to reconnect with, joined to `#room`.
+    struct Host {
+        session: Session,
+        state: AppState,
+        ids: ConversationIds,
+        rules: cayenchat_app::notifications::NotificationRules,
+    }
+
+    impl Host {
+        fn new() -> Self {
+            let mut session = Session::new("profile".into());
+            session.active_config = Some(cayenchat_irc_core::ConnectionConfig::tls(
+                "irc.example".into(),
+                "me".into(),
+                Vec::new(),
+            ));
+            session.lifecycle.connecting();
+            let mut host = Self {
+                session,
+                state: AppState::with_networks_and_ids(
+                    vec![NetworkConfig {
+                        id: NETWORK,
+                        name: "test".into(),
+                        channels: Vec::new(),
+                        name_rule: NameRule::ascii_caseless(&[]),
+                    }],
+                    Vec::new(),
+                ),
+                ids: ConversationIds::empty(),
+                rules: Default::default(),
+            };
+            host.apply(app::Event::Online {
+                line: "registered".into(),
+                nickname: "me".into(),
+            });
+            host.apply(app::Event::Joined {
                 channel: "#room".into(),
                 replayed: false,
-            },
-            &context,
-        );
-        let effects = apply_event(
-            &mut ids,
-            &mut state,
-            network,
-            app::Event::ChannelMessage {
-                channel: "#room".into(),
-                message: app::Incoming {
-                    sender: "alice".into(),
-                    text: "history".into(),
-                    kind: Kind::Message,
-                    meta: MessageMeta::with_provenance(Provenance::Replayed),
-                    mentioned: false,
-                    keyword: false,
+            });
+            host
+        }
+
+        fn apply(&mut self, event: app::Event) -> Vec<app::Effect> {
+            let context = app::EventContext {
+                notifications: &self.rules,
+                window_active: false,
+            };
+            apply_event(&mut self.ids, &mut self.state, NETWORK, event, &context)
+        }
+
+        /// The whole way from a connection event to what follows it.
+        fn end(&mut self, event: ConnectionEvent) -> AfterEnd {
+            let end = self.session.observe_connection_event(&event).unwrap();
+            let context = app::EventContext {
+                notifications: &self.rules,
+                window_active: false,
+            };
+            apply_session_end(
+                &mut self.ids,
+                &mut self.state,
+                NETWORK,
+                DisconnectWording {
+                    diagnostic_reason: end.reason.clone(),
+                    reason: end.reason,
+                    line: "disconnected".into(),
                 },
+                &context,
+            );
+            self.session.finish_connection(end.refused, end.password)
+        }
+    }
+
+    #[test]
+    fn ended_connections_update_state_and_differ_in_what_follows() {
+        for (event, expected) in [
+            (ConnectionEvent::Closed("bye".into()), "stopped"),
+            (ConnectionEvent::Disconnected("lost".into()), "retry"),
+            (
+                ConnectionEvent::Refused(cayenchat_irc_core::SASL_FAILED.into()),
+                "password",
+            ),
+            (ConnectionEvent::Refused("banned".into()), "refused"),
+        ] {
+            let mut host = Host::new();
+            host.session.sent_secrets = (Some(Secret::new("server")), None);
+            let after = host.end(event.clone());
+
+            let followed = match after {
+                AfterEnd::Retry(Some(_)) => "retry",
+                AfterEnd::Retry(None) => "stopped",
+                AfterEnd::PasswordRefused(Refusal::Sasl) => "password",
+                AfterEnd::Refused => "refused",
+                AfterEnd::PasswordRefused(_) => "server password",
+            };
+            assert_eq!(followed, expected, "{event:?}");
+            assert_eq!(
+                host.session.sent_secrets.0.is_some(),
+                expected == "password"
+            );
+            assert_eq!(
+                host.session.lifecycle.manual_disconnect(),
+                expected == "stopped"
+            );
+            assert!(!host.session.lifecycle.opening());
+            assert!(host.session.disconnected_at.is_some());
+            assert!(!host.state.is_online(NETWORK));
+            assert!(matches!(
+                host.state.status(NETWORK),
+                Some(ConnectionStatus::Disconnected(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn only_what_arrives_live_is_written_to_the_log_files_once() {
+        let temporary = tempfile::tempdir().unwrap();
+        // Created by the writer, so it is private as it requires.
+        let directory = temporary.path().join("logs");
+        let mut settings = cayenchat_storage::Settings::default();
+        settings.add_server("irc.example").display_name = "Example".into();
+        let profile_id = settings.servers.last().unwrap().id.clone();
+        let mut logs = ConversationLogs::new(
+            &cayenchat_storage::ConversationLog {
+                channels: true,
+                private: true,
+                directory: Some(directory.clone()),
             },
-            &context,
+            std::sync::Arc::new(|| {}),
         );
-        assert!(state.conversations().iter().any(|row| row.name == "#room"));
-        assert!(route_effects(effects).is_empty());
+        let mut host = Host::new();
+
+        for (text, replayed) in [
+            ("live line", false),
+            ("replayed line", true),
+            ("\u{1}VERSION\u{1}", false),
+            ("\u{1}ACTION waves\u{1}", false),
+        ] {
+            let event = translate_message_event(
+                NETWORK,
+                cayenchat_irc_core::MessageEvent::ChannelMessage {
+                    channel: "#room".into(),
+                    sender: "alice".into(),
+                    text: text.into(),
+                    notice: false,
+                    server_time: None,
+                    msgid: None,
+                    account: None,
+                    replayed,
+                },
+                &TestMessageContext,
+            );
+            for effect in host.apply(event) {
+                let source = LogSource {
+                    ids: &host.ids,
+                    state: &host.state,
+                    servers: &settings.servers,
+                    profile_id: Some(&profile_id),
+                };
+                logs.persist(&source, NETWORK, &effect);
+            }
+        }
+        logs.finish(std::time::Duration::from_secs(5));
+
+        let mut written = String::new();
+        let mut pending = vec![directory];
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(
+                    std::fs::read_dir(path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+            } else if path.extension().is_some_and(|extension| extension == "log") {
+                written.push_str(&std::fs::read_to_string(path).unwrap());
+            }
+        }
+        assert_eq!(written.matches("live line").count(), 1, "{written}");
+        assert_eq!(written.matches("waves").count(), 1, "{written}");
+        assert!(!written.contains("replayed line"), "{written}");
+        assert!(!written.contains("VERSION"), "{written}");
     }
 }
