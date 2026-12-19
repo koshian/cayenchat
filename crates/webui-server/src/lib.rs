@@ -92,7 +92,7 @@ pub struct Server {
 
 impl Server {
     /// Starts the service for the settings: the nonzero port, the reverse
-    /// proxy origins (one per line) and, for a host that serves the browser
+    /// proxy origins (comma-separated) and, for a host that serves the browser
     /// screen itself, its files. The returned channels are the host's to
     /// answer.
     pub fn start(
