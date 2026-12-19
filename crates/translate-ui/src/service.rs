@@ -7,12 +7,82 @@
 
 use std::sync::Arc;
 
-use cayenchat_translate::daemon::{Client, DeviceChoice, Settings, Update};
+use cayenchat_model::display::shown_line;
+use cayenchat_translate::daemon::{Client, DeviceChoice, KeyStatus, ServerState, Settings, Update};
 use cayenchat_translate::{Error, ModelId};
 use gpui::{App, AppContext as _, Context, SharedString};
 use gpui_component::setting::SettingItem;
 
 use crate::kit;
+use crate::settings::ServerKeyStatus;
+
+/// Runs one server operation away from the UI thread and applies its answer
+/// to the window that requested it.
+pub fn server_request<V: 'static>(
+    client: Arc<Client>,
+    request: impl FnOnce(&Client) -> Result<ServerState, Error> + Send + 'static,
+    done: impl FnOnce(&mut V, Result<ServerState, Error>, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) {
+    let weak = cx.entity().downgrade();
+    let result = cx.background_spawn(async move { request(&client) });
+    cx.spawn(async move |_, cx| {
+        let result = result.await;
+        let _ = weak.update(cx, |this, cx| done(this, result, cx));
+    })
+    .detach();
+}
+
+/// The service's address and model as a sentence shows them; `None` when no
+/// server is set. The other product wrote them, so a bidirectional control in
+/// one must not turn the sentence around. Requests use the values themselves.
+pub fn shown_server(state: &ServerState) -> Option<[String; 2]> {
+    let server = &state.server;
+    (!server.url.is_empty())
+        .then(|| [&server.url, &server.model].map(|value| shown_line(value, None)))
+}
+
+/// What a window knows of the service's external server: an answer not read
+/// yet, or that could not be read, is not a server that is not set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ServerView {
+    #[default]
+    Reading,
+    Failed,
+    Read(ServerState),
+}
+
+impl ServerView {
+    pub fn state(&self) -> Option<&ServerState> {
+        match self {
+            ServerView::Read(state) => Some(state),
+            ServerView::Reading | ServerView::Failed => None,
+        }
+    }
+
+    /// Takes in an answer; a failed request keeps what an earlier one said.
+    pub fn answered(&mut self, result: Result<ServerState, Error>) {
+        match result {
+            Ok(state) => *self = ServerView::Read(state),
+            Err(error) => {
+                log::warn!("translation daemon: {error}");
+                if self.state().is_none() {
+                    *self = ServerView::Failed;
+                }
+            }
+        }
+    }
+
+    /// The key as the rows show it; unknown until an answer is there.
+    pub fn key(&self) -> ServerKeyStatus {
+        match self.state().map(|state| state.key) {
+            Some(KeyStatus::None) => ServerKeyStatus::Missing,
+            Some(KeyStatus::ForCurrentUrl) => ServerKeyStatus::ForCurrentUrl,
+            Some(KeyStatus::ForOtherUrl) => ServerKeyStatus::ForOtherUrl,
+            Some(KeyStatus::Unavailable) | None => ServerKeyStatus::Unavailable,
+        }
+    }
+}
 
 /// What a window knows of the daemon's settings.
 #[derive(Debug, Default)]
@@ -286,6 +356,18 @@ mod tests {
         assert_eq!(shared.value(), Some(gpu()));
         assert!(shared.idle());
     }
+
+    #[test]
+    fn the_shared_server_cannot_turn_the_sentence_around() {
+        let mut state = ServerState::default();
+        assert_eq!(shown_server(&state), None);
+        state.server.url = "http://127.0.0.1/\u{202e}abc".into();
+        state.server.model = "m\u{2067}123".into();
+        assert_eq!(
+            shown_server(&state),
+            Some(["http://127.0.0.1/\u{200b}abc".into(), "m\u{200b}123".into()])
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -337,7 +419,16 @@ mod daemon_tests {
         let (at, kept) = (endpoint.clone(), models.clone());
         let translator =
             Translator::external(|_| Ok(openai::OpenAiBackend::new("", String::new(), None)));
-        std::thread::spawn(move || serve(&at, translator, &kept, Duration::from_secs(60)));
+        std::thread::spawn(move || {
+            serve(
+                &at,
+                translator,
+                &kept,
+                Duration::from_secs(60),
+                // No key is saved, so no store is opened.
+                Arc::new(cayenchat_storage::CredentialStore::open),
+            )
+        });
         let client = Arc::new(Client::new(&endpoint, "cayenslated-not-there", &models));
         // Until it listens: the client has no program to start.
         let deadline = std::time::Instant::now() + Duration::from_secs(20);

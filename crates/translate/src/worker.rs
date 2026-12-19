@@ -64,6 +64,9 @@ struct Remote {
     /// Leave the model and the device the request does not name to the
     /// daemon's settings ([`Translator::daemon_defaults`]).
     defaults: bool,
+    /// The external server this product allowed (D131): every request goes
+    /// there through the daemon, and to nothing else.
+    allowed_server: Option<String>,
     device: Device,
     retry_gpu: bool,
     ran: daemon::Ran,
@@ -71,6 +74,9 @@ struct Remote {
 
 impl Backend for Remote {
     fn translate(&mut self, request: &Request, cancel: &CancelToken) -> Result<String, Error> {
+        if let Some(allowed) = &self.allowed_server {
+            return self.client.translate_server(request, allowed, cancel);
+        }
         let translation = if self.defaults {
             self.client.translate_on_default_device(request, cancel)?
         } else if self.retry_gpu && self.device == Device::Gpu {
@@ -377,11 +383,35 @@ impl Translator {
         translator
     }
 
+    /// A translator that sends every request to the external server through
+    /// the daemon (D131), for a product that allowed `allowed`, the address it
+    /// saved. The daemon sends only if that is the address the service holds
+    /// when the request arrives; the translator never turns to the local
+    /// model, and a failed request is an error for the caller to show.
+    pub fn daemon_server(client: Arc<daemon::Client>, allowed: impl Into<String>) -> Self {
+        let allowed = allowed.into();
+        let loader: Loader = Box::new(move |_, device, _| {
+            let remote = Remote {
+                client: client.clone(),
+                defaults: false,
+                allowed_server: Some(allowed.clone()),
+                device,
+                retry_gpu: false,
+                ran: None,
+            };
+            Ok((Box::new(remote) as Box<dyn Backend>, device))
+        });
+        let mut translator = Self::build(None, loader, IDLE_UNLOAD, None);
+        translator.external = true;
+        translator
+    }
+
     fn remote(client: Arc<daemon::Client>, directory: impl Into<PathBuf>, defaults: bool) -> Self {
         let loader: Loader = Box::new(move |_, device, _| {
             let remote = Remote {
                 client: client.clone(),
                 defaults,
+                allowed_server: None,
                 device,
                 retry_gpu: false,
                 ran: None,

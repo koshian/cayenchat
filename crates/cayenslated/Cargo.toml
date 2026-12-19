@@ -10,9 +10,13 @@ license = "MPL-2.0"
 # The llama.cpp engine (D125). Without it the daemon answers every translation
 # with `unavailable`, so the workspace builds without a C++ toolchain.
 llama = ["cayenchat-translate/llama"]
+# An isolated Test Build keeps the API key in the Test Build's own credential
+# entries, never the user's (see cayenchat-storage's `test-build`).
+test-build = ["cayenchat-storage/test-build"]
 
 [dependencies]
 cayenchat-translate.workspace = true
+cayenchat-storage = { path = "../storage" }
 
 [dev-dependencies]
 tempfile = "3"

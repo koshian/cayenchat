@@ -311,6 +311,31 @@ pub(crate) fn page(
 }
 
 impl SettingsWindow {
+    /// Takes the choice at `index` of a choice row.
+    pub(crate) fn choose(&mut self, item: &'static Item, index: usize, cx: &mut Context<Self>) {
+        let (Control::Choice(options) | Control::Select(options)) = &item.control else {
+            return;
+        };
+        let Some(option) = options.get(index) else {
+            return;
+        };
+        let local = |this: &Self| {
+            this.settings.values.experimental.translation_backend
+                == cayenchat_storage::TranslationBackend::Local
+        };
+        let was_local = local(self);
+        (option.select)(&mut self.settings.values);
+        // The rows of the backend chosen now were not read while the other
+        // one was.
+        match (was_local, local(self)) {
+            (false, true) => self.ask_service(Default::default(), cx),
+            (true, false) => self.refresh_translation_server(cx),
+            _ => {}
+        }
+        self.feedback = None;
+        cx.notify();
+    }
+
     /// The Kit's `Settings`: a page for each tab.
     pub(crate) fn kit_settings(&mut self, cx: &mut Context<Self>) -> Settings {
         let this = cx.entity().downgrade();
@@ -404,25 +429,7 @@ impl SettingsWindow {
         let on_choose = {
             let this = this.clone();
             Rc::new(move |item: &'static Item, index: usize, cx: &mut App| {
-                if let Control::Choice(options) | Control::Select(options) = &item.control {
-                    let _ = this.update(cx, |this, cx| {
-                        if let Some(option) = options.get(index) {
-                            let local = |this: &Self| {
-                                this.settings.values.experimental.translation_backend
-                                    == cayenchat_storage::TranslationBackend::Local
-                            };
-                            let was_local = local(this);
-                            (option.select)(&mut this.settings.values);
-                            if local(this) && !was_local {
-                                // The rows of the daemon's settings were not
-                                // read while another backend was chosen.
-                                this.ask_service(Default::default(), cx);
-                            }
-                            this.feedback = None;
-                            cx.notify();
-                        }
-                    });
-                }
+                let _ = this.update(cx, |this, cx| this.choose(item, index, cx));
             })
         };
         let slider = {
