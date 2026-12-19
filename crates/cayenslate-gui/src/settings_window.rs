@@ -13,6 +13,7 @@ use cayenchat_translate::daemon::{Failure, ModelError, ModelStatus, Update};
 use cayenchat_translate::download::{Phase, Progress};
 use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA};
 use cayenchat_translate::openai::{self, ServerUrlError};
+use cayenchat_translate_ui::copy_helper;
 use cayenchat_translate_ui::kit::{self, KeyControls, ServerRows, ServerState};
 use cayenchat_translate_ui::models::{self, Follow, Operation};
 use cayenchat_translate_ui::service::{self, Shared};
@@ -21,6 +22,7 @@ use cayenchat_translate_ui::settings::{
     ServerKeyStatus, ServerSettings, model_row, model_status, size_text,
 };
 use cayenchat_ui_common::input::TextInput;
+use cayenchat_ui_common::key_recorder::{self, Recorded, Rejection};
 use cayenchat_ui_common::theme;
 use cayenslate::{Settings, backend};
 use gpui::{prelude::*, *};
@@ -41,6 +43,11 @@ pub struct SettingsView {
     server_model: Entity<TextInput>,
     key: Entity<TextInput>,
     feedback: Option<String>,
+    /// The key of "Translate from other apps" is being recorded; the notice
+    /// says why the last key pressed was not taken.
+    recording: Option<KeyRecording>,
+    /// The copy helper the settings ask for is not running.
+    helper_failed: bool,
     /// The default model and the device, which the daemon keeps and
     /// CayenChat shows too (D131).
     service: Shared,
@@ -50,7 +57,20 @@ pub struct SettingsView {
     following: Follow,
     /// The window's own focus, so Tab has somewhere to start from.
     focus: FocusHandle,
+    _activation: Subscription,
 }
+
+struct KeyRecording {
+    notice: Option<&'static str>,
+    _subscription: Subscription,
+    /// Recording ends when the window's own focus is left (the search field,
+    /// a text field), so editing keys there are not taken as the shortcut.
+    _blur: Subscription,
+}
+
+/// How often the window looks whether the copy helper is still running: a key
+/// another program has is found out by the helper, a moment after it starts.
+const HELPER_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
 gpui::actions!(cayenslate_settings, [FocusNext, FocusPrevious]);
 
@@ -137,9 +157,38 @@ impl SettingsView {
         let field = |placeholder: &str, value: &str, secret: bool, cx: &mut Context<Self>| {
             cx.new(|cx| kit::settings_field(placeholder, value, secret, cx))
         };
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(HELPER_POLL).await;
+                // Ends with the window.
+                let Ok(()) = this.update(cx, |this, cx| {
+                    let failed = this
+                        .app
+                        .update(cx, |app, _| app.copy_helper_failed())
+                        .unwrap_or(false);
+                    if failed != this.helper_failed {
+                        this.helper_failed = failed;
+                        cx.notify();
+                    }
+                }) else {
+                    break;
+                };
+            }
+        })
+        .detach();
+        // Recording takes the keys of the whole application: it does not wait
+        // while another window (a translation window) is in front.
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.recording.take().is_some() {
+                cx.notify();
+            }
+        });
         let mut view = Self {
+            _activation: activation,
             entries,
             consent: None,
+            recording: None,
+            helper_failed: false,
             url: field(
                 &i18n.text("translation_server_url_placeholder"),
                 &settings.server_url,
@@ -245,7 +294,141 @@ impl SettingsView {
             .app
             .update(cx, |app, cx| app.change_settings(rebuild, change, cx));
         self.feedback = result.ok().and_then(Result::err);
+        // A helper that could not start shows at once, not at the next look.
+        self.helper_failed = self
+            .app
+            .update(cx, |app, _| app.copy_helper_failed())
+            .unwrap_or(false);
         cx.notify();
+    }
+
+    // ----- the key of "Translate from other apps" -----
+
+    /// Starts recording a key; again while recording stops.
+    fn toggle_key_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recording.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let subscription =
+            key_recorder::record(cx, |this, recorded, _, cx| this.key_recorded(recorded, cx));
+        window.focus(&self.focus, cx);
+        let blur = cx.on_blur(&self.focus, window, |this, _, cx| {
+            if this.recording.take().is_some() {
+                cx.notify();
+            }
+        });
+        self.recording = Some(KeyRecording {
+            notice: None,
+            _subscription: subscription,
+            _blur: blur,
+        });
+        cx.notify();
+    }
+
+    /// What the recording came to. A key the system cannot register as a
+    /// hotkey is refused like one that types text, and recording goes on.
+    fn key_recorded(&mut self, recorded: Recorded, cx: &mut Context<Self>) {
+        let notice = match recorded {
+            Recorded::Key(key) if copy_helper::Hotkey::parse(&key).is_some() => {
+                self.recording = None;
+                self.change(false, |settings| settings.copy_helper_key = Some(key), cx);
+                return;
+            }
+            Recorded::Key(_) => "copy_key_unsupported",
+            Recorded::Cancelled => {
+                self.recording = None;
+                cx.notify();
+                return;
+            }
+            Recorded::Rejected(Rejection::NeedsModifier) => "shortcut_needs_modifier",
+            Recorded::Rejected(Rejection::TypesText) => "shortcut_types_text",
+        };
+        if let Some(recording) = &mut self.recording {
+            recording.notice = Some(notice);
+        }
+        cx.notify();
+    }
+
+    fn reset_key(&mut self, cx: &mut Context<Self>) {
+        self.recording = None;
+        self.change(false, |settings| settings.copy_helper_key = None, cx);
+    }
+
+    /// The control of the key's row: the double copy until the user records a
+    /// key, which is pressed once. Change records, Restore default goes back
+    /// to the double copy. When the helper could not take it, it says so.
+    fn copy_key_control(&self, cx: &mut Context<Self>) -> AnyElement {
+        let i18n = self.i18n(cx);
+        let key = self.settings(cx).copy_helper_key;
+        let key = crate::app::usable_saved_key(key.as_deref()).map(str::to_owned);
+        let danger = cx.theme().danger;
+        let shown = match &self.recording {
+            Some(recording) => i18n.text(recording.notice.unwrap_or("shortcut_press")),
+            None => match &key {
+                Some(key) => key_recorder::describe(key),
+                None => i18n.text(if cfg!(target_os = "windows") {
+                    "copy_key_default_windows"
+                } else {
+                    "copy_key_default"
+                }),
+            },
+        };
+        div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap_1()
+            // A press outside the key's row ends the recording; the press
+            // still reaches what was clicked, so a search field keeps its
+            // edits (paste) instead of the key being recorded.
+            .when(self.recording.is_some(), |d| {
+                d.on_mouse_down_out(
+                    cx.listener(|this, _, _, cx| this.key_recorded(Recorded::Cancelled, cx)),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .debug_selector(|| "copy-key-shown".to_owned())
+                            .when(key.is_some() && self.recording.is_none(), |d| {
+                                d.font_weight(FontWeight::BOLD)
+                            })
+                            .child(shown),
+                    )
+                    .child(model_button(
+                        "copy-key-change".to_owned(),
+                        i18n.text("shortcut_change").into(),
+                        Box::new(
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_key_recording(window, cx)
+                            }),
+                        ),
+                        cx,
+                    ))
+                    .when(key.is_some(), |row| {
+                        row.child(model_button(
+                            "copy-key-reset".to_owned(),
+                            i18n.text("copy_key_reset").into(),
+                            Box::new(cx.listener(|this, _, _, cx| this.reset_key(cx))),
+                            cx,
+                        ))
+                    }),
+            )
+            .when(self.helper_failed, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "copy-helper-failed".to_owned())
+                        .text_color(danger)
+                        .child(i18n.text("cayenslate_copy_helper_failed")),
+                )
+            })
+            .into_any_element()
     }
 
     fn model_changed(&mut self, model: ModelId, cx: &mut Context<Self>) {
@@ -765,9 +948,19 @@ impl SettingsView {
                 });
             },
         );
+        let key = kit::wide_field_item(
+            this,
+            i18n.text("copy_key"),
+            i18n.text(if cfg!(target_os = "windows") {
+                "copy_key_hint_windows"
+            } else {
+                "copy_key_hint"
+            }),
+            |this, _, cx| this.copy_key_control(cx),
+        );
         kit::page(
             i18n.text("cayenslate_page_other_apps"),
-            vec![SettingGroup::new().item(item)],
+            vec![SettingGroup::new().item(item).item(key)],
             cx,
         )
     }
@@ -901,7 +1094,8 @@ impl Render for SettingsView {
         let this = cx.entity().downgrade();
         let i18n = self.i18n(cx);
         let mut pages = vec![self.translation_page(&this, &i18n, cx)];
-        if cfg!(any(target_os = "macos", target_os = "windows")) {
+        // The tests show the page on every system to click through it.
+        if cfg!(any(target_os = "macos", target_os = "windows", test)) {
             pages.push(self.other_apps_page(&this, &i18n, cx));
         }
         let theme = cx.theme();
@@ -930,8 +1124,126 @@ impl Render for SettingsView {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelId, SettingsView};
-    use gpui::WeakEntity;
+    use super::{ModelId, Recorded, Rejection, SettingsView};
+    use gpui::{Focusable, WeakEntity};
+
+    /// A key the system cannot register as a hotkey or that types a
+    /// character is refused with its reason, and recording goes on; Escape
+    /// leaves it.
+    #[gpui::test]
+    fn a_key_that_cannot_be_used_keeps_recording_with_the_reason(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx
+            .add_window_view(|window, cx| SettingsView::new(WeakEntity::new_invalid(), window, cx));
+        let notice = |view: &gpui::Entity<SettingsView>, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.recording.as_ref().map(|recording| recording.notice)
+            })
+        };
+        view.update_in(cx, |view, window, cx| view.toggle_key_recording(window, cx));
+        assert_eq!(notice(&view, cx), Some(None));
+        view.update(cx, |view, cx| {
+            view.key_recorded(Recorded::Key("ctrl-escape".into()), cx)
+        });
+        assert_eq!(notice(&view, cx), Some(Some("copy_key_unsupported")));
+        view.update(cx, |view, cx| {
+            view.key_recorded(Recorded::Rejected(Rejection::NeedsModifier), cx)
+        });
+        assert_eq!(notice(&view, cx), Some(Some("shortcut_needs_modifier")));
+        view.update(cx, |view, cx| view.key_recorded(Recorded::Cancelled, cx));
+        assert_eq!(notice(&view, cx), None);
+    }
+
+    /// Recording ends when the window is no longer the one in front, so a
+    /// key pressed in a translation window is not taken as the shortcut.
+    #[gpui::test]
+    fn recording_ends_when_the_window_goes_to_the_background(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx
+            .add_window_view(|window, cx| SettingsView::new(WeakEntity::new_invalid(), window, cx));
+        view.update_in(cx, |view, window, cx| view.toggle_key_recording(window, cx));
+        assert!(view.read_with(cx, |view, _| view.recording.is_some()));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.deactivate_window();
+        assert!(view.read_with(cx, |view, _| view.recording.is_none()));
+    }
+
+    /// Recording ends when the focus moves to another field of the window
+    /// (the search field), so Ctrl+V there is not taken as the shortcut.
+    #[gpui::test]
+    fn recording_ends_when_the_focus_moves_to_another_field(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (view, cx) = cx
+            .add_window_view(|window, cx| SettingsView::new(WeakEntity::new_invalid(), window, cx));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| view.toggle_key_recording(window, cx));
+        assert!(view.read_with(cx, |view, _| view.recording.is_some()));
+        // A frame passes between the start and the click on the other field.
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+        cx.run_until_parked();
+        let other = view.read_with(cx, |view, cx| view.url.focus_handle(cx));
+        cx.update(|window, cx| window.focus(&other, cx));
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.recording.is_none()));
+    }
+
+    /// A real click on the search field while recording ends the recording
+    /// and still reaches the field, so Ctrl+V pastes there and the key stays.
+    #[gpui::test]
+    fn clicking_the_search_field_ends_recording_and_keeps_edits(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let saved = cayenslate::Settings {
+            copy_helper_key: Some("ctrl-shift-t".into()),
+            ..Default::default()
+        };
+        let app = gpui::AppContext::new(cx, |_| crate::app::Cayenslate::for_test(saved));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| SettingsView::new(app.downgrade(), window, cx));
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+        cx.run_until_parked();
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("zzzz-no-such-row".into()));
+        // The second page of the sidebar is "Translate from other apps".
+        for y in [70., 90., 110., 130.] {
+            if cx.debug_bounds("copy-key-change").is_some() {
+                break;
+            }
+            cx.simulate_click(
+                gpui::point(gpui::px(85.), gpui::px(y)),
+                gpui::Modifiers::none(),
+            );
+            cx.run_until_parked();
+        }
+        let change = cx
+            .debug_bounds("copy-key-change")
+            .expect("the key's row is shown");
+        cx.simulate_click(change.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.recording.is_some()));
+        cx.simulate_click(
+            gpui::point(gpui::px(85.), gpui::px(24.)),
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.recording.is_none()));
+        // The click has been handled; now the paste reaches the field.
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.recording.is_none()));
+        // The pasted text narrowed the rows to none, so it is in the search
+        // field.
+        assert!(
+            cx.debug_bounds("copy-key-change").is_none(),
+            "the paste reached the search field"
+        );
+        let key = app.read_with(cx, |app, _| app.settings.copy_helper_key.clone());
+        assert_eq!(key.as_deref(), Some("ctrl-shift-t"), "the key is kept");
+    }
 
     /// Searching for a model and pressing its "Download…" button still shows
     /// the license question: the Kit drops a row without keywords while

@@ -16,28 +16,18 @@ use crate::localization::Key;
 use std::{collections::BTreeMap, rc::Rc};
 
 use cayenchat_app::Command;
-use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, OperatingSystem};
+use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke};
 
 /// The modifiers of the secondary key alone (Cmd on macOS, Ctrl elsewhere),
 /// for the tests; `Modifiers::secondary_key` needs an `App`.
 #[cfg(test)]
 pub(crate) fn secondary_modifiers() -> gpui::Modifiers {
     gpui::Modifiers {
-        platform: HOST_OS == OperatingSystem::Mac,
-        control: HOST_OS != OperatingSystem::Mac,
+        platform: HOST_OS == gpui::OperatingSystem::Mac,
+        control: HOST_OS != gpui::OperatingSystem::Mac,
         ..Default::default()
     }
 }
-
-/// The system the keys are written for: GPUI spells the platform key `cmd`,
-/// `super` or `win` by it.
-pub const HOST_OS: OperatingSystem = if cfg!(target_os = "macos") {
-    OperatingSystem::Mac
-} else if cfg!(target_os = "windows") {
-    OperatingSystem::Windows
-} else {
-    OperatingSystem::Linux
-};
 
 /// What the user changed: action id → key.
 pub type Overrides = BTreeMap<String, String>;
@@ -221,19 +211,10 @@ pub const ACTIONS: &[ShortcutAction] = &[
     },
 ];
 
-/// Whether pressing `keystroke` is how a character is typed on that system:
-/// Option+letter on macOS (`å`, `ø`) and Ctrl+Alt+letter on Windows, where it
-/// is AltGr. A shortcut on it would be matched before the character reaches
-/// the draft and take that character away. `macos` and `windows` say which
-/// system's rules apply.
-pub fn types_text_on(keystroke: &Keystroke, macos: bool, windows: bool) -> bool {
-    let modifiers = &keystroke.modifiers;
-    let one_character = keystroke.key.chars().count() == 1;
-    one_character
-        && !modifiers.platform
-        && ((macos && modifiers.alt && !modifiers.control)
-            || (windows && modifiers.alt && modifiers.control))
-}
+// Shared with Cayenslate's settings, which records a key too.
+#[cfg(test)]
+use cayenchat_ui_common::key_recorder::types_text_on;
+pub use cayenchat_ui_common::key_recorder::{HOST_OS, usable_key_on};
 
 /// Why a usable key is still better avoided, for a warning next to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,29 +253,6 @@ pub fn caution(keystroke: &Keystroke) -> Option<Caution> {
 /// ([`types_text_on`], for the system this runs on) is not usable either.
 pub fn usable_key(key: &str) -> Option<Keystroke> {
     usable_key_on(key, cfg!(target_os = "macos"), cfg!(target_os = "windows"))
-}
-
-/// [`usable_key`] for the given systems, as [`types_text_on`].
-pub fn usable_key_on(key: &str, macos: bool, windows: bool) -> Option<Keystroke> {
-    if key.is_empty() || key.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let keystroke = Keystroke::parse_with_os(key, HOST_OS).ok()?;
-    if types_text_on(&keystroke, macos, windows) {
-        return None;
-    }
-    let modifier_alone = matches!(
-        keystroke.key.as_str(),
-        "" | "shift" | "control" | "alt" | "platform" | "function"
-    );
-    let modifiers = &keystroke.modifiers;
-    let carries_modifier =
-        modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
-    let function_key = keystroke
-        .key
-        .strip_prefix('f')
-        .is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()));
-    (!modifier_alone && (carries_modifier || function_key)).then_some(keystroke)
 }
 
 /// The keys `action` has now: the one the user chose, if it is usable, else

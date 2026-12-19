@@ -158,6 +158,9 @@ WebUIは接続設定・資格情報・host接続を持たず、
 初期値や `AppState` 全体をserializeしない。HTTP境界の有効化・認可・安全性は #1570 に残す。
 初期snapshotの取り込みは `cayenchat-webui` のテストで確認する。リアルタイム更新は後続part。
 
+画面の現在の構成は `spec/architecture.md` の「Browser screen (#1386)」を参照する
+(上の会話一覧・members 100件までの表示は #1571 当時のもの)。
+
 開発時の描画確認は次で再現できる。`wasm-bindgen-cli` は lockfile の `wasm-bindgen`
 と同じ 0.2.128 を使う。生成物は worktree の一時領域に置き、静的ページを配信する。
 ページと `/api/snapshot` は同一 origin から配信する必要がある。静的ファイルだけを置く
