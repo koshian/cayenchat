@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use cayenchat_model::{Conversation, ConversationId, NetworkId};
 
-use crate::{AppState, MoveTo};
+use crate::{AppState, ChatState, MoveTo};
 
 /// Groups the user can have, and channels one group remembers; beyond them a
 /// file is damage.
@@ -82,6 +82,24 @@ pub struct GroupSpec {
 pub struct DisplayTree {
     pub groups: Vec<(GroupId, Vec<ConversationId>)>,
     pub servers: Vec<(NetworkId, Vec<ConversationId>)>,
+}
+
+impl ChatState {
+    /// Server order and each server's conversation order, before any local
+    /// grouping or folding. Empty servers keep their heading.
+    pub fn server_channels(&self) -> Vec<(NetworkId, Vec<ConversationId>)> {
+        let mut children = HashMap::<_, Vec<_>>::new();
+        for conversation in self.conversations() {
+            children
+                .entry(conversation.network)
+                .or_default()
+                .push(conversation.id);
+        }
+        self.networks()
+            .iter()
+            .map(|n| (n.id, children.remove(&n.id).unwrap_or_default()))
+            .collect()
+    }
 }
 
 impl DisplayTree {
@@ -271,15 +289,11 @@ impl AppState {
         } else {
             tree.groups = self.groups.iter().map(|g| (g.id, Vec::new())).collect();
         }
-        for network in &self.chat.networks {
-            let children = self
-                .chat
-                .conversations
-                .iter()
-                .filter(|c| c.network == network.id && !grouped.contains(&c.id))
-                .map(|c| c.id)
-                .collect();
-            tree.servers.push((network.id, children));
+        tree.servers = self.chat.server_channels();
+        if !grouped.is_empty() {
+            for (_, children) in &mut tree.servers {
+                children.retain(|id| !grouped.contains(id));
+            }
         }
         tree
     }
@@ -571,7 +585,9 @@ mod tests {
     #[test]
     fn a_moved_channel_is_shown_once_and_stays_with_its_server() {
         let mut state = state();
+        let plain = state.chat().server_channels();
         let group = mixed(&mut state);
+        assert_eq!(state.chat().server_channels(), plain);
         assert_eq!(
             shown(&state, Parent::Group(group)),
             [(2, "#c".into()), (1, "#a".into()), (2, "#a".into())]
