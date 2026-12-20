@@ -84,9 +84,15 @@ pub enum Shown {
     Failed(LoadError),
 }
 
-pub struct Previews {
+/// Shared with the log. Drawing a row may register demand, but the log
+/// has no fetcher and cannot start a load.
+pub(crate) struct PreviewRows {
     cache: RefCell<PreviewCache<Preview, RowRef>>,
     pub spinners: SpinnerSlots,
+}
+
+pub struct Previews {
+    pub rows: Rc<PreviewRows>,
     limits: Limits,
     /// Present only while previews are on.
     fetcher: Option<Arc<dyn Fetcher>>,
@@ -98,13 +104,15 @@ pub struct Previews {
 impl Previews {
     pub fn new(enabled: bool) -> Self {
         let mut previews = Self {
-            cache: RefCell::new(PreviewCache::new(CacheLimits {
-                // No box until the fetcher knows the link is an image, so a
-                // link that fails (login page, 403) never flickers one.
-                pending_after_confirmation: true,
-                ..CacheLimits::default()
-            })),
-            spinners: SpinnerSlots::default(),
+            rows: Rc::new(PreviewRows {
+                cache: RefCell::new(PreviewCache::new(CacheLimits {
+                    // No box until the fetcher knows the link is an image, so a
+                    // link that fails (login page, 403) never flickers one.
+                    pending_after_confirmation: true,
+                    ..CacheLimits::default()
+                })),
+                spinners: SpinnerSlots::default(),
+            }),
             limits: Limits {
                 thumbnail_width: BOX_WIDTH * 2,
                 thumbnail_height: BOX_HEIGHT * 2,
@@ -118,14 +126,14 @@ impl Previews {
         previews
     }
 
-    pub fn enabled(&self) -> bool {
-        self.fetcher.is_some()
+    pub fn in_flight(&self) -> usize {
+        self.rows.cache.borrow().in_flight()
     }
 
     /// Turning previews off cancels loads, forgets every record and queues
     /// the decoded images for release on the next draw.
     pub fn set_enabled(&mut self, enabled: bool) {
-        self.cache.get_mut().set_enabled(enabled);
+        self.rows.cache.borrow_mut().set_enabled(enabled);
         if !enabled {
             self.fetcher = None;
         } else if self.fetcher.is_none() {
@@ -143,10 +151,43 @@ impl Previews {
         }
     }
 
+    /// Forgets rows of conversations that no longer exist.
+    pub fn retain_rows(&mut self, keep: impl FnMut(&RowRef) -> bool) {
+        self.rows.cache.borrow_mut().retain_waiters(keep);
+    }
+
+    #[cfg(test)]
+    pub fn use_fetcher(&mut self, fetcher: Arc<dyn Fetcher>) {
+        if self.fetcher.is_some() {
+            self.fetcher = Some(fetcher.clone());
+        }
+        self.fetcher_override = Some(fetcher);
+    }
+
+    #[cfg(test)]
+    pub fn cache(&self) -> std::cell::Ref<'_, PreviewCache<Preview, RowRef>> {
+        self.rows.cache.borrow()
+    }
+}
+
+impl PreviewRows {
+    /// A nonempty queue already has a wakeup or is waiting for a free slot.
+    pub fn queued(&self) -> bool {
+        self.cache.borrow().queued() != 0
+    }
+
+    /// Only on a fresh draw. A cached pane may still replay these sprites.
+    pub fn begin_draw(&self, window: &mut Window) {
+        for (_, preview) in self.cache.borrow_mut().take_released() {
+            let _ = window.drop_image(preview.image);
+        }
+        self.spinners.borrow_mut().clear();
+    }
+
     /// The preview for the first previewable link among `urls` (a message's
     /// `links`), with that link. Requests it if needed.
     pub fn lookup(&self, urls: &[(Range<usize>, String)], row: RowRef) -> Option<(String, Shown)> {
-        if !self.enabled() {
+        if !self.cache.borrow().enabled() {
             return None;
         }
         let (link, source) = urls
@@ -165,43 +206,6 @@ impl Previews {
             Lookup::Failed(error) => Shown::Failed(error),
         };
         Some((link.clone(), shown))
-    }
-
-    /// Frees the GPU textures of images that left the cache. Only images the
-    /// cache no longer holds are released, so nothing drawn later uses them.
-    /// Call it while the channel log pane redraws, never while that pane may be
-    /// reused from its cache.
-    pub fn in_flight(&self) -> usize {
-        self.cache.borrow().in_flight()
-    }
-
-    /// Requests waiting for a load slot.
-    pub fn queued(&self) -> usize {
-        self.cache.borrow().queued()
-    }
-
-    pub fn release(&self, window: &mut Window) {
-        for (_, preview) in self.cache.borrow_mut().take_released() {
-            let _ = window.drop_image(preview.image);
-        }
-    }
-
-    /// Forgets rows of conversations that no longer exist.
-    pub fn retain_rows(&mut self, keep: impl FnMut(&RowRef) -> bool) {
-        self.cache.get_mut().retain_waiters(keep);
-    }
-
-    #[cfg(test)]
-    pub fn use_fetcher(&mut self, fetcher: Arc<dyn Fetcher>) {
-        if self.fetcher.is_some() {
-            self.fetcher = Some(fetcher.clone());
-        }
-        self.fetcher_override = Some(fetcher);
-    }
-
-    #[cfg(test)]
-    pub fn cache(&self) -> std::cell::Ref<'_, PreviewCache<Preview, RowRef>> {
-        self.cache.borrow()
     }
 }
 
@@ -378,7 +382,7 @@ pub(crate) mod fixture {
     }
 }
 
-impl Previews {
+impl PreviewRows {
     /// A preview below a message: the thumbnail, a box of the full height
     /// while it loads, or one line saying that it loads or why there is no
     /// image. A double-click on the thumbnail opens the link, like on the
@@ -470,7 +474,8 @@ impl ChatWindow {
         let Some(source) = policy::image_link(link) else {
             return;
         };
-        if self.previews.cache.get_mut().retry(&source, row) {
+        let queued = self.previews.rows.cache.borrow_mut().retry(&source, row);
+        if queued {
             self.remeasure_preview_rows(vec![row], cx);
             self.pump_previews(cx);
         }
@@ -500,7 +505,7 @@ impl ChatWindow {
         let limits = self.previews.limits;
         // Fetches in flight are shared with avatars.
         while self.media_loads() < crate::avatars::MAX_MEDIA_LOADS {
-            let Some(job) = self.previews.cache.borrow_mut().next_job() else {
+            let Some(job) = self.previews.rows.cache.borrow_mut().next_job() else {
                 break;
             };
             let (source, cancel, fetcher) =
@@ -547,7 +552,7 @@ impl ChatWindow {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SPINNER_DELAY).await;
             this.update(cx, |chat, cx| {
-                let waiters = chat.previews.cache.get_mut().mark_slow(&load);
+                let waiters = chat.previews.rows.cache.borrow_mut().mark_slow(&load);
                 chat.remeasure_preview_rows(waiters, cx);
             })
             .ok();
@@ -558,7 +563,7 @@ impl ChatWindow {
     /// The link is an image: its rows now reserve the placeholder, so rows
     /// that were drawn as plain text (and measured so) are remeasured.
     fn preview_confirmed(&mut self, confirmation: &Confirmation, cx: &mut Context<Self>) {
-        let waiters = self.previews.cache.get_mut().confirm(confirmation);
+        let waiters = self.previews.rows.cache.borrow_mut().confirm(confirmation);
         self.remeasure_preview_rows(waiters, cx);
     }
 
@@ -571,8 +576,9 @@ impl ChatWindow {
         let height = result.as_ref().ok().map(|(preview, _)| preview.height);
         let finished = self
             .previews
+            .rows
             .cache
-            .get_mut()
+            .borrow_mut()
             .finish(job, result, Instant::now());
         if finished.applied {
             // Rows that showed the full-height placeholder change height.
@@ -744,23 +750,51 @@ mod tests {
         cx.run_until_parked();
     }
 
+    #[test]
+    fn drawing_rows_only_registers_demand_and_disabling_drops_it() {
+        let mut previews = super::Previews::new(true);
+        let rows = previews.rows.clone();
+        let links = cayenchat_app::links::find(A);
+        for sequence in 1..=2 {
+            let row = super::RowRef {
+                selection: Selection::Channel(cayenchat_model::ConversationId(1)),
+                sequence,
+            };
+            assert!(rows.lookup(&links, row).is_none());
+        }
+        assert_eq!(previews.cache().queued(), 1);
+        assert_eq!(previews.in_flight(), 0);
+        previews.set_enabled(false);
+        assert!(!rows.queued());
+        assert_eq!(previews.cache().records(), 0);
+    }
+
     #[gpui::test]
     fn previews_load_once_per_link_only_while_enabled(cx: &mut TestAppContext) {
         let fetcher = fetcher();
         let (chat, cx) = open(cx, "#a", false, &fetcher);
+        let log = chat.read_with(cx, |chat, _| chat.channel_log.clone());
+        let mut events = cx.events(&log);
         for n in 0..20 {
             say(&chat, cx, "bob", &format!("{n} {A} and {B}"));
         }
         say(&chat, cx, "bob", &format!("* {PAGE}"));
         assert!(fetcher.calls().is_empty(), "nothing is fetched while off");
         chat.read_with(cx, |chat, _| {
-            assert!(!chat.previews.enabled());
+            assert!(chat.previews.fetcher.is_none());
+            assert!(!chat.previews.cache().enabled());
             assert_eq!(chat.previews.cache().records(), 0);
         });
 
-        // Turned on live: visible rows ask once per link. Only the first
-        // image link of a message is previewed.
+        // One wakeup for all visible rows, including repeated links.
+        assert!(events.try_recv().is_err());
         set_previews(&chat, cx, true);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(super::ChannelLogEvent::PreviewsQueued)
+        ));
+        assert!(events.try_recv().is_err());
+        // Only the first image link of a message is previewed.
         let mut calls = fetcher.calls();
         calls.sort();
         assert_eq!(calls, [A, PAGE]);
@@ -774,6 +808,10 @@ mod tests {
 
         // A local echo of our own link is previewed like any message.
         say(&chat, cx, "me", &format!("mine: {B}"));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(super::ChannelLogEvent::PreviewsQueued)
+        ));
         assert_eq!(fetcher.calls().iter().filter(|url| *url == B).count(), 1);
 
         // Redraws, repeated links and failures cause no further requests.
@@ -782,6 +820,7 @@ mod tests {
         }
         say(&chat, cx, "bob", PAGE);
         assert_eq!(fetcher.calls().len(), 3);
+        assert!(events.try_recv().is_err());
 
         // Turned off: records and images are dropped and nothing is fetched.
         set_previews(&chat, cx, false);
@@ -794,7 +833,12 @@ mod tests {
         });
         chat.update(cx, |chat, _| {
             assert!(
-                chat.previews.cache.borrow_mut().take_released().is_empty(),
+                chat.previews
+                    .rows
+                    .cache
+                    .borrow_mut()
+                    .take_released()
+                    .is_empty(),
                 "released images were dropped from the GPU atlas on the next draw"
             );
         });
@@ -813,15 +857,20 @@ mod tests {
             };
             let urls = cayenchat_app::links::find(A);
             // Queued, then loading: plain text link, but the load goes on.
-            assert!(chat.previews.lookup(&urls, row).is_none());
-            let job = chat.previews.cache.get_mut().next_job().unwrap();
-            assert!(chat.previews.lookup(&urls, row).is_none());
+            assert!(chat.previews.rows.lookup(&urls, row).is_none());
+            let job = chat.previews.rows.cache.borrow_mut().next_job().unwrap();
+            assert!(chat.previews.rows.lookup(&urls, row).is_none());
             assert_eq!(chat.previews.cache().in_flight(), 1);
             // Confirmed: the box appears; ready: the image.
-            let waiters = chat.previews.cache.get_mut().confirm(&job.confirmation());
+            let waiters = chat
+                .previews
+                .rows
+                .cache
+                .borrow_mut()
+                .confirm(&job.confirmation());
             assert_eq!(waiters, [row]);
             assert!(matches!(
-                chat.previews.lookup(&urls, row),
+                chat.previews.rows.lookup(&urls, row),
                 Some((_, super::Shown::Pending { slow: false }))
             ));
             let image = cayenchat_media::load_thumbnail(
@@ -832,11 +881,12 @@ mod tests {
             )
             .map(super::to_preview);
             chat.previews
+                .rows
                 .cache
-                .get_mut()
+                .borrow_mut()
                 .finish(job, image, std::time::Instant::now());
             assert!(matches!(
-                chat.previews.lookup(&urls, row),
+                chat.previews.rows.lookup(&urls, row),
                 Some((_, super::Shown::Image(_)))
             ));
         });
@@ -881,7 +931,9 @@ mod tests {
                 sequence: 1,
             };
             assert!(matches!(
-                chat.previews.lookup(&cayenchat_app::links::find(A), row),
+                chat.previews
+                    .rows
+                    .lookup(&cayenchat_app::links::find(A), row),
                 Some((_, super::Shown::Failed(LoadError::TooLarge)))
             ));
         });
@@ -905,8 +957,10 @@ mod tests {
         let job = chat.update(cx, |chat, cx| {
             chat.previews.set_enabled(true);
             let row = last_row(chat);
-            chat.previews.lookup(&cayenchat_app::links::find(A), row);
-            let job = chat.previews.cache.get_mut().next_job().unwrap();
+            chat.previews
+                .rows
+                .lookup(&cayenchat_app::links::find(A), row);
+            let job = chat.previews.rows.cache.borrow_mut().next_job().unwrap();
             cx.notify();
             job
         });
@@ -914,13 +968,18 @@ mod tests {
         assert!(cx.debug_bounds("preview-waiting-0").is_none(), "not yet");
 
         chat.update(cx, |chat, cx| {
-            let rows = chat.previews.cache.get_mut().mark_slow(&job.confirmation());
+            let rows = chat
+                .previews
+                .rows
+                .cache
+                .borrow_mut()
+                .mark_slow(&job.confirmation());
             chat.remeasure_preview_rows(rows, cx);
         });
         cx.run_until_parked();
         let line = cx.debug_bounds("preview-waiting-0").unwrap();
         let (sequence, slots) = chat.read_with(cx, |chat, _| {
-            let slots = chat.previews.spinners.borrow().clone();
+            let slots = chat.previews.rows.spinners.borrow().clone();
             (last_row(chat).sequence, slots)
         });
         let (slot, clip) = slots[&sequence];
@@ -948,7 +1007,9 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.simulate_next_frame(cx));
         cx.run_until_parked();
-        assert!(chat.read_with(cx, |chat, _| chat.previews.spinners.borrow().is_empty()));
+        assert!(chat.read_with(cx, |chat, _| {
+            chat.previews.rows.spinners.borrow().is_empty()
+        }));
         assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
         assert!(cx.debug_bounds("preview-retry-0").is_none(), "final");
     }
@@ -961,7 +1022,9 @@ mod tests {
         chat.update(cx, |chat, cx| {
             chat.previews.set_enabled(true);
             let row = last_row(chat);
-            chat.previews.lookup(&cayenchat_app::links::find(A), row);
+            chat.previews
+                .rows
+                .lookup(&cayenchat_app::links::find(A), row);
             chat.pump_previews(cx);
         });
         // A load that returns first is never marked.
@@ -971,7 +1034,9 @@ mod tests {
         chat.update(cx, |chat, _| {
             let row = last_row(chat);
             assert!(matches!(
-                chat.previews.lookup(&cayenchat_app::links::find(A), row),
+                chat.previews
+                    .rows
+                    .lookup(&cayenchat_app::links::find(A), row),
                 Some((_, super::Shown::Image(_)))
             ));
         });
@@ -986,21 +1051,23 @@ mod tests {
         // Loads taken from the queue and finished by hand.
         let retried = |chat: &mut ChatWindow, cx: &mut gpui::Context<ChatWindow>| {
             let row = last_row(chat);
-            assert!(chat.previews.cache.get_mut().retry(&source, row));
-            let job = chat.previews.cache.get_mut().next_job().unwrap();
+            assert!(chat.previews.rows.cache.borrow_mut().retry(&source, row));
+            let job = chat.previews.rows.cache.borrow_mut().next_job().unwrap();
             chat.time_preview_load(job.confirmation(), cx);
             chat.remeasure_preview_rows(vec![row], cx);
             job
         };
         let spinners = |cx: &mut VisualTestContext| {
             cx.run_until_parked();
-            chat.read_with(cx, |chat, _| chat.previews.spinners.borrow().len())
+            chat.read_with(cx, |chat, _| chat.previews.rows.spinners.borrow().len())
         };
         let job = chat.update(cx, |chat, _| {
             chat.previews.set_enabled(true);
             let row = last_row(chat);
-            chat.previews.lookup(&cayenchat_app::links::find(A), row);
-            chat.previews.cache.get_mut().next_job().unwrap()
+            chat.previews
+                .rows
+                .lookup(&cayenchat_app::links::find(A), row);
+            chat.previews.rows.cache.borrow_mut().next_job().unwrap()
         });
         chat.update(cx, |chat, cx| {
             chat.preview_finished(job, Err(LoadError::Network), cx)
@@ -1099,7 +1166,7 @@ mod tests {
             };
             let urls = cayenchat_app::links::find(A);
             // Not known to be an image yet: no box.
-            assert!(chat.previews.lookup(&urls, row).is_none());
+            assert!(chat.previews.rows.lookup(&urls, row).is_none());
             chat.pump_previews(cx);
             assert_eq!(chat.previews.cache().in_flight(), 1);
             // Off and on again before the load returns.
@@ -1165,7 +1232,9 @@ mod tests {
                 selection: Selection::Channel(b),
                 sequence: 99,
             };
-            chat.previews.lookup(&cayenchat_app::links::find(B), row);
+            chat.previews
+                .rows
+                .lookup(&cayenchat_app::links::find(B), row);
             assert_eq!(chat.previews.cache().queued(), 1);
             chat.forget_conversations(&[b], cx);
             assert_eq!(chat.previews.cache().queued(), 0);

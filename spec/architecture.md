@@ -3446,7 +3446,12 @@ depends on an upload provider or account, and `ExternalUploader` is not used.
 
 Rows request their preview while they are drawn, so only rows the virtualized
 log lays out (the viewport plus its 400 px overdraw) cause requests; receiving
-or retaining image links fetches nothing. Only message rows of the channel log
+or retaining image links fetches nothing. The log and host share one
+`PreviewRows` cache. The first request into an empty queue emits
+`ChannelLogEvent::PreviewsQueued` after building the row, even if the link
+has no placeholder yet. The host starts loads when slots are free and
+continues draining the queue on preview and avatar completions.
+Only message rows of the channel log
 (channels and private conversations) preview; the combined log, the server
 log (diagnostics) and activity lines stay text-only, and link opening and selection
 work on the text as before. A pending preview reserves a box of the full
