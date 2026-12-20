@@ -8,12 +8,12 @@ use cayenchat_panes::log::{
     LogColors, TimeColumn, message_row, message_text, sender_prefix, styled_log_text,
 };
 use cayenchat_panes::members::member_row;
+use cayenchat_panes::tree;
 use cayenchat_ui_common::{log_list::LogList, splitter};
 use gpui::{
-    Context, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _,
-    Styled, Window, div, list, prelude::*, px, rgb, uniform_list,
+    AnyElement, Context, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Window, div, list, prelude::*, px, rgb, uniform_list,
 };
-use std::collections::HashMap;
 use std::rc::Rc;
 
 mod snapshot;
@@ -27,6 +27,13 @@ const SELECTED: u32 = 0x374151;
 const RIGHT_WIDTH_MIN: f32 = 80.;
 const RIGHT_WIDTH: f32 = 200.;
 const PANE_HEIGHT_MIN: f32 = 40.;
+
+/// Stable only within one ID scope. Servers and channels have separate ID spaces.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TreeKey {
+    Server(u32),
+    Channel(u32),
+}
 
 /// The values of the host's last snapshot. What is selected, how far each
 /// pane is scrolled and how large it is belong to this browser alone; the
@@ -42,6 +49,7 @@ pub struct BrowserChat {
     /// The live update stream is connected (it reconnects by itself).
     live: bool,
     log: LogList,
+    tree: LogList<TreeKey>,
     /// The dragged sizes of the right column and of the member list in it.
     right_width: Option<f32>,
     members_height: Option<f32>,
@@ -136,6 +144,7 @@ impl BrowserChat {
             load_error: false,
             live: true,
             log: LogList::new_top(),
+            tree: LogList::new_top(),
             right_width: None,
             members_height: None,
         };
@@ -184,6 +193,15 @@ impl BrowserChat {
         } else {
             self.log = conversation_log(lines);
         }
+        if !same_scope {
+            self.tree = LogList::new_top();
+        }
+        let mut keys = Vec::with_capacity(next.networks().len() + next.conversations().len());
+        for (network, channels) in next.server_channels() {
+            keys.push(TreeKey::Server(network.0));
+            keys.extend(channels.into_iter().map(|id| TreeKey::Channel(id.0)));
+        }
+        self.tree.sync_unordered(0, &keys);
         self.chat = next;
         self.id_space = snapshot.id_space;
         self.selected_conversation = selected;
@@ -389,76 +407,63 @@ impl BrowserChat {
             )
     }
 
-    /// Servers with their connection status, each with its conversations, in
-    /// the desktop's tree order.
     fn tree_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let mut rows = Vec::new();
-        let mut conversations: HashMap<_, Vec<_>> = HashMap::new();
-        for conversation in self.chat.conversations() {
-            conversations
-                .entry(conversation.network)
-                .or_default()
-                .push(conversation);
-        }
-        // Groups are the host's own: servers, each with its conversations.
-        for network in self.chat.networks().iter().map(|network| network.id) {
-            rows.push(
-                div()
-                    .flex_none()
-                    .px_2()
-                    .truncate()
-                    .child(display::shown_line(self.network_name(network), Some(1024)))
+        div()
+            .id("tree")
+            .debug_selector(|| "pane-tree".into())
+            .flex_1()
+            .min_h_0()
+            .child(list(self.tree.state.clone(), cx.processor(Self::tree_row)).size_full())
+    }
+
+    fn tree_row(&mut self, index: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        match self.tree.key_at(index) {
+            Some(TreeKey::Server(id)) => {
+                let network = NetworkId(id);
+                tree::server_row(network)
+                    .flex_col()
+                    .child(tree::server_name(display::shown_line(
+                        self.network_name(network),
+                        Some(1024),
+                    )))
                     .child(
                         div()
+                            .truncate()
                             .text_xs()
                             .text_color(rgb(MUTED))
                             .child(self.status_text(network)),
                     )
-                    .into_any_element(),
-            );
-            for conversation in conversations.remove(&network).unwrap_or_default() {
-                let id = conversation.id;
-                let scope = self.id_space.clone();
-                rows.push(
-                    div()
-                        // GPUI keeps the pressed state by element ID. The ID
-                        // scope is part of it, so a press begun on another
-                        // host's row is not finished on this one's.
-                        .id(SharedString::from(format!(
-                            "conversation-{}-{}",
-                            self.id_space, id.0
-                        )))
-                        .debug_selector(move || format!("conversation-{}", id.0))
-                        .flex_none()
-                        .pl_4()
-                        .pr_2()
-                        .truncate()
-                        .cursor_pointer()
-                        .when(self.selected_conversation == Some(id), |row| {
-                            row.bg(rgb(SELECTED))
-                        })
-                        .child(display::shown_line(&conversation.name, Some(1024)))
-                        // Between a snapshot and the next frame GPUI still
-                        // dispatches to this listener; ignore it once the
-                        // host's ID space has changed.
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.id_space == scope && this.select_conversation(id) {
-                                cx.notify();
-                            }
-                        }))
-                        .into_any_element(),
-                );
+                    .into_any_element()
             }
+            Some(TreeKey::Channel(id)) => {
+                let id = ConversationId(id);
+                let Some(conversation) = self.chat.conversation(id) else {
+                    return div().into_any_element();
+                };
+                let selected = self.selected_conversation == Some(id);
+                let scope = self.id_space.clone();
+                // GPUI keeps the pressed state by element ID path. The ID
+                // space in a parent ID keeps a press begun on another host's
+                // row from finishing on this one's.
+                div()
+                    .id(SharedString::from(format!("scope-{scope}")))
+                    .w_full()
+                    .child(
+                        tree::channel_row(id, false, selected.then(|| rgb(SELECTED)))
+                            .child(tree::channel_name(&conversation.name, false, Some(1024)))
+                            // Between a snapshot and the next frame GPUI still
+                            // dispatches to this listener; ignore it once the
+                            // host's ID space has changed.
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.id_space == scope && this.select_conversation(id) {
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .into_any_element()
+            }
+            None => div().into_any_element(),
         }
-        div()
-            .id("tree")
-            .debug_selector(|| "pane-tree".into())
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .children(rows)
     }
 }
 
@@ -613,7 +618,7 @@ mod tests {
     const ALPHA: ConversationId = ConversationId(42);
     const BETA: ConversationId = ConversationId(43);
 
-    fn body(space: &str, conversations: &str) -> String {
+    pub(super) fn body(space: &str, conversations: &str) -> String {
         format!(
             r#"{{"id_space":"{space}","networks":[{{"id":7,"name":"Example","status":{{"state":"online"}}}}],"conversations":[{conversations}],"omitted":{{"networks":0,"conversations":0,"detail":0}}}}"#
         )
@@ -625,7 +630,7 @@ mod tests {
         )
     }
 
-    fn channel(id: ConversationId, messages: &[String]) -> String {
+    pub(super) fn channel(id: ConversationId, messages: &[String]) -> String {
         format!(
             r##"{{"id":{},"network":7,"kind":"channel","name":"#room","joined":true,"topic":"","members":[{{"nickname":"alice","symbol":"@","operator":true}}],"messages":[{}],"omitted_before":null,"history_gap":false}}"##,
             id.0,

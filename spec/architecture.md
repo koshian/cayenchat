@@ -54,7 +54,7 @@ conversations, members and retained messages. `app::AppState` owns one `app::Cha
 with networks, connection status, conversations, membership and bounded
 logs. `AppState::chat` borrows those values without copying or subscribing.
 The host coordinates effects, groups and history requests. On desktop,
-`ChatWindow` and `ChannelLog` hold handles to the same GPUI `Entity<AppState>`.
+`ChatWindow`, `ChannelLog` and `MemberList` hold handles to the same GPUI `Entity<AppState>`.
 The host finishes each state update before running effects or calling back
 into a pane. Pane invalidation still compares the inputs each pane draws.
 GPUI ownership stays in `ui`.
@@ -311,6 +311,13 @@ Rank and name pass through `display::shown_line` and stay on one line,
 with space for a picture when supplied. The browser draws the received
 roster in order and keeps its 256-character display limit. Desktop supplies
 its local participant order, avatars, selection, tooltips and actions.
+
+The channel tree uses `ChatState::server_channels` for the order of servers
+and their conversations. Desktop adds local groups and folding. Both use
+`panes::tree` for GPUI rows and `LogList::sync_unordered` for virtualization.
+On a snapshot the browser keeps the top row by its server or conversation
+ID, discarding the anchor if the ID scope changes. Only visible rows and
+the list's overdraw build elements and format labels.
 
 Desktop and WebUI use `ui-common::log_list::LogList` to reconcile virtual
 rows by sequence and keep their measured heights. A new browser log starts
@@ -1112,8 +1119,8 @@ Only the row being revealed reports a painted position to the search bar.
 The channel log maps search ranges through URL shortening and character
 reference decoding before adding the sender prefix for that measurement.
 
-The channel log builds virtual rows without reading `ChatWindow`. The member
-list still reads the window. Both panes and the host use the same
+The channel log and member list build virtual rows without reading
+`ChatWindow`. Both panes and the host use the same
 `Entity<avatar_diagnostics::UserLog>` for tracking avatar requests and
 `avatars::AvatarRows` for thumbnail lookup, default icons and texture
 release. Each pane reports its redraw directly to that cache.
