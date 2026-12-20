@@ -1657,7 +1657,7 @@ mod tests {
                 chat.avatars
                     .lookup(&format!("https://avatars.example.com/n/{n}"), 32);
                 let url = format!("https://images.example.com/{n}.png");
-                chat.previews.lookup(
+                chat.previews.rows.lookup(
                     &cayenchat_app::links::find(&url),
                     crate::previews::RowRef {
                         selection: chat.state.selection(),

@@ -3,10 +3,9 @@
 //!
 //! Each owns what only its log needs: the scroll positions, the rows, the
 //! text selection, the hover and the jump emphasis. A change of that state
-//! redraws that log alone. Everything else a row shows (messages, settings,
-//! images, search, translation) stays in [`ChatWindow`]; rows are built in its
-//! context. Translation and preview retry clicks emit [`ChannelLogEvent`]
-//! with the identity of the message that was drawn.
+//! redraws that log alone. Rows still use [`ChatWindow`] for messages, settings,
+//! avatars, search and translation. The channel log shares the preview cache
+//! with the host and emits [`ChannelLogEvent`] for loads and user actions.
 //!
 //! The window is notified for much that no log shows (menus, member selection,
 //! GPUI's own notifications for hovering over the window's elements), so a
@@ -129,6 +128,7 @@ impl CombinedData {
 pub(crate) enum ChannelLogEvent {
     Translate(translation::Key),
     RemoveTranslation(translation::Key),
+    PreviewsQueued,
     RetryPreview(previews::RowRef, String),
 }
 
@@ -137,6 +137,7 @@ impl EventEmitter<ChannelLogEvent> for ChannelLog {}
 /// The log of the selected conversation or server.
 pub(crate) struct ChannelLog {
     chat: WeakEntity<ChatWindow>,
+    previews: Rc<previews::PreviewRows>,
     focus: FocusHandle,
     /// A separate scroll position per server or channel.
     pub(crate) lists: HashMap<Selection, LogList>,
@@ -179,10 +180,11 @@ impl ChannelLog {
     pub(crate) fn new(
         chat: &Entity<ChatWindow>,
         focus: FocusHandle,
-        _cx: &mut Context<Self>,
+        previews: Rc<previews::PreviewRows>,
     ) -> Self {
         Self {
             chat: chat.downgrade(),
+            previews,
             focus,
             lists: HashMap::new(),
             selection: None,
@@ -409,9 +411,16 @@ impl ChannelLog {
         // visibility from the logical scroll anchor: while following the tail
         // that anchor is item_count, even though the list lays out many rows.
         let log = cx.weak_entity();
-        chat.update(cx, |chat, cx| {
+        let queued = self.previews.queued();
+        let element = chat.update(cx, |chat, cx| {
             self.build_row(chat, &log, row, true, window, cx)
-        })
+        });
+        // Wake the host once when the queue becomes nonempty. Completions
+        // keep draining it when all shared media slots are busy.
+        if !queued && self.previews.queued() {
+            cx.emit(ChannelLogEvent::PreviewsQueued);
+        }
+        element
     }
 
     fn build_row(
@@ -608,13 +617,8 @@ impl ChannelLog {
         let preview = if message.activity {
             None
         } else {
-            chat.previews.lookup(urls, preview_row)
+            self.previews.lookup(urls, preview_row)
         };
-        // A request that is not yet known to be an image shows no preview but
-        // still starts its load.
-        if chat.previews.queued() > 0 {
-            chat.pump_previews(cx);
-        }
         // Drawn text may differ from the message's; positions map back.
         let compact = Rc::new(compact_urls::Compact::new(
             &message.text,
@@ -1014,7 +1018,7 @@ impl ChannelLog {
                     .flex()
                     .flex_col()
                     .child(text)
-                    .child(chat.previews.element(
+                    .child(self.previews.element(
                         preview,
                         index,
                         preview_row,
@@ -1142,16 +1146,12 @@ impl Render for ChannelLog {
         {
             self.renders += 1;
         }
+        self.previews.begin_draw(window);
         let (data, selection, background, slice) = chat.update(cx, |chat, cx| {
             #[cfg(test)]
             {
                 chat.pane_renders += 1;
             }
-            // Only while the channel log redraws: a reused (cached) view
-            // replays sprites that may still point at these images.
-            chat.previews.release(window);
-            // The rows about to be drawn mark theirs again.
-            chat.previews.spinners.borrow_mut().clear();
             chat.avatars
                 .release(avatars::Pane::ChannelLog, window, chat, cx);
             chat.avatars.begin_pane_render(avatars::Pane::ChannelLog);
