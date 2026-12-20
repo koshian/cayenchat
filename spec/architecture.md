@@ -238,15 +238,12 @@ the stream the snapshot is the first sync of. Its parts:
   `retry: 3000`. The format is "all current values", not deltas, so a browser
   that replaces its values with each event cannot miss or repeat a change, and
   there is nothing to reconcile after a reconnect.
-- **Browser** (`webui::BrowserChat::replace_snapshot`): the loader fetches the
+- **Browser** (`webui::BrowserChat::update_from_json`): the loader fetches the
   snapshot for the first paint, opens an `EventSource`, and passes each event to
-  `update`. The view builds its `AppState` from the event as it does for the
-  snapshot, keeps the selected conversation while it exists and the log's place
-  (or its end, if it was there), and shows a notice while the stream is down.
-  The log is spliced, not rebuilt: lines still shared with the previous event
-  keep their measured height, and when the oldest lines were trimmed the line
-  being read stays at the top (found by its rendered text). A log that fits
-  the view, or is at its end, keeps following the end.
+  `update`; both bodies are applied the same way ("Browser screen" below), and
+  the view shows a notice while the stream is down. The log is spliced by
+  `sequence`, not rebuilt: unchanged rows keep their measured height. A log
+  that fits the view, or is at its end, keeps following the end.
 
 Resynchronization is a new subscription. When the host falls behind
 (D128 §5: 4,096 changes or 4 MiB queued) the subscription is cut off, the host
@@ -287,9 +284,21 @@ desktop UI.
 `webui::BrowserChat` draws the desktop's four panes with GPUI: the selected
 conversation's log (with its server, status and topic) over an input pane on
 the left, and the member list over the channel tree on the right. It is
-read-only: the input pane only says that nothing can be sent. The tree is
-`AppState::display_tree` (each server with its status, then its conversations;
-the host's channel groups are not in the snapshot), and the pane boundaries are
+read-only: the input pane only says that nothing can be sent. It holds a
+`ChatState`, not an `AppState`: each body (the first load and every event) is
+decoded into stream values and applied as one complete sync
+(`ChatState::replaced_by`, which `ChatStateSync`'s value application shares).
+Nothing is persisted, notified or sent. A body that is cut off or inconsistent
+(unknown or repeated IDs, lines out of sequence order) changes nothing. The
+loader fetches the snapshot before it opens the `EventSource`, so an older
+body cannot follow a newer one.
+
+In the same `id_space` the selected conversation stays selected and the line
+being read is found by its `sequence`, never by its text; if it is gone the
+view moves to the next line that stayed, else the one before it. In another
+`id_space` (a restarted host) nothing is carried over by number. The tree
+lists each server with its status and then its conversations (the host's
+channel groups are not in the snapshot), and the pane boundaries are
 `ui-common::splitter`. The member list is a virtual list of all members, under
 their count; a conversation whose details were not sent gets no count, so it
 does not read as having no members. The
