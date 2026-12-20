@@ -2779,6 +2779,7 @@ msgid or matching server-time appears twice.
 ```text
 ui channel log scroll handler (LogList::on_scroll, deferred)
         |   first visible row within 5 message rows of the top
+        |   ChannelLogEvent::OlderHistory(conversation)
         v
 ChatWindow::load_older_history
         |   app::AppState::request_older_history(conversation)
@@ -2798,9 +2799,10 @@ LogList::sync keeps the top row (sequence + pixel offset) in place
 
 Trigger: the channel log's GPUI scroll handler (a user's wheel or trackpad
 scroll, never a redraw, a timer or merely opening the channel) reports the
-first visible row; within 5 message rows of the top the chat window asks
-the application for one page. The handler runs while the list is
-borrowed, so it defers to the chat window. `AppState::request_older_history`
+first visible row. Once GPUI releases the list, the log checks the distance
+from the top and requests an older page for that conversation. The host
+ignores a request if the user has switched away.
+`AppState::request_older_history`
 decides whether a page may be asked for: the network can page
 (`Event::HistoryAvailable(true)`: registered with `draft/chathistory`), the
 conversation is a joined channel, its recent-history request is not still
