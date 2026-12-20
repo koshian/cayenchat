@@ -18,7 +18,7 @@ use std::{
 use cayenchat_app::{
     AppState, ChatState, ConnectionStatus,
     stream::{
-        Change, ChatStateSync, Item, MAX_DETAIL_CONVERSATIONS, MAX_SYNC_LINES, Omitted, Scope,
+        Change, ChatStateSync, Item, MAX_DETAIL_CONVERSATIONS, MAX_SYNC_LINES, Scope,
         SubscriptionId, Value,
     },
 };
@@ -111,12 +111,15 @@ pub(crate) fn encode(chat: &ChatState, sync: &ChatStateSync) -> Result<Arc<[u8]>
         return Err(io::Error::other("the sync did not finish"));
     }
     let mut writer = BoundedWriter(Vec::new());
-    serde_json::to_writer(&mut writer, &Snapshot::of(chat, sync.omitted()))?;
+    serde_json::to_writer(&mut writer, &Snapshot::of(chat, sync))?;
     Ok(writer.0.into())
 }
 
 #[derive(Serialize)]
 struct Snapshot {
+    /// The scope of the IDs below ([`cayenchat_app::stream::IdSpace`]): an
+    /// opaque string, only to be compared.
+    id_space: String,
     networks: Vec<NetworkView>,
     conversations: Vec<ConversationView>,
     /// What the sync left out because of a limit. Not a complete picture
@@ -209,8 +212,10 @@ struct LinkView {
 impl Snapshot {
     /// Copies display values only; credentials, paths, account metadata,
     /// native state and protocol types have no representation here.
-    fn of(chat: &ChatState, omitted: Omitted) -> Self {
+    fn of(chat: &ChatState, sync: &ChatStateSync) -> Self {
+        let omitted = sync.omitted();
         Self {
+            id_space: sync.id_space().to_string(),
             networks: chat
                 .networks()
                 .iter()
@@ -367,7 +372,7 @@ fn only_a_completed_sync_can_publish_an_empty_snapshot() {
 mod tests {
     use std::str::FromStr;
 
-    use cayenchat_app::stream::{ConversationInfo, NetworkInfo};
+    use cayenchat_app::stream::{ConversationInfo, IdSpace, NetworkInfo, Omitted};
     use cayenchat_model::{
         ConversationId, Highlights, Links, MemberChange, NativeMessageId, Provenance,
         ServicesAccount, TimeOfDay, Timestamp,
@@ -445,7 +450,7 @@ mod tests {
                     omitted_before,
                     history_gap: false,
                 }),
-                Item::SyncEnd(Omitted::default()),
+                Item::SyncEnd(Omitted::default(), IdSpace::default()),
             ] {
                 replica.feed(item);
             }

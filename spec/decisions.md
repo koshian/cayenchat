@@ -6850,6 +6850,12 @@ HTTP API は独立した `webui-server` transport crate に置き、既定では
 ホストが表示名か汎用名に置き換える。ホスト設定、credential、パス、account
 metadata、attachment bytes、IRC wire 型は購読の対象外で、本文にも入らない。
 
+本文には ID の有効範囲を示す `id_space` を含める（#1747）。HTTP サーバーは設定の
+変更で作り直されるため、サーバーではなく ID を採番する `AppState` が持ち、同期の
+終端で配る。`SubscriptionId` は購読ごとに変わり、番号はホストごとに同じ値から始まる
+ため流用しない。値は標準ライブラリの乱数鍵付きハッシャーから作り、依存を増やさず
+wasm でも動く。詳細は `spec/chat-stream.md`。
+
 `Host`、`Origin`、絶対形式の要求先、設定した reverse proxy は、一つの解析
 （`Origin`: scheme・小文字のホスト・実効ポート）を通して同じ値として比較する。
 `host`、`host:port`、`[ipv6]`、`[ipv6]:port` 以外（ユーザー情報、符号付きや空のポート、

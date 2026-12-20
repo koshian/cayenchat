@@ -170,6 +170,8 @@ when a peer stalls.
 The body and each live `snapshot` event are written by the one
 `snapshot::encode`, which copies the public fields one by one (#1746):
 
+- `id_space`, the scope of every ID and sequence below (#1747, see the
+  [chat stream contract](chat-stream.md)): an opaque string to compare;
 - network `id`, `name` and `status`; conversation `id`, `network`, `kind`,
   `name`, `joined` and `topic`;
 - `members`: `nickname`, `symbol` and `operator`, so a nickname is never read
