@@ -1375,6 +1375,31 @@ other; fetches in flight are limited to 3 for avatars and previews
 together, and decoding stays one at a time in the process. Avatars do not
 use `upload`/`ExternalUploader` or GPUI's URL image loader.
 
+**Diagnosis in WHOIS (#1740).** Chat rows and the member list show the
+default avatar whatever went wrong; the reason is in that user's WHOIS
+window only (one line, folded details, "Copy details", "Fetch again"), not
+in the server's connection diagnostics. IRC core reports how asking goes
+(`MetadataEvent::AvatarLookup`, both routes, with the time a rate-limited
+lookup is asked again), and the UI keeps it per network, name and route
+(dropped when the user leaves or on a new connection, moved on a rename).
+The image is diagnosed only if the user holding the name gave its URL: a
+CTCP picture kept from before (D058) is shown but its loads are not
+reported. The current image state is the image cache's for the size the
+window draws. The cache is shared by URL, but the last attempt and failure
+are recorded only for rows and WHOIS windows that requested a pending
+image (up to 32 distinct waiters per size and URL). A cache hit never
+copies another user's attempt or failure into their history. A retry
+on opening the window preserves their previous failure. A
+CTCP query out across a rename is still waited for under the new name; a
+`WHO` out then is given up and said so.
+All is memory only and bounded (2048 names per network, one picture's
+history each). Silence is
+"no reply", never "no avatar", and neither URLs nor server or library
+messages are shown or copied. "Fetch again" drops the
+URL's cached image and loads it under the same policy and limits, and also
+sends the CTCP AVATAR query where it could before; there is no manual
+metadata `GET`.
+
 ## D024 — Opt-in server password without TLS
 
 **Status:** Accepted

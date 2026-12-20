@@ -95,7 +95,7 @@ use irc_proto::{Command as IrcCommand, Message as IrcMessage, Prefix};
 use tokio::time::Instant;
 
 use crate::{
-    Event, PeerAvatarCache,
+    AvatarLookupStep, AvatarRoute, Event, PeerAvatarCache,
     avatar_mask::AvatarMask,
     ctcp::{MAX_PER_WINDOW, WINDOW},
     isupport::ChanTypes,
@@ -356,6 +356,8 @@ struct Probe {
     /// The user left or changed name while it was out: its answer is
     /// swallowed but not used.
     stale: bool,
+    /// A `WHO` reply about them arrived.
+    answered: bool,
 }
 
 /// How far a user present now has been asked about.
@@ -391,6 +393,8 @@ pub(crate) struct PeerAvatars {
     /// Users who queried us and are present, by nickname key.
     askers: HashMap<String, Asker>,
     next_notify: Option<Instant>,
+    /// How asking is going, waiting for the worker to report it.
+    steps: Vec<Event>,
 }
 
 /// A user who queried us for our avatar.
@@ -423,6 +427,7 @@ impl PeerAvatars {
             replied: HashMap::new(),
             askers: HashMap::new(),
             next_notify: None,
+            steps: Vec::new(),
         }
     }
 
@@ -634,6 +639,9 @@ impl PeerAvatars {
                 let nick = &args[5];
                 let found = ours(ProbeKind::Who, nick);
                 let stale = found.is_some_and(|index| self.in_flight[index].stale);
+                if let Some(index) = found {
+                    self.in_flight[index].answered = true;
+                }
                 let mut events = Vec::new();
                 if !stale {
                     let trailing = args.last().map(String::as_str).unwrap_or_default();
@@ -659,7 +667,10 @@ impl PeerAvatars {
             // RPL_ENDOFWHO: <me> <mask> :End of WHO
             315 => {
                 let index = ours(ProbeKind::Who, without_network(args.get(1)?))?;
-                self.in_flight.remove(index);
+                let probe = self.in_flight.remove(index);
+                if !probe.answered && !probe.stale {
+                    self.step(&probe.nickname, AvatarLookupStep::Refused);
+                }
                 Some(Handled::default())
             }
             // RPL_WHOISUSER: <me> <nick> <user> <host> * :<realname>. The
@@ -673,7 +684,13 @@ impl PeerAvatars {
             401 => {
                 let key = nickname_key(self.casemapping, without_network(args.get(1)?));
                 let before = self.in_flight.len();
-                self.in_flight.retain(|probe| probe.key != key);
+                let (gone, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.in_flight)
+                    .into_iter()
+                    .partition(|probe| probe.key == key);
+                self.in_flight = rest;
+                for probe in gone.iter().filter(|probe| !probe.stale) {
+                    self.step(&probe.nickname, AvatarLookupStep::Refused);
+                }
                 (self.in_flight.len() != before).then(Handled::default)
             }
             // RPL_TRYAGAIN for WHO while ours are out: pause lookups.
@@ -685,7 +702,15 @@ impl PeerAvatars {
                     .iter()
                     .any(|probe| probe.kind == ProbeKind::Who) =>
             {
-                self.in_flight.retain(|probe| probe.kind != ProbeKind::Who);
+                let (who, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.in_flight)
+                    .into_iter()
+                    .partition(|probe| probe.kind == ProbeKind::Who);
+                self.in_flight = rest;
+                for probe in who.iter().filter(|probe| !probe.stale) {
+                    // Dropped, not asked again.
+                    let step = AvatarLookupStep::RateLimited { retry_after: None };
+                    self.step(&probe.nickname, step);
+                }
                 self.next_probe = Some(now + TRY_AGAIN_PAUSE);
                 Some(Handled {
                     notes: vec!["Server asked to retry WHO later; avatar lookups paused.".into()],
@@ -720,6 +745,7 @@ impl PeerAvatars {
             if !self.stages.contains_key(&key) && self.stages.len() < MAX_PROBED_USERS {
                 self.stages.insert(key, Stage::Seen);
             }
+            self.step(nick, AvatarLookupStep::NoMark);
             let (user, host) = identity?;
             self.cache
                 .set(&AvatarMask::new(self.casemapping, nick, user, host), None);
@@ -864,12 +890,14 @@ impl PeerAvatars {
         );
         // A lookup still waiting is replaced by the query it would lead to.
         self.queue.retain(|probe| probe.key != key);
+        self.step(nick, AvatarLookupStep::Queued);
         self.queue.push_back(Probe {
             kind,
             nickname: nick.to_owned(),
             key,
             deadline: Instant::now(),
             stale: false,
+            answered: false,
         });
         None
     }
@@ -898,7 +926,16 @@ impl PeerAvatars {
         handled
             .send
             .extend(self.notify(now, current_nick, presence));
-        self.in_flight.retain(|probe| probe.deadline > now);
+        let (waiting, expired): (Vec<_>, Vec<_>) = std::mem::take(&mut self.in_flight)
+            .into_iter()
+            .partition(|probe| probe.deadline > now);
+        self.in_flight = waiting;
+        for probe in expired
+            .iter()
+            .filter(|probe| !probe.stale && !probe.answered)
+        {
+            self.step(&probe.nickname, AvatarLookupStep::TimedOut);
+        }
         if self.next_probe.is_some_and(|due| due > now)
             || self.in_flight.len() >= MAX_PROBES_IN_FLIGHT
         {
@@ -917,6 +954,7 @@ impl PeerAvatars {
                 }
             });
             probe.deadline = now + PROBE_TIMEOUT;
+            self.step(&probe.nickname, AvatarLookupStep::Sent);
             self.in_flight.push(probe);
             self.next_probe = Some(now + PROBE_INTERVAL);
             break;
@@ -925,6 +963,16 @@ impl PeerAvatars {
             self.skipped = 0;
         }
         handled
+    }
+
+    fn step(&mut self, nickname: &str, step: AvatarLookupStep) {
+        self.steps
+            .push(crate::avatar_step(nickname, AvatarRoute::Ctcp, step));
+    }
+
+    /// The progress reported since the last call, oldest first.
+    pub(crate) fn take_steps(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.steps)
     }
 
     /// Follows who is present, judged from the membership published before
@@ -1015,17 +1063,29 @@ impl PeerAvatars {
                 probe.key = to_key.clone();
             }
         }
-        // A query's answer comes from the new name and is taken as an
-        // announcement; a lookup's reply describes the old name's holder.
-        self.in_flight
-            .retain(|probe| probe.kind == ProbeKind::Who || probe.key != from_key);
+        // A query's answer comes from the new name, so it is waited for
+        // there; a lookup's reply describes the old name's holder.
+        let mut dropped = false;
         for probe in &mut self.in_flight {
-            if probe.key == from_key {
-                probe.stale = true;
-                if self.stages.get(&to_key) == Some(&Stage::Seen) {
-                    self.stages.remove(&to_key);
+            if probe.key != from_key || probe.stale {
+                continue;
+            }
+            match probe.kind {
+                ProbeKind::Query => {
+                    probe.nickname = to.to_owned();
+                    probe.key = to_key.clone();
+                }
+                ProbeKind::Who => {
+                    probe.stale = true;
+                    dropped |= !probe.answered;
+                    if self.stages.get(&to_key) == Some(&Stage::Seen) {
+                        self.stages.remove(&to_key);
+                    }
                 }
             }
+        }
+        if dropped {
+            self.step(to, AvatarLookupStep::Dropped);
         }
         if let Some(mut sources) = self.avatars.remove(&from_key) {
             sources.nickname = to.to_owned();
@@ -2446,6 +2506,7 @@ mod tests {
             key: "bob".into(),
             deadline: Instant::now() + PROBE_TIMEOUT,
             stale: false,
+            answered: false,
         });
         let handled = observe(
             &mut peers,
@@ -2455,5 +2516,67 @@ mod tests {
         .unwrap();
         assert_eq!(avatars(&handled.events), ["bob=-"]);
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn asking_reports_how_it_goes() {
+        use AvatarLookupStep::{NoMark, Queued, Refused, Sent, TimedOut};
+        let steps = |peers: &mut PeerAvatars| -> Vec<AvatarLookupStep> {
+            peers
+                .take_steps()
+                .into_iter()
+                .map(|event| match event {
+                    Event::Metadata(crate::MetadataEvent::AvatarLookup { step, .. }) => step,
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect()
+        };
+        let now = Instant::now();
+        let mut peers = PeerAvatars::new(true, None);
+        peers.request("bob", ME, &rosters());
+        peers.tick(now, ME, &rosters());
+        assert_eq!(steps(&mut peers), [Queued, Sent]);
+        peers.tick(now + PROBE_TIMEOUT, ME, &rosters());
+        assert_eq!(steps(&mut peers), [TimedOut]);
+        observe(&mut peers, ":srv 311 alice kv u h * :plain", now);
+        assert_eq!(steps(&mut peers), [NoMark]);
+        peers.request("bob", ME, &rosters());
+        peers.tick(now + PROBE_TIMEOUT * 2, ME, &rosters());
+        observe(&mut peers, ":srv 401 alice bob :No such nick", now);
+        assert_eq!(steps(&mut peers), [Queued, Sent, Refused]);
+
+        // A query out across a rename times out under the new name.
+        peers.request("bob", ME, &rosters());
+        peers.tick(now + PROBE_TIMEOUT * 3, ME, &rosters());
+        assert_eq!(steps(&mut peers), [Queued, Sent]);
+        peers.rename("bob", "rob", None);
+        peers.tick(now + PROBE_TIMEOUT * 4, ME, &rosters());
+        assert!(matches!(
+            &peers.take_steps()[..],
+            [Event::Metadata(crate::MetadataEvent::AvatarLookup {
+                nickname,
+                step: TimedOut,
+                ..
+            })] if nickname == "rob"
+        ));
+
+        // A WHO out across a rename is given up.
+        peers.enqueue(ProbeKind::Who, "bob", "bob".into());
+        peers.tick(now + PROBE_TIMEOUT * 5, ME, &rosters());
+        assert_eq!(steps(&mut peers), [Queued, Sent]);
+        peers.rename("bob", "rob", None);
+        assert_eq!(steps(&mut peers), [AvatarLookupStep::Dropped]);
+        peers.tick(now + PROBE_TIMEOUT * 6, ME, &rosters());
+        assert_eq!(steps(&mut peers), []);
+
+        // An unanswered WHO for the previous bob is still ours to swallow,
+        // but the next holder of the nickname has no lookup to drop.
+        peers.enqueue(ProbeKind::Who, "bob", "bob".into());
+        peers.tick(now + PROBE_TIMEOUT * 7, ME, &rosters());
+        assert_eq!(steps(&mut peers), [Queued, Sent]);
+        peers.lifecycle(&line(":bob!old@h QUIT :bye"), &rosters(), ME);
+        peers.lifecycle(&line(":bob!new@h JOIN #a"), &rosters(), ME);
+        peers.lifecycle(&line(":bob!new@h NICK rob"), &rosters(), ME);
+        assert_eq!(steps(&mut peers), []);
     }
 }

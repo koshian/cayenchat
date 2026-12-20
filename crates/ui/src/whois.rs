@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::{
     ChatWindow,
+    avatar_diagnostics::{Diagnosis, Image as AvatarImage},
     localization::{Key, Localizer},
     os_text::WindowOsText,
 };
@@ -55,6 +56,9 @@ pub struct WhoisWindow {
     retired: Vec<Arc<RenderImage>>,
     /// Whether the server exchanges avatars, so the user can be asked.
     can_request_avatar: bool,
+    /// Why the avatar looks as it does, pushed by the owner with it.
+    diagnosis: Diagnosis,
+    diagnosis_open: bool,
     i18n: Localizer,
     focus: FocusHandle,
     // Refreshed at the start of each render for row helpers.
@@ -105,6 +109,8 @@ impl WhoisWindow {
                         default_avatar: None,
                         retired: Vec::new(),
                         can_request_avatar: false,
+                        diagnosis: Diagnosis::default(),
+                        diagnosis_open: false,
                         i18n,
                         focus,
                         theme: crate::theme::current(cx),
@@ -149,9 +155,14 @@ impl WhoisWindow {
         avatar: Option<Arc<RenderImage>>,
         default_avatar: Option<Arc<gpui::Image>>,
         can_request: bool,
+        diagnosis: Diagnosis,
         cx: &mut Context<Self>,
     ) {
         let mut changed = swap_avatar(&mut self.avatar, &mut self.retired, avatar);
+        if self.diagnosis != diagnosis {
+            self.diagnosis = diagnosis;
+            changed = true;
+        }
         if !same_arc(&self.default_avatar, &default_avatar) {
             self.default_avatar = default_avatar;
             changed = true;
@@ -168,17 +179,18 @@ impl WhoisWindow {
         &self.info.nickname
     }
 
-    fn request_avatar(&mut self, cx: &mut Context<Self>) {
+    /// Loads the image again and, when `ask`, asks the user too.
+    fn refetch_avatar(&mut self, ask: bool, cx: &mut Context<Self>) {
         let nickname = self.info.nickname.clone();
         let network = self.network;
         let result = self
             .owner
             .update(cx, |chat, _, cx| {
-                chat.request_peer_avatar(network, &nickname, cx)
+                chat.refetch_avatar(network, &nickname, ask, cx)
             })
             .unwrap_or_else(|_| Err(self.i18n.text(Key::NotConnected)));
         self.status = Some(match result {
-            Ok(()) => self.i18n.text(Key::WhoisAvatarAsked),
+            Ok(done) => done,
             Err(error) => error,
         });
         cx.notify();
@@ -371,7 +383,7 @@ fn idle_text(seconds: u64) -> String {
     }
 }
 
-fn signon_text(timestamp: i64) -> Option<String> {
+pub(crate) fn time_text(timestamp: i64) -> Option<String> {
     jiff::Timestamp::from_second(timestamp).ok().map(|time| {
         time.to_zoned(jiff::tz::TimeZone::system())
             .strftime("%Y-%m-%d %H:%M:%S")
@@ -411,6 +423,76 @@ impl Render for WhoisWindow {
 }
 
 impl WhoisWindow {
+    /// A line under the value column, without a label.
+    fn row_blank(&self, value: String) -> Div {
+        div()
+            .flex()
+            .gap_3()
+            .child(div().w(px(110.)).flex_shrink_0())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(self.theme.text_secondary)
+                    .child(value),
+            )
+    }
+
+    /// The folded details of the avatar's diagnosis, with "Copy details".
+    fn diagnosis_rows(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme;
+        let mark = if self.diagnosis_open { "▾" } else { "▸" };
+        let block = div().flex().flex_col().gap_1().child(
+            div()
+                .id("whois-avatar-details")
+                .cursor_pointer()
+                .text_color(theme.text_secondary)
+                .child(format!("{mark} {}", self.i18n.text(Key::AvatarDetails)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.diagnosis_open = !this.diagnosis_open;
+                    cx.notify();
+                })),
+        );
+        if !self.diagnosis_open {
+            return block;
+        }
+        block
+            .children(
+                self.diagnosis
+                    .rows(&self.i18n)
+                    .into_iter()
+                    .map(|(label, value)| {
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w(px(110.))
+                                    .flex_shrink_0()
+                                    .text_color(theme.text_secondary)
+                                    .child(label),
+                            )
+                            .child(div().flex_1().min_w_0().child(value))
+                    }),
+            )
+            .child(
+                div().flex().child(
+                    button(
+                        "whois-avatar-copy",
+                        self.i18n.text(Key::AvatarDetailsCopy),
+                        false,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let text = this.diagnosis.report(&this.info.nickname, &this.i18n);
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        this.status = Some(this.i18n.text(Key::AvatarDetailsCopied));
+                        cx.notify();
+                    })),
+                ),
+            )
+    }
+
     fn render_content(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = crate::theme::current(cx);
         self.theme = theme;
@@ -427,7 +509,15 @@ impl WhoisWindow {
             .bg(theme.surface)
             .border_1()
             .border_color(theme.border);
-        let askable = info.avatar_mark && self.can_request_avatar;
+        let ask = info.avatar_mark && self.can_request_avatar && !self.diagnosis.own;
+        let reloadable = matches!(
+            self.diagnosis.image.state,
+            AvatarImage::Earlier
+                | AvatarImage::NotTried
+                | AvatarImage::Ready { .. }
+                | AvatarImage::Failed(_)
+        );
+        let summary = self.diagnosis.summary(&self.i18n);
         let avatar_row = self.row(
             Key::WhoisAvatar,
             div()
@@ -448,17 +538,17 @@ impl WhoisWindow {
                             (None, None) => None,
                         }),
                 )
-                .child(if askable {
+                .child(if ask || reloadable {
                     button(
                         "whois-avatar-fetch",
                         self.i18n.text(Key::WhoisAvatarFetch),
                         false,
                         theme,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.request_avatar(cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.refetch_avatar(ask, cx)))
                     .into_any_element()
                 } else {
-                    // Disabled: no mark in the real name, or no exchange.
+                    // Disabled: no image to load again and nobody to ask.
                     div()
                         .px_3()
                         .py_1()
@@ -469,8 +559,11 @@ impl WhoisWindow {
                         .into_any_element()
                 }),
         );
+        let diagnosis_rows = self.diagnosis_rows(cx);
         details = details
             .child(avatar_row)
+            .child(self.row_blank(summary))
+            .child(diagnosis_rows)
             .children(self.text_row(Key::WhoisNickname, Some(info.nickname.clone())))
             .children(self.text_row(Key::WhoisUserHost, user_host))
             .children(self.text_row(Key::WhoisRealName, info.realname.clone()))
@@ -484,7 +577,7 @@ impl WhoisWindow {
             .children(self.text_row(Key::WhoisOperator, info.operator.clone()))
             .children(self.text_row(Key::WhoisAway, info.away.clone()))
             .children(self.text_row(Key::WhoisIdle, info.idle_seconds.map(idle_text)))
-            .children(self.text_row(Key::WhoisSignon, info.signon.and_then(signon_text)));
+            .children(self.text_row(Key::WhoisSignon, info.signon.and_then(time_text)));
         if !info.extra.is_empty() {
             details = details.child(
                 self.row(
