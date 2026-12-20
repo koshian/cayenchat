@@ -287,7 +287,7 @@ impl Cayenslate {
     fn chosen_panel_model(&self, cx: &App) -> Option<ModelId> {
         self.panel
             .and_then(|handle| handle.read(cx).ok())
-            .filter(|panel| !panel.holds_user_work(cx))
+            .filter(|panel| panel.takes_text(cx))
             .filter(|panel| panel.pair.chosen)
             .map(|panel| panel.pair.model)
     }
@@ -483,13 +483,13 @@ fn follow_appearance(window: &mut Window, cx: &mut App) {
 fn raise(handle: WindowHandle<Panel<Cayenslate>>, text: &Option<Request>, cx: &mut App) -> bool {
     handle
         .update(cx, |panel, window, cx| {
-            if text.is_some() && panel.holds_user_work(cx) {
+            if text.is_some() && !panel.takes_text(cx) {
                 return false;
             }
             cx.activate(true);
             window.activate_window();
             if let Some(request) = text {
-                panel.load(request, cx);
+                panel.receive(request, window, cx);
             }
             true
         })

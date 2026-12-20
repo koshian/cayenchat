@@ -5336,9 +5336,12 @@ the app (D098); the command and any helper only hand text over.
 - **Panel.** A text from outside replaces the original as one undoable edit
   (what was typed can be brought back) and goes through the window's display
   gate (`shown_lines`: controls, formatting codes and bidi controls). A window
-  that holds a translation edited by hand, or text still being composed,
-  is not reused: a new window opens for the text and the old one stays (it is
-  closed with the others when the switch goes off).
+  that holds a translation edited by hand is raised and asks before anything
+  is replaced (#1734): "Overwrite and translate" loads the text and translates
+  it once, Cancel (the focused button, and Escape) keeps both fields and drops
+  the text, and a later text takes the place of the one asked about. A window
+  with nothing edited but text still being composed is not reused: a new
+  window opens for the text and the old one stays.
 - **Panel rate limit (maintainer's decision, #1227).** The door cannot tell the
   helper from another process of the same user, so a runaway script could raise
   the app and replace the original again and again. A `panel` request within
