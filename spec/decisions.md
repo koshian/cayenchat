@@ -2037,14 +2037,18 @@ normal "not connected" error is shown.
   the application state do not know it. Defaults: Ctrl+End on Windows/Linux
   (the draft binds plain End only), Cmd+J on macOS (Cmd+Down is the next
   active channel; MacBooks have no End).
-- **One scroll.** The shortcut and the button call
-  `ChatWindow::scroll_main_log_to_latest`, which syncs the selected
-  conversation's `LogList` and calls `LogList::scroll_to_end`. The list then
-  follows the bottom again; scrolling up releases it as before. Only that
-  conversation's list is touched, and not the draft, caret, focus, selection
-  or search. It does nothing while the quit question, the leave question or
-  the member prompt is open; the settings window is another window, and a
-  recording key press is consumed by it. #545 uses the same function.
+- **One scroll.** The scroll is `ChannelLog::scroll_to_latest`, which calls
+  `LogList::scroll_to_end` on the list of the conversation or server it is
+  given. The list then follows the bottom again; scrolling up releases it as
+  before. The shortcut and the button both go through
+  `ChatWindow::scroll_channel_log_to_latest`, which syncs the selected log
+  first and does nothing while a dialog is drawn over the window; the settings
+  window is another window, and a recording key press is consumed by it. The
+  button does not reach into the window: it emits
+  `ChannelLogEvent::ScrollToLatest` with the log it was drawn for, and the
+  window drops it once another log is selected (#1761). Only that list is
+  touched, and not the draft, caret, focus, selection or search. #545 uses
+  `ChannelLog::scroll_to_latest` too.
 - **Button.** A 28 px round button in the main log's lower right, left of the
   scrollbar strip, drawn only while `LogList::is_behind_latest` (the scroll
   distance is more than 1 px short of the maximum, so a partly visible last

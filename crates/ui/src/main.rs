@@ -1602,6 +1602,11 @@ impl ChatWindow {
                         );
                     }
                 }
+                ChannelLogEvent::ScrollToLatest(source) => {
+                    if this.state.selection() == *source {
+                        this.scroll_channel_log_to_latest(cx);
+                    }
+                }
                 ChannelLogEvent::Translate((id, sequence)) => {
                     this.press_translation(*id, *sequence, cx)
                 }
@@ -5069,11 +5074,10 @@ impl ChatWindow {
             || self.setup_wizard_visible()
     }
 
-    /// Scrolls the selected conversation's channel log to its newest line and
-    /// follows new lines again. The one place the shortcut and the button
-    /// (and, later, #545) go through. Nothing else changes: not the draft,
-    /// the focus, the selection or the search; nothing happens under a
-    /// question that has the window's attention.
+    /// What the shortcut and the log's button ask for: the selected log goes
+    /// to its newest line. Nothing else changes: not the draft, the focus,
+    /// the selection or the search; nothing happens under a question that has
+    /// the window's attention.
     fn scroll_channel_log_to_latest(&mut self, cx: &mut Context<Self>) {
         // The shortcut runs before a dialog's own key handling, so every
         // dialog drawn over the window has to be excluded here.
@@ -5082,12 +5086,8 @@ impl ChatWindow {
         }
         self.sync_log_lists(cx);
         let selection = self.state.selection();
-        self.channel_log.update(cx, |log, cx| {
-            if let Some(list) = log.lists.get(&selection) {
-                list.scroll_to_end();
-                cx.notify();
-            }
-        });
+        self.channel_log
+            .update(cx, |log, cx| log.scroll_to_latest(selection, cx));
     }
 
     fn copy_log_selection_menu(&mut self, _: &input::Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -5210,10 +5210,9 @@ impl ChatWindow {
             CommandEffect::OpenedUnread(id) => {
                 if self.unread_log_position == UnreadLogPosition::Latest {
                     self.sync_log_lists(cx);
-                    if let Some(list) = self.channel_log.read(cx).lists.get(&Selection::Channel(id))
-                    {
-                        list.scroll_to_end();
-                    }
+                    self.channel_log.update(cx, |log, cx| {
+                        log.scroll_to_latest(Selection::Channel(id), cx)
+                    });
                 }
             }
             CommandEffect::SaveLayout(network) => self.save_channel_layout(network, cx),

@@ -1089,6 +1089,9 @@ The channel log emits `ChannelLogEvent` when the user presses the translation
 button, closes a translation or retries a preview. Events identify the drawn
 message by its conversation and sequence. The window handles them after the
 log update, so it can invalidate the affected row's measured height.
+The log's jump-to-latest button emits one too, naming the log it was drawn
+for; the window drops it if another log is selected by then or a dialog is
+open. The scroll itself is `ChannelLog::scroll_to_latest` (D065).
 A notification of the window alone redraws no log,
 because much of what notifies it (menus, the member selection, GPUI's hover
 over the window's own elements) shows in none. A log redraws when what it

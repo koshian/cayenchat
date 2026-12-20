@@ -247,6 +247,7 @@ pub(crate) enum ChannelLogEvent {
         url: Option<String>,
         translate: Option<u64>,
     },
+    ScrollToLatest(Selection),
     Translate(translation::Key),
     RemoveTranslation(translation::Key),
     PreviewsQueued,
@@ -384,6 +385,14 @@ impl ChannelLog {
             .entry(state.selection())
             .or_insert_with(LogList::new)
             .sync_shaped(usize::from(status), &sequences, &shapes);
+    }
+
+    /// Scrolls `source`'s log to its newest line and follows new lines again.
+    pub(crate) fn scroll_to_latest(&self, source: Selection, cx: &mut Context<Self>) {
+        if let Some(list) = self.lists.get(&source) {
+            list.scroll_to_end();
+            cx.notify();
+        }
     }
 
     /// Drops what is kept for a log that no longer exists.
@@ -1228,11 +1237,16 @@ impl ChannelLog {
     /// The button over the log's lower right corner that scrolls to the
     /// newest line (#546). Drawn only while the end of the log is out of
     /// view. It sits left of the scrollbar's strip and takes its own clicks,
-    /// so neither the log's selection nor the focus is touched.
-    fn latest_button(&self, theme: &Theme) -> AnyElement {
+    /// so neither the log's selection nor the focus is touched. The host
+    /// decides whether the click on `source`, the log drawn, still applies.
+    fn latest_button(
+        log: WeakEntity<Self>,
+        source: Selection,
+        name: SharedString,
+        theme: &Theme,
+    ) -> AnyElement {
         const SIZE: f32 = 28.;
         let hover = theme.hover_strong;
-        let (clicked, named) = (self.chat.clone(), self.chat.clone());
         div()
             .id("scroll-to-latest")
             .debug_selector(|| "scroll-to-latest".to_owned())
@@ -1258,13 +1272,11 @@ impl ChannelLog {
                     .text_color(theme.text),
             )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, _, cx| {
-                let _ = clicked.update(cx, |chat, cx| chat.scroll_channel_log_to_latest(cx));
-            })
+            .on_click(Self::on_action(
+                log,
+                ChannelLogEvent::ScrollToLatest(source),
+            ))
             .tooltip(move |_, cx| {
-                let name = named
-                    .read_with(cx, |chat, _| chat.i18n.text(Key::ShortcutScrollToLatest))
-                    .unwrap_or_default();
                 let text = toolbar::action_tooltip(&name, "scroll_to_latest", cx);
                 cx.new(|_| tooltip::TextTooltip(text.into())).into()
             })
@@ -1287,13 +1299,14 @@ impl Render for ChannelLog {
             .begin_draw(avatars::Pane::ChannelLog, window, cx);
         #[cfg(test)]
         chat.update(cx, |chat, _| chat.pane_renders += 1);
-        let (data, background, slice) = {
+        let (data, background, slice, latest_name) = {
             let chat = chat.read(cx);
             let look = chat.channel_log_look(theme);
             (
                 ChannelData::of(chat),
                 look.theme.panes.channel_log,
                 chat.wallpapers.channel_log.slice(look.background),
+                SharedString::from(chat.i18n.text(Key::ShortcutScrollToLatest)),
             )
         };
         let rows = data.rows;
@@ -1320,7 +1333,8 @@ impl Render for ChannelLog {
         );
         let state = main.state.clone();
         let behind = main.is_behind_latest();
-        let latest_button = behind.then(|| self.latest_button(&theme));
+        let latest_button =
+            behind.then(|| Self::latest_button(this.clone(), selection, latest_name, &theme));
         #[cfg(test)]
         {
             self.latest_button_drawn = latest_button.is_some();
