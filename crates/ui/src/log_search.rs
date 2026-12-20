@@ -66,7 +66,7 @@ pub struct LogSearch {
     reveal_shown: bool,
     /// Where the line being revealed painted its first match, written during
     /// paint and read by the next frame.
-    probe: Rc<Cell<Option<Probe>>>,
+    probe: ProbeTarget,
     /// The slice driver is running.
     running: bool,
     task: Option<Task<()>>,
@@ -86,6 +86,43 @@ struct Reveal {
 /// Where a line painted its first match: the line's sequence, the top of the
 /// match in window coordinates and the height of a text line.
 pub(crate) type Probe = (u64, Pixels, Pixels);
+type ProbeTarget = Rc<Cell<Option<Probe>>>;
+
+/// Only the open search's matches on one line. A line being revealed also
+/// reports the painted position of its first match to the search bar.
+#[derive(Default)]
+pub(crate) struct LineSearch {
+    pub ranges: Vec<std::ops::Range<usize>>,
+    pub current: bool,
+    probe: Option<(u64, ProbeTarget)>,
+}
+
+impl LineSearch {
+    /// The zero-size canvas a line adds while a jump to it is unfinished: when
+    /// painted it reports where the first match starts in
+    /// `layout`. Shared by every kind of log line (channel, DM, server log).
+    pub(crate) fn probe_canvas(
+        &self,
+        layout: &TextLayout,
+        prefix_len: usize,
+    ) -> Option<Canvas<()>> {
+        let (sequence, probe) = self.probe.clone()?;
+        let index = self.ranges.first()?.start + prefix_len;
+        let layout = layout.clone();
+        Some(
+            canvas(
+                |_, _, _| {},
+                move |_, _, _, _| {
+                    if let Some(position) = layout.position_for_index(index) {
+                        probe.set(Some((sequence, position.y, layout.line_height())));
+                    }
+                },
+            )
+            .absolute()
+            .size_0(),
+        )
+    }
+}
 
 /// Frames a reveal may take before it gives up (each scrolls closer).
 const REVEAL_TRIES: u8 = 8;
@@ -224,17 +261,20 @@ impl ChatWindow {
         self.redraw_channel_log(cx);
     }
 
-    /// The matches of the open search in a line's `text`, and whether the
-    /// line is the one the search stands on. Empty without a search, so a
-    /// log not being searched pays nothing.
-    pub(crate) fn search_ranges(
-        &self,
-        text: &str,
-        sequence: u64,
-    ) -> (Vec<std::ops::Range<usize>>, bool) {
-        match self.search.as_ref().and_then(LogSearch::highlight) {
-            Some((query, current)) => (query.ranges(text), current == Some(sequence)),
-            None => (Vec::new(), false),
+    pub(crate) fn line_search(&self, text: &str, sequence: u64) -> LineSearch {
+        let Some(search) = &self.search else {
+            return LineSearch::default();
+        };
+        let Some((query, current)) = search.highlight() else {
+            return LineSearch::default();
+        };
+        LineSearch {
+            ranges: query.ranges(text),
+            current: current == Some(sequence),
+            probe: search
+                .reveal
+                .is_some_and(|reveal| reveal.sequence == sequence)
+                .then(|| (sequence, search.probe.clone())),
         }
     }
 
@@ -493,40 +533,6 @@ impl ChatWindow {
             });
         }
         self.redraw_channel_log(cx);
-    }
-
-    /// Where the line `sequence` is to report its first match when painted,
-    /// while a jump to it is being finished.
-    pub(crate) fn search_probe(&self, sequence: u64) -> Option<Rc<Cell<Option<Probe>>>> {
-        let search = self.search.as_ref()?;
-        search
-            .reveal
-            .is_some_and(|reveal| reveal.sequence == sequence)
-            .then(|| search.probe.clone())
-    }
-
-    /// The zero-size canvas a line adds while a jump to it is unfinished: when
-    /// painted it reports where the byte `index` of the line's text sits in
-    /// `layout`. Shared by every kind of log line (channel, DM, server log).
-    pub(crate) fn search_probe_canvas(
-        &self,
-        sequence: u64,
-        layout: TextLayout,
-        index: Option<usize>,
-    ) -> Option<Canvas<()>> {
-        let (probe, index) = self.search_probe(sequence).zip(index)?;
-        Some(
-            canvas(
-                |_, _, _| {},
-                move |_, _, _, _| {
-                    if let Some(position) = layout.position_for_index(index) {
-                        probe.set(Some((sequence, position.y, layout.line_height())));
-                    }
-                },
-            )
-            .absolute()
-            .size_0(),
-        )
     }
 
     /// Finishes a jump: reads where the line painted its first match in the
