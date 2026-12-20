@@ -10,7 +10,7 @@ use cayenchat_model::Member;
 use cayenchat_webui_server::{
     Batch, EventFeed, Server, capture, event_channel, poll, snapshot_channel, subscribe,
 };
-use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext};
+use gpui::{Bounds, ListOffset, Modifiers, Pixels, TestAppContext, VisualTestContext};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpStream;
 
@@ -115,7 +115,7 @@ fn the_snapshot_fills_four_panes_and_selection_stays_in_the_browser(cx: &mut Tes
     cx.run_until_parked();
     chat.read_with(cx, |chat, _| {
         assert_eq!(chat.selected_conversation, Some(BETA));
-        assert_eq!(chat.log.item_count(), 1);
+        assert_eq!(chat.log.state.item_count(), 1);
     });
     assert_eq!(host.selection(), host_selection);
 
@@ -285,7 +285,7 @@ fn update(chat: &gpui::Entity<BrowserChat>, cx: &mut VisualTestContext, body: &s
 /// Scrolls so that row `item_ix` is at the top.
 fn read_at(chat: &gpui::Entity<BrowserChat>, cx: &mut VisualTestContext, item_ix: usize) {
     chat.update(cx, |chat, cx| {
-        chat.log.scroll_to(ListOffset {
+        chat.log.state.scroll_to(ListOffset {
             item_ix,
             offset_in_item: px(0.),
         });
@@ -297,7 +297,7 @@ fn read_at(chat: &gpui::Entity<BrowserChat>, cx: &mut VisualTestContext, item_ix
 /// The row at the top and the sequence of its line.
 fn top(chat: &gpui::Entity<BrowserChat>, cx: &mut VisualTestContext) -> (usize, u64) {
     chat.read_with(cx, |chat, _| {
-        let row = chat.log.logical_scroll_top().item_ix;
+        let row = chat.log.state.logical_scroll_top().item_ix;
         (row, lines_of(&chat.chat, ALPHA)[row].sequence)
     })
 }
@@ -316,6 +316,43 @@ fn the_live_stream_and_the_snapshot_give_the_same_view(cx: &mut TestAppContext) 
     chat.read_with(cx, |chat, _| {
         assert_eq!(lines_of(&chat.chat, ALPHA).len(), 2);
     });
+}
+
+#[gpui::test]
+fn a_replacement_remeasures_only_the_corrected_line(cx: &mut TestAppContext) {
+    let mut host = host_state();
+    say(&mut host, "correct me");
+    say(&mut host, "keep me");
+    for _ in 0..100 {
+        say(&mut host, "more");
+    }
+    let body = get_snapshot(&mut host);
+    let (chat, cx) = show(cx, &body);
+    assert_eq!(top(&chat, cx).0, 0);
+    chat.update(cx, |chat, _| {
+        assert!(chat.log.state.bounds_for_item(1).is_some());
+        assert!(chat.log.state.bounds_for_item(2).is_some());
+        assert!(chat.update_from_json(&body.replace("correct me", &"longer ".repeat(40))));
+        // Before the next layout only the corrected row lost its measurement.
+        assert!(chat.log.state.bounds_for_item(1).is_none());
+        assert!(chat.log.state.bounds_for_item(2).is_some());
+    });
+}
+
+#[gpui::test]
+fn an_open_log_follows_new_lines_only_at_the_end(cx: &mut TestAppContext) {
+    let mut host = host_state();
+    let (chat, cx) = show(cx, &get_snapshot(&mut host));
+    for _ in 0..100 {
+        say(&mut host, "first burst");
+    }
+    update(&chat, cx, &get_snapshot(&mut host));
+    assert!(!chat.read_with(cx, |chat, _| chat.log.is_behind_latest()));
+    assert!(top(&chat, cx).0 > 0);
+    read_at(&chat, cx, 10);
+    say(&mut host, "next");
+    update(&chat, cx, &get_snapshot(&mut host));
+    assert_eq!(top(&chat, cx).0, 10);
 }
 
 #[gpui::test]

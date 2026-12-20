@@ -9,6 +9,7 @@ pub mod input;
 pub mod key_recorder;
 pub mod list_keys;
 pub mod localization;
+pub mod log_list;
 pub mod login_item;
 pub mod splitter;
 pub mod theme;
