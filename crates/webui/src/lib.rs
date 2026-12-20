@@ -4,11 +4,10 @@
 
 use cayenchat_app::{ChatState, ConnectionStatus};
 use cayenchat_model::{ConversationId, Member, Message, NetworkId, display};
-use cayenchat_ui_common::splitter;
+use cayenchat_ui_common::{log_list::LogList, splitter};
 use gpui::{
-    Context, IntoElement, ListAlignment, ListOffset, ListState, ParentElement, Render,
-    SharedString, StatefulInteractiveElement as _, Styled, Window, div, list, prelude::*, px, rgb,
-    uniform_list,
+    Context, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _,
+    Styled, Window, div, list, prelude::*, px, rgb, uniform_list,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -38,14 +37,10 @@ pub struct BrowserChat {
     load_error: bool,
     /// The live update stream is connected (it reconnects by itself).
     live: bool,
-    log: ListState,
+    log: LogList,
     /// The dragged sizes of the right column and of the member list in it.
     right_width: Option<f32>,
     members_height: Option<f32>,
-}
-
-fn log_state(line_count: usize) -> ListState {
-    ListState::new(line_count, ListAlignment::Top, px(400.))
 }
 
 /// The sync left this conversation's members or lines out; neither is shown
@@ -61,72 +56,19 @@ fn lines_of(chat: &ChatState, id: ConversationId) -> &[Message] {
         .unwrap_or_default()
 }
 
-/// Whether the two are the same line drawn the same way.
+fn sequences(lines: &[Message]) -> Vec<u64> {
+    lines.iter().map(|line| line.sequence).collect()
+}
+
+fn conversation_log(lines: &[Message]) -> LogList {
+    let mut log = LogList::new_top();
+    log.sync(0, &sequences(lines));
+    log
+}
+
+/// Called only for two versions of the same sequence.
 fn drawn_alike(a: &Message, b: &Message) -> bool {
-    a.sequence == b.sequence
-        && a.time == b.time
-        && a.activity == b.activity
-        && a.sender == b.sender
-        && a.text == b.text
-}
-
-/// Turns the list over `old` into one over `new`. Both are in sequence order;
-/// rows that did not change keep their measured heights.
-fn splice_changed(log: &ListState, old: &[Message], new: &[Message]) {
-    let (mut i, mut j) = (0, 0);
-    // Where the run of rows that differ began in `old` and in `new`.
-    let (mut from_i, mut from_j) = (0, 0);
-    loop {
-        let (a, b) = (old.get(i), new.get(j));
-        let same = a.zip(b).is_some_and(|(a, b)| drawn_alike(a, b));
-        if same || (a.is_none() && b.is_none()) {
-            if i > from_i || j > from_j {
-                // Everything before `from_j` already is as in `new`.
-                log.splice(from_j..from_j + (i - from_i), j - from_j);
-            }
-            if !same {
-                break;
-            }
-            (i, j) = (i + 1, j + 1);
-            (from_i, from_j) = (i, j);
-            continue;
-        }
-        match (a, b) {
-            (Some(a), Some(b)) if a.sequence < b.sequence => i += 1,
-            (Some(a), Some(b)) if a.sequence > b.sequence => j += 1,
-            _ => {
-                i += usize::from(a.is_some());
-                j += usize::from(b.is_some());
-            }
-        }
-    }
-}
-
-/// Where a reader whose top row was `top` of `old` is in `new`. Lines are
-/// told apart by their sequence only. When the line being read is gone, the
-/// view goes to the next one that stayed, else the last one before it, and
-/// never to whatever took its place.
-fn kept_position(old: &[Message], new: &[Message], top: ListOffset) -> ListOffset {
-    let find = |line: &Message| {
-        new.binary_search_by_key(&line.sequence, |new| new.sequence)
-            .ok()
-    };
-    if let Some(item_ix) = old.get(top.item_ix).and_then(find) {
-        return ListOffset {
-            item_ix,
-            offset_in_item: top.offset_in_item,
-        };
-    }
-    let (before, after) = old.split_at(top.item_ix.min(old.len()));
-    let item_ix = after
-        .iter()
-        .find_map(find)
-        .or_else(|| before.iter().rev().find_map(find))
-        .unwrap_or(0);
-    ListOffset {
-        item_ix,
-        offset_in_item: px(0.),
-    }
+    a.time == b.time && a.activity == b.activity && a.sender == b.sender && a.text == b.text
 }
 
 fn render_line(message: &Message) -> String {
@@ -153,7 +95,7 @@ impl BrowserChat {
             omitted: snapshot::Omitted::default(),
             load_error: false,
             live: true,
-            log: log_state(0),
+            log: LogList::new_top(),
             right_width: None,
             members_height: None,
         };
@@ -179,7 +121,7 @@ impl BrowserChat {
         if self.selected_conversation != Some(id) {
             self.selected_conversation = Some(id);
             // A different log starts at its top, as on the first load.
-            self.log.reset(lines_of(&self.chat, id).len());
+            self.log = conversation_log(lines_of(&self.chat, id));
         }
         true
     }
@@ -194,33 +136,19 @@ impl BrowserChat {
             .selected_conversation
             .filter(|id| same_scope && next.conversation(*id).is_some());
         let selected = kept.or_else(|| next.conversations().first().map(|c| c.id));
-        match kept {
-            Some(id) => self.follow_log(lines_of(&self.chat, id), lines_of(&next, id)),
-            // A different log starts at its top, as on the first load.
-            None => self
-                .log
-                .reset(selected.map_or(0, |id| lines_of(&next, id).len())),
+        let lines = selected.map_or(&[][..], |id| lines_of(&next, id));
+        if let Some(id) = kept {
+            let old = lines_of(&self.chat, id);
+            self.log
+                .sync_snapshot(&sequences(lines), |i, j| !drawn_alike(&old[i], &lines[j]));
+        } else {
+            self.log = conversation_log(lines);
         }
         self.chat = next;
         self.id_space = snapshot.id_space;
         self.selected_conversation = selected;
         self.omitted = snapshot.omitted;
         self.load_error = false;
-    }
-
-    fn follow_log(&self, old: &[Message], new: &[Message]) {
-        // At the end (a log that fits has nothing behind it) the view keeps
-        // following it; otherwise the line being read stays put.
-        let max = f32::from(self.log.max_offset_for_scrollbar().y);
-        let offset = f32::from(-self.log.scroll_px_offset_for_scrollbar().y);
-        let following_end = offset >= max - 1.0;
-        let top = self.log.logical_scroll_top();
-        splice_changed(&self.log, old, new);
-        if following_end {
-            self.log.scroll_to_end();
-        } else {
-            self.log.scroll_to(kept_position(old, new, top));
-        }
     }
 
     fn network_name(&self, id: NetworkId) -> &str {
@@ -321,7 +249,7 @@ impl BrowserChat {
                 )
             })
             .child(
-                list(self.log.clone(), move |index, _, _| {
+                list(self.log.state.clone(), move |index, _, _| {
                     let line = selected.and_then(|id| lines_of(&chat, id).get(index));
                     div()
                         .w(line_width)
@@ -617,6 +545,7 @@ mod screen_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::ListOffset;
 
     const ALPHA: ConversationId = ConversationId(42);
     const BETA: ConversationId = ConversationId(43);
@@ -639,12 +568,6 @@ mod tests {
             id.0,
             messages.join(",")
         )
-    }
-
-    fn lines(range: &[u64]) -> Vec<Message> {
-        let lines: Vec<_> = range.iter().map(|n| line(*n, "same")).collect();
-        let chat = BrowserChat::from_json(&body("a", &channel(ALPHA, &lines)));
-        lines_of(&chat.chat, ALPHA).to_vec()
     }
 
     #[test]
@@ -733,7 +656,7 @@ mod tests {
         let lines: Vec<_> = (1..=20).map(|n| line(n, "same")).collect();
         let good = body("a", &channel(ALPHA, &lines));
         let mut chat = BrowserChat::from_json(&good);
-        chat.log.scroll_to(ListOffset {
+        chat.log.state.scroll_to(ListOffset {
             item_ix: 5,
             offset_in_item: px(3.),
         });
@@ -754,31 +677,8 @@ mod tests {
         assert_eq!(chat.selected_conversation, Some(ALPHA));
         assert_eq!(chat.chat.members(ALPHA).unwrap().len(), 1);
         assert_eq!(lines_of(&chat.chat, ALPHA).len(), 20);
-        let top = chat.log.logical_scroll_top();
+        let top = chat.log.state.logical_scroll_top();
         assert_eq!((top.item_ix, top.offset_in_item), (5, px(3.)));
-    }
-
-    #[test]
-    fn the_reading_position_follows_the_sequence_of_the_line() {
-        let at = |item_ix| ListOffset {
-            item_ix,
-            offset_in_item: px(3.),
-        };
-        let place = |old: &[u64], new: &[u64], top: usize| {
-            let kept = kept_position(&lines(old), &lines(new), at(top));
-            (kept.item_ix, f32::from(kept.offset_in_item))
-        };
-        // Identical texts: older ones trimmed, newer ones added.
-        assert_eq!(place(&[1, 2, 3, 4], &[3, 4, 5, 6], 2), (0, 3.));
-        // Older lines added in front.
-        assert_eq!(place(&[5, 6], &[1, 2, 5, 6], 1), (3, 3.));
-        // The line being read is gone: the next one that stayed, not the one
-        // that took its place.
-        assert_eq!(place(&[1, 2, 3], &[0, 1, 3, 7], 1), (2, 0.));
-        // Nothing after it stayed: the one before it.
-        assert_eq!(place(&[1, 2], &[1, 9], 1), (0, 0.));
-        // Nothing of the old log is left (a gap).
-        assert_eq!(place(&[1, 2], &[8, 9], 1), (0, 0.));
     }
 
     #[test]
@@ -791,9 +691,13 @@ mod tests {
             (&[], &[1, 2]),
             (&[1, 2], &[3, 4, 5]),
         ] {
-            let log = log_state(old.len());
-            splice_changed(&log, &lines(old), &lines(new));
-            assert_eq!(log.item_count(), new.len(), "{old:?} -> {new:?}");
+            let snapshot = |keys: &[u64]| {
+                let lines: Vec<_> = keys.iter().map(|n| line(*n, "same")).collect();
+                body("a", &channel(ALPHA, &lines))
+            };
+            let mut chat = BrowserChat::from_json(&snapshot(old));
+            assert!(chat.update_from_json(&snapshot(new)));
+            assert_eq!(chat.log.state.item_count(), new.len(), "{old:?} -> {new:?}");
         }
     }
 }

@@ -165,15 +165,58 @@ impl<K: Ord + Copy> LogList<K> {
         }
     }
 
+    /// Refreshes a top-aligned list from a complete snapshot. The first
+    /// snapshot uses `sync` so it starts at the top. Later updates follow
+    /// the end only when the previous layout had nothing below the viewport.
+    /// `changed` compares the old and new indices of a surviving key.
+    pub fn sync_snapshot(&mut self, keys: &[K], changed: impl Fn(usize, usize) -> bool) {
+        let following = !self.is_behind_latest();
+        let top = self.state.logical_scroll_top();
+        let fallback = if following {
+            None
+        } else {
+            self.replacement(keys, top.item_ix)
+        };
+        let corrected = self.changed_rows(keys, changed);
+        self.sync(0, keys);
+        if following {
+            self.scroll_to_end();
+        } else if let Some(index) = fallback {
+            self.scroll_to_row(index, px(0.));
+        }
+        for key in corrected {
+            self.invalidate(key);
+        }
+    }
+
+    /// If the top row disappeared, prefer the next surviving row, then
+    /// the previous one. A gap with no common keys starts at the top.
+    fn replacement(&self, keys: &[K], top: usize) -> Option<usize> {
+        let key = self.sequences.get(top)?;
+        let find = |key: &K| keys.binary_search(key).ok();
+        if find(key).is_some() {
+            return None;
+        }
+        let next = self.sequences[top + 1..].iter().find_map(find);
+        Some(
+            next.or_else(|| self.sequences[..top].iter().rev().find_map(find))
+                .unwrap_or(0),
+        )
+    }
+
     /// The sequences present before and after whose shape differs. One
     /// merge walk over both ascending lists, only when shapes changed.
     fn reshaped(&self, sequences: &[K], shapes: &[u8]) -> Vec<K> {
         // Equal shape lists say nothing about kept rows when the sequences
         // moved (trim plus append): row 2 can go from Text to Header.
-        if sequences == self.sequences.as_slice() && shapes == self.shapes.as_slice() {
+        if self.shapes.is_empty() && shapes.is_empty() {
             return Vec::new();
         }
         let shape = |shapes: &[u8], index: usize| shapes.get(index).copied().unwrap_or(0);
+        self.changed_rows(sequences, |i, j| shape(&self.shapes, i) != shape(shapes, j))
+    }
+
+    fn changed_rows(&self, sequences: &[K], differs: impl Fn(usize, usize) -> bool) -> Vec<K> {
         let (old, mut changed) = (&self.sequences, Vec::new());
         let (mut i, mut j) = (0, 0);
         while i < old.len() && j < sequences.len() {
@@ -181,7 +224,7 @@ impl<K: Ord + Copy> LogList<K> {
                 std::cmp::Ordering::Less => i += 1,
                 std::cmp::Ordering::Greater => j += 1,
                 std::cmp::Ordering::Equal => {
-                    if shape(&self.shapes, i) != shape(shapes, j) {
+                    if differs(i, j) {
                         changed.push(old[i]);
                     }
                     (i, j) = (i + 1, j + 1);
@@ -397,6 +440,16 @@ mod tests {
         // A prefix row appearing above it is another row above it.
         log.sync(3, &[101, 102, 103, 104, 105]);
         assert_eq!(log.anchor(), Some((102, px(7.))));
+    }
+
+    #[test]
+    fn a_missing_top_key_prefers_a_surviving_neighbour() {
+        let mut log = LogList::new_top();
+        log.sync(0, &[1, 2, 3]);
+        assert_eq!(log.replacement(&[2, 9], 1), None);
+        assert_eq!(log.replacement(&[0, 1, 3, 7], 1), Some(2));
+        assert_eq!(log.replacement(&[0, 1, 9], 1), Some(1));
+        assert_eq!(log.replacement(&[8, 9], 1), Some(0));
     }
 
     #[test]

@@ -297,6 +297,10 @@ or lines without members, or a missing key that the host writes even as
 `EventSource`, so an older
 body cannot follow a newer one.
 
+Desktop and WebUI use `ui-common::log_list::LogList` to reconcile virtual
+rows by sequence and keep their measured heights. A new browser log starts
+at the top. On subsequent snapshots `sync_snapshot` follows the end if it
+was already visible, and remeasures corrected lines whose display changed.
 In the same `id_space` the selected conversation stays selected and the line
 being read is found by its `sequence`, never by its text; if it is gone the
 view moves to the next line that stayed, else the one before it. In another
