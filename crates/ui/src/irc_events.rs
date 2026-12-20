@@ -187,10 +187,9 @@ impl ChatWindow {
                     | cayenchat_irc_core::MetadataEvent::AvatarsReset
             )
         );
-        let member_avatar_changed = self.member_list.read_with(cx, |list, _| {
-            list.avatar_event_affects(self, network, &event)
-        });
-        let log_avatar_changed = self.log_avatar_event_affects(network, &event);
+        let affected = |pane| avatar_event && self.avatar_event_affects(pane, network, &event);
+        let member_avatar_changed = affected(avatars::Pane::MemberList);
+        let log_avatar_changed = affected(avatars::Pane::ChannelLog);
         // Our own joins, parts and renames are facts with no words; the
         // server tab's note of each is the window's own wording.
         let own_note = match &event {
@@ -211,7 +210,7 @@ impl ChatWindow {
             if let Some(note) = own_note {
                 self.apply_event(network, app::Event::ServerNotice(note), cx);
             }
-            if avatar_event && self.avatars_shown(network) && log_avatar_changed {
+            if log_avatar_changed {
                 self.redraw_channel_log(cx);
             }
             if member_avatar_changed {
@@ -231,7 +230,7 @@ impl ChatWindow {
         }
     }
 
-    fn log_avatar_event_affects(&self, network: NetworkId, event: &Event) -> bool {
+    fn avatar_event_affects(&self, pane: avatars::Pane, network: NetworkId, event: &Event) -> bool {
         let Some(channel) = self.state.selected_channel() else {
             return false;
         };
@@ -241,7 +240,8 @@ impl ChatWindow {
         let mapping = self.state.name_rule(network);
         let matches_sender = |nickname: &str| {
             self.avatars
-                .pane_shows_nickname(avatars::Pane::ChannelLog, mapping, nickname)
+                .rows
+                .pane_shows_nickname(pane, mapping, nickname)
         };
         match event {
             Event::Metadata(cayenchat_irc_core::MetadataEvent::UserAvatar { nickname, .. })
@@ -251,9 +251,9 @@ impl ChatWindow {
             Event::Metadata(cayenchat_irc_core::MetadataEvent::AvatarMoved { from, to }) => {
                 matches_sender(from) || matches_sender(to)
             }
-            Event::Metadata(cayenchat_irc_core::MetadataEvent::AvatarsReset) => self
-                .avatars
-                .pane_has_avatar_sources(avatars::Pane::ChannelLog),
+            Event::Metadata(cayenchat_irc_core::MetadataEvent::AvatarsReset) => {
+                self.avatars.rows.pane_has_avatar_sources(pane)
+            }
             _ => false,
         }
     }

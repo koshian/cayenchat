@@ -2720,7 +2720,7 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
             chat.state.channel_id(NetworkId(1), "#a").unwrap(),
         )
     });
-    let mut events = cx.events(&log);
+    let mut events = cx.events::<crate::log_view::ChannelLogEvent, _>(&log);
     // Far from the top the log emits no request.
     log.update(cx, |log, cx| log.scrolled(b, 40, cx));
     assert!(events.try_recv().is_err());

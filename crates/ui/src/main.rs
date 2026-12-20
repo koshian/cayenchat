@@ -1427,16 +1427,31 @@ impl ChatWindow {
         let chat = cx.entity();
         let log_focus = cx.focus_handle();
         let previews = previews::Previews::new(saved.appearance.image_previews);
+        let log = cx.reserve_entity();
+        let members = cx.reserve_entity();
+        let avatars = avatars::Avatars::new(
+            saved.servers.iter().any(|p| p.user_avatars),
+            log.entity_id(),
+            members.entity_id(),
+        );
         let mut webui = webui::WebuiService::default();
         webui.apply(&saved.experimental, cx);
         let mut this = Self {
             state,
             conversation_ids,
             webui,
-            channel_log: cx
-                .new(|_| ChannelLog::new(&chat, log_focus.clone(), previews.rows.clone())),
+            channel_log: cx.insert_entity(log, |_| {
+                ChannelLog::new(
+                    &chat,
+                    log_focus.clone(),
+                    previews.rows.clone(),
+                    avatars.rows.clone(),
+                )
+            }),
             combined_log: cx.new(|cx| CombinedLog::new(&chat, cx)),
-            member_list: cx.new(|cx| member_list::MemberList::new(&chat, cx)),
+            member_list: cx.insert_entity(members, |cx| {
+                member_list::MemberList::new(&chat, avatars.rows.clone(), cx)
+            }),
             wallpapers: channel_look::Wallpapers::default(),
             panes: None,
             _pane_router: cx.observe_self(|this, cx| this.notify_changed_panes(cx)),
@@ -1529,7 +1544,7 @@ impl ChatWindow {
             upload_dialog: None,
             notification_rules: notification_rules(&saved.notifications),
             previews,
-            avatars: avatars::Avatars::new(saved.servers.iter().any(|p| p.user_avatars)),
+            avatars,
             toolbar_shown: saved.show_toolbar,
             toolbar: None,
             search: None,
@@ -1595,6 +1610,14 @@ impl ChatWindow {
                 ChannelLogEvent::RetryPreview(row, link) => this.retry_preview(link, *row, cx),
             },
         )
+        .detach();
+        cx.subscribe(&this.channel_log, |this, _, _: &avatars::Queued, cx| {
+            this.pump_avatars(cx)
+        })
+        .detach();
+        cx.subscribe(&this.member_list, |this, _, _: &avatars::Queued, cx| {
+            this.pump_avatars(cx)
+        })
         .detach();
         cx.subscribe(&draft_input, move |this, _, event, cx| {
             match event {
@@ -3415,7 +3438,7 @@ impl ChatWindow {
                     .0
                     .filter(|_| self.avatars_shown(network))
                     .map(|avatar| {
-                        self.avatars.lookup_for(
+                        self.avatars.rows.lookup_for(
                             None,
                             &avatar,
                             pixels,
@@ -3426,8 +3449,9 @@ impl ChatWindow {
                 // Loading keeps the slot empty; no image falls back to the
                 // icon made from the nickname as the server reported it
                 // (the lowercased key only if the window is gone).
-                let (image, default, loading) =
-                    whois::slot_contents(shown, || self.avatars.default_sized(&nickname, pixels));
+                let (image, default, loading) = whois::slot_contents(shown, || {
+                    self.avatars.rows.default_sized(&nickname, pixels)
+                });
                 pending |= loading;
                 (*handle, network, nickname, pixels, image, default)
             })
@@ -6070,7 +6094,7 @@ fn link_background(theme: &Theme, is_url: bool, is_chip: bool) -> Option<Rgba> {
 
 impl Render for ChatWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.avatars.release_unreferenced(window);
+        self.avatars.rows.release_unreferenced(window);
         // The topic can change with any server event, not only on selection.
         let title = self.window_title();
         if title != self.shown_title {
@@ -7568,67 +7592,6 @@ impl ChatWindow {
             .read_with(cx, |list, _| list.needs_redraw(self));
         if members_changed {
             self.member_list.update(cx, |_, cx| cx.notify());
-        }
-    }
-
-    /// The fixed avatar slot of a message or member row: the image when it
-    /// is ready, blank while it loads, and the nickname's default avatar
-    /// when there is none or it failed. It never changes the row's height.
-    #[allow(clippy::too_many_arguments)] // The row, its pane and its window.
-    fn avatar_slot(
-        &self,
-        network: NetworkId,
-        avatar: Option<Arc<str>>,
-        nickname: &str,
-        pane: avatars::Pane,
-        size: f32,
-        scale_factor: f32,
-        track_input: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let slot = div()
-            .w(px(size))
-            .h(px(size))
-            .mt(px(2.))
-            .flex_shrink_0()
-            .overflow_hidden();
-        let pixels = avatars::pixels_for(size, scale_factor);
-        let shown = match (&avatar, track_input) {
-            (Some(avatar), true) => self.avatars.lookup_for(
-                Some(pane),
-                avatar,
-                pixels,
-                self.avatar_request(network, nickname, avatar),
-            ),
-            (Some(_), false) => avatars::Shown::Pending,
-            (None, _) => avatars::Shown::None,
-        };
-        if let (Some(avatar), avatars::Shown::Image(image)) = (&avatar, &shown)
-            && track_input
-        {
-            self.avatars.record_image(pane, avatar, pixels, image);
-        }
-        if self.avatars.has_released() {
-            self.avatars.queue_released(
-                self.channel_log.entity_id(),
-                self.member_list.entity_id(),
-                Some(&mut *window),
-                cx,
-            );
-            window.request_animation_frame();
-        }
-        match shown {
-            avatars::Shown::Image(image) => slot.child(img(image).size_full()),
-            avatars::Shown::Pending => {
-                if track_input {
-                    self.pump_avatars(cx);
-                }
-                slot
-            }
-            avatars::Shown::None => {
-                slot.child(img(self.avatars.default_sized(nickname, pixels)).size_full())
-            }
         }
     }
 }

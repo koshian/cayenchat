@@ -1056,6 +1056,15 @@ jump emphasis and the row caches, `CombinedLog` its list and rows. A change of
 that state (a selection drag, a hover, the emphasis fading, a finished preview,
 a scroll) notifies only that view, so the other panes stay cached. The window
 still supplies the messages, settings, translation state and preview cache.
+The channel log and member list read the window while building rows. They
+share one `avatars::AvatarRows` with it for thumbnail lookup, default icons
+and texture release. Each pane reports its redraw directly to that cache.
+When a row makes the queue nonempty the pane emits `avatars::Queued` after
+the read ends. The window starts loads under the shared media limit and
+owns the original downloads, WHOIS diagnostics and retry timer.
+The bounded queue may drop a request before it starts. When a load finishes
+with the queue empty, the window redraws a pane whose last draw asked for an
+image the cache no longer knows, so it asks again.
 The channel log emits `ChannelLogEvent` when the user presses the translation
 button, closes a translation or retries a preview. Events identify the drawn
 message by its conversation and sequence. The window handles them after the
