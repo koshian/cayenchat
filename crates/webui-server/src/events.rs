@@ -511,6 +511,7 @@ mod tests {
         let event = Stream::connect(&server).next().unwrap();
         // Each host numbers its lines and times them itself.
         let public = |mut json: serde_json::Value| {
+            assert!(json.as_object_mut().unwrap().remove("id_space").is_some());
             for conversation in json["conversations"].as_array_mut().unwrap() {
                 for message in conversation["messages"].as_array_mut().unwrap() {
                     let message = message.as_object_mut().unwrap();
@@ -527,6 +528,43 @@ mod tests {
         for secret in ["secret", "private.server.invalid", "peer_key", "account"] {
             assert!(!event.contains(secret), "{secret}");
         }
+    }
+
+    #[test]
+    fn the_body_every_stream_and_a_reconnect_name_the_hosts_id_space() {
+        fn body(state: &mut AppState) -> serde_json::Value {
+            let body = crate::capture(state, |_| LABEL.to_owned())
+                .unwrap()
+                .encode()
+                .unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let mut first = state();
+        let id_space = body(&mut first)["id_space"].clone();
+        assert_eq!(id_space.as_str().unwrap().len(), 16);
+        assert_eq!(body(&mut first)["id_space"], id_space);
+        let (host, first_server) = server(first);
+        let mut one = Stream::connect(&first_server);
+        let mut two = Stream::connect(&first_server);
+        assert_eq!(one.next().unwrap()["id_space"], id_space);
+        assert_eq!(two.next().unwrap()["id_space"], id_space);
+        drop(one);
+        wait_until(|| host.open.load(Ordering::SeqCst) == 1);
+        let mut again = Stream::connect(&first_server);
+        assert_eq!(again.next().unwrap()["id_space"], id_space);
+
+        // A host built anew hands out the same numbers for its own things.
+        let mut second = state();
+        let remade = body(&mut second);
+        assert_ne!(remade["id_space"], id_space);
+        assert_eq!(
+            remade["conversations"][0]["id"],
+            body(&mut state())["conversations"][0]["id"]
+        );
+        let (_host, second_server) = server(second);
+        let event = Stream::connect(&second_server).next().unwrap();
+        assert_eq!(event["id_space"], remade["id_space"]);
     }
 
     #[test]

@@ -199,6 +199,8 @@ pub struct AppState {
     sessions: HashMap<NetworkId, events::NetworkSession>,
     /// Subscriptions to the shared values (see [`stream`]).
     stream: stream::Hub,
+    /// Lives as long as the counters behind the IDs this state holds.
+    id_space: stream::IdSpace,
 }
 
 /// Where a channel or private conversation moves within its group.
@@ -368,6 +370,7 @@ impl AppState {
             next_group_id: 0,
             sessions: HashMap::new(),
             stream: stream::Hub::default(),
+            id_space: stream::IdSpace::new(),
         };
         state.sync_networks_with_ids(&networks, &channel_ids);
         if let Some(first) = state.chat.conversations.first() {
