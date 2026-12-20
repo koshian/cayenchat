@@ -15,7 +15,7 @@
 use gpui::{Div, Styled};
 
 /// Whether this OS shows Cancel to the left of the confirm button.
-pub(crate) const fn cancel_first() -> bool {
+pub const fn cancel_first() -> bool {
     cancel_first_on(cfg!(target_os = "macos"))
 }
 
@@ -24,12 +24,12 @@ const fn cancel_first_on(macos: bool) -> bool {
 }
 
 /// Lays a row out with its first child (the confirm button) in the OS's place.
-pub(crate) fn row(row: Div) -> Div {
+pub fn row(row: Div) -> Div {
     row_with(row, cancel_first())
 }
 
 /// [`row`] for a given OS, so that both orders can be drawn in tests.
-pub(crate) fn row_with(row: Div, cancel_first: bool) -> Div {
+pub fn row_with(row: Div, cancel_first: bool) -> Div {
     if cancel_first {
         row.flex_row_reverse()
     } else {
