@@ -1427,13 +1427,15 @@ impl ChatWindow {
         });
         let chat = cx.entity();
         let log_focus = cx.focus_handle();
+        let previews = previews::Previews::new(saved.appearance.image_previews);
         let mut webui = webui::WebuiService::default();
         webui.apply(&saved.experimental, cx);
         let mut this = Self {
             state,
             conversation_ids,
             webui,
-            channel_log: cx.new(|cx| ChannelLog::new(&chat, log_focus.clone(), cx)),
+            channel_log: cx
+                .new(|_| ChannelLog::new(&chat, log_focus.clone(), previews.rows.clone())),
             combined_log: cx.new(|cx| CombinedLog::new(&chat, cx)),
             member_list: cx.new(|cx| member_list::MemberList::new(&chat, cx)),
             wallpapers: channel_look::Wallpapers::default(),
@@ -1526,7 +1528,7 @@ impl ChatWindow {
             upload_options: image_upload::saved_options(&saved.image_upload),
             upload_dialog: None,
             notification_rules: notification_rules(&saved.notifications),
-            previews: previews::Previews::new(saved.appearance.image_previews),
+            previews,
             avatars: avatars::Avatars::new(saved.servers.iter().any(|p| p.user_avatars)),
             toolbar_shown: saved.show_toolbar,
             toolbar: None,
@@ -1563,6 +1565,7 @@ impl ChatWindow {
                 this.press_translation(*id, *sequence, cx)
             }
             ChannelLogEvent::RemoveTranslation(key) => this.remove_translation(*key, cx),
+            ChannelLogEvent::PreviewsQueued => this.pump_previews(cx),
             ChannelLogEvent::RetryPreview(row, link) => this.retry_preview(link, *row, cx),
         })
         .detach();
@@ -6297,7 +6300,7 @@ impl ChatWindow {
                     self.channel_log.clone().into(),
                     self.combined_log.clone().into(),
                     self.member_list.clone().into(),
-                    self.previews.spinners.clone(),
+                    self.previews.rows.spinners.clone(),
                     cx,
                 )
             })
