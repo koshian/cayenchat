@@ -1347,6 +1347,16 @@ impl ChatWindow {
         )
     }
 
+    /// The channel log's style for one draw of it: [`Self::channel_log_look`]
+    /// and the wallpaper on show, which its rows paint.
+    fn channel_log_style(&self, theme: Theme) -> LogStyle {
+        let look = self.channel_log_look(theme);
+        LogStyle {
+            slice: self.wallpapers.channel_log.slice(look.background),
+            ..LogStyle::new(&self.appearance, look.theme)
+        }
+    }
+
     /// The selected channel's own look settings, if it has any.
     fn selected_channel_look(&self) -> Option<&ChannelLook> {
         let channel = self.state.selected_channel()?;
@@ -7440,8 +7450,8 @@ impl LogStyle {
             event_color: theme.panes.channel_event,
             notice_color: theme.panes.notice,
             combined_alt: theme.panes.combined_alternate,
-            // Built for every visible row on each redraw; the default font
-            // name needs no allocation.
+            // Built on each redraw (the combined log: for every visible
+            // row); the default font name needs no allocation.
             time_font: if fonts.time_font.is_empty() {
                 SharedString::new_static(default_time_font())
             } else {

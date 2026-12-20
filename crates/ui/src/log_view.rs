@@ -6,6 +6,8 @@
 //! redraws that log alone. The log reads [`ChatWindow`] to prepare the inputs
 //! of each visible row. Its row renderers share the preview and
 //! avatar caches with the host and emit events for loads and user actions.
+//! The host resolves the channel log's appearance and wallpaper once per draw
+//! ([`LogStyle`]); its rows do not read them from the window.
 //!
 //! The window is notified for much that no log shows (menus, member selection,
 //! GPUI's own notifications for hovering over the window's elements), so a
@@ -549,6 +551,7 @@ impl ChannelLog {
     fn row(
         &mut self,
         rows: ChannelRows,
+        style: &LogStyle,
         row: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -568,7 +571,7 @@ impl ChannelLog {
         else {
             return div().into_any_element();
         };
-        let element = self.build_row(chat, &log, line, window.scale_factor(), cx);
+        let element = self.build_row(chat, &log, style, line, window.scale_factor());
         self.avatars.finish_rows(avatars_queued, window, cx);
         // Wake the host once when the queue becomes nonempty. Completions
         // keep draining it when all shared media slots are busy.
@@ -582,14 +585,10 @@ impl ChannelLog {
         &mut self,
         chat: &ChatWindow,
         log: &WeakEntity<Self>,
+        style: &LogStyle,
         row: LogRow<'_>,
         scale_factor: f32,
-        cx: &App,
     ) -> AnyElement {
-        let theme = theme::current(cx);
-        let look = chat.channel_log_look(theme);
-        let mut style = LogStyle::new(&chat.appearance, look.theme);
-        style.slice = chat.wallpapers.channel_log.slice(look.background);
         match row {
             LogRow::Status => {
                 let text = match chat.selected_network_id() {
@@ -603,7 +602,7 @@ impl ChannelLog {
                 div()
                     .w_full()
                     .when(chat.state.selected_channel().is_some(), |d| {
-                        d.text_color(theme.warning)
+                        d.text_color(style.theme.warning)
                     })
                     .child(text)
                     .into_any_element()
@@ -611,11 +610,11 @@ impl ChannelLog {
             LogRow::Message(line) => {
                 let index = line.index;
                 let input = self.message_input(chat, line, style.reiwa_mode);
-                self.message_row(log, index, &style, scale_factor, input)
+                self.message_row(log, index, style, scale_factor, input)
             }
             LogRow::Server(network, index, message) => {
                 let search = chat.line_search(&message.text, message.sequence);
-                self.server_row(log, index, &style, network, message, search)
+                self.server_row(log, index, style, network, message, search)
             }
         }
     }
@@ -1299,13 +1298,12 @@ impl Render for ChannelLog {
             .begin_draw(avatars::Pane::ChannelLog, window, cx);
         #[cfg(test)]
         chat.update(cx, |chat, _| chat.pane_renders += 1);
-        let (data, background, slice, latest_name) = {
+        // The rows, the background and the filler of this draw share `style`.
+        let (data, style, latest_name) = {
             let chat = chat.read(cx);
-            let look = chat.channel_log_look(theme);
             (
                 ChannelData::of(chat),
-                look.theme.panes.channel_log,
-                chat.wallpapers.channel_log.slice(look.background),
+                chat.channel_log_style(theme),
                 SharedString::from(chat.i18n.text(Key::ShortcutScrollToLatest)),
             )
         };
@@ -1358,8 +1356,8 @@ impl Render for ChannelLog {
         // wallpaper's picture when there is one.
         let filler = log_tail_filler(
             unfilled,
-            background,
-            slice.as_ref(),
+            style.channel_bg,
+            style.slice.as_ref(),
             move |log: &Self| log.lists.get(&selection),
             cx,
         );
@@ -1369,7 +1367,9 @@ impl Render for ChannelLog {
             .child(
                 list(
                     state,
-                    cx.processor(move |log, row, window, cx| log.row(rows, row, window, cx)),
+                    cx.processor(move |log, row, window, cx| {
+                        log.row(rows, &style, row, window, cx)
+                    }),
                 )
                 .size_full(),
             )
