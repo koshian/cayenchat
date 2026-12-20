@@ -134,7 +134,6 @@ struct MessageRow<'a> {
     avatars_on: bool,
     avatar: Option<RowAvatar>,
     search: log_search::LineSearch,
-    translation: Option<translation::View<'a>>,
     translatable: bool,
     auto_phrase: bool,
     menu_open: bool,
@@ -263,6 +262,7 @@ impl EventEmitter<ChannelLogEvent> for ChannelLog {}
 /// The log of the selected conversation or server.
 pub(crate) struct ChannelLog {
     state: Entity<AppState>,
+    pub(crate) translations: cayenchat_translate_ui::ReceivedTranslations,
     chat: WeakEntity<ChatWindow>,
     previews: Rc<previews::PreviewRows>,
     avatars: Rc<avatars::AvatarRows>,
@@ -314,6 +314,7 @@ impl ChannelLog {
     ) -> Self {
         Self {
             state,
+            translations: Default::default(),
             chat: chat.downgrade(),
             previews,
             avatars,
@@ -684,7 +685,6 @@ impl ChannelLog {
             avatars_on,
             avatar,
             search: chat.line_search(&message.text, message.sequence),
-            translation: chat.translation.view((id, message.sequence)),
             translatable: chat.translation.ready() && !message.activity,
             auto_phrase: chat.auto_phrase,
             menu_open: chat.log_menu.is_some(),
@@ -810,7 +810,6 @@ impl ChannelLog {
             avatars_on,
             avatar,
             mut search,
-            translation,
             translatable,
             auto_phrase,
             menu_open,
@@ -1195,7 +1194,14 @@ impl ChannelLog {
                     .into_any_element(),
             }
         };
-        let body = match Self::translation_row(log, key, translation, index, theme, i18n) {
+        let body = match Self::translation_row(
+            log,
+            key,
+            self.translations.view(key),
+            index,
+            theme,
+            i18n,
+        ) {
             Some(translation) => div()
                 .flex_1()
                 .min_w_0()

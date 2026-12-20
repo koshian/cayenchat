@@ -2236,11 +2236,13 @@ impl ChatWindow {
             self.draft_input.update(cx, |draft, _| {
                 draft.forget(Selection::Channel(*id));
             });
-            self.channel_log
-                .update(cx, |log, _| log.forget(Selection::Channel(*id)));
         }
-        // Their translations are cancelled.
-        self.translation.forget_conversations(removed);
+        self.channel_log.update(cx, |log, _| {
+            for id in removed {
+                log.forget(Selection::Channel(*id));
+            }
+            log.translations.forget_conversations(removed);
+        });
         self.previews.retain_rows(|row| match row.selection {
             Selection::Channel(id) => !removed.contains(&id),
             _ => true,
