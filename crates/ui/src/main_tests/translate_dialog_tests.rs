@@ -702,6 +702,14 @@ fn translate_received(
     cx: &mut VisualTestContext,
 ) -> Result<String, crate::translation::Failure> {
     chat.update(cx, |chat, cx| chat.press_translation(key.0, key.1, cx));
+    wait_for_translation(chat, key, cx)
+}
+
+fn wait_for_translation(
+    chat: &Entity<ChatWindow>,
+    key: (super::ConversationId, u64),
+    cx: &mut VisualTestContext,
+) -> Result<String, crate::translation::Failure> {
     for _ in 0..1000 {
         cx.run_until_parked();
         let row = chat.read_with(cx, |chat, _| match chat.translation.view(key) {
@@ -715,6 +723,36 @@ fn translate_received(
         std::thread::sleep(Duration::from_millis(5));
     }
     panic!("the translation did not finish");
+}
+
+#[gpui::test]
+fn log_translation_clicks_target_the_drawn_message(cx: &mut TestAppContext) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::AltEnter),
+        calls.clone(),
+    );
+    let first = receive(&chat, "Hello", cx);
+    let second = receive(&chat, "Hello", cx);
+    chat.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let line = cx.debug_bounds("message-text-1").expect("second message");
+    cx.simulate_mouse_move(line.center(), None, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let button = cx
+        .debug_bounds("translate-button-1")
+        .expect("translation button");
+    cx.simulate_click(button.center(), gpui::Modifiers::none());
+    wait_for_translation(&chat, second, cx).unwrap();
+    assert!(chat.read_with(cx, |chat, _| chat.translation.view(first).is_none()));
+    let close = cx
+        .debug_bounds("translation-close-1")
+        .expect("close button");
+    cx.simulate_click(close.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(chat.read_with(cx, |chat, _| chat.translation.view(second).is_none()));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[gpui::test]
