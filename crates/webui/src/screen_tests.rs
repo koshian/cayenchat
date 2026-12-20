@@ -107,9 +107,14 @@ fn the_snapshot_fills_four_panes_and_selection_stays_in_the_browser(cx: &mut Tes
         assert_eq!(chat.selected_conversation, Some(ALPHA));
         assert_eq!(chat.network_name(NetworkId(7)), "Example");
         assert_eq!(chat.status_text(NetworkId(7)), "Connected");
-        assert!(render_line(&lines_of(&chat.chat, ALPHA)[0]).ends_with("<alice> alpha log"));
+        assert_eq!(
+            displayed_line(&lines_of(&chat.chat, ALPHA)[0]),
+            ("alice: ".into(), "alpha log".into())
+        );
     });
 
+    let text = bounds(cx, "message-text-0");
+    assert!(text.left() > log.left() && text.right() <= log.right());
     let beta = bounds(cx, "conversation-2");
     cx.simulate_click(beta.center(), Modifiers::none());
     cx.run_until_parked();

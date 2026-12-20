@@ -4,6 +4,9 @@
 
 use cayenchat_app::{ChatState, ConnectionStatus};
 use cayenchat_model::{ConversationId, Member, Message, NetworkId, display};
+use cayenchat_panes::log::{
+    LogColors, TimeColumn, message_row, message_text, sender_prefix, styled_log_text,
+};
 use cayenchat_ui_common::{log_list::LogList, splitter};
 use gpui::{
     Context, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _,
@@ -66,22 +69,58 @@ fn conversation_log(lines: &[Message]) -> LogList {
     log
 }
 
-/// Called only for two versions of the same sequence.
+/// A correction can change the width of the prefix or make words bold.
 fn drawn_alike(a: &Message, b: &Message) -> bool {
-    a.time == b.time && a.activity == b.activity && a.sender == b.sender && a.text == b.text
+    a.time == b.time
+        && a.activity == b.activity
+        && a.action == b.action
+        && a.sender == b.sender
+        && a.text == b.text
+        && a.highlights == b.highlights
 }
 
-fn render_line(message: &Message) -> String {
+fn displayed_line(message: &Message) -> (String, String) {
     let text = display::strip_formatting(&message.text);
     let text = display::shown_line(&text, Some(1024));
-    let time = message.time;
-    // A join or a topic change has no sender to name.
-    if message.activity {
-        format!("{time}  {text}")
+    let prefix = if message.activity {
+        String::new()
     } else {
-        let sender = display::shown_line(&message.sender, Some(256));
-        format!("{time}  <{sender}> {text}")
-    }
+        sender_prefix(
+            &display::shown_line(&message.sender, Some(256)),
+            message.action,
+        )
+    };
+    (prefix, text)
+}
+
+fn render_line(
+    index: usize,
+    message: &Message,
+    colors: &LogColors,
+    time: &TimeColumn,
+) -> gpui::Div {
+    let (prefix, text) = displayed_line(message);
+    // Snapshot ranges are byte offsets into the original text. Never apply
+    // them to a string whose bytes changed at the display boundary.
+    let (links, highlights) = if text == message.text {
+        (message.links.as_slice(), message.highlights.as_slice())
+    } else {
+        (&[][..], &[][..])
+    };
+    let styled = styled_log_text(
+        &prefix,
+        &text,
+        links,
+        &[],
+        highlights,
+        &[],
+        false,
+        None,
+        colors,
+    );
+    message_row()
+        .child(time.draw(message.time))
+        .child(message_text(index, message, styled, colors, false))
 }
 
 impl BrowserChat {
@@ -232,6 +271,21 @@ impl BrowserChat {
         let selected = self.selected_conversation;
         let unavailable = selected.is_some_and(|id| details_unavailable(&self.chat, id));
         let chat = self.chat.clone();
+        let time = TimeColumn {
+            font: None,
+            size: None,
+            color: rgb(MUTED),
+        };
+        let colors = LogColors {
+            nickname: rgb(0x93c5fd),
+            log_link: rgb(0x93c5fd),
+            log_link_background: None,
+            highlight: rgb(0xfde68a),
+            selected: rgb(SELECTED),
+            event: rgb(0x86efac),
+            warning: rgb(0xfca5a5),
+            notice: rgb(MUTED),
+        };
         // The list lays its items out without a width of its own to wrap at.
         let line_width = px((width - 16.).max(0.));
         div()
@@ -251,10 +305,10 @@ impl BrowserChat {
             .child(
                 list(self.log.state.clone(), move |index, _, _| {
                     let line = selected.and_then(|id| lines_of(&chat, id).get(index));
-                    div()
+                    line.map(|message| render_line(index, message, &colors, &time))
+                        .unwrap_or_else(div)
                         .w(line_width)
                         .whitespace_normal()
-                        .child(line.map(render_line).unwrap_or_default())
                         .into_any_element()
                 })
                 .w_full()
@@ -591,7 +645,25 @@ mod tests {
         // A span that is not on the text is dropped.
         assert_eq!(message.highlights.as_slice().to_vec(), vec![0..5]);
         assert_eq!(message.links.as_slice()[0].1, "https://example.com/");
-        assert_eq!(render_line(message), "12:34  <alice\u{200b}> hello world");
+        assert_eq!(
+            displayed_line(message),
+            ("alice\u{200b}: ".into(), "hello world".into())
+        );
+    }
+
+    #[test]
+    fn actions_and_activity_use_the_shared_sender_conventions() {
+        let chat = BrowserChat::from_json(&body("a", &channel(ALPHA, &[line(1, "waves")])));
+        let original = &lines_of(&chat.chat, ALPHA)[0];
+        let mut edited = original.clone();
+        edited.action = true;
+        assert!(!drawn_alike(original, &edited));
+        assert_eq!(displayed_line(&edited), ("* alice ".into(), "waves".into()));
+        edited.activity = true;
+        assert!(displayed_line(&edited).0.is_empty());
+        edited = original.clone();
+        edited.highlights = cayenchat_model::Highlights::new(vec![0..2, 3..5]);
+        assert!(!drawn_alike(original, &edited));
     }
 
     #[test]
