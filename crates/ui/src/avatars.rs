@@ -19,8 +19,9 @@
 //! connections is dropped.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -33,7 +34,10 @@ use cayenchat_media::{
     cache::{CacheLimits, Job, Lookup, PreviewCache},
     policy,
 };
-use gpui::{App, Context, ImageId, RenderImage, Window};
+use gpui::{
+    App, Context, Div, EntityId, EventEmitter, ImageId, RenderImage, Window, div, img, prelude::*,
+    px,
+};
 
 use crate::{
     ChatWindow,
@@ -217,7 +221,6 @@ pub enum Shown {
 /// An image that left the cache, awaiting redraws of panes that showed it.
 struct Released {
     image: Arc<RenderImage>,
-    used_by_chat: bool,
     channel_log_pending: bool,
     member_list_pending: bool,
     frame_requested: bool,
@@ -230,9 +233,30 @@ pub(crate) struct Thumbnail {
 
 type AvatarCache = PreviewCache<Thumbnail, Option<ImageRequest>, Key>;
 
+/// The window starts loads and owns the original downloads and retry timer.
 pub struct Avatars {
-    cache: RefCell<AvatarCache>,
+    pub rows: Rc<AvatarRows>,
     originals: RefCell<Originals>,
+    limits: Limits,
+    /// A settings window shows our registered icon (#1139).
+    icon_on: bool,
+    /// Present only while the cache is live (`chat_on || icon_on`).
+    fetcher: Option<Arc<dyn Fetcher>>,
+    /// The one timer that redraws the avatar panes when a transient failure
+    /// becomes retryable, so visible rows retry without a redraw of their
+    /// own. At most one exists, and none while nothing waits to be retried.
+    retry_wake: Option<gpui::Task<()>>,
+    #[cfg(test)]
+    fetcher_override: Option<Arc<dyn Fetcher>>,
+}
+
+/// The two panes share one thumbnail cache. Entity IDs let eviction wake
+/// just the panes that drew an image without borrowing either pane.
+pub struct AvatarRows {
+    log: EntityId,
+    members: EntityId,
+    chat_on: Cell<bool>,
+    cache: RefCell<AvatarCache>,
     channel_log_sources: RefCell<HashSet<Key>>,
     member_list_sources: RefCell<HashSet<Key>>,
     channel_log_nicknames: RefCell<HashSet<String>>,
@@ -241,62 +265,187 @@ pub struct Avatars {
     member_list_images: RefCell<HashMap<ImageId, Key>>,
     channel_log_atlas: RefCell<HashMap<ImageId, Key>>,
     member_list_atlas: RefCell<HashMap<ImageId, Key>>,
-    limits: Limits,
-    /// Some server shows avatars in the chat.
-    chat_on: bool,
-    /// A settings window shows our registered icon (#1139).
-    icon_on: bool,
-    /// Present only while the cache is live (`chat_on || icon_on`).
-    fetcher: Option<Arc<dyn Fetcher>>,
     released: RefCell<Vec<Released>>,
-    /// The one timer that redraws the avatar panes when a transient failure
-    /// becomes retryable, so visible rows retry without a redraw of their
-    /// own. At most one exists, and none while nothing waits to be retried.
-    retry_wake: Option<gpui::Task<()>>,
     /// Default avatars by look and pixel size; bounded by the 512
     /// combinations times the few sizes in use.
     defaults: RefCell<HashMap<(default_avatar::Params, u32), Arc<gpui::Image>>>,
     #[cfg(test)]
-    fetcher_override: Option<Arc<dyn Fetcher>>,
-    #[cfg(test)]
-    pub lookups: std::cell::Cell<usize>,
+    pub lookups: Cell<usize>,
 }
 
+pub struct Queued;
+
 impl Avatars {
-    pub fn new(enabled: bool) -> Self {
+    pub fn new(enabled: bool, log: EntityId, members: EntityId) -> Self {
         let mut avatars = Self {
-            cache: RefCell::new(PreviewCache::new(cache_limits())),
+            rows: Rc::new(AvatarRows {
+                log,
+                members,
+                chat_on: Cell::new(enabled),
+                cache: RefCell::new(PreviewCache::new(cache_limits())),
+                channel_log_sources: RefCell::default(),
+                member_list_sources: RefCell::default(),
+                channel_log_nicknames: RefCell::default(),
+                member_list_nicknames: RefCell::default(),
+                channel_log_images: RefCell::default(),
+                member_list_images: RefCell::default(),
+                channel_log_atlas: RefCell::default(),
+                member_list_atlas: RefCell::default(),
+                released: RefCell::default(),
+                defaults: RefCell::default(),
+                #[cfg(test)]
+                lookups: Cell::new(0),
+            }),
             originals: RefCell::default(),
-            channel_log_sources: RefCell::default(),
-            member_list_sources: RefCell::default(),
-            channel_log_nicknames: RefCell::default(),
-            member_list_nicknames: RefCell::default(),
-            channel_log_images: RefCell::default(),
-            member_list_images: RefCell::default(),
-            channel_log_atlas: RefCell::default(),
-            member_list_atlas: RefCell::default(),
-            // The thumbnail size is set per load, from the key.
             limits: Limits::avatar(ORIGINAL_PIXELS),
-            chat_on: false,
             icon_on: false,
             fetcher: None,
-            released: RefCell::new(Vec::new()),
             retry_wake: None,
-            defaults: RefCell::new(HashMap::new()),
             #[cfg(test)]
             fetcher_override: None,
-            #[cfg(test)]
-            lookups: std::cell::Cell::new(0),
         };
-        avatars.set_enabled(enabled);
+        avatars.sync_live();
         avatars
     }
 
     /// Whether the chat shows avatars (some server has them on).
     pub fn enabled(&self) -> bool {
-        self.chat_on
+        self.rows.chat_on.get()
     }
 
+    /// Off cancels loads, forgets every record and queues images for the
+    /// panes that may still replay them.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.rows.chat_on.set(enabled);
+        self.sync_live();
+    }
+
+    /// A settings window is open and shows our registered icon, which needs
+    /// the cache and fetcher even while every server has avatars off. Chat
+    /// rows still ask only while `enabled`.
+    pub fn set_icon_wanted(&mut self, wanted: bool) {
+        if self.icon_on != wanted {
+            self.icon_on = wanted;
+            self.sync_live();
+        }
+    }
+
+    pub fn icon_wanted(&self) -> bool {
+        self.icon_on
+    }
+
+    fn sync_live(&mut self) {
+        let enabled = self.enabled() || self.icon_on;
+        self.rows.cache.borrow_mut().set_enabled(enabled);
+        if !enabled {
+            self.fetcher = None;
+            self.retry_wake = None;
+            self.rows.defaults.borrow_mut().clear();
+            self.originals.get_mut().clear();
+        } else if self.fetcher.is_none() {
+            #[cfg(test)]
+            if let Some(fetcher) = &self.fetcher_override {
+                self.fetcher = Some(fetcher.clone());
+                return;
+            }
+            #[cfg(feature = "preview-fixture")]
+            if let Some(fetcher) = crate::previews::fixture::DirectoryFetcher::from_env() {
+                self.fetcher = Some(Arc::new(fetcher));
+                return;
+            }
+            self.fetcher = Some(Arc::new(HttpFetcher::new(&self.limits)));
+        }
+    }
+
+    /// Forgets the fetched image of `avatar` at every size, so the next
+    /// lookup downloads it again. For our own saved icon, whose image may
+    /// have changed behind the same URL (#612); not for ordinary redraws.
+    pub fn refresh(&mut self, avatar: &str) {
+        let Some(source) = policy::avatar_url(avatar, ORIGINAL_PIXELS) else {
+            return;
+        };
+        self.rows
+            .cache
+            .borrow_mut()
+            .forget(|key| key.source == source);
+        self.originals.get_mut().forget(&source);
+    }
+
+    /// How the image of `avatar` at `pixels` is doing; `shown` says whether
+    /// this server shows avatars at all. Looks nothing up and starts nothing.
+    pub fn image_report(&self, avatar: Option<&str>, shown: bool, pixels: u32) -> ImageReport {
+        let mut report = ImageReport::default();
+        let Some(avatar) = avatar else {
+            return report;
+        };
+        let source = policy::avatar_url(avatar, ORIGINAL_PIXELS);
+        if !shown {
+            report.state = Image::Off;
+            return report;
+        }
+        let Some(source) = source else {
+            report.state = Image::Rejected;
+            return report;
+        };
+        let key = Key::sized(source, pixels);
+        let cache = self.rows.cache.borrow();
+        report.state = match cache.peek(&key) {
+            Lookup::Ready(thumbnail) => Image::Ready {
+                cached: thumbnail.reused,
+            },
+            Lookup::Pending { .. } | Lookup::Waiting { .. } => Image::Loading,
+            Lookup::Failed(error) => {
+                report.next_retry = cache.retry_due(&key).map(system_time);
+                Image::Failed(error)
+            }
+            Lookup::None => Image::NotTried,
+        };
+        report
+    }
+
+    pub fn in_flight(&self) -> usize {
+        self.rows.cache.borrow().in_flight()
+    }
+
+    #[cfg(test)]
+    pub fn use_fetcher(&mut self, fetcher: Arc<dyn Fetcher>) {
+        if self.fetcher.is_some() {
+            self.fetcher = Some(fetcher.clone());
+        }
+        self.fetcher_override = Some(fetcher);
+    }
+
+    /// Shortens the retry interval (tests); drops the records.
+    #[cfg(test)]
+    pub fn use_retry_after(&mut self, retry_after: std::time::Duration) {
+        let mut cache = self.rows.cache.borrow_mut();
+        let enabled = cache.enabled();
+        *cache = PreviewCache::new(CacheLimits {
+            retry_after,
+            ..cache_limits()
+        });
+        cache.set_enabled(enabled);
+    }
+
+    #[cfg(test)]
+    pub fn cache(&self) -> std::cell::Ref<'_, AvatarCache> {
+        self.rows.cache.borrow()
+    }
+
+    /// Originals kept and their bytes (tests).
+    #[cfg(test)]
+    pub fn originals(&self) -> (usize, usize) {
+        let originals = self.originals.borrow();
+        (originals.entries.len(), originals.bytes)
+    }
+
+    #[cfg(test)]
+    pub fn waiting_release(&self) -> usize {
+        self.rows.released.borrow().len()
+    }
+}
+
+impl AvatarRows {
     /// The default avatar of `nickname` rasterized at `pixels` × `pixels`
     /// (GPUI draws an SVG at its own size, so a slot asks for its size in
     /// device pixels instead of enlarging a smaller image).
@@ -322,50 +471,6 @@ impl Avatars {
         self.defaults.borrow().len()
     }
 
-    /// Off cancels loads, forgets every record and queues images for the
-    /// panes that may still replay them.
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.chat_on = enabled;
-        self.sync_live();
-    }
-
-    /// A settings window is open and shows our registered icon, which needs
-    /// the cache and fetcher even while every server has avatars off. Chat
-    /// rows still ask only while `enabled`.
-    pub fn set_icon_wanted(&mut self, wanted: bool) {
-        if self.icon_on != wanted {
-            self.icon_on = wanted;
-            self.sync_live();
-        }
-    }
-
-    pub fn icon_wanted(&self) -> bool {
-        self.icon_on
-    }
-
-    fn sync_live(&mut self) {
-        let enabled = self.chat_on || self.icon_on;
-        self.cache.get_mut().set_enabled(enabled);
-        if !enabled {
-            self.fetcher = None;
-            self.retry_wake = None;
-            self.defaults.get_mut().clear();
-            self.originals.get_mut().clear();
-        } else if self.fetcher.is_none() {
-            #[cfg(test)]
-            if let Some(fetcher) = &self.fetcher_override {
-                self.fetcher = Some(fetcher.clone());
-                return;
-            }
-            #[cfg(feature = "preview-fixture")]
-            if let Some(fetcher) = crate::previews::fixture::DirectoryFetcher::from_env() {
-                self.fetcher = Some(Arc::new(fetcher));
-                return;
-            }
-            self.fetcher = Some(Arc::new(HttpFetcher::new(&self.limits)));
-        }
-    }
-
     #[cfg(test)]
     pub fn lookup(&self, avatar: &str, pixels: u32) -> Shown {
         self.lookup_for(None, avatar, pixels, None)
@@ -379,7 +484,7 @@ impl Avatars {
         pixels: u32,
         requester: Option<ImageRequest>,
     ) -> Shown {
-        if !self.enabled() {
+        if !self.chat_on.get() {
             return Shown::None;
         }
         self.lookup_live(pane, avatar, pixels, requester)
@@ -398,7 +503,7 @@ impl Avatars {
         pixels: u32,
         requester: Option<ImageRequest>,
     ) -> Shown {
-        if self.fetcher.is_none() {
+        if !self.cache.borrow().enabled() {
             return Shown::None;
         }
         #[cfg(test)]
@@ -428,58 +533,66 @@ impl Avatars {
         }
     }
 
-    /// Forgets the fetched image of `avatar` at every size, so the next
-    /// lookup downloads it again. For our own saved icon, whose image may
-    /// have changed behind the same URL (#612); not for ordinary redraws.
-    pub fn refresh(&mut self, avatar: &str) {
-        let Some(source) = policy::avatar_url(avatar, ORIGINAL_PIXELS) else {
-            return;
+    /// The fixed avatar slot of a message or member row: the image when it
+    /// is ready, blank while it loads, and the nickname's default avatar
+    /// when there is none or it failed. It never changes the row's height.
+    #[allow(clippy::too_many_arguments)] // The row, its pane and its window.
+    pub fn slot(
+        &self,
+        request: Option<ImageRequest>,
+        avatar: Option<&str>,
+        nickname: &str,
+        pane: Pane,
+        size: f32,
+        scale_factor: f32,
+        track_input: bool,
+    ) -> Div {
+        let slot = div()
+            .w(px(size))
+            .h(px(size))
+            .mt(px(2.))
+            .flex_shrink_0()
+            .overflow_hidden();
+        let pixels = pixels_for(size, scale_factor);
+        let shown = match (avatar, track_input) {
+            (Some(avatar), true) => self.lookup_for(Some(pane), avatar, pixels, request),
+            (Some(_), false) => Shown::Pending,
+            (None, _) => Shown::None,
         };
-        self.cache.get_mut().forget(|key| key.source == source);
-        self.originals.get_mut().forget(&source);
-    }
-
-    /// How the image of `avatar` at `pixels` is doing; `shown` says whether
-    /// this server shows avatars at all. Looks nothing up and starts nothing.
-    pub fn image_report(&self, avatar: Option<&str>, shown: bool, pixels: u32) -> ImageReport {
-        let mut report = ImageReport::default();
-        let Some(avatar) = avatar else {
-            return report;
-        };
-        let source = policy::avatar_url(avatar, ORIGINAL_PIXELS);
-        if !shown {
-            report.state = Image::Off;
-            return report;
+        if let (Some(avatar), Shown::Image(image)) = (avatar, &shown)
+            && track_input
+        {
+            self.record_image(pane, avatar, pixels, image);
         }
-        let Some(source) = source else {
-            report.state = Image::Rejected;
-            return report;
-        };
-        let key = Key::sized(source, pixels);
-        let cache = self.cache.borrow();
-        report.state = match cache.peek(&key) {
-            Lookup::Ready(thumbnail) => Image::Ready {
-                cached: thumbnail.reused,
-            },
-            Lookup::Pending { .. } | Lookup::Waiting { .. } => Image::Loading,
-            Lookup::Failed(error) => {
-                report.next_retry = cache.retry_due(&key).map(system_time);
-                Image::Failed(error)
-            }
-            Lookup::None => Image::NotTried,
-        };
-        report
+        match shown {
+            Shown::Image(image) => slot.child(img(image).size_full()),
+            Shown::Pending => slot,
+            Shown::None => slot.child(img(self.default_sized(nickname, pixels)).size_full()),
+        }
     }
 
-    pub fn in_flight(&self) -> usize {
-        self.cache.borrow().in_flight()
+    pub fn queued(&self) -> bool {
+        self.cache.borrow().queued() != 0
     }
 
-    pub fn has_released(&self) -> bool {
-        self.cache.borrow().has_released()
+    /// Run after the row has finished borrowing its data. A completion
+    /// keeps draining a nonempty queue when the media slots are busy.
+    pub fn finish_rows<T: EventEmitter<Queued> + 'static>(
+        &self,
+        was_queued: bool,
+        window: &mut Window,
+        cx: &mut Context<T>,
+    ) {
+        if self.cache.borrow().has_released() {
+            self.queue_released(Some(window), cx);
+            window.request_animation_frame();
+        }
+        if !was_queued && self.queued() {
+            cx.emit(Queued);
+        }
     }
 
-    pub fn begin_pane_render(&self, pane: Pane) {
+    fn begin_pane_render(&self, pane: Pane) {
         match pane {
             Pane::ChannelLog => {
                 self.channel_log_sources.borrow_mut().clear();
@@ -527,7 +640,7 @@ impl Avatars {
         }
     }
 
-    pub fn record_image(&self, pane: Pane, avatar: &str, pixels: u32, image: &RenderImage) {
+    fn record_image(&self, pane: Pane, avatar: &str, pixels: u32, image: &RenderImage) {
         let Some(source) = policy::avatar_url(avatar, ORIGINAL_PIXELS) else {
             return;
         };
@@ -560,47 +673,21 @@ impl Avatars {
 
     /// Frees GPU textures after each pane that displayed the image redraws.
     /// Call once per pane render, never while that pane may reuse its cache.
-    pub fn release(
-        &self,
-        pane: Pane,
-        window: &mut Window,
-        chat: &ChatWindow,
-        cx: &mut Context<ChatWindow>,
-    ) {
-        self.queue_released(
-            chat.channel_log.entity_id(),
-            chat.member_list.entity_id(),
-            Some(&mut *window),
-            cx,
-        );
-        let mut released = self.released.borrow_mut();
-        for entry in released.iter_mut() {
-            let pending = match pane {
-                Pane::ChannelLog => &mut entry.channel_log_pending,
-                Pane::MemberList => &mut entry.member_list_pending,
-            };
-            if *pending {
-                *pending = false;
-                match pane {
-                    Pane::ChannelLog => {
-                        self.channel_log_images.borrow_mut().remove(&entry.image.id);
-                    }
-                    Pane::MemberList => {
-                        self.member_list_images.borrow_mut().remove(&entry.image.id);
-                    }
-                }
+    pub fn begin_draw<T: 'static>(&self, pane: Pane, window: &mut Window, cx: &mut Context<T>) {
+        self.queue_released(Some(window), cx);
+        self.acknowledge_redraw(pane, window);
+        self.request_release_frame(window, &mut self.released.borrow_mut());
+    }
+
+    fn acknowledge_redraw(&self, pane: Pane, window: &mut Window) {
+        for entry in self.released.borrow_mut().iter_mut() {
+            match pane {
+                Pane::ChannelLog => entry.channel_log_pending = false,
+                Pane::MemberList => entry.member_list_pending = false,
             }
         }
-        released.retain(|entry| {
-            let done = !entry.channel_log_pending && !entry.member_list_pending;
-            if done && entry.used_by_chat {
-                let _ = window.drop_image(entry.image.clone());
-                self.channel_log_atlas.borrow_mut().remove(&entry.image.id);
-                self.member_list_atlas.borrow_mut().remove(&entry.image.id);
-            }
-            !done
-        });
-        self.request_release_frame(window, &mut released);
+        self.begin_pane_render(pane);
+        self.release_unreferenced(window);
     }
 
     fn request_release_frame(&self, window: &mut Window, released: &mut [Released]) {
@@ -616,13 +703,7 @@ impl Avatars {
         }
     }
 
-    pub fn queue_released(
-        &self,
-        log: gpui::EntityId,
-        members: gpui::EntityId,
-        mut window: Option<&mut Window>,
-        cx: &mut Context<ChatWindow>,
-    ) {
+    pub fn queue_released<T: 'static>(&self, mut window: Option<&mut Window>, cx: &mut Context<T>) {
         let mut released = self.released.borrow_mut();
         for (_, thumbnail) in self.cache.borrow_mut().take_released() {
             let image = thumbnail.image;
@@ -632,50 +713,45 @@ impl Avatars {
                 || self.member_list_atlas.borrow().contains_key(&image.id);
             let channel_log_pending = self.channel_log_images.borrow().contains_key(&image.id);
             let member_list_pending = self.member_list_images.borrow().contains_key(&image.id);
-            if used_by_chat && !channel_log_pending && !member_list_pending {
-                if let Some(window) = window.as_deref_mut() {
-                    let _ = window.drop_image(image.clone());
-                    self.channel_log_atlas.borrow_mut().remove(&image.id);
-                    self.member_list_atlas.borrow_mut().remove(&image.id);
-                } else {
-                    released.push(Released {
-                        image,
-                        used_by_chat,
-                        channel_log_pending,
-                        member_list_pending,
-                        frame_requested: false,
-                    });
-                    cx.notify();
-                }
-            } else if used_by_chat {
-                // Notify the panes that recorded this image ID. Their next
-                // render acknowledges release even if the row has scrolled
-                // out of view since it was drawn.
-                if channel_log_pending {
-                    App::notify(cx, log);
-                }
-                if member_list_pending {
-                    App::notify(cx, members);
-                }
-                released.push(Released {
-                    image,
-                    used_by_chat,
-                    channel_log_pending,
-                    member_list_pending,
-                    frame_requested: false,
-                });
+            if !used_by_chat {
+                continue;
             }
+            if !channel_log_pending && !member_list_pending {
+                if let Some(window) = window.as_deref_mut() {
+                    self.drop_image(window, &image);
+                    continue;
+                }
+                // A background completion has no window. The host will
+                // release this image on its next draw.
+                cx.notify();
+            }
+            if channel_log_pending {
+                App::notify(cx, self.log);
+            }
+            if member_list_pending {
+                App::notify(cx, self.members);
+            }
+            released.push(Released {
+                image,
+                channel_log_pending,
+                member_list_pending,
+                frame_requested: false,
+            });
         }
+    }
+
+    fn drop_image(&self, window: &mut Window, image: &Arc<RenderImage>) {
+        let _ = window.drop_image(image.clone());
+        self.channel_log_atlas.borrow_mut().remove(&image.id);
+        self.member_list_atlas.borrow_mut().remove(&image.id);
     }
 
     pub fn release_unreferenced(&self, window: &mut Window) {
         let mut released = self.released.borrow_mut();
         released.retain(|entry| {
             let done = !entry.channel_log_pending && !entry.member_list_pending;
-            if done && entry.used_by_chat {
-                let _ = window.drop_image(entry.image.clone());
-                self.channel_log_atlas.borrow_mut().remove(&entry.image.id);
-                self.member_list_atlas.borrow_mut().remove(&entry.image.id);
+            if done {
+                self.drop_image(window, &entry.image);
             }
             !done
         });
@@ -696,41 +772,6 @@ impl Avatars {
                     .any(|shown| shown == key),
             }
     }
-    #[cfg(test)]
-    pub fn use_fetcher(&mut self, fetcher: Arc<dyn Fetcher>) {
-        if self.fetcher.is_some() {
-            self.fetcher = Some(fetcher.clone());
-        }
-        self.fetcher_override = Some(fetcher);
-    }
-
-    /// Shortens the retry interval (tests); drops the records.
-    #[cfg(test)]
-    pub fn use_retry_after(&mut self, retry_after: std::time::Duration) {
-        let enabled = self.cache.get_mut().enabled();
-        *self.cache.get_mut() = PreviewCache::new(CacheLimits {
-            retry_after,
-            ..cache_limits()
-        });
-        self.cache.get_mut().set_enabled(enabled);
-    }
-
-    #[cfg(test)]
-    pub fn cache(&self) -> std::cell::Ref<'_, AvatarCache> {
-        self.cache.borrow()
-    }
-
-    /// Originals kept and their bytes (tests).
-    #[cfg(test)]
-    pub fn originals(&self) -> (usize, usize) {
-        let originals = self.originals.borrow();
-        (originals.entries.len(), originals.bytes)
-    }
-
-    #[cfg(test)]
-    pub fn waiting_release(&self) -> usize {
-        self.released.borrow().len()
-    }
 }
 
 impl ChatWindow {
@@ -746,7 +787,7 @@ impl ChatWindow {
         };
         let limits = self.avatars.limits;
         while self.media_loads() < MAX_MEDIA_LOADS {
-            let Some(job) = self.avatars.cache.borrow_mut().next_job() else {
+            let Some(job) = self.avatars.rows.cache.borrow_mut().next_job() else {
                 break;
             };
             let (key, cancel, fetcher) = (job.source.clone(), job.cancel.clone(), fetcher.clone());
@@ -794,8 +835,8 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         let key = job.source.clone();
-        let member_avatar = self.avatars.pane_shows_key(Pane::MemberList, &key);
-        let log_avatar = self.avatars.pane_shows_key(Pane::ChannelLog, &key);
+        let member_avatar = self.avatars.rows.pane_shows_key(Pane::MemberList, &key);
+        let log_avatar = self.avatars.rows.pane_shows_key(Pane::ChannelLog, &key);
         self.avatars.originals.get_mut().settle(&key.source);
         let failure = result
             .as_ref()
@@ -803,20 +844,16 @@ impl ChatWindow {
             .map(|error| (error.clone(), SystemTime::now()));
         let finished = self
             .avatars
+            .rows
             .cache
-            .get_mut()
+            .borrow_mut()
             .finish(job, result, Instant::now());
         if finished.applied && !matches!(failure, Some((LoadError::Cancelled, _))) {
             for requester in finished.waiters.into_iter().flatten() {
                 requester.loaded(&key.source, started, failure.clone());
             }
         }
-        self.avatars.queue_released(
-            self.channel_log.entity_id(),
-            self.member_list.entity_id(),
-            None,
-            cx,
-        );
+        self.avatars.rows.queue_released(None, cx);
         if finished.applied {
             // A cached avatar is shown in the channel log and, when one of
             // the selected roster's entries uses it, in that member pane.
@@ -832,14 +869,14 @@ impl ChatWindow {
             let log_avatar_evicted = finished
                 .evicted
                 .iter()
-                .any(|key| self.avatars.pane_needs_release(Pane::ChannelLog, key));
+                .any(|key| self.avatars.rows.pane_needs_release(Pane::ChannelLog, key));
             if log_avatar_evicted {
                 self.redraw_channel_log(cx);
             }
             let member_avatar_evicted = finished
                 .evicted
                 .iter()
-                .any(|key| self.avatars.pane_needs_release(Pane::MemberList, key));
+                .any(|key| self.avatars.rows.pane_needs_release(Pane::MemberList, key));
             if member_avatar_evicted {
                 App::notify(cx, self.member_list.entity_id());
             }
@@ -858,7 +895,7 @@ impl ChatWindow {
             return;
         }
         let now = Instant::now();
-        let Some(due) = self.avatars.cache.get_mut().next_retry(now) else {
+        let Some(due) = self.avatars.rows.cache.borrow_mut().next_retry(now) else {
             return;
         };
         let delay = due.saturating_duration_since(now);
@@ -868,18 +905,19 @@ impl ChatWindow {
                 chat.avatars.retry_wake = None;
                 let due_sources = chat
                     .avatars
+                    .rows
                     .cache
                     .borrow()
                     .retryable_sources(Instant::now());
                 let log_uses = due_sources
                     .iter()
-                    .any(|key| chat.avatars.pane_shows_key(Pane::ChannelLog, key));
+                    .any(|key| chat.avatars.rows.pane_shows_key(Pane::ChannelLog, key));
                 if log_uses {
                     App::notify(cx, chat.channel_log.entity_id());
                 }
                 let should_retry_members = due_sources
                     .iter()
-                    .any(|key| chat.avatars.pane_shows_key(Pane::MemberList, key));
+                    .any(|key| chat.avatars.rows.pane_shows_key(Pane::MemberList, key));
                 if should_retry_members {
                     App::notify(cx, chat.member_list.entity_id());
                 }
@@ -1092,7 +1130,7 @@ mod tests {
         cx.run_until_parked();
         chat.read_with(cx, |chat, _| {
             assert!(!chat.avatars.enabled());
-            assert_eq!(chat.avatars.lookups.get(), 0, "no slot, no lookup");
+            assert_eq!(chat.avatars.rows.lookups.get(), 0, "no slot, no lookup");
             assert_eq!(chat.avatars.cache().records(), 0);
             // Metadata is still recorded, ready for when display is on.
             assert!(chat.state.avatars().current(NetworkId(1), "bob").is_some());
@@ -1239,7 +1277,7 @@ mod tests {
     ) -> Vec<Option<i32>> {
         chat.update(cx, |chat, cx| {
             for &pixels in sizes {
-                chat.avatars.lookup(url, pixels);
+                chat.avatars.rows.lookup(url, pixels);
             }
             chat.pump_avatars(cx);
         });
@@ -1247,7 +1285,7 @@ mod tests {
         chat.update(cx, |chat, _| {
             sizes
                 .iter()
-                .map(|&pixels| match chat.avatars.lookup(url, pixels) {
+                .map(|&pixels| match chat.avatars.rows.lookup(url, pixels) {
                     super::Shown::Image(image) => Some(image.size(0).width.0),
                     _ => None,
                 })
@@ -1440,7 +1478,7 @@ mod tests {
             vec![avatar("bob", Some(BOB)), say("bob", "with avatar")],
         );
         assert!(chat.read_with(cx, |chat, _| {
-            !chat.avatars.channel_log_images.borrow().is_empty()
+            !chat.avatars.rows.channel_log_images.borrow().is_empty()
         }));
         let before = chat.read_with(cx, |chat, cx| {
             (
@@ -1481,9 +1519,10 @@ mod tests {
             ],
         );
         assert!(chat.read_with(cx, |chat, _| {
-            chat.avatars.channel_log_images.borrow().is_empty()
+            chat.avatars.rows.channel_log_images.borrow().is_empty()
                 && chat
                     .avatars
+                    .rows
                     .pane_has_avatar_sources(super::Pane::ChannelLog)
         }));
         let renders = chat.read_with(cx, |chat, cx| chat.channel_log.read(cx).renders);
@@ -1528,15 +1567,15 @@ mod tests {
         };
         let member_key = super::Key { source, pixels: 16 };
         chat.update(cx, |chat, _| {
-            chat.avatars.begin_pane_render(super::Pane::ChannelLog);
-            chat.avatars.begin_pane_render(super::Pane::MemberList);
-            let _ = chat.avatars.lookup_for(
+            chat.avatars.rows.begin_pane_render(super::Pane::ChannelLog);
+            chat.avatars.rows.begin_pane_render(super::Pane::MemberList);
+            let _ = chat.avatars.rows.lookup_for(
                 Some(super::Pane::ChannelLog),
                 "https://avatars.example.com/same",
                 32,
                 None,
             );
-            let _ = chat.avatars.lookup_for(
+            let _ = chat.avatars.rows.lookup_for(
                 Some(super::Pane::MemberList),
                 "https://avatars.example.com/same",
                 16,
@@ -1544,15 +1583,18 @@ mod tests {
             );
             assert!(
                 chat.avatars
+                    .rows
                     .pane_shows_key(super::Pane::ChannelLog, &log_key)
             );
             assert!(
                 chat.avatars
+                    .rows
                     .pane_shows_key(super::Pane::MemberList, &member_key)
             );
             assert!(
                 !chat
                     .avatars
+                    .rows
                     .pane_shows_key(super::Pane::MemberList, &log_key)
             );
         });
@@ -1590,7 +1632,7 @@ mod tests {
         );
         cx.run_until_parked();
         assert!(chat.read_with(cx, |chat, _| {
-            chat.avatars
+            chat.avatars.rows
                 .channel_log_atlas
                 .borrow()
                 .values()
@@ -1625,7 +1667,7 @@ mod tests {
         });
         cx.run_until_parked();
         let visible = chat.read_with(cx, |chat, _| {
-            chat.avatars.pane_shows_nickname(
+            chat.avatars.rows.pane_shows_nickname(
                 super::Pane::MemberList,
                 chat.state.name_rule(NetworkId(1)),
                 "user000",
@@ -1655,6 +1697,7 @@ mod tests {
         chat.update(cx, |chat, cx| {
             for n in 0..10 {
                 chat.avatars
+                    .rows
                     .lookup(&format!("https://avatars.example.com/n/{n}"), 32);
                 let url = format!("https://images.example.com/{n}.png");
                 chat.previews.rows.lookup(
@@ -1741,7 +1784,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(counts(&chat, cx), before, "no chat rows or server lines");
         chat.read_with(cx, |chat, _| {
-            assert_eq!(chat.avatars.lookups.get(), 0);
+            assert_eq!(chat.avatars.rows.lookups.get(), 0);
             assert_eq!(chat.avatars.cache().records(), 0);
             assert!(chat.state.avatars().current(NetworkId(1), "dave").is_some());
             // A stale failure for a request never made changes nothing.
@@ -1819,34 +1862,37 @@ mod tests {
         chat.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
         chat.read_with(cx, |chat, _| {
-            assert_eq!(chat.avatars.defaults_made(), 0, "off: none")
+            assert_eq!(chat.avatars.rows.defaults_made(), 0, "off: none")
         });
 
         set_avatars(&chat, cx, true);
         chat.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
-        let made = chat.read_with(cx, |chat, _| chat.avatars.defaults_made());
+        let made = chat.read_with(cx, |chat, _| chat.avatars.rows.defaults_made());
         // Bob, carol, "me" and dave (failed) at least; one per look.
         assert!((1..=512).contains(&made), "{made}");
         chat.read_with(cx, |chat, _| {
-            let bob = chat.avatars.default_sized("bob", 32);
+            let bob = chat.avatars.rows.default_sized("bob", 32);
             assert!(
-                Arc::ptr_eq(&bob, &chat.avatars.default_sized("bob", 32)),
+                Arc::ptr_eq(&bob, &chat.avatars.rows.default_sized("bob", 32)),
                 "shared"
             );
         });
         chat.read_with(cx, |chat, _| {
-            let large = chat.avatars.default_sized("bob", 96);
+            let large = chat.avatars.rows.default_sized("bob", 96);
             let svg = String::from_utf8(large.bytes().to_vec()).unwrap();
             assert!(svg.contains(r#"width="96" height="96""#), "own size");
-            assert!(Arc::ptr_eq(&large, &chat.avatars.default_sized("bob", 96)));
+            assert!(Arc::ptr_eq(
+                &large,
+                &chat.avatars.rows.default_sized("bob", 96)
+            ));
         });
         // No image is fetched for them.
         assert!(fetcher.calls().iter().all(|url| !url.contains("bob")));
 
         set_avatars(&chat, cx, false);
         chat.read_with(cx, |chat, _| {
-            assert_eq!(chat.avatars.defaults_made(), 0, "released")
+            assert_eq!(chat.avatars.rows.defaults_made(), 0, "released")
         });
     }
 
@@ -1929,7 +1975,7 @@ mod tests {
         let fetched = count(FLAKY);
         chat.read_with(cx, |chat, _| {
             assert!(matches!(
-                chat.avatars.lookup(FLAKY, 32),
+                chat.avatars.rows.lookup(FLAKY, 32),
                 super::Shown::Image(_)
             ));
         });
@@ -1968,7 +2014,7 @@ mod tests {
         assert!(count() >= 1, "the member list starts the first fetch");
         chat.read_with(cx, |chat, _| {
             assert!(
-                chat.avatars.defaults_made() > 0,
+                chat.avatars.rows.defaults_made() > 0,
                 "failure draws the default avatar"
             );
         });
@@ -2003,6 +2049,45 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_shared_image_stays_in_the_atlas_until_both_panes_redraw(cx: &mut TestAppContext) {
+        let fetcher = Arc::new(FakeFetcher::default());
+        let (chat, cx) = open(cx, true, false, &fetcher);
+        events(
+            &chat,
+            cx,
+            vec![
+                Event::Roster(cayenchat_irc_core::RosterEvent::Names {
+                    channel: "#a".into(),
+                    users: crate::support::members(&["me", "bob"]),
+                }),
+                avatar("bob", Some(BOB)),
+                say("bob", "hello"),
+            ],
+        );
+        let (log, rows) = chat.read_with(cx, |chat, _| {
+            (chat.channel_log.clone(), chat.avatars.rows.clone())
+        });
+        // Run both acknowledgements in one update so no automatic redraw
+        // can release the texture between the assertions.
+        log.update_in(cx, |_, window, cx| {
+            let super::Shown::Image(image) =
+                rows.lookup(BOB, pixels_for(SLOT, window.scale_factor()))
+            else {
+                panic!("bob's image was not loaded");
+            };
+            assert!(rows.channel_log_images.borrow().contains_key(&image.id));
+            assert!(rows.member_list_images.borrow().contains_key(&image.id));
+            rows.cache.borrow_mut().forget(|_| true);
+            rows.queue_released(Some(window), cx);
+            rows.acknowledge_redraw(super::Pane::ChannelLog, window);
+            assert!(window.has_image_atlas_entry(&image));
+            rows.acknowledge_redraw(super::Pane::MemberList, window);
+            assert!(!window.has_image_atlas_entry(&image));
+            assert!(rows.released.borrow().is_empty());
+        });
+    }
+
+    #[gpui::test]
     fn evicting_a_log_only_avatar_releases_without_waking_the_member_list(cx: &mut TestAppContext) {
         let fetcher = Arc::new(FakeFetcher::default());
         let (chat, cx) = open(cx, true, false, &fetcher);
@@ -2023,7 +2108,11 @@ mod tests {
             1
         );
         let image = chat.read_with(cx, |chat, _| {
-            match chat.avatars.lookup("https://avatars.example.com/alice", 32) {
+            match chat
+                .avatars
+                .rows
+                .lookup("https://avatars.example.com/alice", 32)
+            {
                 super::Shown::Image(image) => image,
                 _ => panic!("the visible avatar is ready"),
             }
@@ -2041,6 +2130,7 @@ mod tests {
         .unwrap();
         assert!(chat.read_with(cx, |chat, _| {
             chat.avatars
+                .rows
                 .channel_log_sources
                 .borrow()
                 .iter()
@@ -2051,8 +2141,9 @@ mod tests {
         chat.update(cx, |chat, _| {
             chat.state.set_avatar(NetworkId(1), "alice", None);
             chat.avatars
+                .rows
                 .cache
-                .get_mut()
+                .borrow_mut()
                 .forget(|key| key.source == source);
         });
         let log_renders = chat.read_with(cx, |chat, cx| chat.channel_log.read(cx).renders);
@@ -2108,7 +2199,11 @@ mod tests {
         );
         cx.run_until_parked();
         let image = chat.read_with(cx, |chat, _| {
-            match chat.avatars.lookup("https://avatars.example.com/alice", 32) {
+            match chat
+                .avatars
+                .rows
+                .lookup("https://avatars.example.com/alice", 32)
+            {
                 super::Shown::Image(image) => image,
                 _ => panic!("the visible avatar is ready"),
             }
@@ -2131,6 +2226,7 @@ mod tests {
                     .state
                     .item_count(),
                 chat.avatars
+                    .rows
                     .channel_log_images
                     .borrow()
                     .contains_key(&image.id),
@@ -2153,15 +2249,11 @@ mod tests {
         });
         chat.update_in(cx, |chat, window, cx| {
             chat.avatars
+                .rows
                 .cache
-                .get_mut()
+                .borrow_mut()
                 .forget(|key| key.source == source);
-            chat.avatars.queue_released(
-                chat.channel_log.entity_id(),
-                chat.member_list.entity_id(),
-                Some(window),
-                cx,
-            );
+            chat.avatars.rows.queue_released(Some(window), cx);
         });
         assert!(
             !cx.cx.update(|app| {
@@ -2212,8 +2304,8 @@ mod tests {
                 .update(cx, |chat, _, cx| {
                     // Redraws repeat the lookups; only a missing image loads.
                     for _ in 0..3 {
-                        chat.avatars.lookup(ICON, 32);
-                        chat.avatars.lookup(CAROL, 32);
+                        chat.avatars.rows.lookup(ICON, 32);
+                        chat.avatars.rows.lookup(CAROL, 32);
                     }
                     chat.pump_avatars(cx);
                 })
@@ -2521,7 +2613,7 @@ mod tests {
                 .down
                 .store(down, std::sync::atomic::Ordering::SeqCst);
             chat.update(cx, |chat, cx| {
-                chat.avatars.lookup(FLAKY, pixels);
+                chat.avatars.rows.lookup(FLAKY, pixels);
                 chat.pump_avatars(cx);
             });
             cx.run_until_parked();

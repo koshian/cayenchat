@@ -697,12 +697,7 @@ impl ChatWindow {
         });
         if let Some(avatar) = &reload {
             self.avatars.refresh(avatar);
-            self.avatars.queue_released(
-                self.channel_log.entity_id(),
-                self.member_list.entity_id(),
-                None,
-                cx,
-            );
+            self.avatars.rows.queue_released(None, cx);
             self.redraw_channel_log(cx);
             gpui::App::notify(cx, self.member_list.entity_id());
             // The asking window is being updated now; it is told afterwards.

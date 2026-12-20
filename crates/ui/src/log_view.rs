@@ -4,8 +4,8 @@
 //! Each owns what only its log needs: the scroll positions, the rows, the
 //! text selection, the hover and the jump emphasis. A change of that state
 //! redraws that log alone. Rows still use [`ChatWindow`] for messages, settings,
-//! avatars, search and translation. The channel log shares the preview cache
-//! with the host and emits [`ChannelLogEvent`] for loads and user actions.
+//! avatar sources, search and translation. The log shares the preview and
+//! avatar caches with the host and emits events for loads and user actions.
 //!
 //! The window is notified for much that no log shows (menus, member selection,
 //! GPUI's own notifications for hovering over the window's elements), so a
@@ -141,12 +141,14 @@ pub(crate) enum ChannelLogEvent {
     RetryPreview(previews::RowRef, String),
 }
 
+impl EventEmitter<avatars::Queued> for ChannelLog {}
 impl EventEmitter<ChannelLogEvent> for ChannelLog {}
 
 /// The log of the selected conversation or server.
 pub(crate) struct ChannelLog {
     chat: WeakEntity<ChatWindow>,
     previews: Rc<previews::PreviewRows>,
+    avatars: Rc<avatars::AvatarRows>,
     focus: FocusHandle,
     /// A separate scroll position per server or channel.
     pub(crate) lists: HashMap<Selection, LogList>,
@@ -190,10 +192,12 @@ impl ChannelLog {
         chat: &Entity<ChatWindow>,
         focus: FocusHandle,
         previews: Rc<previews::PreviewRows>,
+        avatars: Rc<avatars::AvatarRows>,
     ) -> Self {
         Self {
             chat: chat.downgrade(),
             previews,
+            avatars,
             focus,
             lists: HashMap::new(),
             selection: None,
@@ -437,9 +441,9 @@ impl ChannelLog {
         // that anchor is item_count, even though the list lays out many rows.
         let log = cx.weak_entity();
         let queued = self.previews.queued();
-        let element = chat.update(cx, |chat, cx| {
-            self.build_row(chat, &log, row, true, window, cx)
-        });
+        let avatars_queued = self.avatars.queued();
+        let element = self.build_row(chat.read(cx), &log, row, window.scale_factor(), cx);
+        self.avatars.finish_rows(avatars_queued, window, cx);
         // Wake the host once when the queue becomes nonempty. Completions
         // keep draining it when all shared media slots are busy.
         if !queued && self.previews.queued() {
@@ -450,12 +454,11 @@ impl ChannelLog {
 
     fn build_row(
         &mut self,
-        chat: &mut ChatWindow,
+        chat: &ChatWindow,
         log: &WeakEntity<Self>,
         row: usize,
-        track_avatar_inputs: bool,
-        window: &mut Window,
-        cx: &mut Context<ChatWindow>,
+        scale_factor: f32,
+        cx: &App,
     ) -> AnyElement {
         let theme = theme::current(cx);
         let look = chat.channel_log_look(theme);
@@ -482,17 +485,7 @@ impl ChannelLog {
             ChannelLogRow::Message(index) => match chat.state.selected_channel() {
                 Some(channel) => {
                     let id = channel.id;
-                    self.message_row(
-                        chat,
-                        log,
-                        id,
-                        index,
-                        &style,
-                        window.scale_factor(),
-                        track_avatar_inputs,
-                        window,
-                        cx,
-                    )
+                    self.message_row(chat, log, id, index, &style, scale_factor)
                 }
                 None => self.server_row(chat, log, index, &style),
             },
@@ -615,7 +608,6 @@ impl ChannelLog {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)] // The row, its log, pane and window.
     fn message_row(
         &mut self,
         chat: &ChatWindow,
@@ -624,9 +616,6 @@ impl ChannelLog {
         index: usize,
         style: &LogStyle,
         scale_factor: f32,
-        track_avatar_inputs: bool,
-        window: &mut Window,
-        cx: &mut Context<ChatWindow>,
     ) -> AnyElement {
         // The channel's own colors are in the style's theme.
         let theme = style.theme;
@@ -815,31 +804,33 @@ impl ChannelLog {
                 .into_any_element()
         };
         let avatars_on = chat.avatars_shown(network);
-        if track_avatar_inputs {
-            chat.avatars.record_nickname(
-                avatars::Pane::ChannelLog,
-                chat.state.name_rule(network),
-                &message.sender,
-            );
-        }
+        self.avatars.record_nickname(
+            avatars::Pane::ChannelLog,
+            chat.state.name_rule(network),
+            &message.sender,
+        );
         let avatar =
             (!message.activity && avatars_on && lead == reiwa_group::Lead::Header).then(|| {
-                chat.avatar_slot(
-                    network,
-                    chat.own_avatar_for(network, &message.sender)
-                        .unwrap_or_else(|| {
-                            chat.state
-                                .avatars()
-                                .for_message(
-                                    network,
-                                    &cayenchat_irc_core::text::nickname_key(
-                                        chat.state.name_rule(network),
-                                        &message.sender,
-                                    ),
-                                    message.sequence,
-                                )
-                                .cloned()
-                        }),
+                let avatar = chat
+                    .own_avatar_for(network, &message.sender)
+                    .unwrap_or_else(|| {
+                        chat.state
+                            .avatars()
+                            .for_message(
+                                network,
+                                &cayenchat_irc_core::text::nickname_key(
+                                    chat.state.name_rule(network),
+                                    &message.sender,
+                                ),
+                                message.sequence,
+                            )
+                            .cloned()
+                    });
+                self.avatars.slot(
+                    avatar
+                        .as_deref()
+                        .and_then(|url| chat.avatar_request(network, &message.sender, url)),
+                    avatar.as_deref(),
                     &message.sender,
                     avatars::Pane::ChannelLog,
                     if reiwa {
@@ -848,9 +839,7 @@ impl ChannelLog {
                         avatars::SLOT
                     },
                     scale_factor,
-                    track_avatar_inputs,
-                    window,
-                    cx,
+                    true,
                 )
             });
         // One element for the whole message, so both lines of Reiwa mode
@@ -1180,14 +1169,12 @@ impl Render for ChannelLog {
             self.renders += 1;
         }
         self.previews.begin_draw(window);
-        let (data, selection, background, slice) = chat.update(cx, |chat, cx| {
-            #[cfg(test)]
-            {
-                chat.pane_renders += 1;
-            }
-            chat.avatars
-                .release(avatars::Pane::ChannelLog, window, chat, cx);
-            chat.avatars.begin_pane_render(avatars::Pane::ChannelLog);
+        self.avatars
+            .begin_draw(avatars::Pane::ChannelLog, window, cx);
+        #[cfg(test)]
+        chat.update(cx, |chat, _| chat.pane_renders += 1);
+        let (data, selection, background, slice) = {
+            let chat = chat.read(cx);
             let look = chat.channel_log_look(theme);
             (
                 ChannelData::of(chat),
@@ -1195,7 +1182,7 @@ impl Render for ChannelLog {
                 look.theme.panes.channel_log,
                 chat.wallpapers.channel_log.slice(look.background),
             )
-        });
+        };
         self.drawn = Some(data);
         let this = cx.weak_entity();
         let main = self
