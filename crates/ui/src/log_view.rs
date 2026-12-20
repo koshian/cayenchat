@@ -3,8 +3,8 @@
 //!
 //! Each owns what only its log needs: the scroll positions, the rows, the
 //! text selection, the hover and the jump emphasis. A change of that state
-//! redraws that log alone. Rows still use [`ChatWindow`] for messages, settings,
-//! avatar sources, search and translation. The log shares the preview and
+//! redraws that log alone. The log reads [`ChatWindow`] to prepare the inputs
+//! of each visible row. Its row renderers share the preview and
 //! avatar caches with the host and emits events for loads and user actions.
 //!
 //! The window is notified for much that no log shows (menus, member selection,
@@ -21,6 +21,29 @@
 //! may read or update it through [`ChatWindow`]; listeners that do run later.
 
 use super::*;
+use cayenchat_model::Message;
+
+/// Inputs borrowed or prepared for a single visible line. The log keeps
+/// neither the message nor the host that supplied it.
+struct MessageRow<'a> {
+    channel: ConversationId,
+    message: &'a Message,
+    lead: reiwa_group::Lead,
+    avatars_on: bool,
+    avatar: Option<RowAvatar>,
+    search: log_search::LineSearch,
+    translation: Option<translation::View<'a>>,
+    translatable: bool,
+    auto_phrase: bool,
+    menu_open: bool,
+    i18n: &'a Localizer,
+}
+
+/// A visible slot without a URL shows the nickname's default icon.
+struct RowAvatar {
+    url: Option<Arc<str>>,
+    request: Option<avatar_diagnostics::ImageRequest>,
+}
 
 /// Scrolling within this many messages of the top asks for an older page.
 const OLDER_HISTORY_TRIGGER_ROWS: usize = 5;
@@ -482,30 +505,98 @@ impl ChannelLog {
                     .child(text)
                     .into_any_element()
             }
-            ChannelLogRow::Message(index) => match chat.state.selected_channel() {
-                Some(channel) => {
-                    let id = channel.id;
-                    self.message_row(chat, log, id, index, &style, scale_factor)
+            ChannelLogRow::Message(index) => {
+                if let Some(channel) = chat.state.selected_channel() {
+                    let Some(line) = self.message_input(chat, channel, index, style.reiwa_mode)
+                    else {
+                        return div().into_any_element();
+                    };
+                    self.message_row(log, index, &style, scale_factor, line)
+                } else {
+                    let Some(network) = chat.selected_network_id() else {
+                        return div().into_any_element();
+                    };
+                    let Some(message) = chat.state.server_messages(network).get(index) else {
+                        return div().into_any_element();
+                    };
+                    let search = chat.line_search(&message.text, message.sequence);
+                    self.server_row(log, index, &style, network, message, search)
                 }
-                None => self.server_row(chat, log, index, &style),
-            },
+            }
         }
+    }
+
+    fn message_input<'a>(
+        &self,
+        chat: &'a ChatWindow,
+        channel: &'a cayenchat_model::Conversation,
+        index: usize,
+        reiwa_mode: bool,
+    ) -> Option<MessageRow<'a>> {
+        let message = channel.messages.get(index)?;
+        let network = channel.network;
+        let mapping = chat.state.name_rule(network);
+        let reiwa = reiwa_mode && !message.activity;
+        // The same speaker right below their own line continues it; decided
+        // from the line above as it is now, never stored.
+        let lead = if reiwa {
+            let above = index
+                .checked_sub(1)
+                .and_then(|above| channel.messages.get(above));
+            reiwa_group::lead(above, message, mapping)
+        } else {
+            reiwa_group::Lead::Header
+        };
+        let avatars_on = chat.avatars_shown(network);
+        self.avatars
+            .record_nickname(avatars::Pane::ChannelLog, mapping, &message.sender);
+        let avatar =
+            (!message.activity && avatars_on && lead == reiwa_group::Lead::Header).then(|| {
+                let avatar = chat
+                    .own_avatar_for(network, &message.sender)
+                    .unwrap_or_else(|| {
+                        chat.state
+                            .avatars()
+                            .for_message(
+                                network,
+                                &cayenchat_irc_core::text::nickname_key(mapping, &message.sender),
+                                message.sequence,
+                            )
+                            .cloned()
+                    });
+                let request = avatar
+                    .as_deref()
+                    .and_then(|url| chat.avatar_request(network, &message.sender, url));
+                RowAvatar {
+                    url: avatar,
+                    request,
+                }
+            });
+
+        Some(MessageRow {
+            channel: channel.id,
+            message,
+            lead,
+            avatars_on,
+            avatar,
+            search: chat.line_search(&message.text, message.sequence),
+            translation: chat.translation.view((channel.id, message.sequence)),
+            translatable: chat.translation.ready() && !message.activity,
+            auto_phrase: chat.auto_phrase,
+            menu_open: chat.log_menu.is_some(),
+            i18n: &chat.i18n,
+        })
     }
 
     fn server_row(
         &self,
-        chat: &ChatWindow,
         log: &WeakEntity<Self>,
         index: usize,
         style: &LogStyle,
+        network: NetworkId,
+        message: &Message,
+        search: log_search::LineSearch,
     ) -> AnyElement {
-        let Some(network) = chat.selected_network_id() else {
-            return div().into_any_element();
-        };
-        let Some(message) = chat.state.server_messages(network).get(index) else {
-            return div().into_any_element();
-        };
-        let (found, current) = chat.search_ranges(&message.text, message.sequence);
         let source = Selection::Server(network);
         let row = (LineKind::Message, message.sequence);
         let selected = self
@@ -519,21 +610,13 @@ impl ChannelLog {
             &[],
             &[],
             &[],
-            &found,
-            current,
+            &search.ranges,
+            search.current,
             selected,
             &style.theme,
         );
         let layout = styled.layout().clone();
-        let probe = (!found.is_empty())
-            .then(|| {
-                chat.search_probe_canvas(
-                    message.sequence,
-                    layout.clone(),
-                    found.first().map(|range| range.start),
-                )
-            })
-            .flatten();
+        let probe = search.probe_canvas(&layout, 0);
         let down_layout = layout.clone();
         let (down_text, move_text) = {
             let text: Rc<str> = Rc::from(message.text.as_str());
@@ -610,22 +693,26 @@ impl ChannelLog {
 
     fn message_row(
         &mut self,
-        chat: &ChatWindow,
         log: &WeakEntity<Self>,
-        selected_channel: ConversationId,
         index: usize,
         style: &LogStyle,
         scale_factor: f32,
+        line: MessageRow<'_>,
     ) -> AnyElement {
-        // The channel's own colors are in the style's theme.
+        let MessageRow {
+            channel: selected_channel,
+            message,
+            lead,
+            avatars_on,
+            avatar,
+            mut search,
+            translation,
+            translatable,
+            auto_phrase,
+            menu_open,
+            i18n,
+        } = line;
         let theme = style.theme;
-        let Some(channel) = chat.state.selected_channel() else {
-            return div().into_any_element();
-        };
-        let network = channel.network;
-        let Some(message) = channel.messages.get(index) else {
-            return div().into_any_element();
-        };
         let sequence = message.sequence;
         let urls = message.links.as_slice();
         let preview_row = previews::RowRef {
@@ -673,36 +760,23 @@ impl ChannelLog {
         // wrapped lines return to the left edge of the text column. Reiwa
         // mode shows it on its own first line instead.
         let reiwa = style.reiwa_mode && !message.activity;
-        // The same speaker right below their own line continues it; decided
-        // from the line above as it is now, never stored.
-        let lead = if reiwa {
-            let above = index
-                .checked_sub(1)
-                .and_then(|above| channel.messages.get(above));
-            reiwa_group::lead(above, message, chat.state.name_rule(network))
-        } else {
-            reiwa_group::Lead::Header
-        };
         let prefix = if message.activity || (reiwa && !message.action) {
             String::new()
         } else {
             sender_prefix(message)
         };
         let prefix_len = prefix.len();
-        let (found, found_current) = chat.search_ranges(&message.text, message.sequence);
-        let found: Vec<_> = found
-            .into_iter()
-            .map(|range| compact.shown_range(range))
-            .collect();
-        let first_found_start = found.first().map(|range| range.start);
+        for range in &mut search.ranges {
+            *range = compact.shown_range(range.clone());
+        }
         let styled = styled_log_text(
             &prefix,
             compact.text(),
             &urls,
             &chips,
             &highlights,
-            &found,
-            found_current,
+            &search.ranges,
+            search.current,
             selected_range,
             &style.theme,
         );
@@ -715,7 +789,7 @@ impl ChannelLog {
             .chain(highlights.iter().cloned())
             .collect();
         let styled = match self.phrase_joins.joins(
-            chat.auto_phrase && !message.activity,
+            auto_phrase && !message.activity,
             prefix_len,
             compact.text(),
             &protected,
@@ -726,11 +800,7 @@ impl ChannelLog {
         let layout = styled.layout().clone();
         // While a search jump to this line is unfinished, report where its
         // first match is painted (the layout is only valid once painted).
-        let probe = chat.search_probe_canvas(
-            message.sequence,
-            layout.clone(),
-            first_found_start.map(|start| start + prefix_len),
-        );
+        let probe = search.probe_canvas(&layout, prefix_len);
         let icons = (!chips.is_empty()).then(|| {
             link_icons(
                 layout.clone(),
@@ -752,13 +822,12 @@ impl ChannelLog {
         // Only rows with decoded references pay for the bubble's texts.
         let labels = (!originals.is_empty()).then(|| {
             (
-                chat.i18n.text(Key::CharRefOrigin),
-                chat.i18n.text(Key::CopyOriginalText),
+                i18n.text(Key::CharRefOrigin),
+                i18n.text(Key::CopyOriginalText),
             )
         });
         // While the log menu is open the hover bubbles are left out (a
         // bubble shown already is dropped with them): they would overlap it.
-        let menu_open = chat.log_menu.is_some();
         let styled = if full_urls.is_empty() && originals.is_empty() {
             styled.into_any_element()
         } else if menu_open {
@@ -803,45 +872,21 @@ impl ChannelLog {
                 .tooltip_bridge(tooltip::TOOLTIP_OFFSET.0, tooltip::TOOLTIP_OFFSET.1)
                 .into_any_element()
         };
-        let avatars_on = chat.avatars_shown(network);
-        self.avatars.record_nickname(
-            avatars::Pane::ChannelLog,
-            chat.state.name_rule(network),
-            &message.sender,
-        );
-        let avatar =
-            (!message.activity && avatars_on && lead == reiwa_group::Lead::Header).then(|| {
-                let avatar = chat
-                    .own_avatar_for(network, &message.sender)
-                    .unwrap_or_else(|| {
-                        chat.state
-                            .avatars()
-                            .for_message(
-                                network,
-                                &cayenchat_irc_core::text::nickname_key(
-                                    chat.state.name_rule(network),
-                                    &message.sender,
-                                ),
-                                message.sequence,
-                            )
-                            .cloned()
-                    });
-                self.avatars.slot(
-                    avatar
-                        .as_deref()
-                        .and_then(|url| chat.avatar_request(network, &message.sender, url)),
-                    avatar.as_deref(),
-                    &message.sender,
-                    avatars::Pane::ChannelLog,
-                    if reiwa {
-                        avatars::SLOT * 2.
-                    } else {
-                        avatars::SLOT
-                    },
-                    scale_factor,
-                    true,
-                )
-            });
+        let avatar = avatar.map(|avatar| {
+            self.avatars.slot(
+                avatar.request,
+                avatar.url.as_deref(),
+                &message.sender,
+                avatars::Pane::ChannelLog,
+                if reiwa {
+                    avatars::SLOT * 2.
+                } else {
+                    avatars::SLOT
+                },
+                scale_factor,
+                true,
+            )
+        });
         // One element for the whole message, so both lines of Reiwa mode
         // share the row's alternating background.
         // Only a message line names a speaker to open a conversation with;
@@ -855,7 +900,6 @@ impl ChannelLog {
         // Experimental translation: the button at the right end of the row
         // while the pointer is on it, and the translation under the text.
         let key = (selected_channel, sequence);
-        let translatable = chat.translation.ready() && !message.activity;
         let row = div()
             .w_full()
             .flex()
@@ -1040,25 +1084,14 @@ impl ChannelLog {
                     .flex()
                     .flex_col()
                     .child(text)
-                    .child(self.previews.element(
-                        preview,
-                        index,
-                        preview_row,
-                        &theme,
-                        &chat.i18n,
-                        log,
-                    ))
+                    .child(
+                        self.previews
+                            .element(preview, index, preview_row, &theme, i18n, log),
+                    )
                     .into_any_element(),
             }
         };
-        let body = match Self::translation_row(
-            log,
-            key,
-            chat.translation.view(key),
-            index,
-            theme,
-            &chat.i18n,
-        ) {
+        let body = match Self::translation_row(log, key, translation, index, theme, i18n) {
             Some(translation) => div()
                 .flex_1()
                 .min_w_0()
@@ -1105,10 +1138,8 @@ impl ChannelLog {
         } else {
             row.child(body)
         };
-        row.children(
-            translatable.then(|| Self::translation_button(log, key, index, theme, &chat.i18n)),
-        )
-        .into_any_element()
+        row.children(translatable.then(|| Self::translation_button(log, key, index, theme, i18n)))
+            .into_any_element()
     }
 
     /// The button over the log's lower right corner that scrolls to the
