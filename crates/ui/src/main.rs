@@ -156,7 +156,7 @@ use input::TextInput;
 use ircv3_settings::own_avatar_failure;
 use localization::{Key, Localizer};
 use log_list::LogList;
-use log_view::{ChannelLog, CombinedLog};
+use log_view::{ChannelLog, ChannelLogEvent, CombinedLog};
 use notifier::{DesktopNotification, Notifier};
 use os_text::WindowOsText;
 use session::ServerSession;
@@ -1558,6 +1558,14 @@ impl ChatWindow {
             .window_handle()
             .downcast::<ChatWindow>()
             .expect("the draft belongs to the chat window");
+        cx.subscribe(&this.channel_log, |this, _, event, cx| match event {
+            ChannelLogEvent::Translate((id, sequence)) => {
+                this.press_translation(*id, *sequence, cx)
+            }
+            ChannelLogEvent::RemoveTranslation(key) => this.remove_translation(*key, cx),
+            ChannelLogEvent::RetryPreview(row, link) => this.retry_preview(link, *row, cx),
+        })
+        .detach();
         cx.subscribe(&draft_input, move |this, _, event, cx| {
             match event {
                 draft_input::DraftInputEvent::MultilinePaste(input, text) => {

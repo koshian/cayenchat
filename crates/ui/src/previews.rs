@@ -36,6 +36,7 @@ use native_theme_gpui::widgets::Spinner;
 use crate::{
     ChatWindow,
     localization::{Key, Localizer},
+    log_view::{ChannelLog, ChannelLogEvent},
     theme::Theme,
 };
 
@@ -377,19 +378,19 @@ pub(crate) mod fixture {
     }
 }
 
-impl ChatWindow {
+impl Previews {
     /// A preview below a message: the thumbnail, a box of the full height
     /// while it loads, or one line saying that it loads or why there is no
     /// image. A double-click on the thumbnail opens the link, like on the
     /// text.
-    pub(crate) fn preview_element(
+    pub(crate) fn element(
         &self,
-        link: String,
-        shown: Shown,
+        (link, shown): (String, Shown),
         index: usize,
         row: RowRef,
         theme: &Theme,
-        cx: &mut Context<Self>,
+        i18n: &Localizer,
+        log: &WeakEntity<ChannelLog>,
     ) -> AnyElement {
         let frame = div()
             .id(("message-preview", index))
@@ -405,18 +406,18 @@ impl ChatWindow {
                 .text_xs()
                 .text_color(theme.time)
         };
-        let slot = || spinner_slot(self.previews.spinners.clone(), row.sequence);
+        let slot = || spinner_slot(self.spinners.clone(), row.sequence);
         match shown {
             Shown::Image(preview) => frame
                 .w(px(preview.width))
                 .h(px(preview.height))
                 .cursor_pointer()
                 .child(img(preview.image).size_full())
-                .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                .on_click(move |event, _, cx| {
                     if event.click_count() == 2 {
                         cx.open_url(&link);
                     }
-                }))
+                })
                 .into_any_element(),
             Shown::Pending { slow } => frame
                 .w(px(BOX_HEIGHT as f32 * 4. / 3.))
@@ -435,7 +436,7 @@ impl ChatWindow {
                     true => d.child(slot()),
                     false => d.child(div().size(px(SPINNER_SIZE)).flex_shrink_0()),
                 })
-                .child(self.i18n.text(Key::PreviewLoading))
+                .child(i18n.text(Key::PreviewLoading))
                 .into_any_element(),
             Shown::Failed(error) => {
                 // A failed fetch may work later; the rest is a fact about
@@ -448,22 +449,24 @@ impl ChatWindow {
                         .cursor_pointer()
                         .text_color(theme.panes.log_link)
                         .hover(|style| style.bg(theme.hover_strong))
-                        .child(self.i18n.text(Key::PreviewRetry))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.retry_preview(&link, row, cx);
-                            cx.stop_propagation();
-                        }))
+                        .child(i18n.text(Key::PreviewRetry))
+                        .on_click(ChannelLog::on_action(
+                            log.clone(),
+                            ChannelLogEvent::RetryPreview(row, link),
+                        ))
                 });
                 line(frame)
                     .when(retry.is_some(), |d| d.text_color(theme.warning))
-                    .child(failure_text(&error, &self.i18n))
+                    .child(failure_text(&error, i18n))
                     .children(retry)
                     .into_any_element()
             }
         }
     }
+}
 
-    fn retry_preview(&mut self, link: &str, row: RowRef, cx: &mut Context<Self>) {
+impl ChatWindow {
+    pub(crate) fn retry_preview(&mut self, link: &str, row: RowRef, cx: &mut Context<Self>) {
         let Some(source) = policy::image_link(link) else {
             return;
         };

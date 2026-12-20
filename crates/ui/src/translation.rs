@@ -29,7 +29,8 @@ use cayenchat_translate::{
 use gpui::{prelude::*, *};
 
 use crate::ChatWindow;
-use crate::localization::Key as TextKey;
+use crate::localization::{Key as TextKey, Localizer};
+use crate::log_view::{ChannelLog, ChannelLogEvent};
 use crate::theme::Theme;
 use crate::tooltip::TextTooltip;
 use crate::translate_daemon;
@@ -668,11 +669,6 @@ impl ChatWindow {
         }
     }
 
-    /// Whether a message row offers translation.
-    pub(crate) fn translatable(&self, message: &cayenchat_model::Message) -> bool {
-        self.translation.ready() && !message.activity
-    }
-
     /// The button or the menu item of a message: translate it, cancel the
     /// running translation, or show and hide the finished one.
     pub(crate) fn press_translation(
@@ -761,23 +757,24 @@ impl ChatWindow {
     }
 
     /// The cross of a translated row.
-    fn remove_translation(&mut self, key: Key, cx: &mut Context<Self>) {
+    pub(crate) fn remove_translation(&mut self, key: Key, cx: &mut Context<Self>) {
         if self.translation.remove(key) {
             self.redraw_translations(&[key], cx);
         }
     }
+}
 
+impl ChannelLog {
     /// The right gutter of a row: the button, visible only while the pointer
     /// is on the row (`group_hover` of the row's `message-row` group, drawn
     /// without any state change). It is always as wide, so it never covers
     /// the text.
     pub(crate) fn translation_button(
-        &self,
-        id: ConversationId,
-        sequence: u64,
+        log: &WeakEntity<Self>,
+        key: Key,
         index: usize,
         theme: Theme,
-        cx: &mut Context<Self>,
+        i18n: &Localizer,
     ) -> Div {
         // The gutter has no height of its own, so the button never makes a
         // one-line row taller.
@@ -810,33 +807,32 @@ impl ChatWindow {
                             .text_color(theme.text_secondary),
                     )
                     .tooltip({
-                        let label: SharedString = self.i18n.text(TextKey::TranslateButton).into();
+                        let label: SharedString = i18n.text(TextKey::TranslateButton).into();
                         move |_, cx| cx.new(|_| TextTooltip(label.clone())).into()
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.press_translation(id, sequence, cx);
-                        cx.stop_propagation();
-                    })),
+                    .on_click(Self::on_action(
+                        log.clone(),
+                        ChannelLogEvent::Translate(key),
+                    )),
             )
     }
 
     /// The translation under a row, if it has one.
     pub(crate) fn translation_row(
-        &self,
-        id: ConversationId,
-        sequence: u64,
+        log: &WeakEntity<Self>,
+        key: Key,
+        view: Option<View<'_>>,
         index: usize,
         theme: Theme,
-        cx: &mut Context<Self>,
+        i18n: &Localizer,
     ) -> Option<Stateful<Div>> {
-        let key = (id, sequence);
-        let (text, color) = match self.translation.view(key)? {
-            View::Pending => (self.i18n.text(TextKey::TranslationPending), theme.time),
+        let (text, color) = match view? {
+            View::Pending => (i18n.text(TextKey::TranslationPending), theme.time),
             View::Text(text) => (
                 display::shown_line(&display::strip_formatting(text), Some(SHOWN_LIMIT)),
                 theme.time,
             ),
-            View::Failed(failure) => (self.i18n.text_named(failure.text_key().0), theme.warning),
+            View::Failed(failure) => (i18n.text_named(failure.text_key().0), theme.warning),
         };
         Some(
             div()
@@ -853,15 +849,16 @@ impl ChatWindow {
                 .child(
                     div()
                         .id(("translation-close", index))
+                        .debug_selector(move || format!("translation-close-{index}"))
                         .flex_shrink_0()
                         .px_1()
                         .cursor_pointer()
                         .hover(|style| style.bg(theme.hover_strong))
                         .child("×")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.remove_translation(key, cx);
-                            cx.stop_propagation();
-                        })),
+                        .on_click(Self::on_action(
+                            log.clone(),
+                            ChannelLogEvent::RemoveTranslation(key),
+                        )),
                 ),
         )
     }

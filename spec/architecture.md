@@ -1028,9 +1028,13 @@ The two logs are views with their own state (#1507, `ui` `log_view.rs`):
 `ChannelLog` keeps the scroll positions, the text selection, the URL hover, the
 jump emphasis and the row caches, `CombinedLog` its list and rows. A change of
 that state (a selection drag, a hover, the emphasis fading, a finished preview,
-a scroll) notifies only that view, so the other panes stay cached. Messages,
-settings and everything else a row shows stay in the chat window: rows are
-built in its context. A notification of the window alone redraws no log,
+a scroll) notifies only that view, so the other panes stay cached. The window
+still supplies the messages, settings, translation state and preview cache.
+The channel log emits `ChannelLogEvent` when the user presses the translation
+button, closes a translation or retries a preview. Events identify the drawn
+message by its conversation and sequence. The window handles them after the
+log update, so it can invalidate the affected row's measured height.
+A notification of the window alone redraws no log,
 because much of what notifies it (menus, the member selection, GPUI's hover
 over the window's own elements) shows in none. A log redraws when what it
 compares with its last draw differs, and each value is of what that log shows

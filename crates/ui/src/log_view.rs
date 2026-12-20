@@ -5,7 +5,8 @@
 //! text selection, the hover and the jump emphasis. A change of that state
 //! redraws that log alone. Everything else a row shows (messages, settings,
 //! images, search, translation) stays in [`ChatWindow`]; rows are built in its
-//! context.
+//! context. Translation and preview retry clicks emit [`ChannelLogEvent`]
+//! with the identity of the message that was drawn.
 //!
 //! The window is notified for much that no log shows (menus, member selection,
 //! GPUI's own notifications for hovering over the window's elements), so a
@@ -122,6 +123,17 @@ impl CombinedData {
     }
 }
 
+/// A click belongs to the message that was drawn, even if its list index
+/// has since changed. The host owns translation jobs and the preview cache.
+#[derive(Clone)]
+pub(crate) enum ChannelLogEvent {
+    Translate(translation::Key),
+    RemoveTranslation(translation::Key),
+    RetryPreview(previews::RowRef, String),
+}
+
+impl EventEmitter<ChannelLogEvent> for ChannelLog {}
+
 /// The log of the selected conversation or server.
 pub(crate) struct ChannelLog {
     chat: WeakEntity<ChatWindow>,
@@ -153,6 +165,16 @@ pub(crate) struct ChannelLog {
 }
 
 impl ChannelLog {
+    pub(crate) fn on_action(
+        log: WeakEntity<Self>,
+        action: ChannelLogEvent,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        move |_, _, cx| {
+            let _ = log.update(cx, |_, cx| cx.emit(action.clone()));
+            cx.stop_propagation();
+        }
+    }
+
     /// `focus` is the focus of the log's frame, which a selection takes.
     pub(crate) fn new(
         chat: &Entity<ChatWindow>,
@@ -578,17 +600,15 @@ impl ChannelLog {
         };
         let sequence = message.sequence;
         let urls = message.links.as_slice();
+        let preview_row = previews::RowRef {
+            selection: Selection::Channel(selected_channel),
+            sequence,
+        };
         // Channel activity lines stay text-only.
         let preview = if message.activity {
             None
         } else {
-            chat.previews.lookup(
-                urls,
-                previews::RowRef {
-                    selection: Selection::Channel(selected_channel),
-                    sequence: message.sequence,
-                },
-            )
+            chat.previews.lookup(urls, preview_row)
         };
         // A request that is not yet known to be an image shows no preview but
         // still starts its load.
@@ -809,7 +829,8 @@ impl ChannelLog {
             .and_then(|(_, _, started)| reveal_strength(started.elapsed()));
         // Experimental translation: the button at the right end of the row
         // while the pointer is on it, and the translation under the text.
-        let translatable = chat.translatable(message);
+        let key = (selected_channel, sequence);
+        let translatable = chat.translation.ready() && !message.activity;
         let row = div()
             .w_full()
             .flex()
@@ -986,27 +1007,31 @@ impl ChannelLog {
                 }));
             match preview {
                 None => text.into_any_element(),
-                Some((link, shown)) => div()
+                Some(preview) => div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
                     .child(text)
-                    .child(chat.preview_element(
-                        link,
-                        shown,
+                    .child(chat.previews.element(
+                        preview,
                         index,
-                        previews::RowRef {
-                            selection: Selection::Channel(selected_channel),
-                            sequence,
-                        },
+                        preview_row,
                         &theme,
-                        cx,
+                        &chat.i18n,
+                        log,
                     ))
                     .into_any_element(),
             }
         };
-        let body = match chat.translation_row(selected_channel, sequence, index, theme, cx) {
+        let body = match Self::translation_row(
+            log,
+            key,
+            chat.translation.view(key),
+            index,
+            theme,
+            &chat.i18n,
+        ) {
             Some(translation) => div()
                 .flex_1()
                 .min_w_0()
@@ -1054,8 +1079,7 @@ impl ChannelLog {
             row.child(body)
         };
         row.children(
-            translatable
-                .then(|| chat.translation_button(selected_channel, sequence, index, theme, cx)),
+            translatable.then(|| Self::translation_button(log, key, index, theme, &chat.i18n)),
         )
         .into_any_element()
     }
