@@ -139,8 +139,9 @@ and, when enabled, binds only to IPv4 loopback. `GET /api/snapshot` returns the
 current values a subscriber of the [common stream](chat-stream.md) (D128)
 receives on subscription: the host opens a short subscription on `AppState`,
 takes its sync (the first conversations carry members and lines) and closes it,
-and the JSON is written from that sync by a `stream::Replica` on a background
-executor. There is no snapshot model of the server's own, and the stream's
+and a background executor applies it with `stream::ChatStateSync` to a fresh
+`app::ChatState`. Only a completed sync can be encoded as JSON.
+There is no snapshot model of the server's own, and the stream's
 bounds and its rule that a conversation is sent only with its network apply.
 The stream names a network by its connection host, so the host replaces the name
 with the profile's display name, or `Network` when none is set. Configuration,
@@ -204,8 +205,8 @@ the stream the snapshot is the first sync of. Its parts:
   wakes it) to each conversation that appears after the sync, so a joined
   channel or a new private chat carries members and lines like the first 16;
   past that limit it is listed without them.
-- **Connection** (HTTP thread): a `stream::Replica`, the code the desktop's
-  copy uses, applies the items in order. When what it holds changes it writes
+- **Connection** (HTTP thread): each connection applies items in order to its
+  own `ChatState` with `ChatStateSync`. When the public values change it writes
   one `snapshot` event whose `data` is the same JSON as `GET /api/snapshot`
   (the one `snapshot::encode`, capped at 8 MiB). An unchanged value is not sent
   again; `: keep-alive` comments are sent every 20 s; the first line sets

@@ -22,7 +22,7 @@
 //! once and [`AppState::poll_subscription`](crate::AppState::poll_subscription)
 //! says the subscription is over (`None`), as it does for one that was
 //! closed. The consumer then syncs again with a new subscription. A
-//! [`Replica`] is the subscriber side: the same code for any consumer.
+//! [`ChatStateSync`] applies deliveries to the consumer’s [`ChatState`].
 //!
 //! The rules that change the shared values (the member list, the retained
 //! lines) are single functions in [`crate`]; the state and every replica
@@ -34,7 +34,7 @@ use cayenchat_model::{
     Conversation, ConversationId, ConversationKind, Member, MemberChange, Message, NetworkId,
 };
 
-use crate::{ConnectionStatus, apply_member_change, set_private_identity, set_shown_topic};
+use crate::{ChatState, ConnectionStatus};
 
 /// Subscriptions open at once.
 pub const MAX_SUBSCRIPTIONS: usize = 8;
@@ -68,7 +68,7 @@ pub struct Scope {
     /// Where a previous replica's lines of each conversation ended: the later
     /// of its last held line and the last line it was told it left out, else 0
     /// (it held a conversation that had no lines). The host compares these cursors with
-    /// its retained logs during resync ([`Replica::resume_points`]).
+    /// its retained logs during resync ([`ChatState::resume_points`]).
     pub resume_after: HashMap<ConversationId, u64>,
 }
 
@@ -624,186 +624,23 @@ impl SyncBuilder {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-struct Held {
-    networks: HashMap<NetworkId, NetworkInfo>,
-    network_order: Vec<NetworkId>,
-    conversations: HashMap<ConversationId, Followed>,
-    /// The order the conversations arrived in, which is the source's.
-    conversation_order: Vec<ConversationId>,
-}
-
-#[derive(Clone, Debug)]
-struct Followed {
-    info: ConversationInfo,
-    /// `None` while the conversation is not in the detail scope.
-    members: Option<Vec<Member>>,
-    lines: Option<Vec<Message>>,
-    omitted_before: Option<u64>,
-    history_gap: bool,
-}
-
-impl Held {
-    fn set(&mut self, value: Value) {
-        match value {
-            Value::Network(info) => {
-                let reorder = self
-                    .networks
-                    .get(&info.id)
-                    .is_none_or(|current| current.position != info.position);
-                let id = info.id;
-                self.networks.insert(info.id, info);
-                if reorder {
-                    if !self.network_order.contains(&id) {
-                        self.network_order.push(id);
-                    }
-                    self.network_order.sort_by_key(|id| {
-                        self.networks
-                            .get(id)
-                            .map_or(usize::MAX, |network| network.position)
-                    });
-                }
-            }
-            Value::Conversation(info) => {
-                if !self.networks.contains_key(&info.network) {
-                    // A conversation never stands without its network.
-                    return;
-                }
-                if !self.conversations.contains_key(&info.id) {
-                    self.conversation_order.push(info.id);
-                }
-                self.conversations
-                    .entry(info.id)
-                    .and_modify(|held| {
-                        let held = &mut held.info;
-                        match &info.kind {
-                            ConversationKind::Private { peer_key } => {
-                                set_private_identity(
-                                    &mut held.kind,
-                                    &mut held.name,
-                                    peer_key,
-                                    &info.name,
-                                );
-                            }
-                            _ => {
-                                held.kind = info.kind.clone();
-                                held.name.clone_from(&info.name);
-                            }
-                        }
-                        set_shown_topic(&mut held.topic, &info.topic);
-                        held.joined = info.joined;
-                        held.mode_label.clone_from(&info.mode_label);
-                    })
-                    .or_insert(Followed {
-                        info,
-                        members: None,
-                        lines: None,
-                        omitted_before: None,
-                        history_gap: false,
-                    });
-            }
-            Value::Members {
-                conversation,
-                members,
-            } => {
-                if let Some(held) = self.conversations.get_mut(&conversation) {
-                    held.members = Some(members);
-                }
-            }
-            Value::Lines {
-                conversation,
-                lines,
-                omitted_before,
-                history_gap,
-            } => {
-                if let Some(held) = self.conversations.get_mut(&conversation) {
-                    held.lines = Some(lines);
-                    held.omitted_before = omitted_before;
-                    held.history_gap = history_gap;
-                }
-            }
-        }
-    }
-
-    fn change(&mut self, change: Change) {
-        match change {
-            Change::Set(value) => self.set(value),
-            Change::NetworkAdded(info) => self.set(Value::Network(info)),
-            Change::ConversationAdded(info) => self.set(Value::Conversation(info)),
-            Change::NetworkRemoved(id) => {
-                self.networks.remove(&id);
-                self.network_order.retain(|network| *network != id);
-                self.conversations.retain(|_, held| held.info.network != id);
-                self.conversation_order
-                    .retain(|conversation| self.conversations.contains_key(conversation));
-            }
-            Change::ConversationRemoved(id) => {
-                self.conversations.remove(&id);
-                self.conversation_order
-                    .retain(|conversation| *conversation != id);
-            }
-            Change::Member {
-                conversation,
-                change,
-            } => {
-                if let Some(members) = self
-                    .conversations
-                    .get_mut(&conversation)
-                    .and_then(|held| held.members.as_mut())
-                {
-                    apply_member_change(members, &change);
-                }
-            }
-            Change::Lines {
-                conversation,
-                from,
-                to,
-                lines,
-            } => {
-                if let Some(held) = self
-                    .conversations
-                    .get_mut(&conversation)
-                    .and_then(|held| held.lines.as_mut())
-                {
-                    crate::replace_lines(held, from, to, lines);
-                }
-            }
-            Change::Trimmed {
-                conversation,
-                before,
-            } => {
-                if let Some(held) = self
-                    .conversations
-                    .get_mut(&conversation)
-                    .and_then(|held| held.lines.as_mut())
-                {
-                    crate::drop_lines_before(held, before);
-                }
-            }
-        }
-    }
-}
-
-/// A subscriber's copy of the shared values, kept by applying what a
-/// subscription delivers. Desktop tests and any other consumer use this one
-/// code, so that what they hold can be compared with the state itself.
+/// The receiving side of one subscription. Pass the same ChatState on
+/// each delivery. Only the unfinished sync is stored here.
 #[derive(Debug, Default)]
-pub struct Replica {
+pub struct ChatStateSync {
     subscription: Option<SubscriptionId>,
     latest_subscription: Option<SubscriptionId>,
-    held: Held,
-    /// A sync being received: its values replace `held` when it ends.
-    staging: Option<Held>,
+    staging: Option<Box<ChatState>>,
     omitted: Omitted,
     lagged: bool,
 }
 
-impl Replica {
+impl ChatStateSync {
     /// Applies an item of subscription `from`. Items of any subscription
     /// but the one being followed (the one whose sync began last) are
     /// ignored. A change before the sync ended cannot come from a correct
     /// subscription (its queue holds the sync first); it ends this one.
-    pub fn feed(&mut self, from: SubscriptionId, item: Item) {
+    pub fn feed(&mut self, chat: &mut ChatState, from: SubscriptionId, item: Item) {
         match item {
             Item::SyncBegin(id)
                 if id == from && self.latest_subscription.is_none_or(|latest| id > latest) =>
@@ -811,18 +648,18 @@ impl Replica {
                 // A new sync supersedes one that never ended.
                 self.subscription = Some(id);
                 self.latest_subscription = Some(id);
-                self.staging = Some(Held::default());
+                self.staging = Some(Box::new(chat.staging()));
                 self.lagged = false;
             }
             Item::SyncBegin(_) => {}
             _ if self.subscription != Some(from) => {}
             Item::Value(value) => match self.staging.as_mut() {
                 Some(staging) => staging.set(value),
-                None => self.held.set(value),
+                None => chat.set(value),
             },
             Item::SyncEnd(omitted) => {
                 if let Some(staging) = self.staging.take() {
-                    self.held = staging;
+                    *chat = *staging;
                     self.omitted = omitted;
                 }
             }
@@ -830,7 +667,7 @@ impl Replica {
                 if self.staging.is_some() {
                     self.cut_off();
                 } else {
-                    self.held.change(change);
+                    chat.change(change);
                 }
             }
         }
@@ -864,6 +701,11 @@ impl Replica {
         self.subscription = None;
     }
 
+    /// The current subscription has completed its initial sync.
+    pub fn is_ready(&self) -> bool {
+        self.subscription.is_some() && self.staging.is_none()
+    }
+
     /// A sync has begun and not ended.
     pub fn is_syncing(&self) -> bool {
         self.staging.is_some()
@@ -878,75 +720,6 @@ impl Replica {
     /// whose sync omitted something is not complete.
     pub fn omitted(&self) -> Omitted {
         self.omitted
-    }
-
-    pub fn networks(&self) -> impl Iterator<Item = &NetworkInfo> {
-        self.held
-            .network_order
-            .iter()
-            .filter_map(|id| self.held.networks.get(id))
-    }
-
-    pub fn conversations(&self) -> impl Iterator<Item = &ConversationInfo> {
-        self.held
-            .conversation_order
-            .iter()
-            .filter_map(|id| self.held.conversations.get(id))
-            .map(|held| &held.info)
-    }
-
-    pub fn conversation(&self, id: ConversationId) -> Option<&ConversationInfo> {
-        self.held.conversations.get(&id).map(|held| &held.info)
-    }
-
-    /// The members of a detail conversation.
-    pub fn members(&self, id: ConversationId) -> Option<&[Member]> {
-        self.held.conversations.get(&id)?.members.as_deref()
-    }
-
-    /// The retained lines of a detail conversation that this replica holds.
-    pub fn lines(&self, id: ConversationId) -> Option<&[Message]> {
-        self.held.conversations.get(&id)?.lines.as_deref()
-    }
-
-    /// Where this replica's lines of each detail conversation end, for the
-    /// next [`AppState::subscribe`] call's [`Scope::resume_after`]: the newer
-    /// of its last line and the last line it was told was left out (a
-    /// conversation it asked no lines of); 0 for one that had none at all.
-    pub fn resume_points(&self) -> HashMap<ConversationId, u64> {
-        self.held
-            .conversations
-            .iter()
-            .filter_map(|(id, held)| {
-                let lines = held.lines.as_ref()?;
-                // An older line confirmed later (a send that was left out)
-                // may sit below what was left out: never step back.
-                let end = lines
-                    .last()
-                    .map(|line| line.sequence)
-                    .into_iter()
-                    .chain(held.omitted_before)
-                    .max()
-                    .unwrap_or(0);
-                Some((*id, end))
-            })
-            .collect()
-    }
-
-    /// The sequence of the newest older retained line the host has that this
-    /// replica was not given, if any.
-    pub fn omitted_before(&self, id: ConversationId) -> Option<u64> {
-        self.held.conversations.get(&id)?.omitted_before
-    }
-
-    /// Whether a resync's retained lines had no overlap with the lines held
-    /// before it. This distinguishes a lost interval from an ordinary sync
-    /// that omitted older retained lines due to its count limit.
-    pub fn history_gap(&self, id: ConversationId) -> bool {
-        self.held
-            .conversations
-            .get(&id)
-            .is_some_and(|held| held.history_gap)
     }
 }
 
@@ -1024,7 +797,7 @@ impl crate::AppState {
     /// Takes up to `limit` items waiting for `subscription`, oldest first.
     /// `Some` of nothing: the subscription is live and has no news. `None`:
     /// it is over (cut off for falling behind, closed, or not open): feed
-    /// that to [`Replica::ended`] or sync again.
+    /// that to [`ChatStateSync::ended`] or sync again.
     pub fn poll_subscription(
         &mut self,
         subscription: SubscriptionId,
@@ -1314,10 +1087,22 @@ mod tests {
         );
     }
 
-    fn drain(state: &mut crate::AppState, id: SubscriptionId, replica: &mut Replica) {
+    #[derive(Default)]
+    struct Receiver {
+        chat: ChatState,
+        sync: ChatStateSync,
+    }
+
+    impl Receiver {
+        fn feed(&mut self, id: SubscriptionId, item: Item) {
+            self.sync.feed(&mut self.chat, id, item);
+        }
+    }
+
+    fn drain(state: &mut crate::AppState, id: SubscriptionId, replica: &mut Receiver) {
         match state.poll_subscription(id, usize::MAX) {
             Some(items) => items.into_iter().for_each(|item| replica.feed(id, item)),
-            None => replica.ended(id),
+            None => replica.sync.ended(id),
         }
     }
 
@@ -1331,7 +1116,7 @@ mod tests {
                 ..Scope::default()
             })
             .unwrap();
-        let mut first_replica = Replica::default();
+        let mut first_replica = Receiver::default();
         // Leave the initial snapshot queued while the desktop event path runs.
         let second = state
             .subscribe(&Scope {
@@ -1340,7 +1125,7 @@ mod tests {
                 ..Scope::default()
             })
             .unwrap();
-        let mut second_replica = Replica::default();
+        let mut second_replica = Receiver::default();
 
         apply(
             &mut state,
@@ -1404,18 +1189,23 @@ mod tests {
         drain(&mut state, first, &mut first_replica);
         drain(&mut state, second, &mut second_replica);
         for replica in [&first_replica, &second_replica] {
-            assert!(replica.conversation(CHANNEL).unwrap().joined);
+            assert!(replica.chat.is_active_channel(CHANNEL));
             assert_eq!(
-                replica.conversation(CHANNEL).unwrap().topic,
+                replica.chat.conversation(CHANNEL).unwrap().topic,
                 "current topic"
             );
             assert_eq!(
-                replica.conversation(CHANNEL).unwrap().mode_label.as_deref(),
+                replica
+                    .chat
+                    .conversation(CHANNEL)
+                    .unwrap()
+                    .mode_label
+                    .as_deref(),
                 Some("+nt")
             );
-            assert_eq!(replica.members(CHANNEL).unwrap()[0].nickname, "alice");
-            assert_eq!(replica.lines(CHANNEL).unwrap().len(), 1);
-            assert_eq!(replica.lines(CHANNEL).unwrap()[0].text, "hello");
+            assert_eq!(replica.chat.members(CHANNEL).unwrap()[0].nickname, "alice");
+            assert_eq!(replica.chat.lines(CHANNEL).unwrap().len(), 1);
+            assert_eq!(replica.chat.lines(CHANNEL).unwrap()[0].text, "hello");
         }
         let host_lines = &state.conversation(CHANNEL).unwrap().messages;
         assert_eq!(host_lines.len(), 1);
@@ -1426,11 +1216,11 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            keys(first_replica.lines(CHANNEL).unwrap()),
+            keys(first_replica.chat.lines(CHANNEL).unwrap()),
             keys(host_lines)
         );
         assert_eq!(
-            keys(second_replica.lines(CHANNEL).unwrap()),
+            keys(second_replica.chat.lines(CHANNEL).unwrap()),
             keys(host_lines)
         );
     }
@@ -1439,15 +1229,15 @@ mod tests {
     fn a_followed_roster_tracks_roles_and_renames_until_removal() {
         let mut state = state();
         let sub = state.subscribe(&Scope::default()).unwrap();
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         drain(&mut state, sub, &mut replica);
-        assert!(replica.conversation(CHANNEL).is_some());
-        assert!(replica.members(CHANNEL).is_none());
-        assert!(replica.lines(CHANNEL).is_none());
+        assert!(replica.chat.conversation(CHANNEL).is_some());
+        assert!(replica.chat.members(CHANNEL).is_none());
+        assert!(replica.chat.lines(CHANNEL).is_none());
         assert!(state.follow(sub, CHANNEL, MAX_SYNC_LINES));
         drain(&mut state, sub, &mut replica);
-        assert!(replica.members(CHANNEL).unwrap().is_empty());
-        assert!(replica.lines(CHANNEL).unwrap().is_empty());
+        assert!(replica.chat.members(CHANNEL).unwrap().is_empty());
+        assert!(replica.chat.lines(CHANNEL).unwrap().is_empty());
 
         state.set_members_for(
             NETWORK,
@@ -1465,23 +1255,23 @@ mod tests {
         );
         drain(&mut state, sub, &mut replica);
         assert_eq!(
-            replica.members(CHANNEL).unwrap(),
+            replica.chat.members(CHANNEL).unwrap(),
             state.conversation(CHANNEL).unwrap().members
         );
-        assert!(replica.members(CHANNEL).unwrap()[0].operator);
+        assert!(replica.chat.members(CHANNEL).unwrap()[0].operator);
         state.member_renamed_for(NETWORK, CHANNEL, "bob", "carol");
         drain(&mut state, sub, &mut replica);
         assert_eq!(
-            replica.members(CHANNEL).unwrap(),
+            replica.chat.members(CHANNEL).unwrap(),
             state.conversation(CHANNEL).unwrap().members
         );
-        assert_eq!(replica.members(CHANNEL).unwrap()[0].nickname, "carol");
+        assert_eq!(replica.chat.members(CHANNEL).unwrap()[0].nickname, "carol");
 
         assert_eq!(state.remove_channel(CHANNEL), Some(NETWORK));
         drain(&mut state, sub, &mut replica);
-        assert!(replica.conversation(CHANNEL).is_none());
-        assert!(replica.members(CHANNEL).is_none());
-        assert!(replica.lines(CHANNEL).is_none());
+        assert!(replica.chat.conversation(CHANNEL).is_none());
+        assert!(replica.chat.members(CHANNEL).is_none());
+        assert!(replica.chat.lines(CHANNEL).is_none());
     }
 
     #[test]
@@ -1494,7 +1284,7 @@ mod tests {
             .private_conversation_with_id(NETWORK, "bob", "Bob", private)
             .unwrap();
         let subscription = state.subscribe(&Scope::default()).unwrap();
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         drain(&mut state, subscription, &mut replica);
 
         state.rename_private_id(NETWORK, private, "Robert");
@@ -1503,13 +1293,13 @@ mod tests {
 
         for info in [CHANNEL, private] {
             let host = state.conversation(info).unwrap();
-            let held = replica.conversation(info).unwrap();
+            let held = replica.chat.conversation(info).unwrap();
             assert_eq!(
                 (&held.kind, &held.name, &held.topic),
                 (&host.kind, &host.name, &host.topic)
             );
         }
-        assert_eq!(replica.conversation(private).unwrap().name, "Robert");
+        assert_eq!(replica.chat.conversation(private).unwrap().name, "Robert");
     }
 
     #[test]
@@ -1529,7 +1319,7 @@ mod tests {
                 ..Scope::default()
             })
             .unwrap();
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         drain(&mut state, subscription, &mut replica);
 
         assert_eq!(state.conversation(CHANNEL).unwrap().messages.len(), before);
@@ -1538,11 +1328,17 @@ mod tests {
                 .poll_subscription(subscription, usize::MAX)
                 .is_some_and(|items| items.is_empty())
         );
-        assert!(replica.conversation(CHANNEL).unwrap().joined);
-        assert_eq!(replica.conversation(CHANNEL).unwrap().topic, "already set");
-        assert_eq!(replica.members(CHANNEL).unwrap()[0].nickname, "alice");
-        assert_eq!(replica.lines(CHANNEL).unwrap()[0].text, "already retained");
-        assert_eq!(replica.omitted_before(CHANNEL), None);
+        assert!(replica.chat.is_active_channel(CHANNEL));
+        assert_eq!(
+            replica.chat.conversation(CHANNEL).unwrap().topic,
+            "already set"
+        );
+        assert_eq!(replica.chat.members(CHANNEL).unwrap()[0].nickname, "alice");
+        assert_eq!(
+            replica.chat.lines(CHANNEL).unwrap()[0].text,
+            "already retained"
+        );
+        assert_eq!(replica.chat.omitted_before(CHANNEL), None);
     }
 
     #[test]
@@ -1566,13 +1362,13 @@ mod tests {
         }
         let omitted = ConversationId(2_001);
         let subscription = state.subscribe(&Scope::default()).unwrap();
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         drain(&mut state, subscription, &mut replica);
-        assert!(replica.conversation(omitted).is_none());
+        assert!(replica.chat.conversation(omitted).is_none());
 
         state.set_topic(NetworkId(3), "#room2001", "after follow");
         state.unsubscribe(subscription);
-        replica.disconnected();
+        replica.sync.disconnected();
         let selected = state
             .subscribe(&Scope {
                 detail: vec![omitted],
@@ -1581,13 +1377,19 @@ mod tests {
             })
             .unwrap();
         drain(&mut state, selected, &mut replica);
-        assert_eq!(replica.conversation(omitted).unwrap().name, "#room2001");
-        assert_eq!(replica.conversation(omitted).unwrap().topic, "after follow");
-        assert!(replica.lines(omitted).unwrap().is_empty());
+        assert_eq!(
+            replica.chat.conversation(omitted).unwrap().name,
+            "#room2001"
+        );
+        assert_eq!(
+            replica.chat.conversation(omitted).unwrap().topic,
+            "after follow"
+        );
+        assert!(replica.chat.lines(omitted).unwrap().is_empty());
         state.set_topic(NetworkId(3), "#room2001", "live after sync");
         drain(&mut state, selected, &mut replica);
         assert_eq!(
-            replica.conversation(omitted).unwrap().topic,
+            replica.chat.conversation(omitted).unwrap().topic,
             "live after sync"
         );
     }
@@ -1605,7 +1407,7 @@ mod tests {
                 ..Scope::default()
             })
             .unwrap();
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         drain(&mut state, subscription, &mut replica);
 
         assert!(
@@ -1615,10 +1417,72 @@ mod tests {
         );
         state.append_conversation_activity(CHANNEL, "new line".into());
         drain(&mut state, subscription, &mut replica);
-        assert_eq!(replica.lines(CHANNEL).unwrap().len(), 1);
-        assert_eq!(replica.lines(CHANNEL).unwrap()[0].text, "new line");
-        assert!(!replica.conversation(CHANNEL).unwrap().joined);
-        assert!(replica.conversation(CHANNEL).unwrap().topic.is_empty());
+        assert_eq!(replica.chat.lines(CHANNEL).unwrap().len(), 1);
+        assert_eq!(replica.chat.lines(CHANNEL).unwrap()[0].text, "new line");
+        assert!(!replica.chat.is_active_channel(CHANNEL));
+        assert!(replica.chat.conversation(CHANNEL).unwrap().topic.is_empty());
+    }
+
+    #[test]
+    fn removing_a_network_preserves_the_remaining_detail_and_revisions() {
+        let config = |id| NetworkConfig {
+            id,
+            name: format!("network{}", id.0),
+            channels: vec!["#room".into()],
+            name_rule: test_rules::ASCII,
+        };
+        let other = NetworkId(2);
+        let mut state = crate::AppState::with_networks(vec![config(NETWORK), config(other)]);
+        let kept = state.channel_id(other, "#room").unwrap();
+        state.joined_channel(NETWORK, "#room");
+        let scope = Scope {
+            detail: vec![CHANNEL, kept],
+            lines: MAX_SYNC_LINES,
+            ..Scope::default()
+        };
+        let sub = state.subscribe(&scope).unwrap();
+        let mut receiver = Receiver::default();
+        drain(&mut state, sub, &mut receiver);
+        let revisions = |r: &Receiver| {
+            let c = r.chat.conversation(kept).unwrap();
+            (c.revision, c.members_revision)
+        };
+        let (log, roster) = revisions(&receiver);
+        assert!(receiver.chat.is_active_channel(CHANNEL));
+        state.sync_networks(&[config(other)]);
+        state.set_members_for(other, kept, vec![Member::plain("alice")]);
+        drain(&mut state, sub, &mut receiver);
+        assert!(receiver.chat.status(NETWORK).is_none());
+        assert!(!receiver.chat.is_active_channel(CHANNEL));
+        assert!(receiver.chat.conversation(CHANNEL).is_none());
+        assert_eq!(receiver.chat.networks()[0].id, other);
+        assert_eq!(receiver.chat.members(kept), state.chat().members(kept));
+        let (same_log, new_roster) = revisions(&receiver);
+        assert_eq!(same_log, log);
+        assert!(new_roster > roster);
+        state.append_conversation_activity(kept, "kept".into());
+        drain(&mut state, sub, &mut receiver);
+        assert_eq!(receiver.chat.lines(kept).unwrap()[0].text, "kept");
+        let (new_log, same_roster) = revisions(&receiver);
+        assert!(new_log > log);
+        assert_eq!(same_roster, new_roster);
+
+        // Even a full set of new values is invisible until SyncEnd.
+        state.append_conversation_activity(kept, "resynced".into());
+        let newer = state.subscribe(&scope).unwrap();
+        let mut items = state.poll_subscription(newer, usize::MAX).unwrap();
+        let end = items.pop().unwrap();
+        for item in items {
+            receiver.feed(newer, item);
+        }
+        assert!(!receiver.sync.is_ready());
+        assert_eq!(revisions(&receiver), (new_log, new_roster));
+        assert_eq!(receiver.chat.lines(kept).unwrap().len(), 1);
+        receiver.feed(newer, end);
+        assert!(receiver.sync.is_ready());
+        assert_eq!(receiver.chat.lines(kept).unwrap()[1].text, "resynced");
+        assert!(revisions(&receiver).0 > new_log);
+        assert!(revisions(&receiver).1 > new_roster);
     }
 
     #[test]
@@ -1630,11 +1494,13 @@ mod tests {
             name_rule: test_rules::ASCII,
         }]);
         let subscription = state.subscribe(&Scope::default()).unwrap();
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         drain(&mut state, subscription, &mut replica);
-        let order = |replica: &Replica| {
+        let order = |replica: &Receiver| {
             replica
+                .chat
                 .conversations()
+                .iter()
                 .map(|conversation| conversation.id)
                 .collect::<Vec<_>>()
         };
@@ -1652,7 +1518,7 @@ mod tests {
     fn a_conversation_created_after_sync_is_added_as_a_live_value() {
         let mut state = state();
         let subscription = state.subscribe(&Scope::default()).unwrap();
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         drain(&mut state, subscription, &mut replica);
 
         let added = ConversationId(2);
@@ -1661,11 +1527,11 @@ mod tests {
             Some(added)
         );
         drain(&mut state, subscription, &mut replica);
-        assert_eq!(replica.conversation(added).unwrap().name, "#later");
+        assert_eq!(replica.chat.conversation(added).unwrap().name, "#later");
         assert!(state.follow(subscription, added, MAX_SYNC_LINES));
         drain(&mut state, subscription, &mut replica);
-        assert!(replica.members(added).is_some());
-        assert!(replica.lines(added).is_some());
+        assert!(replica.chat.members(added).is_some());
+        assert!(replica.chat.lines(added).is_some());
     }
 
     #[test]
@@ -1680,10 +1546,10 @@ mod tests {
             };
             state.set_status(NETWORK, status);
         }
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         drain(&mut state, old, &mut replica);
-        assert!(replica.needs_resync());
-        assert!(!replica.is_syncing());
+        assert!(replica.sync.needs_resync());
+        assert!(!replica.sync.is_syncing());
 
         let current = state.subscribe(&Scope::default()).unwrap();
         assert!(current > old);
@@ -1697,9 +1563,9 @@ mod tests {
                 status: ConnectionStatus::Online,
             })),
         );
-        assert!(replica.needs_resync());
-        assert!(!replica.is_syncing());
-        assert!(replica.networks().next().is_none());
+        assert!(replica.sync.needs_resync());
+        assert!(!replica.sync.is_syncing());
+        assert!(replica.chat.networks().is_empty());
     }
 
     #[test]
@@ -1714,50 +1580,50 @@ mod tests {
             ..Scope::default()
         };
         let first = state.subscribe(&scope).unwrap();
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         drain(&mut state, first, &mut replica);
-        assert!(replica.omitted_before(CHANNEL).is_some());
+        assert!(replica.chat.omitted_before(CHANNEL).is_some());
 
         state.append_conversation_activity(CHANNEL, "one more".into());
         state.unsubscribe(first);
-        replica.disconnected();
-        scope.resume_after = replica.resume_points();
+        replica.sync.disconnected();
+        scope.resume_after = replica.chat.resume_points();
         let second = state.subscribe(&scope).unwrap();
         drain(&mut state, second, &mut replica);
-        assert!(replica.omitted_before(CHANNEL).is_some());
-        assert!(!replica.history_gap(CHANNEL));
+        assert!(replica.chat.omitted_before(CHANNEL).is_some());
+        assert!(!replica.chat.history_gap(CHANNEL));
 
         scope.lines = 1;
         state.append_conversation_activity(CHANNEL, "single row window".into());
         state.unsubscribe(second);
-        replica.disconnected();
-        scope.resume_after = replica.resume_points();
+        replica.sync.disconnected();
+        scope.resume_after = replica.chat.resume_points();
         let narrow = state.subscribe(&scope).unwrap();
         drain(&mut state, narrow, &mut replica);
-        assert!(!replica.history_gap(CHANNEL));
+        assert!(!replica.chat.history_gap(CHANNEL));
 
         for index in 0..600 {
             state.append_conversation_activity(CHANNEL, format!("window {index}"));
         }
         state.unsubscribe(narrow);
-        replica.disconnected();
+        replica.sync.disconnected();
         scope.lines = MAX_SYNC_LINES;
-        scope.resume_after = replica.resume_points();
+        scope.resume_after = replica.chat.resume_points();
         let limited = state.subscribe(&scope).unwrap();
         drain(&mut state, limited, &mut replica);
-        assert!(replica.omitted_before(CHANNEL).is_some());
-        assert!(replica.history_gap(CHANNEL));
+        assert!(replica.chat.omitted_before(CHANNEL).is_some());
+        assert!(replica.chat.history_gap(CHANNEL));
 
         for index in 0..2_500 {
             state.append_conversation_activity(CHANNEL, format!("later {index}"));
         }
         state.unsubscribe(limited);
-        replica.disconnected();
-        scope.resume_after = replica.resume_points();
+        replica.sync.disconnected();
+        scope.resume_after = replica.chat.resume_points();
         let third = state.subscribe(&scope).unwrap();
         drain(&mut state, third, &mut replica);
-        assert!(replica.omitted_before(CHANNEL).is_some());
-        assert!(replica.history_gap(CHANNEL));
+        assert!(replica.chat.omitted_before(CHANNEL).is_some());
+        assert!(replica.chat.history_gap(CHANNEL));
     }
 
     #[test]
@@ -1772,9 +1638,9 @@ mod tests {
             ..Scope::default()
         };
         let first = state.subscribe(&scope).unwrap();
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         drain(&mut state, first, &mut replica);
-        assert!(replica.lines(CHANNEL).unwrap().is_empty());
+        assert!(replica.chat.lines(CHANNEL).unwrap().is_empty());
         let newest = state
             .conversation(CHANNEL)
             .unwrap()
@@ -1782,34 +1648,34 @@ mod tests {
             .last()
             .unwrap()
             .sequence;
-        assert_eq!(replica.omitted_before(CHANNEL), Some(newest));
+        assert_eq!(replica.chat.omitted_before(CHANNEL), Some(newest));
 
         // Nothing new: asking for the newest 500 lines loses nothing.
         state.unsubscribe(first);
-        replica.disconnected();
+        replica.sync.disconnected();
         scope.lines = MAX_SYNC_LINES;
-        scope.resume_after = replica.resume_points();
+        scope.resume_after = replica.chat.resume_points();
         let same = state.subscribe(&scope).unwrap();
         drain(&mut state, same, &mut replica);
-        assert_eq!(replica.lines(CHANNEL).unwrap().len(), MAX_SYNC_LINES);
-        assert!(!replica.history_gap(CHANNEL));
+        assert_eq!(replica.chat.lines(CHANNEL).unwrap().len(), MAX_SYNC_LINES);
+        assert!(!replica.chat.history_gap(CHANNEL));
 
         // The same from a replica that asked for no lines, but now with more
         // new lines than the window holds: a real gap.
         let mut scope = Scope { lines: 0, ..scope };
         let zero = state.subscribe(&scope).unwrap();
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         drain(&mut state, zero, &mut replica);
         for index in 0..=MAX_SYNC_LINES {
             state.append_conversation_activity(CHANNEL, format!("more {index}"));
         }
         state.unsubscribe(zero);
-        replica.disconnected();
+        replica.sync.disconnected();
         scope.lines = MAX_SYNC_LINES;
-        scope.resume_after = replica.resume_points();
+        scope.resume_after = replica.chat.resume_points();
         let again = state.subscribe(&scope).unwrap();
         drain(&mut state, again, &mut replica);
-        assert!(replica.history_gap(CHANNEL));
+        assert!(replica.chat.history_gap(CHANNEL));
     }
     #[test]
     fn confirming_an_omitted_send_does_not_move_the_resume_point_back() {
@@ -1834,9 +1700,9 @@ mod tests {
             ..Scope::default()
         };
         let first = state.subscribe(&scope).unwrap();
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         drain(&mut state, first, &mut replica);
-        let before = replica.resume_points()[&CHANNEL];
+        let before = replica.chat.resume_points()[&CHANNEL];
         apply(
             &mut state,
             Event::OutgoingConfirmed {
@@ -1847,16 +1713,16 @@ mod tests {
             },
         );
         drain(&mut state, first, &mut replica);
-        assert!(replica.resume_points()[&CHANNEL] >= before);
+        assert!(replica.chat.resume_points()[&CHANNEL] >= before);
 
         // Nothing else happened: asking for the newest line loses nothing.
         state.unsubscribe(first);
-        replica.disconnected();
+        replica.sync.disconnected();
         scope.lines = 1;
-        scope.resume_after = replica.resume_points();
+        scope.resume_after = replica.chat.resume_points();
         let again = state.subscribe(&scope).unwrap();
         drain(&mut state, again, &mut replica);
-        assert!(!replica.history_gap(CHANNEL));
+        assert!(!replica.chat.history_gap(CHANNEL));
     }
 
     #[test]
@@ -1875,19 +1741,19 @@ mod tests {
             state.ensure_channel_with_id(network, &format!("#room{raw}"), ConversationId(raw));
         }
         let subscription = state.subscribe(&Scope::default()).unwrap();
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         drain(&mut state, subscription, &mut replica);
-        assert_eq!(replica.omitted().conversations, 0);
+        assert_eq!(replica.sync.omitted().conversations, 0);
 
         let extra = ConversationId(MAX_SYNC_CONVERSATIONS as u32 + 1);
         state.ensure_channel_with_id(NetworkId(3), "#extra", extra);
         drain(&mut state, subscription, &mut replica);
-        assert!(replica.needs_resync());
+        assert!(replica.sync.needs_resync());
 
         let again = state.subscribe(&Scope::default()).unwrap();
         drain(&mut state, again, &mut replica);
-        assert!(!replica.needs_resync());
-        assert_eq!(replica.omitted().conversations, 1);
+        assert!(!replica.sync.needs_resync());
+        assert_eq!(replica.sync.omitted().conversations, 1);
         // It knows it is incomplete: more omitted ones do not cut it again.
         state.ensure_channel_with_id(NetworkId(3), "#more", ConversationId(extra.0 + 1));
         assert!(state.poll_subscription(again, usize::MAX).is_some());
@@ -1902,23 +1768,23 @@ mod tests {
             ..Scope::default()
         };
         let first = state.subscribe(&scope).unwrap();
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         drain(&mut state, first, &mut replica);
-        assert!(replica.lines(CHANNEL).unwrap().is_empty());
+        assert!(replica.chat.lines(CHANNEL).unwrap().is_empty());
 
         for index in 0..2_500 {
             state.append_conversation_activity(CHANNEL, format!("line {index}"));
         }
         state.unsubscribe(first);
-        replica.disconnected();
-        scope.resume_after = replica.resume_points();
+        replica.sync.disconnected();
+        scope.resume_after = replica.chat.resume_points();
         let second = state.subscribe(&scope).unwrap();
         drain(&mut state, second, &mut replica);
-        assert!(replica.history_gap(CHANNEL));
+        assert!(replica.chat.history_gap(CHANNEL));
 
         state.reset_network_with_ids(NETWORK, vec![("#room".into(), CHANNEL)]);
         drain(&mut state, second, &mut replica);
-        assert!(!replica.history_gap(CHANNEL));
+        assert!(!replica.chat.history_gap(CHANNEL));
     }
 
     #[test]
@@ -1953,7 +1819,7 @@ mod tests {
         assert!(state.poll_subscription(gone, usize::MAX).is_none());
 
         // A replica that falls too far behind its own sync ends it as well.
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         let current = state.subscribe(&Scope::default()).unwrap();
         replica.feed(current, Item::SyncBegin(current));
         for _ in 0..=MAX_QUEUED_CHANGES {
@@ -1967,7 +1833,7 @@ mod tests {
                 }))),
             );
         }
-        assert!(replica.needs_resync());
+        assert!(replica.sync.needs_resync());
         replica.feed(
             current,
             Item::Value(Value::Network(NetworkInfo {
@@ -1978,7 +1844,7 @@ mod tests {
             })),
         );
         replica.feed(current, Item::SyncEnd(Omitted::default()));
-        assert!(replica.networks().next().is_none());
+        assert!(replica.chat.networks().is_empty());
     }
 
     #[test]
@@ -1998,9 +1864,9 @@ mod tests {
             .map(|_| state.subscribe(&Scope::default()).unwrap())
             .collect();
         assert!(state.subscribe(&Scope::default()).is_none());
-        let mut first = Replica::default();
+        let mut first = Receiver::default();
         drain(&mut state, ids[0], &mut first);
-        assert!(first.networks().next().is_some());
+        assert!(!first.chat.networks().is_empty());
         flood(&mut state);
         state.set_status(NETWORK, ConnectionStatus::Online);
 
@@ -2013,14 +1879,11 @@ mod tests {
 
         // The first still learns that it ended and that it is stale.
         drain(&mut state, ids[0], &mut first);
-        assert!(first.needs_resync());
+        assert!(first.sync.needs_resync());
         let again = state.subscribe(&Scope::default()).unwrap();
         drain(&mut state, again, &mut first);
-        assert!(!first.needs_resync());
-        assert_eq!(
-            first.networks().next().unwrap().status,
-            ConnectionStatus::Online
-        );
+        assert!(!first.sync.needs_resync());
+        assert_eq!(first.chat.status(NETWORK), Some(&ConnectionStatus::Online));
     }
 
     #[test]
@@ -2046,11 +1909,11 @@ mod tests {
         let mut state = state();
         state.set_status(NETWORK, ConnectionStatus::Connecting);
         let subscription = state.subscribe(&Scope::default()).unwrap();
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         drain(&mut state, subscription, &mut replica);
         assert_eq!(
-            replica.networks().next().unwrap().status,
-            ConnectionStatus::Connecting
+            replica.chat.status(NETWORK),
+            Some(&ConnectionStatus::Connecting)
         );
     }
 
@@ -2065,14 +1928,14 @@ mod tests {
         assert!(state.follow(subscription, CHANNEL, 1));
         state.append_conversation_activity(CHANNEL, "after follow".into());
 
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         drain(&mut state, subscription, &mut replica);
-        let lines = replica.lines(CHANNEL).unwrap();
+        let lines = replica.chat.lines(CHANNEL).unwrap();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "before follow");
         assert_eq!(lines[1].text, "after follow");
         assert_eq!(
-            replica.conversation(CHANNEL).unwrap().topic,
+            replica.chat.conversation(CHANNEL).unwrap().topic,
             "changed while syncing"
         );
     }
@@ -2081,11 +1944,11 @@ mod tests {
     fn disconnect_during_sync_discards_partial_values_and_resync_replaces_deleted_state() {
         let mut state = state();
         let old = state.subscribe(&Scope::default()).unwrap();
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         let first = state.poll_subscription(old, 1).unwrap().pop().unwrap();
         replica.feed(old, first);
-        assert!(replica.is_syncing());
-        replica.disconnected();
+        assert!(replica.sync.is_syncing());
+        replica.sync.disconnected();
 
         state.set_status(NETWORK, ConnectionStatus::Online);
         state.remove_channel(CHANNEL).unwrap();
@@ -2093,9 +1956,9 @@ mod tests {
         drain(&mut state, old, &mut replica);
         drain(&mut state, new, &mut replica);
         replica.feed(old, Item::SyncBegin(old));
-        assert!(!replica.is_syncing());
-        assert!(replica.conversation(CHANNEL).is_none());
-        assert!(replica.lines(CHANNEL).is_none());
+        assert!(!replica.sync.is_syncing());
+        assert!(replica.chat.conversation(CHANNEL).is_none());
+        assert!(replica.chat.lines(CHANNEL).is_none());
     }
 
     #[test]
@@ -2108,8 +1971,8 @@ mod tests {
         };
         let slow = state.subscribe(&scope).unwrap();
         let fast = state.subscribe(&scope).unwrap();
-        let mut slow_replica = Replica::default();
-        let mut fast_replica = Replica::default();
+        let mut slow_replica = Receiver::default();
+        let mut fast_replica = Receiver::default();
         drain(&mut state, slow, &mut slow_replica);
         drain(&mut state, fast, &mut fast_replica);
 
@@ -2120,9 +1983,9 @@ mod tests {
 
         assert!(state.poll_subscription(slow, usize::MAX).is_none());
         drain(&mut state, slow, &mut slow_replica);
-        assert!(slow_replica.needs_resync());
+        assert!(slow_replica.sync.needs_resync());
         assert!(!state.is_online(NETWORK));
-        let replica_lines = fast_replica.lines(CHANNEL).unwrap();
+        let replica_lines = fast_replica.chat.lines(CHANNEL).unwrap();
         let host_lines = &state.conversation(CHANNEL).unwrap().messages;
         assert_eq!(replica_lines.len(), host_lines.len());
         assert!(replica_lines.iter().zip(host_lines).all(|(replica, host)| {
@@ -2141,7 +2004,7 @@ mod tests {
             ..Scope::default()
         };
         let id = state.subscribe(&scope).unwrap();
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         let mut ended = false;
         for round in 0..64 {
             state.append_conversation_activity(CHANNEL, format!("line {round}"));
@@ -2153,15 +2016,15 @@ mod tests {
             }
         }
         drain(&mut state, id, &mut replica);
-        assert!(!replica.needs_resync());
-        assert_eq!(replica.lines(CHANNEL).unwrap().len(), 64);
+        assert!(!replica.sync.needs_resync());
+        assert_eq!(replica.chat.lines(CHANNEL).unwrap().len(), 64);
     }
 
     #[test]
     fn a_replica_drops_a_sync_that_is_interrupted_by_a_change() {
         // A correct subscription cannot do this; if one does, the replica
         // resyncs instead of holding the change back.
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         let old = SubscriptionId(0);
         replica.feed(old, Item::SyncBegin(old));
         replica.feed(
@@ -2173,10 +2036,10 @@ mod tests {
                 status: ConnectionStatus::Connecting,
             }))),
         );
-        assert!(replica.needs_resync());
-        assert!(!replica.is_syncing());
+        assert!(replica.sync.needs_resync());
+        assert!(!replica.sync.is_syncing());
         replica.feed(old, Item::SyncEnd(Omitted::default()));
-        assert!(replica.networks().next().is_none());
+        assert!(replica.chat.networks().is_empty());
 
         let current = SubscriptionId(1);
         replica.feed(current, Item::SyncBegin(current));
@@ -2190,8 +2053,8 @@ mod tests {
             })),
         );
         replica.feed(current, Item::SyncEnd(Omitted::default()));
-        assert!(!replica.needs_resync());
-        assert_eq!(replica.networks().next().unwrap().name, "network");
+        assert!(!replica.sync.needs_resync());
+        assert_eq!(replica.chat.networks()[0].name, "network");
     }
 
     #[test]
@@ -2427,11 +2290,11 @@ mod tests {
                 ..Scope::default()
             })
             .unwrap();
-        let mut replica = Replica::default();
+        let mut replica = Receiver::default();
         drain(&mut state, subscription, &mut replica);
-        let lines = replica.lines(CHANNEL).unwrap();
+        let lines = replica.chat.lines(CHANNEL).unwrap();
         assert_eq!(lines.len(), MAX_SYNC_LINES);
-        assert!(replica.omitted_before(CHANNEL).is_some());
+        assert!(replica.chat.omitted_before(CHANNEL).is_some());
         assert_eq!(lines.last().unwrap().text, format!("line {MAX_SYNC_LINES}"));
     }
 
@@ -2489,7 +2352,7 @@ mod tests {
             let mut subscribers = Vec::new();
             for _ in 0..subscriber_count {
                 let id = state.subscribe(&scope).unwrap();
-                let mut replica = Replica::default();
+                let mut replica = Receiver::default();
                 drain(&mut state, id, &mut replica);
                 subscribers.push((id, replica));
             }
@@ -2507,7 +2370,7 @@ mod tests {
                 crate::MAX_RETAINED
             );
             assert!(subscribers.iter().all(|(_, replica)| {
-                replica.lines(CHANNEL).unwrap().last().unwrap().text
+                replica.chat.lines(CHANNEL).unwrap().last().unwrap().text
                     == format!("burst {}", lines - 1)
             }));
             elapsed

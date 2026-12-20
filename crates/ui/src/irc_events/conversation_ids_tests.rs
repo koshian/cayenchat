@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
-use cayenchat_app::NetworkConfig;
-use cayenchat_app::stream::{MAX_SYNC_LINES, Replica, Scope};
+use cayenchat_app::stream::{ChatStateSync, MAX_SYNC_LINES, Scope};
+use cayenchat_app::{ChatState, NetworkConfig};
 use cayenchat_model::{Member, MemberChange, names::NameRule};
 fn dispatch(
     ids: &mut ConversationIds,
@@ -54,11 +54,12 @@ fn list_change(channel: &str, change: cayenchat_model::MemberChange) -> app::Eve
 fn drain_replica(
     state: &mut AppState,
     id: cayenchat_app::stream::SubscriptionId,
-    replica: &mut Replica,
+    chat: &mut ChatState,
+    sync: &mut ChatStateSync,
 ) {
     match state.poll_subscription(id, usize::MAX) {
-        Some(items) => items.into_iter().for_each(|item| replica.feed(id, item)),
-        None => replica.ended(id),
+        Some(items) => items.into_iter().for_each(|item| sync.feed(chat, id, item)),
+        None => sync.ended(id),
     }
 }
 
@@ -82,7 +83,8 @@ fn desktop_adapter_path_and_a_second_subscriber_share_the_app_transition() {
             ..Scope::default()
         })
         .unwrap();
-    let mut replica = Replica::default();
+    let mut replica = ChatState::default();
+    let mut sync = ChatStateSync::default();
 
     dispatch(&mut p.ids, &mut p.state, p.network, join("#room["));
     dispatch(
@@ -146,7 +148,7 @@ fn desktop_adapter_path_and_a_second_subscriber_share_the_app_transition() {
             members: vec![Member::plain("alice")],
         },
     );
-    drain_replica(&mut p.state, subscription, &mut replica);
+    drain_replica(&mut p.state, subscription, &mut replica, &mut sync);
 
     assert_eq!(
         effects
@@ -169,7 +171,7 @@ fn desktop_adapter_path_and_a_second_subscriber_share_the_app_transition() {
             .count(),
         1
     );
-    assert!(replica.conversation(p.square).unwrap().joined);
+    assert!(replica.is_active_channel(p.square));
     assert_eq!(
         replica.conversation(p.square).unwrap().topic,
         "shared topic"
@@ -180,8 +182,8 @@ fn desktop_adapter_path_and_a_second_subscriber_share_the_app_transition() {
     assert_eq!(replica.lines(p.square).unwrap()[1].text, "confirmed");
 
     dispatch(&mut p.ids, &mut p.state, p.network, part("#room["));
-    drain_replica(&mut p.state, subscription, &mut replica);
-    assert!(!replica.conversation(p.square).unwrap().joined);
+    drain_replica(&mut p.state, subscription, &mut replica, &mut sync);
+    assert!(!replica.is_active_channel(p.square));
     assert!(replica.members(p.square).unwrap().is_empty());
     assert_eq!(replica.lines(p.square).unwrap().len(), 3);
     assert_eq!(p.state.conversation(p.square).unwrap().messages.len(), 3);

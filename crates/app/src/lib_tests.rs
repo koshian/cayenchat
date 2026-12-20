@@ -1960,10 +1960,11 @@ fn subscribed_lines_track_history_and_corrections_without_exposing_accounts() {
             ..Default::default()
         })
         .unwrap();
-    let mut received = stream::Replica::default();
+    let mut received = ChatState::default();
+    let mut sync = stream::ChatStateSync::default();
     let mut check = |state: &mut AppState| {
         for item in state.poll_subscription(sub, usize::MAX).unwrap() {
-            received.feed(sub, item);
+            sync.feed(&mut received, sub, item);
         }
         let host = &state.chat().conversation(id).unwrap().messages;
         let lines = received.lines(id).unwrap();

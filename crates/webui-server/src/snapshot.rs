@@ -7,7 +7,7 @@
 //! closes it again, so the body is exactly what any second subscriber would
 //! start from, with the stream's own bounds and its rule that a conversation
 //! is delivered only with the network it belongs to. [`Capture::encode`]
-//! applies that sync to a [`Replica`] and writes its values as JSON.
+//! applies that sync to a [`ChatState`] and writes its values as JSON.
 
 use std::{
     io::{self, Write},
@@ -15,10 +15,10 @@ use std::{
 };
 
 use cayenchat_app::{
-    AppState, ConnectionStatus,
+    AppState, ChatState, ConnectionStatus,
     stream::{
-        Change, Item, MAX_DETAIL_CONVERSATIONS, MAX_SYNC_LINES, Replica, Scope, SubscriptionId,
-        Value,
+        Change, ChatStateSync, Item, MAX_DETAIL_CONVERSATIONS, MAX_SYNC_LINES, Omitted, Scope,
+        SubscriptionId, Value,
     },
 };
 use cayenchat_model::{ConversationKind, NetworkId};
@@ -93,23 +93,24 @@ pub fn capture(state: &mut AppState, label: impl Fn(NetworkId) -> String) -> Opt
 impl Capture {
     /// Encodes within the HTTP response size cap.
     pub fn encode(self) -> Result<Arc<[u8]>, io::Error> {
-        let mut replica = Replica::default();
+        let mut chat = ChatState::default();
+        let mut sync = ChatStateSync::default();
         for item in self.items {
-            replica.feed(self.subscription, item);
+            sync.feed(&mut chat, self.subscription, item);
         }
-        encode(&replica)
+        encode(&chat, &sync)
     }
 }
 
 /// The JSON of the values a replica holds, within the response size cap.
 /// The same text is the body of `GET /api/snapshot` and each `snapshot`
 /// event of the live stream.
-pub(crate) fn encode(replica: &Replica) -> Result<Arc<[u8]>, io::Error> {
-    if replica.is_syncing() {
+pub(crate) fn encode(chat: &ChatState, sync: &ChatStateSync) -> Result<Arc<[u8]>, io::Error> {
+    if !sync.is_ready() {
         return Err(io::Error::other("the sync did not finish"));
     }
     let mut writer = BoundedWriter(Vec::new());
-    serde_json::to_writer(&mut writer, &Snapshot::of(replica))?;
+    serde_json::to_writer(&mut writer, &Snapshot::of(chat, sync.omitted()))?;
     Ok(writer.0.into())
 }
 
@@ -171,15 +172,18 @@ struct MessageView {
 impl Snapshot {
     /// Copies display values only; credentials, paths, account metadata,
     /// native state and protocol types have no representation here.
-    fn of(replica: &Replica) -> Self {
-        let omitted = replica.omitted();
+    fn of(chat: &ChatState, omitted: Omitted) -> Self {
         Self {
-            networks: replica
+            networks: chat
                 .networks()
+                .iter()
                 .map(|network| NetworkView {
                     id: network.id.0,
                     name: bounded(&network.name),
-                    status: match &network.status {
+                    status: match chat
+                        .status(network.id)
+                        .expect("a synchronized network always carries its status")
+                    {
                         ConnectionStatus::Connecting => StatusView::Connecting,
                         ConnectionStatus::SigningIn => StatusView::SigningIn,
                         ConnectionStatus::Online => StatusView::Online,
@@ -189,8 +193,9 @@ impl Snapshot {
                     },
                 })
                 .collect(),
-            conversations: replica
+            conversations: chat
                 .conversations()
+                .iter()
                 .map(|conversation| ConversationView {
                     id: conversation.id.0,
                     network: conversation.network.0,
@@ -199,15 +204,15 @@ impl Snapshot {
                         ConversationKind::Private { .. } => "private",
                     },
                     name: bounded(&conversation.name),
-                    joined: conversation.joined,
+                    joined: chat.is_active_channel(conversation.id),
                     topic: bounded(&conversation.topic),
-                    members: replica.members(conversation.id).map(|members| {
+                    members: chat.members(conversation.id).map(|members| {
                         members
                             .iter()
                             .map(|member| bounded(&member.label()))
                             .collect()
                     }),
-                    messages: replica.lines(conversation.id).map(|lines| {
+                    messages: chat.lines(conversation.id).map(|lines| {
                         lines
                             .iter()
                             .map(|message| MessageView {
@@ -256,4 +261,20 @@ impl Write for BoundedWriter {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+#[test]
+fn only_a_completed_sync_can_publish_an_empty_snapshot() {
+    let mut state = AppState::with_networks(Vec::new());
+    let sub = subscribe(&mut state).unwrap();
+    let mut chat = ChatState::default();
+    let mut sync = ChatStateSync::default();
+    assert!(encode(&chat, &sync).is_err());
+    for item in poll(&mut state, sub, |_| String::new()).unwrap() {
+        assert!(encode(&chat, &sync).is_err());
+        sync.feed(&mut chat, sub, item);
+    }
+    assert!(encode(&chat, &sync).is_ok());
+    sync.disconnected();
+    assert!(encode(&chat, &sync).is_err());
 }
