@@ -11,6 +11,7 @@
 
 use std::{
     io::{self, Write},
+    ops::Range,
     sync::Arc,
 };
 
@@ -21,7 +22,7 @@ use cayenchat_app::{
         SubscriptionId, Value,
     },
 };
-use cayenchat_model::{ConversationKind, NetworkId};
+use cayenchat_model::{ConversationKind, Member, Message, NetworkId};
 use serde::Serialize;
 
 const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
@@ -155,18 +156,54 @@ struct ConversationView {
     joined: bool,
     topic: String,
     /// `null` for a conversation outside the sync's detail scope.
-    members: Option<Vec<String>>,
+    members: Option<Vec<MemberView>>,
     messages: Option<Vec<MessageView>>,
+    /// The sequence of the newest older line the host retains but the sync
+    /// did not include, as `sequence` in [`MessageView`].
+    omitted_before: Option<String>,
+    /// Lines were lost between a resumed sync and the lines held before it.
+    history_gap: bool,
 }
 
 #[derive(Serialize)]
+struct MemberView {
+    nickname: String,
+    symbol: Option<char>,
+    operator: bool,
+}
+
+/// Flags that are false and lists that are empty are left out, which keeps
+/// an ordinary line small within the response cap.
+#[derive(Serialize)]
 struct MessageView {
+    /// A decimal `u64`, as text: JSON numbers lose it past 2^53.
+    sequence: String,
     time: String,
+    /// Milliseconds since the Unix epoch, as text like `sequence`.
+    ordered_at: String,
     sender: String,
     text: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     activity: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    alert: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     notice: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     action: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    delivery_failed: bool,
+    /// Byte ranges of `text` as sent here (UTF-8).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    highlights: Vec<Range<usize>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    links: Vec<LinkView>,
+}
+
+#[derive(Serialize)]
+struct LinkView {
+    range: Range<usize>,
+    url: String,
 }
 
 impl Snapshot {
@@ -206,25 +243,16 @@ impl Snapshot {
                     name: bounded(&conversation.name),
                     joined: chat.is_active_channel(conversation.id),
                     topic: bounded(&conversation.topic),
-                    members: chat.members(conversation.id).map(|members| {
-                        members
-                            .iter()
-                            .map(|member| bounded(&member.label()))
-                            .collect()
-                    }),
-                    messages: chat.lines(conversation.id).map(|lines| {
-                        lines
-                            .iter()
-                            .map(|message| MessageView {
-                                time: message.time.to_string(),
-                                sender: bounded(&message.sender),
-                                text: bounded(&message.text),
-                                activity: message.activity,
-                                notice: message.notice,
-                                action: message.action,
-                            })
-                            .collect()
-                    }),
+                    members: chat
+                        .members(conversation.id)
+                        .map(|members| members.iter().map(MemberView::of).collect()),
+                    messages: chat
+                        .lines(conversation.id)
+                        .map(|lines| lines.iter().map(MessageView::of).collect()),
+                    omitted_before: chat
+                        .omitted_before(conversation.id)
+                        .map(|sequence| sequence.to_string()),
+                    history_gap: chat.history_gap(conversation.id),
                 })
                 .collect(),
             omitted: OmittedView {
@@ -236,15 +264,71 @@ impl Snapshot {
     }
 }
 
-fn bounded(value: &str) -> String {
+impl MemberView {
+    fn of(member: &Member) -> Self {
+        Self {
+            nickname: bounded(&member.nickname),
+            symbol: member.symbol,
+            operator: member.operator,
+        }
+    }
+}
+
+impl MessageView {
+    fn of(message: &Message) -> Self {
+        // Spans are kept to what is left of a cut text: a highlight is
+        // shortened, a link that lost a part is dropped, as is one whose
+        // URL is too long to send whole.
+        let kept = kept_bytes(&message.text);
+        Self {
+            sequence: message.sequence.to_string(),
+            time: message.time.to_string(),
+            ordered_at: message.ordered_at.as_millis().to_string(),
+            sender: bounded(&message.sender),
+            text: bounded(&message.text),
+            activity: message.activity,
+            alert: message.alert,
+            notice: message.notice,
+            action: message.action,
+            delivery_failed: message.delivery_failed,
+            highlights: message
+                .highlights
+                .as_slice()
+                .iter()
+                .filter(|range| range.start < kept)
+                .map(|range| range.start..range.end.min(kept))
+                .collect(),
+            links: message
+                .links
+                .as_slice()
+                .iter()
+                .filter(|(range, url)| range.end <= kept && url.len() <= MAX_FIELD_BYTES)
+                .map(|(range, url)| LinkView {
+                    range: range.clone(),
+                    url: url.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// How many bytes of `value` [`bounded`] keeps.
+fn kept_bytes(value: &str) -> usize {
     if value.len() <= MAX_FIELD_BYTES {
-        return value.to_owned();
+        return value.len();
     }
     let mut end = MAX_FIELD_BYTES - '…'.len_utf8();
     while !value.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}…", &value[..end])
+    end
+}
+
+fn bounded(value: &str) -> String {
+    if value.len() <= MAX_FIELD_BYTES {
+        return value.to_owned();
+    }
+    format!("{}…", &value[..kept_bytes(value)])
 }
 
 struct BoundedWriter(Vec<u8>);
@@ -277,4 +361,199 @@ fn only_a_completed_sync_can_publish_an_empty_snapshot() {
     assert!(encode(&chat, &sync).is_ok());
     sync.disconnected();
     assert!(encode(&chat, &sync).is_err());
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use cayenchat_app::stream::{ConversationInfo, NetworkInfo};
+    use cayenchat_model::{
+        ConversationId, Highlights, Links, MemberChange, NativeMessageId, Provenance,
+        ServicesAccount, TimeOfDay, Timestamp,
+    };
+
+    use super::*;
+
+    const NETWORK: NetworkId = NetworkId(1);
+    const ROOM: ConversationId = ConversationId(2);
+    /// The first integer a JSON number (an `f64`) cannot tell from the next.
+    const BIG: u64 = 1 << 53;
+
+    fn line(sequence: u64, text: &str) -> Message {
+        Message {
+            time: TimeOfDay::new(12, 34),
+            sequence,
+            timestamp: None,
+            ordered_at: Timestamp::from_millis(BIG + 1),
+            native_id: NativeMessageId::new("native-secret"),
+            account: ServicesAccount::new("account-secret"),
+            sender: "alice".into(),
+            text: text.into(),
+            highlights: Highlights::default(),
+            links: Links::default(),
+            activity: false,
+            alert: false,
+            notice: false,
+            action: false,
+            provenance: Provenance::Live,
+            delivery_failed: false,
+        }
+    }
+
+    /// A replica synced with one private conversation holding these values.
+    struct Replica {
+        chat: ChatState,
+        sync: ChatStateSync,
+        subscription: SubscriptionId,
+    }
+
+    impl Replica {
+        fn new(members: Vec<Member>, lines: Vec<Message>, omitted_before: Option<u64>) -> Self {
+            let subscription = subscribe(&mut AppState::with_networks(Vec::new())).unwrap();
+            let mut replica = Self {
+                chat: ChatState::default(),
+                sync: ChatStateSync::default(),
+                subscription,
+            };
+            for item in [
+                Item::SyncBegin(subscription),
+                Item::Value(Value::Network(NetworkInfo {
+                    id: NETWORK,
+                    name: "Public".into(),
+                    position: 0,
+                    status: ConnectionStatus::Online,
+                })),
+                Item::Value(Value::Conversation(ConversationInfo {
+                    id: ROOM,
+                    network: NETWORK,
+                    kind: ConversationKind::Private {
+                        peer_key: "peer-secret".into(),
+                    },
+                    name: "alice".into(),
+                    joined: false,
+                    topic: String::new(),
+                    mode_label: None,
+                })),
+                Item::Value(Value::Members {
+                    conversation: ROOM,
+                    members,
+                }),
+                Item::Value(Value::Lines {
+                    conversation: ROOM,
+                    lines,
+                    omitted_before,
+                    history_gap: false,
+                }),
+                Item::SyncEnd(Omitted::default()),
+            ] {
+                replica.feed(item);
+            }
+            replica
+        }
+
+        fn feed(&mut self, item: Item) {
+            self.sync.feed(&mut self.chat, self.subscription, item);
+        }
+
+        fn room(&self) -> serde_json::Value {
+            let body = encode(&self.chat, &self.sync).unwrap();
+            let text = std::str::from_utf8(&body).unwrap();
+            for secret in ["secret", "account", "peer_key", "native"] {
+                assert!(!text.contains(secret), "{secret}");
+            }
+            serde_json::Value::from_str(text).unwrap()["conversations"][0].take()
+        }
+    }
+
+    #[test]
+    fn adjacent_large_sequences_and_equal_texts_stay_apart_and_keep_corrections() {
+        let mut replica = Replica::new(
+            Vec::new(),
+            vec![line(BIG, "same"), line(BIG + 1, "same")],
+            Some(BIG - 1),
+        );
+        let room = replica.room();
+        let messages = &room["messages"];
+        assert_eq!(messages[0]["sequence"], "9007199254740992");
+        assert_eq!(messages[1]["sequence"], "9007199254740993");
+        assert_eq!(messages[0]["ordered_at"], "9007199254740993");
+        assert_eq!(room["omitted_before"], "9007199254740991");
+        assert_eq!(room["history_gap"], false);
+        assert!(messages[1].get("delivery_failed").is_none());
+
+        let mut corrected = line(BIG + 1, "same");
+        corrected.delivery_failed = true;
+        corrected.alert = true;
+        replica.feed(Item::Change(Change::Lines {
+            conversation: ROOM,
+            from: BIG + 1,
+            to: BIG + 2,
+            lines: vec![corrected],
+        }));
+        let messages = replica.room()["messages"].take();
+        assert_eq!(messages.as_array().unwrap().len(), 2);
+        assert_eq!(messages[1]["sequence"], "9007199254740993");
+        assert_eq!(messages[1]["delivery_failed"], true);
+        assert_eq!(messages[1]["alert"], true);
+        assert!(messages[0].get("delivery_failed").is_none());
+    }
+
+    #[test]
+    fn members_keep_name_and_rank_through_a_role_change() {
+        let mut replica = Replica::new(vec![Member::plain("@odd")], Vec::new(), None);
+        let room = replica.room();
+        assert_eq!(room["messages"], serde_json::json!([]));
+        assert_eq!(
+            room["members"],
+            serde_json::json!([{"nickname": "@odd", "symbol": null, "operator": false}])
+        );
+        replica.feed(Item::Change(Change::Member {
+            conversation: ROOM,
+            change: MemberChange::Role(Member {
+                nickname: "@odd".into(),
+                symbol: Some('@'),
+                operator: true,
+            }),
+        }));
+        assert_eq!(
+            replica.room()["members"],
+            serde_json::json!([{"nickname": "@odd", "symbol": "@", "operator": true}])
+        );
+    }
+
+    #[test]
+    fn spans_stay_inside_a_cut_text() {
+        // The cut keeps 1,020 bytes: a three-byte character straddles it.
+        let text = format!("{}あ{}", "x".repeat(1_019), "y".repeat(100));
+        let mut long = line(1, &text);
+        long.highlights = Highlights::new(vec![0..4, 1_000..1_100, 1_022..1_030]);
+        long.links = Links::new(vec![
+            (0..4, "https://example.test/".into()),
+            (10..14, "x".repeat(MAX_FIELD_BYTES + 1)),
+            (1_010..1_100, "https://example.test/cut".into()),
+        ]);
+        let replica = Replica::new(Vec::new(), vec![long], None);
+        let message = replica.room()["messages"][0].take();
+        assert_eq!(message["text"], format!("{}…", "x".repeat(1_019)));
+        assert_eq!(
+            message["highlights"],
+            serde_json::json!([{"start": 0, "end": 4}, {"start": 1000, "end": 1019}])
+        );
+        assert_eq!(
+            message["links"],
+            serde_json::json!([
+                {"range": {"start": 0, "end": 4}, "url": "https://example.test/"}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_body_over_the_size_cap_is_refused() {
+        // Control characters take six bytes each in JSON.
+        let text = "\u{1}".repeat(MAX_FIELD_BYTES);
+        let lines = (0..1_500).map(|index| line(index, &text)).collect();
+        let replica = Replica::new(Vec::new(), lines, None);
+        assert!(encode(&replica.chat, &replica.sync).is_err());
+    }
 }

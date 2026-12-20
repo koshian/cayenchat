@@ -217,7 +217,12 @@ impl BrowserChat {
             }
             state.set_topic_for(network, id, &conversation.topic);
             if let Some(members) = &conversation.members {
-                state.set_members_for(network, id, members.iter().map(Member::plain).collect());
+                let members = members.iter().map(|member| Member {
+                    nickname: member.nickname.clone(),
+                    symbol: member.symbol,
+                    operator: member.operator,
+                });
+                state.set_members_for(network, id, members.collect());
             }
             if let Some(messages) = &conversation.messages {
                 for message in messages {
@@ -612,8 +617,15 @@ struct SnapshotConversation {
     name: String,
     joined: bool,
     topic: String,
-    members: Option<Vec<String>>,
+    members: Option<Vec<SnapshotMember>>,
     messages: Option<Vec<SnapshotMessage>>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotMember {
+    nickname: String,
+    symbol: Option<char>,
+    operator: bool,
 }
 
 #[derive(Deserialize)]
@@ -808,7 +820,7 @@ mod tests {
         let snapshot = serde_json::from_str(
             r##"{
                 "networks":[{"id":7,"name":"Example","status":{"state":"online"}}],
-                "conversations":[{"id":42,"network":7,"kind":"channel","name":"#cayenchat","joined":true,"topic":"Topic","members":["@alice","bob"],"messages":[{"time":"12:34","sender":"alice\u202e","text":"hello\u000304 world","activity":false,"notice":false,"action":false},{"time":"12:35","sender":"bob","text":"[NOTICE] hello notice","activity":false,"notice":true,"action":false}]}],
+                "conversations":[{"id":42,"network":7,"kind":"channel","name":"#cayenchat","joined":true,"topic":"Topic","members":[{"nickname":"alice","symbol":"@","operator":true},{"nickname":"bob","symbol":null,"operator":false}],"messages":[{"time":"12:34","sender":"alice\u202e","text":"hello\u000304 world","activity":false,"notice":false,"action":false},{"time":"12:35","sender":"bob","text":"[NOTICE] hello notice","activity":false,"notice":true,"action":false}]}],
                 "omitted":{"networks":0,"conversations":0,"detail":0}
             }"##,
         )
@@ -884,7 +896,7 @@ mod tests {
         let snapshot = serde_json::from_str(
             r##"{
                 "networks":[{"id":7,"name":"Example","status":{"state":"online"}}],
-                "conversations":[{"id":44,"network":7,"kind":"private","name":"alice","joined":false,"topic":"","members":["alice"],"messages":[{"time":"12:36","sender":"alice","text":"private log","activity":false}]}],
+                "conversations":[{"id":44,"network":7,"kind":"private","name":"alice","joined":false,"topic":"","members":[{"nickname":"alice","symbol":null,"operator":false}],"messages":[{"time":"12:36","sender":"alice","text":"private log","activity":false}]}],
                 "omitted":{"networks":0,"conversations":0,"detail":0}
             }"##,
         )
@@ -930,7 +942,7 @@ mod tests {
             r##"{{
                 "networks":[{{"id":7,"name":"Example","status":{{"state":"{status}"}}}}],
                 "conversations":[
-                    {{"id":42,"network":7,"kind":"channel","name":"#alpha","joined":true,"topic":"{topic}","members":["alice"],"messages":[{messages}]}},
+                    {{"id":42,"network":7,"kind":"channel","name":"#alpha","joined":true,"topic":"{topic}","members":[{{"nickname":"alice","symbol":null,"operator":false}}],"messages":[{messages}]}},
                     {{"id":43,"network":7,"kind":"channel","name":"#beta","joined":true,"topic":"","members":[],"messages":[]}}
                 ],
                 "omitted":{{"networks":0,"conversations":0,"detail":0}}
