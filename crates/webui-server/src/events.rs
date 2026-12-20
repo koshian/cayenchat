@@ -3,8 +3,8 @@
 //!
 //! One connection is one subscription of the common stream (D128). The host
 //! opens it on the thread that owns the state and hands the items it polls to
-//! this module in order; a [`Replica`] on the HTTP thread applies them (the
-//! same code as the desktop's copy) and every change of what it holds is
+//! this module in order; [`ChatStateSync`] applies them to the connection’s
+//! [`ChatState`] on the HTTP thread. Each change of the public values is
 //! written as one `snapshot` event, the same JSON as `GET /api/snapshot`.
 //! The browser replaces its values with each event, so it cannot miss or
 //! repeat a change. Nothing is kept for a closed connection: the host sees
@@ -12,7 +12,10 @@
 
 use std::{convert::Infallible, pin::Pin, sync::Arc, task::Poll, time::Duration};
 
-use cayenchat_app::stream::{Item, Replica, SubscriptionId, Wake};
+use cayenchat_app::{
+    ChatState,
+    stream::{ChatStateSync, Item, SubscriptionId, Wake},
+};
 use hyper::body::{Body, Bytes, Frame};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
@@ -177,7 +180,8 @@ async fn pump(
     frames: mpsc::Sender<Bytes>,
     _slot: OwnedSemaphorePermit,
 ) {
-    let mut replica = Replica::default();
+    let mut chat = ChatState::default();
+    let mut sync = ChatStateSync::default();
     let mut last: Option<Arc<[u8]>> = None;
     let mut keep_alive = tokio::time::interval(KEEP_ALIVE);
     keep_alive.tick().await;
@@ -189,12 +193,12 @@ async fn pump(
             batch = feed.recv() => {
                 let Some(batch) = batch else { return };
                 for item in batch.items {
-                    replica.feed(batch.subscription, item);
+                    sync.feed(&mut chat, batch.subscription, item);
                 }
-                if replica.is_syncing() {
+                if sync.is_syncing() {
                     continue;
                 }
-                let Ok(json) = encode(&replica) else { return };
+                let Ok(json) = encode(&chat, &sync) else { return };
                 if last.as_deref() == Some(&*json) {
                     continue;
                 }

@@ -467,7 +467,8 @@ impl AppState {
         reason: &str,
     ) -> impl Iterator<Item = LogLine> {
         let own = self.own_nickname(network);
-        self.conversations
+        self.chat
+            .conversations
             .iter()
             .filter(move |conversation| {
                 conversation.network == network

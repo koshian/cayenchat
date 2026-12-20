@@ -6833,8 +6833,8 @@ metadata、attachment bytes、IRC wire 型は購読の対象外で、本文に�
 ## D133 — Live WebUI updates as snapshot events (#1572)
 
 Live updates reuse D132's body. `GET /api/events` opens one subscription of the
-common stream per connection and writes the JSON of the values a `Replica`
-holds as a `snapshot` event whenever they change, at most every 250 ms. Chosen
+common stream per connection. Each connection uses `ChatStateSync` to update its
+`ChatState` and sends the changed JSON as a `snapshot` event at most every 250 ms. Chosen
 over per-change deltas: a delta format would need a second wire encoding of
 `Change` and of the lines, and a browser-side replica to apply it, for a view
 that already builds its state from the snapshot JSON. The cost is bandwidth
