@@ -1067,7 +1067,7 @@ impl PeerAvatars {
         // there; a lookup's reply describes the old name's holder.
         let mut dropped = false;
         for probe in &mut self.in_flight {
-            if probe.key != from_key {
+            if probe.key != from_key || probe.stale {
                 continue;
             }
             match probe.kind {
@@ -2567,6 +2567,16 @@ mod tests {
         peers.rename("bob", "rob", None);
         assert_eq!(steps(&mut peers), [AvatarLookupStep::Dropped]);
         peers.tick(now + PROBE_TIMEOUT * 6, ME, &rosters());
+        assert_eq!(steps(&mut peers), []);
+
+        // An unanswered WHO for the previous bob is still ours to swallow,
+        // but the next holder of the nickname has no lookup to drop.
+        peers.enqueue(ProbeKind::Who, "bob", "bob".into());
+        peers.tick(now + PROBE_TIMEOUT * 7, ME, &rosters());
+        assert_eq!(steps(&mut peers), [Queued, Sent]);
+        peers.lifecycle(&line(":bob!old@h QUIT :bye"), &rosters(), ME);
+        peers.lifecycle(&line(":bob!new@h JOIN #a"), &rosters(), ME);
+        peers.lifecycle(&line(":bob!new@h NICK rob"), &rosters(), ME);
         assert_eq!(steps(&mut peers), []);
     }
 }
