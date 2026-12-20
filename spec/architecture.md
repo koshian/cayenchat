@@ -1067,6 +1067,11 @@ jump emphasis and the row caches, `CombinedLog` its list and rows. A change of
 that state (a selection drag, a hover, the emphasis fading, a finished preview,
 a scroll) notifies only that view, so the other panes stay cached. The window
 still supplies the messages, settings, translation state and preview cache.
+The window resolves the channel log's appearance (the channel's own colors
+over the theme, fonts, row options) and its wallpaper once per draw of the log
+(`channel_log_style`); the rows, the background and the filler below a short
+log share that one `LogStyle`, and no row reads them from the window. The
+combined log still builds its style per row.
 The channel log prepares inputs for one visible row at a time. A list callback
 checks its selection, log revision and leading status row before borrowing a
 message and its predecessor from `ChatState`. Server logs stay local and use
