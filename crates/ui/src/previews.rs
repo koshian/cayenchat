@@ -707,8 +707,9 @@ mod tests {
                 Worker::Running,
                 cx,
             );
-            let channel = chat.state.conversations()[0].id;
+            let channel = chat.state.read(cx).conversations()[0].id;
             chat.state
+                .as_mut(cx)
                 .dispatch(cayenchat_app::Command::SelectChannel(channel));
             cx.notify();
         });
@@ -718,7 +719,7 @@ mod tests {
 
     fn say(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext, sender: &str, text: &str) {
         chat.update(cx, |chat, cx| {
-            let name = chat.state.selected_channel().unwrap().name.clone();
+            let name = chat.state.read(cx).selected_channel().unwrap().name.clone();
             chat.handle_events(
                 NetworkId(1),
                 vec![Event::Message(
@@ -850,9 +851,9 @@ mod tests {
     fn a_box_is_reserved_only_after_the_link_is_known_to_be_an_image(cx: &mut TestAppContext) {
         let fetcher = fetcher();
         let (chat, cx) = open(cx, "#a", true, &fetcher);
-        chat.update(cx, |chat, _| {
+        chat.update(cx, |chat, cx| {
             let row = super::RowRef {
-                selection: chat.state.selection(),
+                selection: chat.state.read(cx).selection(),
                 sequence: 1,
             };
             let urls = cayenchat_app::links::find(A);
@@ -922,12 +923,12 @@ mod tests {
             chat.previews.use_fetcher(Arc::new(ConfirmsThenFails))
         });
         say(&chat, cx, "bob", A);
-        chat.read_with(cx, |chat, _| {
+        chat.read_with(cx, |chat, cx| {
             let stats = chat.previews.cache().stats();
             assert_eq!((stats.failed, stats.ready), (1, 0));
             // The failure is recorded; no box remains, only its reason.
             let row = super::RowRef {
-                selection: chat.state.selection(),
+                selection: chat.state.read(cx).selection(),
                 sequence: 1,
             };
             assert!(matches!(
@@ -940,10 +941,10 @@ mod tests {
     }
 
     /// The row of the newest message of the shown channel.
-    fn last_row(chat: &ChatWindow) -> super::RowRef {
-        let message = chat.state.selected_channel().unwrap().messages.last();
+    fn last_row(state: &cayenchat_app::AppState) -> super::RowRef {
+        let message = state.selected_channel().unwrap().messages.last();
         super::RowRef {
-            selection: chat.state.selection(),
+            selection: state.selection(),
             sequence: message.unwrap().sequence,
         }
     }
@@ -956,7 +957,7 @@ mod tests {
         // A load held open: taken from the queue and never run.
         let job = chat.update(cx, |chat, cx| {
             chat.previews.set_enabled(true);
-            let row = last_row(chat);
+            let row = last_row(chat.state.read(cx));
             chat.previews
                 .rows
                 .lookup(&cayenchat_app::links::find(A), row);
@@ -978,9 +979,9 @@ mod tests {
         });
         cx.run_until_parked();
         let line = cx.debug_bounds("preview-waiting-0").unwrap();
-        let (sequence, slots) = chat.read_with(cx, |chat, _| {
+        let (sequence, slots) = chat.read_with(cx, |chat, cx| {
             let slots = chat.previews.rows.spinners.borrow().clone();
-            (last_row(chat).sequence, slots)
+            (last_row(chat.state.read(cx)).sequence, slots)
         });
         let (slot, clip) = slots[&sequence];
         assert!(
@@ -1021,7 +1022,7 @@ mod tests {
         say(&chat, cx, "bob", A);
         chat.update(cx, |chat, cx| {
             chat.previews.set_enabled(true);
-            let row = last_row(chat);
+            let row = last_row(chat.state.read(cx));
             chat.previews
                 .rows
                 .lookup(&cayenchat_app::links::find(A), row);
@@ -1031,8 +1032,8 @@ mod tests {
         cx.run_until_parked();
         cx.executor().advance_clock(super::SPINNER_DELAY);
         cx.run_until_parked();
-        chat.update(cx, |chat, _| {
-            let row = last_row(chat);
+        chat.update(cx, |chat, cx| {
+            let row = last_row(chat.state.read(cx));
             assert!(matches!(
                 chat.previews
                     .rows
@@ -1050,7 +1051,7 @@ mod tests {
         let source = cayenchat_media::policy::image_link(A).unwrap();
         // Loads taken from the queue and finished by hand.
         let retried = |chat: &mut ChatWindow, cx: &mut gpui::Context<ChatWindow>| {
-            let row = last_row(chat);
+            let row = last_row(chat.state.read(cx));
             assert!(chat.previews.rows.cache.borrow_mut().retry(&source, row));
             let job = chat.previews.rows.cache.borrow_mut().next_job().unwrap();
             chat.time_preview_load(job.confirmation(), cx);
@@ -1061,9 +1062,9 @@ mod tests {
             cx.run_until_parked();
             chat.read_with(cx, |chat, _| chat.previews.rows.spinners.borrow().len())
         };
-        let job = chat.update(cx, |chat, _| {
+        let job = chat.update(cx, |chat, cx| {
             chat.previews.set_enabled(true);
-            let row = last_row(chat);
+            let row = last_row(chat.state.read(cx));
             chat.previews
                 .rows
                 .lookup(&cayenchat_app::links::find(A), row);
@@ -1139,7 +1140,7 @@ mod tests {
         say(&chat, cx, "bob", A);
         let input = chat.read_with(cx, |chat, cx| {
             assert_eq!(chat.previews.cache().stats().ready, 1);
-            chat.draft_for(chat.state.selection(), cx)
+            chat.draft_for(chat.state.read(cx).selection(), cx)
         });
         cx.update(|window, cx| window.focus(&input.focus_handle(cx), cx));
         cx.run_until_parked();
@@ -1161,7 +1162,7 @@ mod tests {
         chat.update(cx, |chat, cx| {
             chat.previews.set_enabled(true);
             let row = super::RowRef {
-                selection: chat.state.selection(),
+                selection: chat.state.read(cx).selection(),
                 sequence: 1,
             };
             let urls = cayenchat_app::links::find(A);
@@ -1192,8 +1193,8 @@ mod tests {
         let fetcher = fetcher();
         let (chat, cx) = open(cx, "#a,#b", true, &fetcher);
         say(&chat, cx, "bob", WIDE);
-        let (a, b) = chat.read_with(cx, |chat, _| {
-            let conversations = chat.state.conversations();
+        let (a, b) = chat.read_with(cx, |chat, cx| {
+            let conversations = chat.state.read(cx).conversations();
             (conversations[0].id, conversations[1].id)
         });
         // A message in an unselected channel is not drawn, so not fetched.
@@ -1251,7 +1252,7 @@ mod tests {
             let mut settings = chat.saved.clone();
             settings.add_server("irc.example.org").channels = "#a".into();
             chat.apply_servers(settings.clone(), cx);
-            (chat.state.selection(), settings)
+            (chat.state.read(cx).selection(), settings)
         });
         let second = NetworkId(2);
         // The second server's channel is selected and drawn: its load starts.
@@ -1285,12 +1286,14 @@ mod tests {
             );
             let channel = chat
                 .state
+                .read(cx)
                 .conversations()
                 .iter()
                 .find(|c| c.network == second)
                 .unwrap()
                 .id;
             chat.state
+                .as_mut(cx)
                 .dispatch(cayenchat_app::Command::SelectChannel(channel));
             cx.notify();
         });
@@ -1304,16 +1307,16 @@ mod tests {
             next.selected_server = next.servers[1].id.clone();
             next.remove_selected_server();
             chat.apply_servers(next, cx);
-            assert!(!chat.channel_log.read(cx).lists.keys().any(|s| matches!(s, Selection::Channel(id) if chat.state.conversations().iter().all(|c| c.id != *id))));
+            assert!(!chat.channel_log.read(cx).lists.keys().any(|s| matches!(s, Selection::Channel(id) if chat.state.read(cx).conversations().iter().all(|c| c.id != *id))));
             if let Selection::Channel(id) = first {
-                chat.state.dispatch(cayenchat_app::Command::SelectChannel(id));
+                chat.state.as_mut(cx).dispatch(cayenchat_app::Command::SelectChannel(id));
             }
             cx.notify();
         });
         say(&chat, cx, "bob", A);
         assert_eq!(fetcher.calls(), [A]);
-        chat.read_with(cx, |chat, _| {
-            assert_eq!(chat.state.networks().len(), 1);
+        chat.read_with(cx, |chat, cx| {
+            assert_eq!(chat.state.read(cx).networks().len(), 1);
             assert_eq!(chat.previews.cache().stats().ready, 1);
         });
     }

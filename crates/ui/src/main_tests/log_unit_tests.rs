@@ -44,8 +44,9 @@ fn open_channel<'a>(
             Worker::Running,
             cx,
         );
-        let channel = chat.state.conversations()[0].id;
+        let channel = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
         cx.notify();
     });
@@ -152,8 +153,11 @@ fn a_double_click_selects_a_word_in_the_server_log(cx: &mut TestAppContext) {
     chat.update(cx, |chat, cx| {
         let network = NetworkId(1);
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectServer(network));
-        chat.state.append_server_message(network, TEXT.into());
+        chat.state
+            .as_mut(cx)
+            .append_server_message(network, TEXT.into());
         cx.notify();
     });
     cx.run_until_parked();

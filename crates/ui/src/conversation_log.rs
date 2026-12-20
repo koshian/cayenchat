@@ -20,7 +20,7 @@ impl ChatWindow {
 
     /// Tells every server tab about a logger that failed or is locked out,
     /// once.
-    pub(crate) fn announce_conversation_log(&mut self) {
+    pub(crate) fn announce_conversation_log(&mut self, cx: &mut App) {
         let Some(notice) = self.conversation_logs.notice() else {
             return;
         };
@@ -30,17 +30,19 @@ impl ChatWindow {
         };
         let networks: Vec<_> = self.sessions.keys().copied().collect();
         for network in networks {
-            self.state.append_server_message(network, line.clone());
+            self.state.update(cx, |state, _| {
+                state.append_server_message(network, line.clone())
+            });
         }
     }
 
     /// Our own quit from every channel we are in, with `reason` (the QUIT
     /// text we sent, or why the connection ended). Call it before the
     /// connection state is reset, while the channels still count as joined.
-    pub(crate) fn log_own_quit(&mut self, network: NetworkId, reason: &str) {
+    pub(crate) fn log_own_quit(&mut self, network: NetworkId, reason: &str, cx: &App) {
         let source = LogSource {
             ids: &self.conversation_ids,
-            state: &self.state,
+            state: self.state.read(cx),
             servers: &self.saved.servers,
             profile_id: self
                 .sessions

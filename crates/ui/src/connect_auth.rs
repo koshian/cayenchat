@@ -270,7 +270,9 @@ impl ChatWindow {
             .is_some_and(|profile| !matches_profile(profile, &config))
         {
             let text = self.i18n.text(Key::ReconnectSettingsChanged);
-            self.state.append_server_message(network, text.clone());
+            self.state.update(cx, |state, _| {
+                state.append_server_message(network, text.clone())
+            });
             self.raise_error(Some(network), text, crate::notices::Origin::Background, cx);
             return;
         }
@@ -385,7 +387,9 @@ impl ChatWindow {
             return;
         }
         let text = secrets::error_text(&self.i18n, &secrets::stopped());
-        self.state.append_server_message(network, text.clone());
+        self.state.update(cx, |state, _| {
+            state.append_server_message(network, text.clone())
+        });
         self.raise_error(Some(network), text, crate::notices::Origin::Background, cx);
     }
 
@@ -433,7 +437,8 @@ impl ChatWindow {
             Ok(secret) => secret,
             Err(error) => {
                 let text = secrets::error_text(&self.i18n, &error);
-                self.state.append_server_message(network, text);
+                self.state
+                    .update(cx, |state, _| state.append_server_message(network, text));
                 None
             }
         };
@@ -451,7 +456,9 @@ impl ChatWindow {
         if missing.key {
             // No key to sign with: say so instead of connecting.
             let text = self.i18n.text(Key::SaslKeyRequired);
-            self.state.append_server_message(network, text.clone());
+            self.state.update(cx, |state, _| {
+                state.append_server_message(network, text.clone())
+            });
             self.raise_error(Some(network), text, crate::notices::Origin::Background, cx);
             return;
         }
@@ -482,7 +489,7 @@ impl ChatWindow {
             .get_mut(&network)
             .map(|session| std::mem::take(&mut session.sent_secrets))
             .unwrap_or_default();
-        if let Some(mut config) = self.reconnect_config(network) {
+        if let Some(mut config) = self.reconnect_config(network, cx) {
             match refusal {
                 Refusal::Server { .. } => apply_secrets(&mut config, None, sasl.as_ref()),
                 Refusal::Sasl => apply_secrets(&mut config, server.as_ref(), None),
@@ -542,8 +549,9 @@ impl ChatWindow {
             focus_pending: true,
             submitting: false,
         });
-        self.state
-            .append_server_message(network, self.i18n.text(Key::EventPasswordWanted));
+        self.state.update(cx, |state, _| {
+            state.append_server_message(network, self.i18n.text(Key::EventPasswordWanted))
+        });
         self.server_menu = None;
         self.close_member_menu(cx);
         self.channel_menu = None;
@@ -851,7 +859,9 @@ impl ChatWindow {
             let text = self
                 .i18n
                 .credential_save_failed(&secrets::error_text(&self.i18n, &error));
-            self.state.append_server_message(network, text.clone());
+            self.state.update(cx, |state, _| {
+                state.append_server_message(network, text.clone())
+            });
             self.raise_error(Some(network), text, crate::notices::Origin::User, cx);
         }
     }
@@ -876,11 +886,15 @@ impl ChatWindow {
                 .sessions
                 .get(&network)
                 .is_some_and(|session| session.irc.is_none());
-            if waiting && self.state.status(network) == Some(&ConnectionStatus::Connecting) {
-                self.state
-                    .set_status(network, ConnectionStatus::Disconnected(cancelled.clone()));
+            if waiting && self.state.read(cx).status(network) == Some(&ConnectionStatus::Connecting)
+            {
+                self.state.update(cx, |state, _| {
+                    state.set_status(network, ConnectionStatus::Disconnected(cancelled.clone()))
+                });
             }
-            self.state.append_server_message(network, cancelled);
+            self.state.update(cx, |state, _| {
+                state.append_server_message(network, cancelled)
+            });
         }
         cx.notify();
     }
@@ -905,7 +919,9 @@ impl ChatWindow {
         {
             Some(next) => window.focus(&next.focus_handle(cx), cx),
             None => window.focus(
-                &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+                &self
+                    .draft_for(self.state.read(cx).selection(), cx)
+                    .focus_handle(cx),
                 cx,
             ),
         }
@@ -944,7 +960,7 @@ impl ChatWindow {
         let mut dialog = dialog::prompt_list("credential-prompts", origin, window, &theme);
         for (index, prompt) in self.credential_prompts.iter().enumerate() {
             let network = prompt.network;
-            let server = self.prompt_server_label(network);
+            let server = self.prompt_server_label(network, cx);
             // One line says what is wanted: a refused password, the server
             // password alone, or passwords in general.
             let title = self.i18n.text(prompt.title_key());

@@ -111,8 +111,8 @@ impl SettingsWindow {
         if !self.avatar_refresh.iter().any(|id| id == profile_id) {
             self.avatar_refresh.push(profile_id.to_owned());
         }
-        let sent = self.owner.update(cx, |owner, _, _| {
-            owner.request_own_avatar(profile_id, Some(url.to_owned()))
+        let sent = self.owner.update(cx, |owner, _, cx| {
+            owner.request_own_avatar(profile_id, Some(url.to_owned()), cx)
         });
         self.avatar_feedback = match sent {
             Ok(Ok(())) => None,
@@ -346,7 +346,7 @@ impl SettingsWindow {
         let status = self
             .owner
             .read(cx)
-            .map(|chat| chat.own_avatar_status(&profile.id))
+            .map(|chat| chat.own_avatar_status(&profile.id, cx))
             .unwrap_or_default();
         let draft = self.settings.avatar_url.read(cx).text().trim().to_owned();
         let uploading = self.avatar_upload.uploading().map(str::to_owned);

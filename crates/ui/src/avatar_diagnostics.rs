@@ -25,7 +25,7 @@ use std::{
 use cayenchat_irc_core::{AvatarLookupStep as Step, AvatarRoute as Route};
 use cayenchat_media::{LoadError, MediaRef, policy};
 use cayenchat_model::{NetworkId, display};
-use gpui::Context;
+use gpui::{App, Context};
 
 use crate::{
     ChatWindow, avatars,
@@ -543,13 +543,16 @@ impl Diagnosis {
 }
 
 impl ChatWindow {
-    fn avatar_key(&self, network: NetworkId, nickname: &str) -> String {
-        cayenchat_irc_core::text::nickname_key(self.state.name_rule(network), nickname)
+    fn avatar_key(&self, network: NetworkId, nickname: &str, cx: &App) -> String {
+        cayenchat_irc_core::text::nickname_key(self.state.read(cx).name_rule(network), nickname)
     }
 
     /// Redraws the diagnosis if a WHOIS window of `nickname` is open.
     fn refresh_diagnosis(&mut self, network: NetworkId, nickname: &str, cx: &mut Context<Self>) {
-        let key = (network, self.state.name_rule(network).fold(nickname));
+        let key = (
+            network,
+            self.state.read(cx).name_rule(network).fold(nickname),
+        );
         if self.whois_windows.contains_key(&key) {
             self.refresh_whois_avatars(cx);
         }
@@ -563,7 +566,7 @@ impl ChatWindow {
         step: Step,
         cx: &mut Context<Self>,
     ) {
-        let key = self.avatar_key(network, nickname);
+        let key = self.avatar_key(network, nickname, cx);
         if self
             .avatar_lookups
             .step(network, &key, route, step, SystemTime::now())
@@ -578,8 +581,9 @@ impl ChatWindow {
         nickname: &str,
         route: Route,
         url: Option<&str>,
+        cx: &App,
     ) {
-        let key = self.avatar_key(network, nickname);
+        let key = self.avatar_key(network, nickname, cx);
         self.avatar_lookups.answered(network, &key, route, url);
     }
 
@@ -590,7 +594,10 @@ impl ChatWindow {
         to: &str,
         cx: &mut Context<Self>,
     ) {
-        let (old, new) = (self.avatar_key(network, from), self.avatar_key(network, to));
+        let (old, new) = (
+            self.avatar_key(network, from, cx),
+            self.avatar_key(network, to, cx),
+        );
         if self.avatar_lookups.renamed(network, &old, &new) {
             self.refresh_diagnosis(network, from, cx);
             self.refresh_diagnosis(network, to, cx);
@@ -602,9 +609,10 @@ impl ChatWindow {
         network: NetworkId,
         nickname: &str,
         avatar: &str,
+        state: &cayenchat_app::AppState,
     ) -> Option<ImageRequest> {
-        let key = self.avatar_key(network, nickname);
-        let own = self.is_own_nickname(network, nickname);
+        let key = cayenchat_irc_core::text::nickname_key(state.name_rule(network), nickname);
+        let own = state.is_own_nickname(network, nickname);
         let log = self.avatar_lookups.image_log(network, &key, avatar, own)?;
         Some(ImageRequest {
             log,
@@ -618,16 +626,17 @@ impl ChatWindow {
         &self,
         network: NetworkId,
         nickname: &str,
+        cx: &App,
     ) -> (Option<Arc<str>>, bool) {
+        let state = self.state.read(cx);
         // Ourselves first, as in the log: the confirmed or shared avatar,
         // never a CTCP query to ourselves.
-        if let Some(own) = self.own_avatar_for(network, nickname) {
+        if let Some(own) = self.own_avatar_for(network, nickname, state) {
             return (own, true);
         }
-        let avatar = self
-            .state
+        let avatar = state
             .avatars()
-            .for_message(network, &self.avatar_key(network, nickname), u64::MAX)
+            .for_message(network, &self.avatar_key(network, nickname, cx), u64::MAX)
             .cloned();
         (avatar, false)
     }
@@ -638,9 +647,10 @@ impl ChatWindow {
         network: NetworkId,
         nickname: &str,
         pixels: u32,
+        cx: &App,
     ) -> Diagnosis {
-        let (avatar, own) = self.whois_avatar(network, nickname);
-        let key = self.avatar_key(network, nickname);
+        let (avatar, own) = self.whois_avatar(network, nickname, cx);
+        let key = self.avatar_key(network, nickname, cx);
         let record = self.avatar_lookups.get(network, &key).filter(|_| !own);
         let route = record
             .zip(avatar.as_deref())
@@ -690,7 +700,7 @@ impl ChatWindow {
         ask: bool,
         cx: &mut Context<Self>,
     ) -> Result<String, String> {
-        let avatar = self.whois_avatar(network, nickname).0;
+        let avatar = self.whois_avatar(network, nickname, cx).0;
         let reload = avatar.filter(|avatar| {
             self.avatars_shown(network)
                 && policy::avatar_url(avatar, avatars::ORIGINAL_PIXELS).is_some()

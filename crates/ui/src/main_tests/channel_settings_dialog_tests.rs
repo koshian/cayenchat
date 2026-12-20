@@ -625,8 +625,8 @@ fn quit_with_tree_edit(cx: &mut TestAppContext, stale: bool) {
         chat.apply_event(network, Event::NameRule(CaseMapping::Rfc1459.rule()), cx);
         chat.apply_event(network, join("#room{"), cx);
         let profile = chat.saved.selected_profile().unwrap().id.clone();
-        let id = chat.state.conversations()[0].id;
-        let (name, rule) = chat.channel_settings_target(network, id).unwrap();
+        let id = chat.state.read(cx).conversations()[0].id;
+        let (name, rule) = chat.channel_settings_target(network, id, cx).unwrap();
         chat.open_channel_settings_window(&profile, &name, rule, Some((network, id)), window, cx);
         chat.channel_settings_windows.last().unwrap().handle
     });

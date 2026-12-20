@@ -89,11 +89,11 @@ struct MemberData<'a> {
 
 impl ChatWindow {
     pub(crate) fn member_list_needs_redraw(&self, cx: &App) -> bool {
-        self.member_list.read(cx).needs_redraw(self.member_data())
+        self.member_list.read(cx).needs_redraw(self.member_data(cx))
     }
 
-    fn member_data(&self) -> MemberData<'_> {
-        let state = &self.state;
+    fn member_data<'a>(&'a self, cx: &'a App) -> MemberData<'a> {
+        let state = self.state.read(cx);
         let channel = state.selected_channel();
         let network = channel.map(|channel| channel.network);
         MemberData {
@@ -229,128 +229,127 @@ impl MemberList {
         };
         let host = chat.read(cx);
         let theme = theme::current(cx);
-        let Some(channel) = host.state.selected_channel() else {
+        let state = host.state.read(cx);
+        let Some(channel) = state.selected_channel() else {
             return Vec::new();
         };
-        let participants = selected_participants(&host.state);
+        let participants = selected_participants(state);
         let end = range.end.min(participants.len());
         let start = range.start.min(end);
         let network = channel.network;
         let conversation = channel.id;
+        let mapping = state.name_rule(network);
         let avatars_shown = host.avatars_shown(network);
 
         let queued = self.avatars.queued();
-        let rows = (start..end)
-            .map(|index| {
-                let member = participants.get(index).cloned().unwrap_or_default();
-                if track_avatar_inputs {
-                    self.avatars.record_nickname(
-                        avatars::Pane::MemberList,
-                        host.state.name_rule(network),
-                        &member.nickname,
-                    );
-                }
-                let selected =
-                    selection.contains(host.state.name_rule(network), conversation, &member);
-                let nickname: SharedString = member.nickname.clone().into();
-                let label: SharedString = display::neutralize_bidi(&member.label())
-                    .into_owned()
-                    .into();
-                let avatar = avatars_shown.then(|| {
-                    host.own_avatar_for(network, &nickname).unwrap_or_else(|| {
-                        host.state
-                            .avatars()
-                            .current(
-                                network,
-                                &cayenchat_irc_core::text::nickname_key(
-                                    host.state.name_rule(network),
+        let rows =
+            (start..end)
+                .map(|index| {
+                    let member = participants.get(index).cloned().unwrap_or_default();
+                    if track_avatar_inputs {
+                        self.avatars.record_nickname(
+                            avatars::Pane::MemberList,
+                            mapping,
+                            &member.nickname,
+                        );
+                    }
+                    let selected = selection.contains(mapping, conversation, &member);
+                    let nickname: SharedString = member.nickname.clone().into();
+                    let label: SharedString = display::neutralize_bidi(&member.label())
+                        .into_owned()
+                        .into();
+                    let avatar = avatars_shown.then(|| {
+                        host.own_avatar_for(network, &nickname, state)
+                            .unwrap_or_else(|| {
+                                state
+                                    .avatars()
+                                    .current(
+                                        network,
+                                        &cayenchat_irc_core::text::nickname_key(mapping, &nickname),
+                                    )
+                                    .cloned()
+                            })
+                    });
+                    let has_avatar = avatar.is_some();
+                    let (click_chat, menu_chat) = (self.chat.clone(), self.chat.clone());
+                    let clicked = nickname.clone();
+                    exclusive_row(div().id(("member", index)))
+                        .debug_selector(move || format!("member-row-{index}"))
+                        .px_2()
+                        .py(px(1.))
+                        .when(selected, |d| d.bg(theme.selected))
+                        .when(!selected, |d| d.hover(|d| d.bg(theme.hover)))
+                        .when_some(avatar, |row, avatar| {
+                            row.flex().items_center().gap_1().child(
+                                self.avatars.slot(
+                                    avatar.as_deref().filter(|_| track_avatar_inputs).and_then(
+                                        |url| host.avatar_request(network, &nickname, url, state),
+                                    ),
+                                    avatar.as_deref(),
                                     &nickname,
+                                    avatars::Pane::MemberList,
+                                    avatars::SLOT,
+                                    window.scale_factor(),
+                                    track_avatar_inputs,
                                 ),
                             )
-                            .cloned()
-                    })
-                });
-                let has_avatar = avatar.is_some();
-                let (click_chat, menu_chat) = (self.chat.clone(), self.chat.clone());
-                let clicked = nickname.clone();
-                exclusive_row(div().id(("member", index)))
-                    .debug_selector(move || format!("member-row-{index}"))
-                    .px_2()
-                    .py(px(1.))
-                    .when(selected, |d| d.bg(theme.selected))
-                    .when(!selected, |d| d.hover(|d| d.bg(theme.hover)))
-                    .when_some(avatar, |row, avatar| {
-                        row.flex().items_center().gap_1().child(
-                            self.avatars.slot(
-                                avatar
-                                    .as_deref()
-                                    .filter(|_| track_avatar_inputs)
-                                    .and_then(|url| host.avatar_request(network, &nickname, url)),
-                                avatar.as_deref(),
-                                &nickname,
-                                avatars::Pane::MemberList,
-                                avatars::SLOT,
-                                window.scale_factor(),
-                                track_avatar_inputs,
-                            ),
-                        )
-                    })
-                    // The list gives every row the height of the first, so a
-                    // nickname that wrapped would overlap the next row.
-                    // Beside an avatar the row is a flex row and the name
-                    // takes what is left of it; without one the row is a
-                    // block and the name is as wide as the row.
-                    .child(
-                        div()
-                            .when(has_avatar, |name| name.flex_1())
-                            .min_w_0()
-                            .truncate()
-                            .child(label.clone()),
-                    )
-                    // A shortened name is read in full on hover.
-                    .when(!member_menu_open, |row| {
-                        row.tooltip({
-                            move |_, cx| {
-                                let full = label.clone();
-                                cx.new(|_| tooltip::TextTooltip(full)).into()
-                            }
                         })
-                    })
-                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                        let click = if event.modifiers.secondary(cx) {
-                            Click::Toggle
-                        } else if event.modifiers.shift {
-                            Click::Range
-                        } else {
-                            Click::Only
-                        };
-                        let _ = click_chat.update(cx, |chat, cx| {
-                            // The row blocks the pane's own handler below it.
-                            window.focus(&chat.members_focus, cx);
-                            if chat.member_row_is_current(conversation, index, &clicked) {
-                                chat.click_member(index, click, cx);
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                        cx.stop_propagation();
-                        let _ = menu_chat.update(cx, |chat, cx| {
-                            if !chat.member_row_is_current(conversation, index, &nickname) {
-                                return;
-                            }
-                            chat.open_member_menu(
-                                index,
-                                nickname.to_string(),
-                                event.position,
-                                window,
-                                cx,
-                            );
-                        });
-                    })
-                    .into_any_element()
-            })
-            .collect();
+                        // The list gives every row the height of the first, so a
+                        // nickname that wrapped would overlap the next row.
+                        // Beside an avatar the row is a flex row and the name
+                        // takes what is left of it; without one the row is a
+                        // block and the name is as wide as the row.
+                        .child(
+                            div()
+                                .when(has_avatar, |name| name.flex_1())
+                                .min_w_0()
+                                .truncate()
+                                .child(label.clone()),
+                        )
+                        // A shortened name is read in full on hover.
+                        .when(!member_menu_open, |row| {
+                            row.tooltip({
+                                move |_, cx| {
+                                    let full = label.clone();
+                                    cx.new(|_| tooltip::TextTooltip(full)).into()
+                                }
+                            })
+                        })
+                        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                            let click = if event.modifiers.secondary(cx) {
+                                Click::Toggle
+                            } else if event.modifiers.shift {
+                                Click::Range
+                            } else {
+                                Click::Only
+                            };
+                            let _ = click_chat.update(cx, |chat, cx| {
+                                // The row blocks the pane's own handler below it.
+                                window.focus(&chat.members_focus, cx);
+                                if chat.member_row_is_current(conversation, index, &clicked, cx) {
+                                    chat.click_member(index, click, cx);
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                            cx.stop_propagation();
+                            let _ = menu_chat.update(cx, |chat, cx| {
+                                if !chat.member_row_is_current(conversation, index, &nickname, cx) {
+                                    return;
+                                }
+                                chat.open_member_menu(
+                                    index,
+                                    nickname.to_string(),
+                                    event.position,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                        .into_any_element()
+                })
+                .collect();
         self.avatars.finish_rows(queued, window, cx);
         rows
     }
@@ -365,14 +364,14 @@ impl Render for MemberList {
         chat.update(cx, |chat, _| chat.pane_renders += 1);
         self.avatar_visible_start = self.scroll.0.borrow().base_handle.logical_scroll_top().0;
         self.drawn = Some(DrawnMembers {
-            data: chat.read(cx).member_data().into_owned(),
+            data: chat.read(cx).member_data(cx).into_owned(),
             selection_revision: self.selection_revision,
             avatar_revision: self.avatar_revision,
             menu_open: self.menu.is_some(),
         });
         self.avatars
             .begin_draw(avatars::Pane::MemberList, window, cx);
-        let member_count = selected_participants(&chat.read(cx).state).len();
+        let member_count = selected_participants(chat.read(cx).state.read(cx)).len();
         let theme = theme::current(cx);
         div()
             .relative()
@@ -441,8 +440,8 @@ impl ChatWindow {
 
     /// Applies a click on row `index` of the selected channel's member list.
     pub(crate) fn click_member(&mut self, index: usize, click: Click, cx: &mut Context<Self>) {
-        self.member_list.update(cx, |list, _| {
-            list.click(&self.state, index, click);
+        self.member_list.update(cx, |list, cx| {
+            list.click(self.state.read(cx), index, click);
             list.selection_revision = list.selection_revision.wrapping_add(1);
         });
     }
@@ -470,13 +469,13 @@ impl ChatWindow {
         let Some(key) = list_keys::ListKey::from_key(event.keystroke.key.as_str()) else {
             return;
         };
-        if self.state.selected_channel().is_none() {
+        if self.state.read(cx).selected_channel().is_none() {
             return;
         }
         cx.stop_propagation();
         if self
             .member_list
-            .update(cx, |list, _| list.move_by_key(&self.state, key))
+            .update(cx, |list, cx| list.move_by_key(self.state.read(cx), key))
         {
             cx.notify();
         }
@@ -490,9 +489,11 @@ impl ChatWindow {
         conversation: ConversationId,
         index: usize,
         nickname: &str,
+        cx: &App,
     ) -> bool {
-        self.state.selected_channel().map(|channel| channel.id) == Some(conversation)
-            && selected_participants(&self.state)
+        let state = self.state.read(cx);
+        state.selected_channel().map(|channel| channel.id) == Some(conversation)
+            && selected_participants(state)
                 .get(index)
                 .is_some_and(|member| member.nickname == nickname)
     }
@@ -506,7 +507,7 @@ impl ChatWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(channel) = self.state.selected_channel() else {
+        let Some(channel) = self.state.read(cx).selected_channel() else {
             return;
         };
         let (network, conversation, name, private) = (
@@ -515,7 +516,7 @@ impl ChatWindow {
             channel.name.clone(),
             channel.is_private(),
         );
-        let mapping = self.state.name_rule(network);
+        let mapping = self.state.read(cx).name_rule(network);
         // A menu for a member outside the chosen ones acts on that member
         // alone.
         if !self.member_list.read(cx).selection.contains(
@@ -539,7 +540,7 @@ impl ChatWindow {
             Some(self.member_list.read(cx).selection.nicknames(
                 mapping,
                 conversation,
-                &selected_participants(&self.state),
+                &selected_participants(self.state.read(cx)),
             ))
             .filter(|chosen| chosen.len() >= 2)
             .unwrap_or_default()
@@ -613,7 +614,7 @@ impl ChatWindow {
             return;
         };
         let result = self
-            .registered_connection(menu.network)
+            .registered_connection(menu.network, cx)
             .and_then(|connection| connection.send_member_command(&menu.nickname, command.clone()));
         self.report_sent(menu.network, result, cx);
         cx.notify();
@@ -624,11 +625,12 @@ impl ChatWindow {
     /// left and someone else taken the nickname; the choice is trimmed with
     /// every roster, so a newcomer is not among the chosen.
     pub(crate) fn menu_group_now(&self, menu: &MemberMenu, cx: &App) -> Vec<String> {
+        let state = self.state.read(cx);
         let id = menu.conversation;
-        let Some(conversation) = self.state.conversation(id) else {
+        let Some(conversation) = state.conversation(id) else {
             return Vec::new();
         };
-        let mapping = self.state.name_rule(menu.network);
+        let mapping = state.name_rule(menu.network);
         let chosen = self
             .member_list
             .read(cx)
@@ -667,7 +669,7 @@ impl ChatWindow {
                 .send_channel_name(menu.network, menu.conversation)
                 .ok_or_else(|| self.i18n.text(Key::WaitJoin))
                 .and_then(|channel| {
-                    self.registered_connection(menu.network)
+                    self.registered_connection(menu.network, cx)
                         .and_then(|connection| connection.send_member_modes(channel, mode, &group))
                 });
             self.report_sent(menu.network, result, cx);
@@ -678,7 +680,7 @@ impl ChatWindow {
     /// Whether `whois_target` has someone, without walking the member list,
     /// which this runs for on every chat notification.
     pub(crate) fn can_whois_selected(&self, cx: &App) -> bool {
-        let Some(conversation) = self.state.selected_channel() else {
+        let Some(conversation) = self.state.read(cx).selected_channel() else {
             return false;
         };
         if conversation.is_private() {
@@ -693,7 +695,8 @@ impl ChatWindow {
     /// Whom the toolbar's WHOIS asks about: the peer of a private
     /// conversation, or the one member chosen in the member list.
     pub(crate) fn whois_target(&self, cx: &App) -> Option<String> {
-        let conversation = self.state.selected_channel()?;
+        let state = self.state.read(cx);
+        let conversation = state.selected_channel()?;
         if conversation.is_private() {
             return self
                 .conversation_ids
@@ -701,7 +704,7 @@ impl ChatWindow {
                 .map(str::to_owned);
         }
         let mut chosen = self.member_list.read(cx).selection.nicknames(
-            self.state.name_rule(conversation.network),
+            state.name_rule(conversation.network),
             conversation.id,
             &conversation.members,
         );
@@ -726,7 +729,7 @@ impl ChatWindow {
             .border_1()
             .border_color(border)
             .shadow_md();
-        let enabled = self.registered_connection(menu.network).is_ok();
+        let enabled = self.registered_connection(menu.network, cx).is_ok();
         if !menu.group.is_empty() {
             use cayenchat_irc_core::MemberMode;
             popup = popup
@@ -901,7 +904,12 @@ impl ChatWindow {
             .child(div().my_1().border_t_1().border_color(theme.separator))
             .child(ctcp_row);
         // On our own row in a channel, changing the nickname comes last.
-        if !menu.private && self.is_own_nickname(menu.network, &menu.nickname) {
+        if !menu.private
+            && self
+                .state
+                .read(cx)
+                .is_own_nickname(menu.network, &menu.nickname)
+        {
             popup = popup
                 .child(div().my_1().border_t_1().border_color(theme.separator))
                 .child(

@@ -96,14 +96,21 @@ fn copy_selection_takes_diagnostic_lines_with_the_server_log_in_time_order(
     chat.update_in(cx, |chat, window, cx| {
         let network = NetworkId(1);
         chat.debug_enabled = true;
-        chat.state.dispatch(Command::SelectServer(network));
         chat.state
+            .as_mut(cx)
+            .dispatch(Command::SelectServer(network));
+        chat.state
+            .as_mut(cx)
             .append_diagnostic_message(network, "[0.1s] stage".into());
-        chat.state.append_server_message(network, "notice".into());
         chat.state
+            .as_mut(cx)
+            .append_server_message(network, "notice".into());
+        chat.state
+            .as_mut(cx)
             .append_diagnostic_message(network, "← :s NOTICE * :hi".into());
         let rows: Vec<_> = chat
             .state
+            .read(cx)
             .server_messages(network)
             .iter()
             .map(|message| (LineKind::Message, message.sequence))
@@ -149,6 +156,7 @@ fn stage_notes_of_a_lost_registered_connection_stay_with_diagnostics_off(
         let network = NetworkId(1);
         assert!(!chat.debug_enabled);
         chat.state
+            .as_mut(cx)
             .set_status(network, cayenchat_app::ConnectionStatus::Online);
         chat.handle_events(
             network,
@@ -165,7 +173,7 @@ fn stage_notes_of_a_lost_registered_connection_stay_with_diagnostics_off(
             Worker::Running,
             cx,
         );
-        let log = chat.state.server_messages(network);
+        let log = chat.state.read(cx).server_messages(network);
         assert!(
             log.iter()
                 .any(|line| line.text.contains("IRC stream failed: broken pipe")),
@@ -188,8 +196,8 @@ fn a_stall_report_stays_due_when_its_timer_task_starts_late(cx: &mut gpui::TestA
     let settings = crate::settings_with_channels("#a");
     let (chat, cx) = crate::support::window(&settings, cx);
     let network = NetworkId(1);
-    let reported = |chat: &super::ChatWindow| {
-        chat.state
+    let reported = |state: &cayenchat_app::AppState| {
+        state
             .server_messages(network)
             .iter()
             .any(|line| line.text.contains("still waiting for the transport worker"))
@@ -207,5 +215,5 @@ fn a_stall_report_stays_due_when_its_timer_task_starts_late(cx: &mut gpui::TestA
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_millis(600));
     cx.run_until_parked();
-    chat.update(cx, |chat, _| assert!(reported(chat)));
+    chat.update(cx, |chat, cx| assert!(reported(chat.state.read(cx))));
 }

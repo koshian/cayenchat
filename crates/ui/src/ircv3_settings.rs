@@ -270,7 +270,7 @@ impl SettingsWindow {
         let status = self
             .owner
             .read(cx)
-            .map(|chat| chat.own_avatar_status(&profile.id))
+            .map(|chat| chat.own_avatar_status(&profile.id, cx))
             .unwrap_or_default();
         let draft = self.settings.avatar_url.read(cx).text().trim().to_owned();
         let sent = match &status.confirmed {
@@ -591,9 +591,9 @@ impl SettingsWindow {
                 Some(text)
             }
         };
-        let result = self
-            .owner
-            .update(cx, |owner, _, _| owner.request_own_avatar(&profile.id, url));
+        let result = self.owner.update(cx, |owner, _, cx| {
+            owner.request_own_avatar(&profile.id, url, cx)
+        });
         self.avatar_feedback = match result {
             Ok(Ok(())) => None,
             Ok(Err(key)) => Some(self.i18n.text(key)),
@@ -625,7 +625,7 @@ impl SettingsWindow {
             return;
         }
         if let Some(attachment) = clipboard_attachment(item) {
-            let profile = self.selected_profile_id();
+            let profile = self.selected_profile_id(cx);
             self.offer_avatar_image(attachment, profile, window, cx);
         } else if let Some(files) = crate::paste_hooks::clipboard_image_file(item) {
             self.read_avatar_image(
@@ -644,14 +644,14 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(profile) = self.selected_profile_id() else {
+        let Some(profile) = self.selected_profile_id(cx) else {
             return;
         };
         let read = cx.read_from_clipboard_async();
         cx.spawn_in(window, async move |this, cx| {
             let item = read.await.ok().flatten();
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.selected_profile_id().as_deref() == Some(&profile)
+                if this.selected_profile_id(cx).as_deref() == Some(&profile)
                     && let Some(item) = item
                 {
                     this.paste_avatar_image(&item, window, cx);
@@ -674,7 +674,7 @@ impl SettingsWindow {
         self.read_avatar_image(paths.to_vec(), keep, AttachmentSource::Drop, window, cx);
     }
 
-    fn selected_profile_id(&self) -> Option<String> {
+    fn selected_profile_id(&self, _: &App) -> Option<String> {
         self.settings
             .values
             .selected_profile()
@@ -692,7 +692,7 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let profile = self.selected_profile_id();
+        let profile = self.selected_profile_id(cx);
         let read = read_in_background(paths, keep, source, cx);
         self.avatar_file_read = Some(cx.spawn_in(window, async move |this, cx| {
             let read = read.await;
@@ -737,7 +737,7 @@ impl SettingsWindow {
     ) {
         self.avatar_feedback = None;
         self.avatar_setup_link = false;
-        let Some(profile) = self.selected_profile_id() else {
+        let Some(profile) = self.selected_profile_id(cx) else {
             return;
         };
         if expected_profile.as_deref() != Some(&profile) {
@@ -762,7 +762,7 @@ impl SettingsWindow {
             let configured = configured.await;
             let _ = this.update(cx, |this, cx| {
                 // Only for the server the image was chosen for.
-                if this.selected_profile_id().as_ref() == Some(&profile) {
+                if this.selected_profile_id(cx).as_ref() == Some(&profile) {
                     this.open_checked_avatar(profile, attachment, configured, cx);
                 }
             });
@@ -944,8 +944,8 @@ impl SettingsWindow {
                         }
                         // Uploading an image means "use it": send it to
                         // the server now, when it is connected.
-                        let sent = self.owner.update(cx, |owner, _, _| {
-                            owner.request_own_avatar(&target, Some(url))
+                        let sent = self.owner.update(cx, |owner, _, cx| {
+                            owner.request_own_avatar(&target, Some(url), cx)
                         });
                         self.avatar_feedback = match sent {
                             Ok(Ok(())) => None,
@@ -1100,13 +1100,13 @@ impl ChatWindow {
         }
     }
 
-    pub(crate) fn own_avatar_status(&self, profile_id: &str) -> OwnAvatarStatus {
+    pub(crate) fn own_avatar_status(&self, profile_id: &str, cx: &App) -> OwnAvatarStatus {
         let Some(network) = self.network_of_profile(profile_id) else {
             return OwnAvatarStatus::default();
         };
         let session = &self.sessions[&network];
-        let connected =
-            session.irc.is_some() && self.state.status(network) == Some(&ConnectionStatus::Online);
+        let connected = session.irc.is_some()
+            && self.state.read(cx).status(network) == Some(&ConnectionStatus::Online);
         let own = &session.own_avatar;
         OwnAvatarStatus {
             connected,
@@ -1125,11 +1125,12 @@ impl ChatWindow {
         &mut self,
         profile_id: &str,
         url: Option<String>,
+        cx: &App,
     ) -> Result<(), Key> {
         let network = self
             .network_of_profile(profile_id)
             .ok_or(Key::Ircv3AvatarUnavailable)?;
-        let registered = self.state.status(network) == Some(&ConnectionStatus::Online);
+        let registered = self.state.read(cx).status(network) == Some(&ConnectionStatus::Online);
         let session = self
             .sessions
             .get_mut(&network)
@@ -1766,9 +1767,9 @@ mod own_avatar_tests {
     }
 
     fn status(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> super::OwnAvatarStatus {
-        chat.read_with(cx, |chat, _| {
+        chat.read_with(cx, |chat, cx| {
             let id = chat.saved.servers[0].id.clone();
-            chat.own_avatar_status(&id)
+            chat.own_avatar_status(&id, cx)
         })
     }
 
@@ -2002,9 +2003,9 @@ mod own_avatar_tests {
         });
         let id = settings.servers[0].id.clone();
         // Nothing to send on before a connection exists.
-        chat.update(cx, |chat, _| {
+        chat.update(cx, |chat, cx| {
             assert_eq!(
-                chat.request_own_avatar(&id, Some(URL.into())),
+                chat.request_own_avatar(&id, Some(URL.into()), cx),
                 Err(Key::Ircv3AvatarUnavailable)
             );
         });
@@ -2039,11 +2040,11 @@ mod own_avatar_tests {
         });
         assert_eq!(status(&chat, cx).outcome, None);
 
-        chat.update(cx, |chat, _| {
-            assert_eq!(chat.request_own_avatar(&id, Some(URL.into())), Ok(()));
+        chat.update(cx, |chat, cx| {
+            assert_eq!(chat.request_own_avatar(&id, Some(URL.into()), cx), Ok(()));
             // Repeated clicks do not queue more.
             assert_eq!(
-                chat.request_own_avatar(&id, Some(URL.into())),
+                chat.request_own_avatar(&id, Some(URL.into()), cx),
                 Err(Key::Ircv3AvatarBusy)
             );
         });
@@ -2075,8 +2076,8 @@ mod own_avatar_tests {
         });
         assert_eq!(status(&chat, cx).confirmed, Confirmed::Set(URL.into()));
 
-        chat.update(cx, |chat, _| {
-            assert_eq!(chat.request_own_avatar(&id, None), Ok(()));
+        chat.update(cx, |chat, cx| {
+            assert_eq!(chat.request_own_avatar(&id, None, cx), Ok(()));
         });
         pump(&chat, cx, |event| {
             matches!(

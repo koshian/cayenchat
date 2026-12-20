@@ -66,8 +66,8 @@ fn stop(chat: &mut ChatWindow) {
     }
 }
 
-fn log_has(chat: &ChatWindow, text: &str) -> bool {
-    chat.state
+fn log_has(state: &cayenchat_app::AppState, text: &str) -> bool {
+    state
         .server_messages(NET)
         .iter()
         .any(|message| message.text == text)
@@ -101,11 +101,17 @@ fn a_startup_server_is_read_after_the_window_is_drawn(cx: &mut TestAppContext) {
     chat.update_in(cx, |chat, window, cx| {
         chat.connect_at_startup(window, cx);
         let connecting = chat.i18n.text(Key::EventConnecting);
-        assert!(log_has(chat, &connecting), "the log says it is starting");
+        assert!(
+            log_has(chat.state.read(cx), &connecting),
+            "the log says it is starting"
+        );
     });
-    chat.read_with(cx, |chat, _| {
+    chat.read_with(cx, |chat, cx| {
         // Visible although a channel may be selected: status line and tree.
-        assert_eq!(chat.state.status(NET), Some(&ConnectionStatus::Connecting));
+        assert_eq!(
+            chat.state.read(cx).status(NET),
+            Some(&ConnectionStatus::Connecting)
+        );
         assert!(chat.sessions[&NET].starting);
     });
     // The test platform draws no frames, and nothing else reads: not even
@@ -165,9 +171,9 @@ fn an_unreadable_store_asks_and_cancelling_ends_the_start(cx: &mut TestAppContex
     chat.update_in(cx, |chat, window, cx| {
         chat.cancel_credential_prompt(NET, window, cx)
     });
-    chat.read_with(cx, |chat, _| {
+    chat.read_with(cx, |chat, cx| {
         assert!(matches!(
-            chat.state.status(NET),
+            chat.state.read(cx).status(NET),
             Some(ConnectionStatus::Disconnected(_))
         ));
         assert!(chat.sessions[&NET].irc.is_none());

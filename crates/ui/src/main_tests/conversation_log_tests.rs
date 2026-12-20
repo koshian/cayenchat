@@ -451,8 +451,9 @@ fn a_failure_reaches_the_server_tab_without_another_event(cx: &mut TestAppContex
     // The writer thread fails on its own; no IRC event follows.
     for _ in 0..500 {
         cx.run_until_parked();
-        let announced = chat.read_with(cx, |chat, _| {
+        let announced = chat.read_with(cx, |chat, cx| {
             chat.state
+                .read(cx)
                 .server_messages(NetworkId(1))
                 .iter()
                 .any(|message| message.text.contains("logs"))
@@ -785,11 +786,13 @@ fn a_live_join_is_written_once_whatever_the_number_of_views(cx: &mut TestAppCont
         let (chat, cx) = window_with(settings, cx);
         let network = NetworkId(1);
         // Two views of the one state, both showing the channel.
-        let views = chat.update(cx, |chat, _| {
-            let rust = chat.state.channel_id(network, "#rust").unwrap();
-            let second = chat.state.open_view();
+        let views = chat.update(cx, |chat, cx| {
+            let rust = chat.state.read(cx).channel_id(network, "#rust").unwrap();
+            let second = chat.state.as_mut(cx).open_view();
             for view in [ViewId::PRIMARY, second] {
-                chat.state.dispatch_in(view, Command::SelectChannel(rust));
+                chat.state
+                    .as_mut(cx)
+                    .dispatch_in(view, Command::SelectChannel(rust));
             }
             [ViewId::PRIMARY, second]
         });
@@ -822,9 +825,9 @@ fn a_live_join_is_written_once_whatever_the_number_of_views(cx: &mut TestAppCont
             chat.conversation_logs
                 .finish(std::time::Duration::from_secs(5));
         });
-        chat.read_with(cx, |chat, _| {
+        chat.read_with(cx, |chat, cx| {
             for view in views {
-                let row = chat.state.selected_channel_in(view).unwrap();
+                let row = chat.state.read(cx).selected_channel_in(view).unwrap();
                 assert!(
                     row.members.iter().any(|member| member.nickname == "bob"),
                     "{view:?} lists bob"

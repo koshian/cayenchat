@@ -30,10 +30,11 @@ fn lines_shown(chat: &ChatWindow, cx: &gpui::App) -> Vec<String> {
 /// of the only channel.
 fn paste_lines(chat: &mut ChatWindow, window: &mut Window, cx: &mut Context<ChatWindow>) {
     cx.write_to_clipboard(ClipboardItem::new_string("one\r\ntwo\n\nthree\n".into()));
-    let id = chat.state.conversations()[0].id;
+    let id = chat.state.read(cx).conversations()[0].id;
     chat.state
+        .as_mut(cx)
         .dispatch(cayenchat_app::Command::SelectChannel(id));
-    let input = chat.draft_for(chat.state.selection(), cx);
+    let input = chat.draft_for(chat.state.read(cx).selection(), cx);
     input.update(cx, |input, cx| input.paste_clipboard(window, cx));
 }
 
@@ -48,7 +49,7 @@ fn a_multiline_paste_is_joined_with_spaces_when_switched_off(cx: &mut TestAppCon
     });
     cx.run_until_parked();
     chat.update_in(cx, |chat, _, cx| {
-        let input = chat.draft_for(chat.state.selection(), cx);
+        let input = chat.draft_for(chat.state.read(cx).selection(), cx);
         // One space per line break, an empty line included.
         assert_eq!(input.read(cx).text(), "one two  three ");
         assert!(chat.pending_paste.is_none());
@@ -58,7 +59,7 @@ fn a_multiline_paste_is_joined_with_spaces_when_switched_off(cx: &mut TestAppCon
 fn drive_dialog(chat: &mut ChatWindow, window: &mut Window, cx: &mut Context<ChatWindow>) {
     // The frame drawn after the paste opened the question.
     assert!(chat.pending_paste.is_none());
-    let input = chat.draft_for(chat.state.selection(), cx);
+    let input = chat.draft_for(chat.state.read(cx).selection(), cx);
     assert_eq!(input.read(cx).text(), "", "nothing inserted");
     assert_eq!(lines_shown(chat, cx), ["one", "two", "", "three"]);
     let quote = chat.paste_prompt.as_ref().unwrap().quote.clone();
@@ -97,7 +98,7 @@ fn an_image_paste_is_deferred_until_the_input_update_finishes(cx: &mut TestAppCo
     let (chat, cx) =
         cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
     chat.update_in(cx, |chat, _, cx| {
-        let input = chat.draft_for(chat.state.selection(), cx);
+        let input = chat.draft_for(chat.state.read(cx).selection(), cx);
         input.update(cx, |_, cx| {
             cx.emit(crate::input::ClipboardImagePaste(ClipboardItem::new_image(
                 &gpui::Image::empty(),
@@ -143,26 +144,29 @@ fn a_paste_from_a_history_only_dm_is_not_sent_to_its_replacement(cx: &mut TestAp
     let (chat, cx) =
         cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
     chat.update_in(cx, |chat, window, cx| {
-        let network = chat.state.networks()[0].id;
+        let network = chat.state.read(cx).networks()[0].id;
         let old_bob = chat
             .conversation_ids
-            .peer(&mut chat.state, network, "bob")
+            .peer(&mut chat.state.as_mut(cx), network, "bob")
             .unwrap();
         let carol = chat
             .conversation_ids
-            .peer(&mut chat.state, network, "carol")
+            .peer(&mut chat.state.as_mut(cx), network, "carol")
             .unwrap();
         chat.ensure_inputs(cx);
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(old_bob));
-        let input = chat.draft_for(chat.state.selection(), cx);
+        let input = chat.draft_for(chat.state.read(cx).selection(), cx);
         chat.open_paste_prompt(&input, "one\ntwo", window, cx);
 
         chat.conversation_ids
-            .renamed_peer(&chat.state, network, "carol", "bob");
-        let from = chat.state.name_rule(network).fold("carol");
-        let to = chat.state.name_rule(network).fold("bob");
-        chat.state.rename_private(network, &from, &to, "bob");
+            .renamed_peer(chat.state.read(cx), network, "carol", "bob");
+        let from = chat.state.read(cx).name_rule(network).fold("carol");
+        let to = chat.state.read(cx).name_rule(network).fold("bob");
+        chat.state
+            .as_mut(cx)
+            .rename_private(network, &from, &to, "bob");
 
         chat.confirm_paste_prompt(window, cx);
         let prompt = chat.paste_prompt.as_ref().unwrap();

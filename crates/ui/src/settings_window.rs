@@ -2868,7 +2868,7 @@ impl SettingsWindow {
 
     fn disconnect_action(&mut self, _: &Disconnect, _: &mut Window, cx: &mut Context<Self>) {
         let _ = self.owner.update(cx, |owner, _, cx| {
-            if let Some(network) = owner.selected_network_id() {
+            if let Some(network) = owner.selected_network_id(cx) {
                 owner.disconnect(network, cx);
             }
         });
@@ -2877,7 +2877,7 @@ impl SettingsWindow {
 
     fn connect_action(&mut self, _: &Connect, _: &mut Window, cx: &mut Context<Self>) {
         let _ = self.owner.update(cx, |owner, window, cx| {
-            if let Some(network) = owner.selected_network_id() {
+            if let Some(network) = owner.selected_network_id(cx) {
                 owner.reconnect(network, window, cx)
             }
         });
@@ -2886,7 +2886,7 @@ impl SettingsWindow {
 
     fn reconnect_action(&mut self, _: &Reconnect, _: &mut Window, cx: &mut Context<Self>) {
         let _ = self.owner.update(cx, |owner, window, cx| {
-            if let Some(network) = owner.selected_network_id() {
+            if let Some(network) = owner.selected_network_id(cx) {
                 owner.reconnect(network, window, cx)
             }
         });
@@ -4179,7 +4179,7 @@ impl SettingsWindow {
         // The channel gets a window of its own, opened by the chat window
         // (which also shows its changes). It saves by itself.
         let _ = self.owner.update(cx, |owner, window, cx| {
-            let (mapping, _) = owner.channel_settings_context(&profile_id);
+            let (mapping, _) = owner.channel_settings_context(&profile_id, cx);
             owner.open_channel_settings_window(&profile_id, &name, mapping, None, window, cx);
         });
     }
@@ -4702,19 +4702,19 @@ impl SettingsWindow {
             .when(
                 self.owner
                     .read(cx)
-                    .is_ok_and(ChatWindow::can_disconnect_selected),
+                    .is_ok_and(|chat| chat.can_disconnect_selected(cx)),
                 |d| d.on_action(cx.listener(Self::disconnect_action)),
             )
             .when(
                 self.owner
                     .read(cx)
-                    .is_ok_and(ChatWindow::can_connect_selected),
+                    .is_ok_and(|chat| chat.can_connect_selected(cx)),
                 |d| d.on_action(cx.listener(Self::connect_action)),
             )
             .when(
                 self.owner
                     .read(cx)
-                    .is_ok_and(ChatWindow::can_reconnect_selected),
+                    .is_ok_and(|chat| chat.can_reconnect_selected(cx)),
                 |d| d.on_action(cx.listener(Self::reconnect_action)),
             )
             .on_action(cx.listener(Self::toggle_debug_action))
@@ -5866,8 +5866,9 @@ mod escape_tests {
                     crate::Worker::Running,
                     cx,
                 );
-                let first = chat.state.conversations()[0].id;
+                let first = chat.state.read(cx).conversations()[0].id;
                 chat.state
+                    .as_mut(cx)
                     .dispatch(cayenchat_app::Command::SelectChannel(first));
             })
             .unwrap();

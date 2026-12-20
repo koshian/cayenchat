@@ -14,9 +14,15 @@ fn open_chat(cx: &mut TestAppContext) -> (Entity<ChatWindow>, &mut VisualTestCon
     cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx))
 }
 
-fn open_menu(chat: &mut ChatWindow, name: &str, network: u32) -> cayenchat_model::ConversationId {
+fn open_menu(
+    chat: &mut ChatWindow,
+    cx: &App,
+    name: &str,
+    network: u32,
+) -> cayenchat_model::ConversationId {
     let id = chat
         .state
+        .read(cx)
         .channel_id(cayenchat_model::NetworkId(network), name)
         .unwrap();
     chat.channel_menu = Some(crate::ChannelMenu {
@@ -45,7 +51,10 @@ fn channel_rows(chat: &ChatWindow, cx: &App) -> Vec<String> {
             TreeRow::Group(..) => "group".into(),
             TreeRow::NewGroup => "new".into(),
             TreeRow::Channel(id, at) => {
-                format!("{}@{at}", chat.state.conversation(id).unwrap().name)
+                format!(
+                    "{}@{at}",
+                    chat.state.read(cx).conversation(id).unwrap().name
+                )
             }
         })
         .collect()
@@ -55,10 +64,10 @@ fn channel_rows(chat: &ChatWindow, cx: &App) -> Vec<String> {
 fn a_new_group_is_named_in_the_tree_and_cancel_changes_nothing(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     chat.update_in(cx, |chat, window, cx| {
-        let a = open_menu(chat, "#a", 1);
+        let a = open_menu(chat, cx, "#a", 1);
         chat.begin_new_group(window, cx);
         // Nothing exists before Enter.
-        assert!(chat.state.groups().is_empty());
+        assert!(chat.state.read(cx).groups().is_empty());
         assert!(
             chat.panes
                 .as_ref()
@@ -78,13 +87,13 @@ fn a_new_group_is_named_in_the_tree_and_cancel_changes_nothing(cx: &mut TestAppC
                 .group_edit
                 .is_none()
         );
-        assert!(chat.state.groups().is_empty());
+        assert!(chat.state.read(cx).groups().is_empty());
         assert_eq!(
-            chat.state.display_parent(a),
+            chat.state.read(cx).display_parent(a),
             Some(Parent::Server(cayenchat_model::NetworkId(1)))
         );
 
-        open_menu(chat, "#a", 1);
+        open_menu(chat, cx, "#a", 1);
         chat.begin_new_group(window, cx);
         // An empty name keeps the field open.
         chat.commit_group_edit(window, cx);
@@ -119,9 +128,9 @@ fn a_new_group_is_named_in_the_tree_and_cancel_changes_nothing(cx: &mut TestAppC
                 .group_edit
                 .is_none()
         );
-        assert_eq!(chat.state.groups()[0].name, "daily");
+        assert_eq!(chat.state.read(cx).groups()[0].name, "daily");
         assert!(matches!(
-            chat.state.display_parent(a),
+            chat.state.read(cx).display_parent(a),
             Some(Parent::Group(_))
         ));
     });
@@ -134,25 +143,27 @@ fn groups_mix_servers_and_the_numbers_follow_the_rows(cx: &mut TestAppContext) {
     let file = directory.path().join("channel-order.json");
     chat.update_in(cx, |chat, _, cx| {
         chat.order_file = Some(file.clone());
-        let group = chat.state.create_group("daily").unwrap();
+        let group = chat.state.as_mut(cx).create_group("daily").unwrap();
         let c = chat
             .state
+            .read(cx)
             .channel_id(cayenchat_model::NetworkId(2), "#c")
             .unwrap();
         let a = chat
             .state
+            .read(cx)
             .channel_id(cayenchat_model::NetworkId(1), "#a")
             .unwrap();
-        chat.state.move_to_group(c, group, None);
-        chat.state.move_to_group(a, group, None);
+        chat.state.as_mut(cx).move_to_group(c, group, None);
+        chat.state.as_mut(cx).move_to_group(a, group, None);
         chat.save_channel_layout(None, cx);
 
-        chat.state.dispatch(Command::SelectChannel(c));
-        chat.state.dispatch(Command::SelectChannelAt(1));
-        assert_eq!(chat.state.selection(), Selection::Channel(a));
+        chat.state.as_mut(cx).dispatch(Command::SelectChannel(c));
+        chat.state.as_mut(cx).dispatch(Command::SelectChannelAt(1));
+        assert_eq!(chat.state.read(cx).selection(), Selection::Channel(a));
         chat.move_conversation(a, MoveTo::First, cx);
-        chat.state.dispatch(Command::SelectChannelAt(0));
-        assert_eq!(chat.state.selection(), Selection::Channel(a));
+        chat.state.as_mut(cx).dispatch(Command::SelectChannelAt(0));
+        assert_eq!(chat.state.read(cx).selection(), Selection::Channel(a));
     });
     cx.update(|window, _| window.refresh());
     chat.read_with(cx, |chat, cx| {
@@ -162,14 +173,14 @@ fn groups_mix_servers_and_the_numbers_follow_the_rows(cx: &mut TestAppContext) {
         );
     });
     // A restart reads the same place back, for the channel of either server.
-    chat.update(cx, |chat, _| {
+    chat.update(cx, |chat, cx| {
         let saved = cayenchat_storage::order::load_orders_from(&file);
         assert_eq!(saved.groups.len(), 1);
         assert_eq!(saved.groups[0].members.len(), 2);
         chat.channel_orders = saved;
-        chat.state.set_groups(Vec::new());
-        chat.restore_channel_groups();
-        let group = &chat.state.groups()[0];
+        chat.state.as_mut(cx).set_groups(Vec::new());
+        chat.restore_channel_groups(cx);
+        let group = &chat.state.read(cx).groups()[0];
         assert_eq!(group.name, "daily");
         assert_eq!(group.members.len(), 2);
         assert_eq!(group.members[0].key, "#a");
@@ -180,26 +191,27 @@ fn groups_mix_servers_and_the_numbers_follow_the_rows(cx: &mut TestAppContext) {
 fn deleting_a_group_asks_when_it_holds_channels_and_returns_them(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     chat.update_in(cx, |chat, window, cx| {
-        let group = chat.state.create_group("g").unwrap();
+        let group = chat.state.as_mut(cx).create_group("g").unwrap();
         let a = chat
             .state
+            .read(cx)
             .channel_id(cayenchat_model::NetworkId(1), "#a")
             .unwrap();
         // An empty group goes at once.
         chat.open_group_menu(group, gpui::point(gpui::px(0.), gpui::px(0.)), window, cx);
         chat.delete_group_from_menu(cx);
-        assert!(chat.state.groups().is_empty());
+        assert!(chat.state.read(cx).groups().is_empty());
 
-        let group = chat.state.create_group("g").unwrap();
-        chat.state.move_to_group(a, group, None);
+        let group = chat.state.as_mut(cx).create_group("g").unwrap();
+        chat.state.as_mut(cx).move_to_group(a, group, None);
         chat.open_group_menu(group, gpui::point(gpui::px(0.), gpui::px(0.)), window, cx);
         chat.delete_group_from_menu(cx);
         assert!(chat.group_menu.as_ref().unwrap().confirming);
-        assert_eq!(chat.state.groups().len(), 1);
+        assert_eq!(chat.state.read(cx).groups().len(), 1);
         chat.delete_group_from_menu(cx);
-        assert!(chat.state.groups().is_empty());
+        assert!(chat.state.read(cx).groups().is_empty());
         assert_eq!(
-            chat.state.display_parent(a),
+            chat.state.read(cx).display_parent(a),
             Some(Parent::Server(cayenchat_model::NetworkId(1)))
         );
     });
@@ -231,10 +243,10 @@ fn a_server_folds_its_channels_and_the_state_survives_a_restart(cx: &mut TestApp
     let (one, two) = (cayenchat_model::NetworkId(1), cayenchat_model::NetworkId(2));
     let group = chat.update_in(cx, |chat, _, cx| {
         chat.order_file = Some(file.clone());
-        let group = chat.state.create_group("daily").unwrap();
-        let c = chat.state.channel_id(two, "#c").unwrap();
-        chat.state.move_to_group(c, group, None);
-        chat.state.dispatch(Command::SelectServer(one));
+        let group = chat.state.as_mut(cx).create_group("daily").unwrap();
+        let c = chat.state.read(cx).channel_id(two, "#c").unwrap();
+        chat.state.as_mut(cx).move_to_group(c, group, None);
+        chat.state.as_mut(cx).dispatch(Command::SelectServer(one));
         chat.toggle_server(one, cx);
         group
     });
@@ -246,13 +258,13 @@ fn a_server_folds_its_channels_and_the_state_survives_a_restart(cx: &mut TestApp
             ["group", "#c@0", "server", "server", "#a@0"]
         );
         assert!(chat.server_collapsed(one) && !chat.server_collapsed(two));
-        assert!(!chat.state.group(group).unwrap().collapsed);
+        assert!(!chat.state.read(cx).group(group).unwrap().collapsed);
     });
     // The numbers, the selection and the channels themselves are unchanged.
-    chat.update_in(cx, |chat, _, _| {
-        chat.state.dispatch(Command::SelectChannelAt(1));
-        let b = chat.state.channel_id(one, "#b").unwrap();
-        assert_eq!(chat.state.selection(), Selection::Channel(b));
+    chat.update_in(cx, |chat, _, cx| {
+        chat.state.as_mut(cx).dispatch(Command::SelectChannelAt(1));
+        let b = chat.state.read(cx).channel_id(one, "#b").unwrap();
+        assert_eq!(chat.state.read(cx).selection(), Selection::Channel(b));
     });
     cx.update(|window, _| window.refresh());
     chat.read_with(cx, |chat, cx| {
@@ -301,11 +313,11 @@ fn server_unread_flags(chat: &ChatWindow, cx: &App) -> Vec<bool> {
 fn only_unread_headings_are_bold(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     let (one, two) = (cayenchat_model::NetworkId(1), cayenchat_model::NetworkId(2));
-    let (a, c, group) = chat.update_in(cx, |chat, _, _| {
-        let a = chat.state.channel_id(one, "#a").unwrap();
-        let c = chat.state.channel_id(two, "#c").unwrap();
-        chat.state.dispatch(Command::SelectServer(one));
-        (a, c, chat.state.create_group("daily").unwrap())
+    let (a, c, group) = chat.update_in(cx, |chat, _, cx| {
+        let a = chat.state.read(cx).channel_id(one, "#a").unwrap();
+        let c = chat.state.read(cx).channel_id(two, "#c").unwrap();
+        chat.state.as_mut(cx).dispatch(Command::SelectServer(one));
+        (a, c, chat.state.as_mut(cx).create_group("daily").unwrap())
     });
     let refresh = |cx: &mut VisualTestContext| cx.update(|window, _| window.refresh());
     refresh(cx);
@@ -314,7 +326,7 @@ fn only_unread_headings_are_bold(cx: &mut TestAppContext) {
     });
     // Unread under a server makes only that heading bold, even folded.
     chat.update_in(cx, |chat, _, cx| {
-        chat.state.mark_unread(a);
+        chat.state.as_mut(cx).mark_unread(a);
         chat.toggle_server(one, cx);
     });
     refresh(cx);
@@ -322,22 +334,22 @@ fn only_unread_headings_are_bold(cx: &mut TestAppContext) {
         assert_eq!(server_unread_flags(chat, cx), [true, false])
     });
     // Reading it puts the weight back.
-    chat.update_in(cx, |chat, _, _| {
-        chat.state.dispatch(Command::SelectChannelAt(0))
+    chat.update_in(cx, |chat, _, cx| {
+        chat.state.as_mut(cx).dispatch(Command::SelectChannelAt(0))
     });
     refresh(cx);
     chat.read_with(cx, |chat, cx| {
         assert_eq!(server_unread_flags(chat, cx), [false, false])
     });
     // Unread in a group leaves the origin server alone; the group shows it.
-    chat.update_in(cx, |chat, _, _| {
-        chat.state.move_to_group(c, group, None);
-        chat.state.mark_unread(c);
+    chat.update_in(cx, |chat, _, cx| {
+        chat.state.as_mut(cx).move_to_group(c, group, None);
+        chat.state.as_mut(cx).mark_unread(c);
     });
     refresh(cx);
     chat.read_with(cx, |chat, cx| {
         assert_eq!(server_unread_flags(chat, cx), [false, false]);
-        assert!(chat.state.heading_marks(&[c]).unread);
+        assert!(chat.state.read(cx).heading_marks(&[c]).unread);
     });
 }
 
@@ -345,15 +357,15 @@ fn only_unread_headings_are_bold(cx: &mut TestAppContext) {
 fn a_folded_server_heading_shows_a_mention_under_it(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     let (one, two) = (cayenchat_model::NetworkId(1), cayenchat_model::NetworkId(2));
-    let (c, group) = chat.update_in(cx, |chat, _, _| {
-        let c = chat.state.channel_id(two, "#c").unwrap();
-        chat.state.dispatch(Command::SelectServer(one));
-        (c, chat.state.create_group("daily").unwrap())
+    let (c, group) = chat.update_in(cx, |chat, _, cx| {
+        let c = chat.state.read(cx).channel_id(two, "#c").unwrap();
+        chat.state.as_mut(cx).dispatch(Command::SelectServer(one));
+        (c, chat.state.as_mut(cx).create_group("daily").unwrap())
     });
     let refresh = |cx: &mut VisualTestContext| cx.update(|window, _| window.refresh());
     // Unread alone is bold, not highlighted, even folded.
     chat.update_in(cx, |chat, _, cx| {
-        chat.state.mark_unread(c);
+        chat.state.as_mut(cx).mark_unread(c);
         chat.toggle_server(two, cx);
     });
     refresh(cx);
@@ -361,14 +373,16 @@ fn a_folded_server_heading_shows_a_mention_under_it(cx: &mut TestAppContext) {
         assert_eq!(server_marks(chat, cx), [(false, false), (true, false)])
     });
     // A mention highlights the folded heading.
-    chat.update_in(cx, |chat, _, _| chat.state.mark_highlighted(two, "#c"));
+    chat.update_in(cx, |chat, _, cx| {
+        chat.state.as_mut(cx).mark_highlighted(two, "#c")
+    });
     refresh(cx);
     chat.read_with(cx, |chat, cx| {
         assert_eq!(server_marks(chat, cx), [(false, false), (true, true)])
     });
     // Moved into a group, the mention is counted on the group heading only.
-    chat.update_in(cx, |chat, _, _| {
-        chat.state.move_to_group(c, group, None);
+    chat.update_in(cx, |chat, _, cx| {
+        chat.state.as_mut(cx).move_to_group(c, group, None);
     });
     refresh(cx);
     chat.read_with(cx, |chat, cx| {
@@ -399,45 +413,45 @@ fn the_heading_shortcuts_fold_what_the_mouse_folds(cx: &mut TestAppContext) {
     let (one, two) = (cayenchat_model::NetworkId(1), cayenchat_model::NetworkId(2));
     chat.update_in(cx, |chat, _, cx| {
         chat.order_file = Some(file.clone());
-        let group = chat.state.create_group("daily").unwrap();
-        let c = chat.state.channel_id(two, "#c").unwrap();
-        chat.state.move_to_group(c, group, None);
+        let group = chat.state.as_mut(cx).create_group("daily").unwrap();
+        let c = chat.state.read(cx).channel_id(two, "#c").unwrap();
+        chat.state.as_mut(cx).move_to_group(c, group, None);
         // A channel in a group: the group is the heading.
-        chat.state.dispatch(Command::SelectChannel(c));
-        assert_eq!(chat.selected_heading(), Some(Parent::Group(group)));
+        chat.state.as_mut(cx).dispatch(Command::SelectChannel(c));
+        assert_eq!(chat.selected_heading(cx), Some(Parent::Group(group)));
         chat.toggle_selected_heading(cx);
-        assert!(chat.state.group(group).unwrap().collapsed);
+        assert!(chat.state.read(cx).group(group).unwrap().collapsed);
         assert!(!chat.server_collapsed(two));
         // The selection stays on the channel inside the folded group.
-        assert_eq!(chat.state.selection(), Selection::Channel(c));
+        assert_eq!(chat.state.read(cx).selection(), Selection::Channel(c));
         chat.toggle_selected_heading(cx);
-        assert!(!chat.state.group(group).unwrap().collapsed);
+        assert!(!chat.state.read(cx).group(group).unwrap().collapsed);
         // A channel directly under a server: that server.
-        let a = chat.state.channel_id(one, "#a").unwrap();
-        chat.state.dispatch(Command::SelectChannel(a));
-        assert_eq!(chat.selected_heading(), Some(Parent::Server(one)));
+        let a = chat.state.read(cx).channel_id(one, "#a").unwrap();
+        chat.state.as_mut(cx).dispatch(Command::SelectChannel(a));
+        assert_eq!(chat.selected_heading(cx), Some(Parent::Server(one)));
         chat.toggle_selected_heading(cx);
         assert!(chat.server_collapsed(one) && !chat.server_collapsed(two));
-        assert_eq!(chat.state.selection(), Selection::Channel(a));
+        assert_eq!(chat.state.read(cx).selection(), Selection::Channel(a));
         chat.toggle_selected_heading(cx);
         assert!(!chat.server_collapsed(one));
         // The server itself.
-        chat.state.dispatch(Command::SelectServer(two));
-        assert_eq!(chat.selected_heading(), Some(Parent::Server(two)));
+        chat.state.as_mut(cx).dispatch(Command::SelectServer(two));
+        assert_eq!(chat.selected_heading(cx), Some(Parent::Server(two)));
         chat.toggle_selected_heading(cx);
         assert!(chat.server_collapsed(two));
         chat.toggle_selected_heading(cx);
         // Fold all, then open all; both are saved.
         chat.set_all_headings_collapsed(true, cx);
         assert!(chat.server_collapsed(one) && chat.server_collapsed(two));
-        assert!(chat.state.group(group).unwrap().collapsed);
-        assert_eq!(chat.state.selection(), Selection::Server(two));
+        assert!(chat.state.read(cx).group(group).unwrap().collapsed);
+        assert_eq!(chat.state.read(cx).selection(), Selection::Server(two));
         let saved = cayenchat_storage::order::load_orders_from(&file);
         assert_eq!(saved.collapsed_servers.len(), 2);
         assert!(saved.groups[0].collapsed);
         chat.set_all_headings_collapsed(false, cx);
         assert!(!chat.server_collapsed(one) && !chat.server_collapsed(two));
-        assert!(!chat.state.group(group).unwrap().collapsed);
+        assert!(!chat.state.read(cx).group(group).unwrap().collapsed);
         let saved = cayenchat_storage::order::load_orders_from(&file);
         assert!(saved.collapsed_servers.is_empty() && !saved.groups[0].collapsed);
     });

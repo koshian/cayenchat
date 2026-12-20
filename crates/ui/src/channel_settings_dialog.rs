@@ -725,7 +725,7 @@ impl ChannelSettingsView {
             self.base.1.clone(),
         );
         let _ = self.owner.update(cx, |chat, _, cx| {
-            if chat.channel_settings_current(&channel, mapping, target) {
+            if chat.channel_settings_current(&channel, mapping, target, cx) {
                 chat.preview_channel_look(&profile_id, &channel, mapping, &base, &look, cx);
             }
         });
@@ -802,7 +802,7 @@ impl ChannelSettingsView {
         };
         if job.target.is_some()
             && !job.owner.read(cx).is_ok_and(|chat| {
-                chat.channel_settings_current(&job.channel, job.mapping, job.target)
+                chat.channel_settings_current(&job.channel, job.mapping, job.target, cx)
             })
         {
             return;
@@ -1568,7 +1568,7 @@ impl ChatWindow {
         settings_theme::refresh(cx);
         let owner = window.window_handle().downcast::<ChatWindow>().unwrap();
         let (profile_owned, channel_owned) = (profile_id.to_owned(), channel.to_owned());
-        let utf8_only = self.channel_settings_context(profile_id).1;
+        let utf8_only = self.channel_settings_context(profile_id, cx).1;
         let i18n = self.i18n.clone();
         let min_size = size(px(420.), px(360.));
         let wanted = crate::about::frame_size(size(px(520.), px(680.)));
@@ -1649,9 +1649,10 @@ impl ChatWindow {
         channel: &str,
         mapping: NameRule,
         target: Option<(NetworkId, ConversationId)>,
+        cx: &App,
     ) -> bool {
         target.is_none_or(|(network, id)| {
-            self.channel_settings_target(network, id)
+            self.channel_settings_target(network, id, cx)
                 .is_some_and(|(name, rule)| name == channel && rule == mapping)
         })
     }
@@ -1709,11 +1710,11 @@ impl ChatWindow {
     ) -> Result<(), String> {
         // The entry this window was opened for must still be this
         // conversation's: another channel may have taken its place since.
-        if !self.channel_settings_current(channel, mapping, target) {
+        if !self.channel_settings_current(channel, mapping, target, cx) {
             return Err(self.i18n.text(Key::ChannelSettingsStale));
         }
         let mut settings = self.channel_settings_source(profile_id)?;
-        let utf8_only = self.channel_settings_context(profile_id).1;
+        let utf8_only = self.channel_settings_context(profile_id, cx).1;
         let job = SaveJob {
             owner: window.window_handle().downcast::<ChatWindow>().unwrap(),
             profile_id: profile_id.to_owned(),
@@ -1744,7 +1745,7 @@ impl ChatWindow {
             return Err(format!("unknown server profile: {profile_id}"));
         };
         let conversation_ids = &self.conversation_ids;
-        let state = &self.state;
+        let state = self.state.read(cx);
         if !remove_auto_join(profile, |name| {
             conversation_ids.configured_match(state, network, name) == Some(id)
         }) {

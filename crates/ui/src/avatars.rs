@@ -1066,8 +1066,9 @@ mod tests {
             ],
         );
         chat.update(cx, |chat, cx| {
-            let channel = chat.state.conversations()[0].id;
+            let channel = chat.state.read(cx).conversations()[0].id;
             chat.state
+                .as_mut(cx)
                 .dispatch(cayenchat_app::Command::SelectChannel(channel));
             cx.notify();
         });
@@ -1116,7 +1117,7 @@ mod tests {
     /// Heights of the rows laid out on screen, by row index.
     fn row_heights(chat: &Entity<ChatWindow>, cx: &VisualTestContext) -> Vec<(usize, Pixels)> {
         chat.read_with(cx, |chat, cx| {
-            let list = &chat.channel_log.read(cx).lists[&chat.state.selection()].state;
+            let list = &chat.channel_log.read(cx).lists[&chat.state.read(cx).selection()].state;
             (0..list.item_count())
                 .filter_map(|index| Some((index, list.bounds_for_item(index)?.size.height)))
                 .collect()
@@ -1153,12 +1154,18 @@ mod tests {
         events(&chat, cx, batch);
         chat.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
-        chat.read_with(cx, |chat, _| {
+        chat.read_with(cx, |chat, cx| {
             assert!(!chat.avatars.enabled());
             assert_eq!(chat.avatars.rows.lookups.get(), 0, "no slot, no lookup");
             assert_eq!(chat.avatars.cache().records(), 0);
             // Metadata is still recorded, ready for when display is on.
-            assert!(chat.state.avatars().current(NetworkId(1), "bob").is_some());
+            assert!(
+                chat.state
+                    .read(cx)
+                    .avatars()
+                    .current(NetworkId(1), "bob")
+                    .is_some()
+            );
         });
         assert!(fetcher.calls().is_empty());
     }
@@ -1225,7 +1232,7 @@ mod tests {
         );
         cx.run_until_parked();
         chat.update(cx, |chat, cx| {
-            chat.channel_log.read(cx).lists[&chat.state.selection()]
+            chat.channel_log.read(cx).lists[&chat.state.read(cx).selection()]
                 .state
                 .scroll_to(gpui::ListOffset {
                     item_ix: 4,
@@ -1421,10 +1428,11 @@ mod tests {
             cx,
             vec![avatar("bob", None), say("bob", "someone else")],
         );
-        chat.read_with(cx, |chat, _| {
-            let messages = &chat.state.selected_channel().unwrap().messages;
+        chat.read_with(cx, |chat, cx| {
+            let messages = &chat.state.read(cx).selected_channel().unwrap().messages;
             let shown = |index: usize| {
                 chat.state
+                    .read(cx)
                     .avatars()
                     .for_message(NetworkId(1), "bob", messages[index].sequence)
                     .map(|url| url.to_string())
@@ -1442,8 +1450,14 @@ mod tests {
                 },
             )],
         );
-        chat.read_with(cx, |chat, _| {
-            assert!(chat.state.avatars().current(NetworkId(1), "bob").is_none());
+        chat.read_with(cx, |chat, cx| {
+            assert!(
+                chat.state
+                    .read(cx)
+                    .avatars()
+                    .current(NetworkId(1), "bob")
+                    .is_none()
+            );
         });
     }
 
@@ -1459,8 +1473,8 @@ mod tests {
         };
         // bob's first line comes before his answer.
         events(&chat, cx, vec![say("bob", "first line")]);
-        chat.read_with(cx, |chat, _| {
-            assert!(chat.state.avatars().is_empty());
+        chat.read_with(cx, |chat, cx| {
+            assert!(chat.state.read(cx).avatars().is_empty());
         });
         events(&chat, cx, vec![peer(Some(BOB)), say("bob", "second line")]);
         // Leaving and a reconnect do not take it away, and metadata that
@@ -1474,22 +1488,35 @@ mod tests {
                 },
             )],
         );
-        chat.read_with(cx, |chat, _| {
-            let messages = &chat.state.selected_channel().unwrap().messages;
+        chat.read_with(cx, |chat, cx| {
+            let messages = &chat.state.read(cx).selected_channel().unwrap().messages;
             for message in messages.iter().filter(|m| m.sender == "bob") {
                 let shown = chat
                     .state
+                    .read(cx)
                     .avatars()
                     .for_message(NetworkId(1), "bob", message.sequence)
                     .map(|url| url.to_string());
                 assert_eq!(shown.as_deref(), Some(BOB), "{}", message.text);
             }
-            assert!(chat.state.avatars().current(NetworkId(1), "bob").is_some());
+            assert!(
+                chat.state
+                    .read(cx)
+                    .avatars()
+                    .current(NetworkId(1), "bob")
+                    .is_some()
+            );
         });
         // Someone else with a mask without a picture: the name loses it.
         events(&chat, cx, vec![peer(None)]);
-        chat.read_with(cx, |chat, _| {
-            assert!(chat.state.avatars().current(NetworkId(1), "bob").is_none());
+        chat.read_with(cx, |chat, cx| {
+            assert!(
+                chat.state
+                    .read(cx)
+                    .avatars()
+                    .current(NetworkId(1), "bob")
+                    .is_none()
+            );
         });
     }
 
@@ -1691,10 +1718,10 @@ mod tests {
             chat.member_list.update(cx, |_, cx| cx.notify());
         });
         cx.run_until_parked();
-        let visible = chat.read_with(cx, |chat, _| {
+        let visible = chat.read_with(cx, |chat, cx| {
             chat.avatars.rows.pane_shows_nickname(
                 super::Pane::MemberList,
-                chat.state.name_rule(NetworkId(1)),
+                chat.state.read(cx).name_rule(NetworkId(1)),
                 "user000",
             )
         });
@@ -1728,7 +1755,7 @@ mod tests {
                 chat.previews.rows.lookup(
                     &cayenchat_app::links::find(&url),
                     crate::previews::RowRef {
-                        selection: chat.state.selection(),
+                        selection: chat.state.read(cx).selection(),
                         sequence: n,
                     },
                 );
@@ -1758,7 +1785,7 @@ mod tests {
         );
         let input = chat.read_with(cx, |chat, cx| {
             assert_eq!(chat.avatars.cache().stats().ready, 1);
-            chat.draft_for(chat.state.selection(), cx)
+            chat.draft_for(chat.state.read(cx).selection(), cx)
         });
         cx.update(|window, cx| window.focus(&input.focus_handle(cx), cx));
         cx.run_until_parked();
@@ -1779,10 +1806,10 @@ mod tests {
         let fetcher = Arc::new(FakeFetcher::default());
         let (chat, cx) = open(cx, false, false, &fetcher);
         let counts = |chat: &Entity<ChatWindow>, cx: &mut VisualTestContext| {
-            chat.read_with(cx, |chat, _| {
+            chat.read_with(cx, |chat, cx| {
                 (
-                    chat.state.server_messages(NetworkId(1)).len(),
-                    chat.state.conversations()[0].messages.len(),
+                    chat.state.read(cx).server_messages(NetworkId(1)).len(),
+                    chat.state.read(cx).conversations()[0].messages.len(),
                 )
             })
         };
@@ -1808,10 +1835,16 @@ mod tests {
         chat.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
         assert_eq!(counts(&chat, cx), before, "no chat rows or server lines");
-        chat.read_with(cx, |chat, _| {
+        chat.read_with(cx, |chat, cx| {
             assert_eq!(chat.avatars.rows.lookups.get(), 0);
             assert_eq!(chat.avatars.cache().records(), 0);
-            assert!(chat.state.avatars().current(NetworkId(1), "dave").is_some());
+            assert!(
+                chat.state
+                    .read(cx)
+                    .avatars()
+                    .current(NetworkId(1), "dave")
+                    .is_some()
+            );
             // A stale failure for a request never made changes nothing.
             assert_eq!(chat.sessions[&NetworkId(1)].own_avatar.outcome(), None);
         });
@@ -1822,9 +1855,15 @@ mod tests {
     fn our_own_messages_use_the_saved_icon_without_a_lookup(cx: &mut TestAppContext) {
         let fetcher = Arc::new(FakeFetcher::default());
         let (chat, cx) = open(cx, true, false, &fetcher);
-        chat.read_with(cx, |chat, _| {
-            assert_eq!(chat.own_avatar_for(NetworkId(1), "me"), Some(None));
-            assert_eq!(chat.own_avatar_for(NetworkId(1), "bob"), None);
+        chat.read_with(cx, |chat, cx| {
+            assert_eq!(
+                chat.own_avatar_for(NetworkId(1), "me", chat.state.read(cx)),
+                Some(None)
+            );
+            assert_eq!(
+                chat.own_avatar_for(NetworkId(1), "bob", chat.state.read(cx)),
+                None
+            );
         });
         // What the server confirms is not what we show (#612).
         events(
@@ -1839,8 +1878,11 @@ mod tests {
                 say("me", "hello"),
             ],
         );
-        chat.read_with(cx, |chat, _| {
-            assert_eq!(chat.own_avatar_for(NetworkId(1), "me"), Some(None));
+        chat.read_with(cx, |chat, cx| {
+            assert_eq!(
+                chat.own_avatar_for(NetworkId(1), "me", chat.state.read(cx)),
+                Some(None)
+            );
         });
         // Saving the settings shows the icon at once, with nothing sent.
         chat.update(cx, |chat, cx| {
@@ -1849,12 +1891,27 @@ mod tests {
             chat.apply_servers(settings, cx);
         });
         cx.run_until_parked();
-        chat.read_with(cx, |chat, _| {
+        chat.read_with(cx, |chat, cx| {
             let bob = Some(Some(Arc::<str>::from(BOB)));
-            assert_eq!(chat.own_avatar_for(NetworkId(1), "me"), bob);
-            assert_eq!(chat.own_avatar_for(NetworkId(1), "ME"), bob);
-            assert_eq!(chat.own_avatar_for(NetworkId(1), "bob"), None);
-            assert!(chat.state.avatars().current(NetworkId(1), "me").is_none());
+            assert_eq!(
+                chat.own_avatar_for(NetworkId(1), "me", chat.state.read(cx)),
+                bob
+            );
+            assert_eq!(
+                chat.own_avatar_for(NetworkId(1), "ME", chat.state.read(cx)),
+                bob
+            );
+            assert_eq!(
+                chat.own_avatar_for(NetworkId(1), "bob", chat.state.read(cx)),
+                None
+            );
+            assert!(
+                chat.state
+                    .read(cx)
+                    .avatars()
+                    .current(NetworkId(1), "me")
+                    .is_none()
+            );
         });
         assert!(
             fetcher.calls().iter().any(|url| url.contains("bob")),
@@ -1867,8 +1924,11 @@ mod tests {
             settings.servers[0].avatar_url.clear();
             chat.apply_servers(settings, cx);
         });
-        chat.read_with(cx, |chat, _| {
-            assert_eq!(chat.own_avatar_for(NetworkId(1), "me"), Some(None));
+        chat.read_with(cx, |chat, cx| {
+            assert_eq!(
+                chat.own_avatar_for(NetworkId(1), "me", chat.state.read(cx)),
+                Some(None)
+            );
         });
     }
 
@@ -2191,8 +2251,10 @@ mod tests {
         }));
         // The pane still holds its last image, but the state no longer asks
         // for it. Release routing must use the pane's drawn source set.
-        chat.update(cx, |chat, _| {
-            chat.state.set_avatar(NetworkId(1), "alice", None);
+        chat.update(cx, |chat, cx| {
+            chat.state
+                .as_mut(cx)
+                .set_avatar(NetworkId(1), "alice", None);
             chat.avatars
                 .rows
                 .cache
@@ -2268,7 +2330,7 @@ mod tests {
                 .map(|index| say("me", &format!("filler {index}")))
                 .collect(),
         );
-        let selection = chat.read_with(cx, |chat, _| chat.state.selection());
+        let selection = chat.read_with(cx, |chat, cx| chat.state.read(cx).selection());
         let (logical_top, item_count, still_drawn) = chat.read_with(cx, |chat, cx| {
             (
                 chat.channel_log.read(cx).lists[&selection]
@@ -2460,12 +2522,15 @@ mod tests {
             );
         });
         cx.run_until_parked();
-        chat.read_with(cx, |chat, _| {
+        chat.read_with(cx, |chat, cx| {
             assert_eq!(
-                chat.own_avatar_for(NetworkId(1), "me"),
+                chat.own_avatar_for(NetworkId(1), "me", chat.state.read(cx)),
                 Some(Some(Arc::<str>::from(BOB)))
             );
-            assert_eq!(chat.own_avatar_for(NetworkId(2), "me"), Some(None));
+            assert_eq!(
+                chat.own_avatar_for(NetworkId(2), "me", chat.state.read(cx)),
+                Some(None)
+            );
         });
     }
 
@@ -2478,7 +2543,7 @@ mod tests {
             let mut settings = chat.saved.clone();
             settings.remove_selected_server();
             chat.apply_servers(settings, cx);
-            assert!(chat.state.avatars().is_empty());
+            assert!(chat.state.read(cx).avatars().is_empty());
         });
     }
 
@@ -2504,8 +2569,8 @@ mod tests {
             crate::whois::avatar_pixels(window.scale_factor())
         });
         let diagnose = |chat: &Entity<ChatWindow>, cx: &mut VisualTestContext| {
-            chat.read_with(cx, |chat, _| {
-                chat.diagnose_avatar(NetworkId(1), "Bob", pixels)
+            chat.read_with(cx, |chat, cx| {
+                chat.diagnose_avatar(NetworkId(1), "Bob", pixels, cx)
             })
         };
         let state = |diagnosis: &crate::avatar_diagnostics::Diagnosis| {
@@ -2522,9 +2587,11 @@ mod tests {
         assert_eq!(state(&diagnose(&chat, cx)), Some(Asking::Waiting));
         events(&chat, cx, vec![peer("bob", Some(FLAKY))]);
         // The same name elsewhere is someone else, and gives the same URL.
-        chat.update(cx, |chat, _| {
-            chat.state.set_peer_avatar(NetworkId(2), "bob", Some(FLAKY));
-            chat.note_avatar_answer(NetworkId(2), "bob", AvatarRoute::Ctcp, Some(FLAKY));
+        chat.update(cx, |chat, cx| {
+            chat.state
+                .as_mut(cx)
+                .set_peer_avatar(NetworkId(2), "bob", Some(FLAKY));
+            chat.note_avatar_answer(NetworkId(2), "bob", AvatarRoute::Ctcp, Some(FLAKY), cx);
         });
         // A row on screen asks for the picture: the failure is theirs before
         // any WHOIS window.
@@ -2542,8 +2609,8 @@ mod tests {
         assert_eq!(failed.image.state, Image::Failed(LoadError::Network));
         assert!(failed.image.failure.is_some() && failed.image.next_retry.is_some());
         // Nobody showed their picture over there, so it was never tried.
-        chat.read_with(cx, |chat, _| {
-            let other = chat.diagnose_avatar(NetworkId(2), "bob", pixels);
+        chat.read_with(cx, |chat, cx| {
+            let other = chat.diagnose_avatar(NetworkId(2), "bob", pixels, cx);
             assert!(other.has_url);
             assert_eq!((other.image.attempted, other.image.failure), (None, None));
         });
@@ -2571,8 +2638,8 @@ mod tests {
                 peer("rob", Some(FLAKY)),
             ],
         );
-        chat.read_with(cx, |chat, _| {
-            let renamed = chat.diagnose_avatar(NetworkId(1), "rob", pixels);
+        chat.read_with(cx, |chat, cx| {
+            let renamed = chat.diagnose_avatar(NetworkId(1), "rob", pixels, cx);
             assert!(renamed.has_url && renamed.image.failure.is_some());
         });
         events(
@@ -2639,13 +2706,15 @@ mod tests {
         for network in [NetworkId(1), NetworkId(2)] {
             chat.update(cx, |chat, cx| {
                 assert!(chat.avatars_shown(network));
-                chat.state.set_peer_avatar(network, "bob", Some(url));
-                chat.note_avatar_answer(network, "bob", AvatarRoute::Ctcp, Some(url));
+                chat.state
+                    .as_mut(cx)
+                    .set_peer_avatar(network, "bob", Some(url));
+                chat.note_avatar_answer(network, "bob", AvatarRoute::Ctcp, Some(url), cx);
                 chat.show_whois(network, info.clone(), true, cx);
             });
             cx.run_until_parked();
-            chat.read_with(cx, |chat, _| {
-                let image = chat.diagnose_avatar(network, "bob", pixels).image;
+            chat.read_with(cx, |chat, cx| {
+                let image = chat.diagnose_avatar(network, "bob", pixels, cx).image;
                 assert_eq!(image.state, Image::Failed(LoadError::Status(404)));
                 assert_eq!(image.attempted.is_some(), network == NetworkId(1));
                 assert_eq!(image.failure.is_some(), network == NetworkId(1));

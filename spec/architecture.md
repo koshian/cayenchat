@@ -53,7 +53,11 @@ crates gets the identifier of its new crate.
 conversations, members and retained messages. `app::AppState` owns one `app::ChatState`
 with networks, connection status, conversations, membership and bounded
 logs. `AppState::chat` borrows those values without copying or subscribing.
-The host coordinates effects, groups and history requests.
+The host coordinates effects, groups and history requests. On desktop,
+`ChatWindow` and `ChannelLog` hold handles to the same GPUI `Entity<AppState>`.
+The host finishes each state update before running effects or calling back
+into a pane. Pane invalidation still compares the inputs each pane draws.
+GPUI ownership stays in `ui`.
 Frontend interaction state (selection, unread and
 highlight marks, notified lines to visit, the channel a typed join waits to
 select) is not a shared display value. `AppState` keeps it in one
@@ -1065,8 +1069,11 @@ The two logs are views with their own state (#1507, `ui` `log_view.rs`):
 `ChannelLog` keeps the scroll positions, the text selection, the URL hover, the
 jump emphasis and the row caches, `CombinedLog` its list and rows. A change of
 that state (a selection drag, a hover, the emphasis fading, a finished preview,
-a scroll) notifies only that view, so the other panes stay cached. The window
-still supplies the messages, settings, translation state and preview cache.
+a scroll) notifies only that view, so the other panes stay cached. The channel
+log reads the selection and messages directly from the shared entity both
+when synchronizing the list and when resolving a visible row. The window
+still supplies search hits, settings, translation state and shared media
+services. The combined log still gets its messages through the window.
 The window resolves the channel log's appearance (the channel's own colors
 over the theme, fonts, row options) and its wallpaper once per draw of the log
 (`channel_log_style`); the rows, the background and the filler below a short

@@ -157,7 +157,7 @@ impl ChatWindow {
             .read(cx)
             .selection_of(input)
             .and_then(|selection| match selection {
-                crate::Selection::Channel(id) => self.state.conversation(id),
+                crate::Selection::Channel(id) => self.state.read(cx).conversation(id),
                 _ => None,
             })
             .map(|conversation| {
@@ -330,7 +330,7 @@ impl ChatWindow {
             cx.notify();
             return;
         }
-        let Some(conversation) = self.state.conversation(id) else {
+        let Some(conversation) = self.state.read(cx).conversation(id) else {
             self.close_paste_prompt(window, cx);
             return;
         };
@@ -351,13 +351,15 @@ impl ChatWindow {
             cx.notify();
             return;
         };
-        let result = self.registered_connection(network).and_then(|connection| {
-            if !self.state.is_active_channel(id) {
-                Err(self.i18n.text(Key::WaitJoin))
-            } else {
-                connection.send_lines_for(&name, &lines, notice, private, Some(id))
-            }
-        });
+        let result = self
+            .registered_connection(network, cx)
+            .and_then(|connection| {
+                if !self.state.read(cx).is_active_channel(id) {
+                    Err(self.i18n.text(Key::WaitJoin))
+                } else {
+                    connection.send_lines_for(&name, &lines, notice, private, Some(id))
+                }
+            });
         match result {
             Ok(()) => {
                 if lines.iter().any(|line| notices::is_spoken(line)) {

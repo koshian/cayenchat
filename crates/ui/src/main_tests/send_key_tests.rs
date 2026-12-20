@@ -39,7 +39,9 @@ fn open_chat_with_notice(
 }
 
 fn type_draft(chat: &gpui::Entity<ChatWindow>, cx: &mut VisualTestContext, text: &str) {
-    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
+    let input = chat.read_with(cx, |chat, cx| {
+        chat.draft_for(chat.state.read(cx).selection(), cx)
+    });
     input.update(cx, |input, cx| input.set_text(text, cx));
     let handle = input.read_with(cx, |input, cx| input.focus_handle(cx));
     cx.update(|window, cx| window.focus(&handle, cx));
@@ -66,7 +68,9 @@ fn attempted(cx: &mut VisualTestContext) -> bool {
 }
 
 fn draft(chat: &gpui::Entity<ChatWindow>, cx: &mut VisualTestContext) -> String {
-    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
+    let input = chat.read_with(cx, |chat, cx| {
+        chat.draft_for(chat.state.read(cx).selection(), cx)
+    });
     input.read_with(cx, |input, _| input.text().to_owned())
 }
 
@@ -136,13 +140,14 @@ fn another_key_edit_or_channel_change_starts_double_enter_over(cx: &mut TestAppC
 
     // Another channel and back is not the same wait either (the Enter
     // above is waiting).
-    let (first, second) = chat.read_with(cx, |chat, _| {
-        let channels = chat.state.conversations();
+    let (first, second) = chat.read_with(cx, |chat, cx| {
+        let channels = chat.state.read(cx).conversations();
         (channels[0].id, channels[1].id)
     });
     for id in [second, first] {
         chat.update(cx, |chat, cx| {
             chat.state
+                .as_mut(cx)
                 .dispatch(cayenchat_app::Command::SelectChannel(id));
             cx.notify();
         });
@@ -210,7 +215,9 @@ fn another_window_coming_to_the_front_starts_double_enter_over(cx: &mut TestAppC
 fn composing_enter_neither_sends_nor_counts(cx: &mut TestAppContext) {
     use gpui::EntityInputHandler as _;
     let (chat, cx) = open_chat(cx, SendKey::DoubleEnter);
-    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
+    let input = chat.read_with(cx, |chat, cx| {
+        chat.draft_for(chat.state.read(cx).selection(), cx)
+    });
 
     // An Enter before the composition does not pair with one after it.
     press(cx, "enter");

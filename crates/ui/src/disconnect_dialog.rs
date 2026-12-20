@@ -56,7 +56,7 @@ impl ChatWindow {
         }
         if session.irc.is_none() {
             self.reconnect(network, window, cx);
-        } else if self.is_registered_status(network) {
+        } else if self.is_registered_status(network, cx) {
             if self.confirm_server_dblclick_disconnect {
                 self.open_disconnect_prompt(network, window, cx);
             } else {
@@ -65,8 +65,11 @@ impl ChatWindow {
         }
     }
 
-    fn is_registered_status(&self, network: NetworkId) -> bool {
-        matches!(self.state.status(network), Some(ConnectionStatus::Online))
+    fn is_registered_status(&self, network: NetworkId, cx: &App) -> bool {
+        matches!(
+            self.state.read(cx).status(network),
+            Some(ConnectionStatus::Online)
+        )
     }
 
     fn open_disconnect_prompt(
@@ -77,6 +80,7 @@ impl ChatWindow {
     ) {
         let server = self
             .state
+            .read(cx)
             .networks()
             .iter()
             .find(|candidate| candidate.id == network)
@@ -122,7 +126,7 @@ impl ChatWindow {
         let (network, dont_ask) = (prompt.network, prompt.dont_ask);
         self.close_disconnect_prompt(window, cx);
         // Only a disconnect that was really requested remembers the choice.
-        if self.is_registered_status(network) && self.disconnect(network, cx) && dont_ask {
+        if self.is_registered_status(network, cx) && self.disconnect(network, cx) && dont_ask {
             self.confirm_server_dblclick_disconnect = false;
             self.save_view_setting(
                 |settings| settings.confirm_server_dblclick_disconnect = false,

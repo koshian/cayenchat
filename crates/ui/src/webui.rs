@@ -109,7 +109,9 @@ fn serve_requests(mut requests: SnapshotRequests, cx: &mut Context<ChatWindow>) 
         while let Some(reply) = requests.recv().await {
             let encoding = chat.update(cx, |chat, cx| {
                 let (sessions, saved) = (&chat.sessions, &chat.saved);
-                let capture = capture(&mut chat.state, |id| public_name(sessions, saved, id))?;
+                let capture = chat.state.update(cx, |state, _| {
+                    capture(state, |id| public_name(sessions, saved, id))
+                })?;
                 Some(cx.background_spawn(async move { capture.encode() }))
             });
             let snapshot = match encoding {
@@ -135,16 +137,16 @@ fn serve_requests(mut requests: SnapshotRequests, cx: &mut Context<ChatWindow>) 
 fn serve_events(mut requests: EventRequests, cx: &mut Context<ChatWindow>) -> Task<()> {
     cx.spawn(async move |chat, cx| {
         while let Some(request) = requests.recv().await {
-            let opened = chat.update(cx, |chat, _| {
-                let id = subscribe(&mut chat.state)?;
-                chat.state
-                    .watch_subscription(id, request.feed().waker())
-                    .then_some(id)?;
-                let (sessions, saved) = (&chat.sessions, &chat.saved);
-                let items = poll(&mut chat.state, id, |network| {
-                    public_name(sessions, saved, network)
-                });
-                items.map(|items| (id, items))
+            let opened = chat.update(cx, |chat, cx| {
+                chat.state.update(cx, |state, _| {
+                    let id = subscribe(state)?;
+                    state
+                        .watch_subscription(id, request.feed().waker())
+                        .then_some(id)?;
+                    let (sessions, saved) = (&chat.sessions, &chat.saved);
+                    let items = poll(state, id, |network| public_name(sessions, saved, network));
+                    items.map(|items| (id, items))
+                })
             });
             let Ok(Some((subscription, items))) = opened else {
                 request.respond(false);
@@ -164,10 +166,12 @@ fn serve_events(mut requests: EventRequests, cx: &mut Context<ChatWindow>) -> Ta
                 while feed.news().await {
                     // Let a burst of changes become one update.
                     cx.background_executor().timer(UPDATE_INTERVAL).await;
-                    let Ok(items) = chat.update(cx, |chat, _| {
+                    let Ok(items) = chat.update(cx, |chat, cx| {
                         let (sessions, saved) = (&chat.sessions, &chat.saved);
-                        poll(&mut chat.state, subscription, |network| {
-                            public_name(sessions, saved, network)
+                        chat.state.update(cx, |state, _| {
+                            poll(state, subscription, |network| {
+                                public_name(sessions, saved, network)
+                            })
                         })
                     }) else {
                         return;
@@ -188,7 +192,10 @@ fn serve_events(mut requests: EventRequests, cx: &mut Context<ChatWindow>) -> Ta
                         None => break,
                     }
                 }
-                let _ = chat.update(cx, |chat, _| chat.state.unsubscribe(subscription));
+                let _ = chat.update(cx, |chat, cx| {
+                    chat.state
+                        .update(cx, |state, _| state.unsubscribe(subscription))
+                });
             })
             .detach();
         }

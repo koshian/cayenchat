@@ -398,8 +398,16 @@ fn run_with(
     cx.run_until_parked();
 
     let (ids, input) = chat.update(cx, |chat, cx| {
-        let ids: Vec<_> = chat.state.conversations().iter().map(|c| c.id).collect();
-        chat.state.dispatch(Command::SelectChannel(ids[0]));
+        let ids: Vec<_> = chat
+            .state
+            .read(cx)
+            .conversations()
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        chat.state
+            .as_mut(cx)
+            .dispatch(Command::SelectChannel(ids[0]));
         let input = chat.draft_for(Selection::Channel(ids[0]), cx);
         (ids, input)
     });
@@ -408,16 +416,17 @@ fn run_with(
         window.refresh();
     });
     cx.run_until_parked();
-    let (retained, diagnostics) = chat.read_with(cx, |chat, _| {
+    let (retained, diagnostics) = chat.read_with(cx, |chat, cx| {
         (
             chat.state
+                .read(cx)
                 .conversations()
                 .iter()
                 .map(|c| c.messages.len())
                 .sum::<usize>(),
             chat.sessions
                 .keys()
-                .map(|&network| chat.state.server_messages(network).len())
+                .map(|&network| chat.state.read(cx).server_messages(network).len())
                 .sum::<usize>(),
         )
     });
@@ -456,7 +465,7 @@ fn run_with(
 
     // A command that selects the conversation already selected: the capture
     // of unread conversations runs, nothing moves.
-    let current = chat.read_with(cx, |chat, _| chat.state.selection());
+    let current = chat.read_with(cx, |chat, cx| chat.state.read(cx).selection());
     let Selection::Channel(current_id) = current else {
         unreachable!("a channel is selected");
     };
@@ -478,12 +487,13 @@ fn run_with(
     // stays read); the lines arrive outside the timed section.
     let mut unread = Timings::new(servers, "switch_unread");
     for _ in 0..SWITCH_SAMPLES {
-        if chat.read_with(cx, |chat, _| {
+        if chat.read_with(cx, |chat, cx| {
             !chat
                 .state
+                .read(cx)
                 .conversations()
                 .iter()
-                .any(|c| chat.state.is_unread(c.id))
+                .any(|c| chat.state.read(cx).is_unread(c.id))
         }) {
             for network in &networks {
                 let batch: Vec<Event> = (0..CHANNELS)
@@ -511,7 +521,7 @@ fn run_with(
 
     // Scrolling the selected channel log up through its history, 20 rows (one
     // image line with previews on) per step, and back down.
-    let selected = chat.read_with(cx, |chat, _| chat.state.selection());
+    let selected = chat.read_with(cx, |chat, cx| chat.state.read(cx).selection());
     let rows = chat.read_with(cx, |chat, cx| {
         chat.channel_log.read(cx).lists[&selected]
             .state

@@ -152,7 +152,9 @@ impl ChatWindow {
     fn wizard_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.setup_wizard.open = false;
         window.focus(
-            &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+            &self
+                .draft_for(self.state.read(cx).selection(), cx)
+                .focus_handle(cx),
             cx,
         );
         cx.notify();

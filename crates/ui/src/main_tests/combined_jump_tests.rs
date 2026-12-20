@@ -40,7 +40,7 @@ fn open_chat(
             .collect();
         chat.handle_events(NetworkId(1), events, Worker::Running, cx);
         for n in 0..lines {
-            chat.state.append_channel_message(
+            chat.state.as_mut(cx).append_channel_message(
                 NetworkId(1),
                 "#b",
                 "bob",
@@ -49,7 +49,7 @@ fn open_chat(
                 Provenance::Live,
             );
         }
-        chat.state.append_channel_message(
+        chat.state.as_mut(cx).append_channel_message(
             NetworkId(1),
             "#a",
             "bob",
@@ -57,8 +57,8 @@ fn open_chat(
             Kind::Message,
             Provenance::Live,
         );
-        let a = chat.state.conversations()[0].id;
-        chat.state.dispatch(Command::SelectChannel(a));
+        let a = chat.state.read(cx).conversations()[0].id;
+        chat.state.as_mut(cx).dispatch(Command::SelectChannel(a));
         cx.notify();
     });
     draw(cx);
@@ -71,9 +71,9 @@ fn first_line(
     chat: &Entity<ChatWindow>,
     cx: &mut VisualTestContext,
 ) -> (ConversationId, usize, u64) {
-    chat.read_with(cx, |chat, _| {
-        let b = chat.state.conversations()[1].id;
-        let messages = &chat.state.conversation(b).unwrap().messages;
+    chat.read_with(cx, |chat, cx| {
+        let b = chat.state.read(cx).conversations()[1].id;
+        let messages = &chat.state.read(cx).conversation(b).unwrap().messages;
         let index = messages.iter().position(|m| !m.activity).unwrap();
         (b, index, messages[index].sequence)
     })
@@ -119,9 +119,12 @@ fn a_double_click_scrolls_to_the_line_and_flashes_it_without_following(cx: &mut 
     draw(cx);
     chat.read_with(cx, |chat, cx| {
         let log = chat.channel_log.read(cx);
-        assert_eq!(chat.state.selected_channel().map(|c| c.id), Some(b));
+        assert_eq!(
+            chat.state.read(cx).selected_channel().map(|c| c.id),
+            Some(b)
+        );
         assert!(matches!(log.reveal_flash, Some((id, s, _)) if id == b && s == sequence));
-        let list = &log.lists[&chat.state.selection()];
+        let list = &log.lists[&chat.state.read(cx).selection()];
         assert_eq!(
             list.message_rows_above(list.state.logical_scroll_top().item_ix),
             index
@@ -130,7 +133,7 @@ fn a_double_click_scrolls_to_the_line_and_flashes_it_without_following(cx: &mut 
     });
     // A new line neither follows nor moves the view.
     chat.update(cx, |chat, cx| {
-        chat.state.append_channel_message(
+        chat.state.as_mut(cx).append_channel_message(
             NetworkId(1),
             "#b",
             "bob",
@@ -142,7 +145,7 @@ fn a_double_click_scrolls_to_the_line_and_flashes_it_without_following(cx: &mut 
     });
     draw(cx);
     chat.read_with(cx, |chat, cx| {
-        let list = &chat.channel_log.read(cx).lists[&chat.state.selection()];
+        let list = &chat.channel_log.read(cx).lists[&chat.state.read(cx).selection()];
         assert_eq!(
             list.message_rows_above(list.state.logical_scroll_top().item_ix),
             index

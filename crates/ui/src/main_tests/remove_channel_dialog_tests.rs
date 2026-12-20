@@ -4,8 +4,8 @@ use cayenchat_irc_core::Event;
 use cayenchat_model::{ConversationId, NetworkId};
 use gpui::{TestAppContext, VisualTestContext};
 
-fn id(chat: &ChatWindow, name: &str) -> ConversationId {
-    chat.state.channel_id(NetworkId(1), name).unwrap()
+fn id(state: &cayenchat_app::AppState, name: &str) -> ConversationId {
+    state.channel_id(NetworkId(1), name).unwrap()
 }
 
 /// Opens the channel menu on `name` and chooses Remove.
@@ -18,7 +18,7 @@ fn ask_to_remove(
     chat.channel_menu = Some(crate::ChannelMenu {
         position: gpui::point(gpui::px(0.), gpui::px(0.)),
         network: NetworkId(1),
-        conversation: id(chat, name),
+        conversation: id(chat.state.read(cx), name),
         joined: false,
         private: false,
         grouped: false,
@@ -60,6 +60,7 @@ fn the_auto_join_choice_is_offered_only_for_listed_channels(cx: &mut TestAppCont
     let (chat, cx, _file) = new_chat(cx, "#a,-#B,#c");
     chat.update_in(cx, |chat, window, cx| {
         chat.state
+            .as_mut(cx)
             .set_status(NetworkId(1), cayenchat_app::ConnectionStatus::Online);
         // A switched-off entry is not in the tree until joined by hand.
         // Through the Adapter, which names each conversation's settings.
@@ -82,7 +83,7 @@ fn the_auto_join_choice_is_offered_only_for_listed_channels(cx: &mut TestAppCont
         let prompt = chat.remove_channel_prompt.as_ref().unwrap();
         assert!(prompt.listed && !prompt.drop_auto_join);
         chat.close_remove_channel_prompt(window, cx);
-        assert!(chat.state.channel_id(NetworkId(1), "#B").is_some());
+        assert!(chat.state.read(cx).channel_id(NetworkId(1), "#B").is_some());
 
         ask_to_remove(chat, "#d", window, cx);
         assert!(!chat.remove_channel_prompt.as_ref().unwrap().listed);
@@ -90,7 +91,7 @@ fn the_auto_join_choice_is_offered_only_for_listed_channels(cx: &mut TestAppCont
         chat.toggle_remove_channel_auto_join(cx);
         chat.confirm_remove_channel_prompt(window, cx);
         assert!(chat.remove_channel_prompt.is_none());
-        assert!(chat.state.channel_id(NetworkId(1), "#d").is_none());
+        assert!(chat.state.read(cx).channel_id(NetworkId(1), "#d").is_none());
     });
     assert_eq!(file_channels(), "#a,-#B,#c");
 
@@ -98,12 +99,12 @@ fn the_auto_join_choice_is_offered_only_for_listed_channels(cx: &mut TestAppCont
         // Unticked: the channel leaves the tree but stays listed.
         ask_to_remove(chat, "#a", window, cx);
         chat.confirm_remove_channel_prompt(window, cx);
-        assert!(chat.state.channel_id(NetworkId(1), "#a").is_none());
+        assert!(chat.state.read(cx).channel_id(NetworkId(1), "#a").is_none());
         // Ticked: the entry is taken out, not switched off.
         ask_to_remove(chat, "#B", window, cx);
         chat.toggle_remove_channel_auto_join(cx);
         chat.confirm_remove_channel_prompt(window, cx);
-        assert!(chat.state.channel_id(NetworkId(1), "#B").is_none());
+        assert!(chat.state.read(cx).channel_id(NetworkId(1), "#B").is_none());
         assert_eq!(chat.saved.selected_profile().unwrap().channels, "#a,#c");
     });
     assert_eq!(file_channels(), "#a,#c");
@@ -115,7 +116,7 @@ fn the_auto_join_choice_is_offered_only_for_listed_channels(cx: &mut TestAppCont
         chat.toggle_remove_channel_auto_join(cx);
         chat.confirm_remove_channel_prompt(window, cx);
         assert!(chat.remove_channel_prompt.as_ref().unwrap().error.is_some());
-        assert!(chat.state.channel_id(NetworkId(1), "#c").is_some());
+        assert!(chat.state.read(cx).channel_id(NetworkId(1), "#c").is_some());
         chat.close_remove_channel_prompt(window, cx);
     });
     crate::settings_file::fail_saves(false);
@@ -152,16 +153,19 @@ fn removing_a_joined_channel_parts_it_and_forgets_its_place(cx: &mut TestAppCont
         );
     });
     chat.update_in(cx, |chat, window, cx| {
-        let c = id(chat, "#c");
+        let c = id(chat.state.read(cx), "#c");
         chat.state
+            .as_mut(cx)
             .move_conversation(c, cayenchat_app::MoveTo::First);
-        let group = chat.state.create_group("g").unwrap();
-        assert!(chat.state.move_to_group(c, group, None));
+        let group = chat.state.as_mut(cx).create_group("g").unwrap();
+        assert!(chat.state.as_mut(cx).move_to_group(c, group, None));
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(c));
         chat.save_channel_layout(Some(NetworkId(1)), cx);
         assert!(
             chat.state
+                .read(cx)
                 .channel_order(NetworkId(1))
                 .contains(&"#c".to_owned())
         );
@@ -174,17 +178,18 @@ fn removing_a_joined_channel_parts_it_and_forgets_its_place(cx: &mut TestAppCont
                 .pending_parts
                 .contains_key("#c")
         );
-        assert!(chat.state.channel_id(NetworkId(1), "#c").is_none());
+        assert!(chat.state.read(cx).channel_id(NetworkId(1), "#c").is_none());
         assert!(
             !chat
                 .state
+                .read(cx)
                 .channel_order(NetworkId(1))
                 .contains(&"#c".to_owned())
         );
-        assert!(chat.state.group(group).unwrap().members.is_empty());
+        assert!(chat.state.read(cx).group(group).unwrap().members.is_empty());
         assert!(chat.channel_orders.groups[0].members.is_empty());
         assert_eq!(
-            chat.state.selection(),
+            chat.state.read(cx).selection(),
             cayenchat_app::Selection::Server(NetworkId(1))
         );
         assert!(
@@ -202,7 +207,7 @@ fn removing_a_joined_channel_parts_it_and_forgets_its_place(cx: &mut TestAppCont
                 .pending_parts
                 .contains_key("#b")
         );
-        assert!(chat.state.channel_id(NetworkId(1), "#b").is_none());
+        assert!(chat.state.read(cx).channel_id(NetworkId(1), "#b").is_none());
     });
     // The server's answer to the PART does not bring the row back.
     chat.update(cx, |chat, cx| {
@@ -214,7 +219,7 @@ fn removing_a_joined_channel_parts_it_and_forgets_its_place(cx: &mut TestAppCont
             Worker::Running,
             cx,
         );
-        assert!(chat.state.channel_id(NetworkId(1), "#c").is_none());
+        assert!(chat.state.read(cx).channel_id(NetworkId(1), "#c").is_none());
     });
 }
 
@@ -258,6 +263,7 @@ fn join_a_and_b(
     };
     let rule = |mapping: CaseMapping| Event::Connection(ConnectionEvent::NameRule(mapping.rule()));
     chat.state
+        .as_mut(cx)
         .set_status(NetworkId(1), cayenchat_app::ConnectionStatus::Online);
     let events = vec![
         rule(CaseMapping::Rfc1459),
@@ -269,10 +275,10 @@ fn join_a_and_b(
     let network = NetworkId(1);
     let a = chat
         .conversation_ids
-        .joined_channel(&chat.state, network, "#room{");
+        .joined_channel(chat.state.read(cx), network, "#room{");
     let b = chat
         .conversation_ids
-        .joined_channel(&chat.state, network, "#room[");
+        .joined_channel(chat.state.read(cx), network, "#room[");
     (a.unwrap(), b.unwrap())
 }
 
@@ -307,8 +313,8 @@ fn removing_a_leaves_the_only_entry_which_belongs_to_b(cx: &mut TestAppContext) 
         assert!(!chat.remove_channel_prompt.as_ref().unwrap().listed);
         chat.toggle_remove_channel_auto_join(cx);
         chat.confirm_remove_channel_prompt(window, cx);
-        assert!(chat.state.conversation(a).is_none());
-        assert!(chat.state.conversation(b).is_some());
+        assert!(chat.state.read(cx).conversation(a).is_none());
+        assert!(chat.state.read(cx).conversation(b).is_some());
     });
     assert_eq!(file_channels(), "#room[");
 }
@@ -323,8 +329,8 @@ fn removing_a_takes_only_its_own_entry_when_both_are_listed(cx: &mut TestAppCont
         assert!(chat.remove_channel_prompt.as_ref().unwrap().listed);
         chat.toggle_remove_channel_auto_join(cx);
         chat.confirm_remove_channel_prompt(window, cx);
-        assert!(chat.state.conversation(a).is_none());
-        assert!(chat.state.conversation(b).is_some());
+        assert!(chat.state.read(cx).conversation(a).is_none());
+        assert!(chat.state.read(cx).conversation(b).is_some());
     });
     assert_eq!(file_channels(), "#room[");
 }
@@ -338,8 +344,8 @@ fn channel_settings_of_a_never_touch_the_entry_of_b(cx: &mut TestAppContext) {
     chat.update_in(cx, |chat, _window, cx| {
         let (a, b) = join_a_and_b(chat, cx);
         let network = NetworkId(1);
-        let (a_name, a_rule) = chat.channel_settings_target(network, a).unwrap();
-        let (b_name, _) = chat.channel_settings_target(network, b).unwrap();
+        let (a_name, a_rule) = chat.channel_settings_target(network, a, cx).unwrap();
+        let (b_name, _) = chat.channel_settings_target(network, b, cx).unwrap();
         assert_eq!(a_name, "#room{");
         assert_eq!(b_name, "#room[");
         // Under ASCII the two spellings differ already; once the server's
@@ -354,8 +360,8 @@ fn channel_settings_of_a_never_touch_the_entry_of_b(cx: &mut TestAppContext) {
             Worker::Running,
             cx,
         );
-        let (a2, a_rule) = chat.channel_settings_target(network, a).unwrap();
-        let (b2, b_rule) = chat.channel_settings_target(network, b).unwrap();
+        let (a2, a_rule) = chat.channel_settings_target(network, a, cx).unwrap();
+        let (b2, b_rule) = chat.channel_settings_target(network, b, cx).unwrap();
         assert_eq!((a2.as_str(), b2.as_str()), ("#room{", "#room["));
         assert_eq!(a_rule, cayenchat_model::names::NameRule::EXACT);
         assert_eq!(b_rule, cayenchat_model::names::NameRule::EXACT);
@@ -444,6 +450,7 @@ fn a_settings_window_opened_on_a_is_stale_once_b_exists_and_a_keeps_its_name_aft
         let rule =
             |mapping: CaseMapping| Event::Connection(ConnectionEvent::NameRule(mapping.rule()));
         chat.state
+            .as_mut(cx)
             .set_status(network, cayenchat_app::ConnectionStatus::Online);
         chat.handle_events(
             network,
@@ -453,11 +460,11 @@ fn a_settings_window_opened_on_a_is_stale_once_b_exists_and_a_keeps_its_name_aft
         );
         let a = chat
             .conversation_ids
-            .joined_channel(&chat.state, network, "#room{")
+            .joined_channel(chat.state.read(cx), network, "#room{")
             .unwrap();
-        let (name, mapping) = chat.channel_settings_target(network, a).unwrap();
+        let (name, mapping) = chat.channel_settings_target(network, a, cx).unwrap();
         let opened = Some((network, a));
-        assert!(chat.channel_settings_current(&name, mapping, opened));
+        assert!(chat.channel_settings_current(&name, mapping, opened, cx));
         // B appears under another rule; the window's entry is not A's alone.
         chat.handle_events(
             network,
@@ -465,9 +472,9 @@ fn a_settings_window_opened_on_a_is_stale_once_b_exists_and_a_keeps_its_name_aft
             Worker::Running,
             cx,
         );
-        assert!(!chat.channel_settings_current(&name, mapping, opened));
+        assert!(!chat.channel_settings_current(&name, mapping, opened, cx));
         // A window opened from the settings list names no conversation.
-        assert!(chat.channel_settings_current(&name, mapping, None));
+        assert!(chat.channel_settings_current(&name, mapping, None, cx));
 
         // After A leaves, its settings still resolve to its own spelling.
         chat.handle_events(
@@ -478,7 +485,7 @@ fn a_settings_window_opened_on_a_is_stale_once_b_exists_and_a_keeps_its_name_aft
             Worker::Running,
             cx,
         );
-        let (left, _) = chat.channel_settings_target(network, a).unwrap();
+        let (left, _) = chat.channel_settings_target(network, a, cx).unwrap();
         assert_eq!(left, "#room{");
     });
 }

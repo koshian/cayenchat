@@ -255,7 +255,9 @@ impl ChatWindow {
         search.jump_pending = false;
         search.reveal = None;
         window.focus(
-            &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+            &self
+                .draft_for(self.state.read(cx).selection(), cx)
+                .focus_handle(cx),
             cx,
         );
         self.redraw_channel_log(cx);
@@ -298,10 +300,11 @@ impl ChatWindow {
         }
     }
 
-    pub(crate) fn search_revision(&self, scope: Scope) -> Revision {
+    pub(crate) fn search_revision(&self, scope: Scope, cx: &App) -> Revision {
+        let state = self.state.read(cx);
         (
-            search::revision(&self.state, scope),
-            (scope == Scope::Selected).then(|| self.state.selection()),
+            search::revision(state, scope),
+            (scope == Scope::Selected).then(|| state.selection()),
         )
     }
 
@@ -323,8 +326,8 @@ impl ChatWindow {
             return;
         };
         let scope = search.scope;
-        let scan = Scan::new(&self.state, scope, query);
-        let revision = self.search_revision(scope);
+        let scan = Scan::new(self.state.read(cx), scope, query);
+        let revision = self.search_revision(scope, cx);
         let Some(search) = self.search.as_mut() else {
             return;
         };
@@ -377,13 +380,13 @@ impl ChatWindow {
         };
         let done = match (search.pending.as_mut(), search.scan.as_mut()) {
             (Some(pending), _) => {
-                let done = pending.step(&self.state, SLICE);
+                let done = pending.step(self.state.read(cx), SLICE);
                 if done {
                     search.scan = search.pending.take();
                 }
                 done
             }
-            (None, Some(scan)) => scan.step(&self.state, SLICE),
+            (None, Some(scan)) => scan.step(self.state.read(cx), SLICE),
             (None, None) => true,
         };
         cx.notify();
@@ -413,17 +416,17 @@ impl ChatWindow {
         }
         // The current match is drawn apart from the others.
         self.redraw_channel_log(cx);
-        self.search_start_reread()
+        self.search_start_reread(cx)
     }
 
     /// Begins a re-read of the logs when they changed since the newest scan
     /// began. Returns whether it did.
-    fn search_start_reread(&mut self) -> bool {
+    fn search_start_reread(&mut self, cx: &App) -> bool {
         let Some(search) = self.search.as_ref() else {
             return false;
         };
         let scope = search.scope;
-        let revision = self.search_revision(scope);
+        let revision = self.search_revision(scope, cx);
         let Some(search) = self.search.as_mut() else {
             return false;
         };
@@ -436,7 +439,7 @@ impl ChatWindow {
             return false;
         }
         search.revision = Some(revision);
-        search.pending = Some(Scan::new(&self.state, scope, query));
+        search.pending = Some(Scan::new(self.state.read(cx), scope, query));
         true
     }
 
@@ -450,7 +453,7 @@ impl ChatWindow {
         if !search.open || search.query.is_none() || search.running {
             return;
         }
-        if self.search_start_reread() {
+        if self.search_start_reread(cx) {
             self.search_drive(RESCAN, window, cx);
         }
     }
@@ -482,7 +485,7 @@ impl ChatWindow {
                 break;
             };
             at = Some(next);
-            if search::hit_exists(&self.state, next) {
+            if search::hit_exists(self.state.read(cx), next) {
                 found = Some(next);
                 break;
             }
@@ -511,7 +514,7 @@ impl ChatWindow {
             Source::Conversation(id) => (Selection::Channel(id), Command::SelectChannel(id)),
             Source::Server(network) => (Selection::Server(network), Command::SelectServer(network)),
         };
-        if self.state.selection() != selection {
+        if self.state.read(cx).selection() != selection {
             self.dispatch_keeping_focus(command, window, cx);
         }
         self.sync_log_lists(cx);
@@ -540,7 +543,7 @@ impl ChatWindow {
     /// inside the log. Asks for another frame while the match is not in view
     /// or the line has not been painted yet, a few times at most.
     pub(crate) fn search_reveal_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selection = self.state.selection();
+        let selection = self.state.read(cx).selection();
         let Some(search) = self.search.as_mut() else {
             return;
         };
@@ -635,7 +638,7 @@ impl ChatWindow {
             .as_ref()
             .is_some_and(|scan| !scan.hits().is_empty());
         let status = self.search_status();
-        let on_server = matches!(self.state.selection(), Selection::Server(_));
+        let on_server = matches!(self.state.read(cx).selection(), Selection::Server(_));
         let selected_label = self.i18n.text(if on_server {
             Key::SearchScopeLog
         } else {

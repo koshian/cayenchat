@@ -37,12 +37,12 @@ fn open_chat(
         }
         chat.handle_events(NetworkId(1), events, Worker::Running, cx);
         let (a, b) = (
-            chat.state.conversations()[0].id,
-            chat.state.conversations()[1].id,
+            chat.state.read(cx).conversations()[0].id,
+            chat.state.read(cx).conversations()[1].id,
         );
-        chat.state.dispatch(Command::SelectChannel(b));
+        chat.state.as_mut(cx).dispatch(Command::SelectChannel(b));
         for n in 0..30 {
-            append(chat, "#b", &format!("line {n}"));
+            append(&mut chat.state.as_mut(cx), "#b", &format!("line {n}"));
         }
         chat.sync_log_lists(cx);
         chat.channel_log.read(cx).lists[&Selection::Channel(b)]
@@ -51,15 +51,15 @@ fn open_chat(
                 item_ix: 0,
                 offset_in_item: px(0.),
             });
-        chat.state.dispatch(Command::SelectChannel(a));
+        chat.state.as_mut(cx).dispatch(Command::SelectChannel(a));
         cx.notify();
     });
     cx.run_until_parked();
     (chat, cx)
 }
 
-fn append(chat: &mut ChatWindow, channel: &str, text: &str) {
-    chat.state.append_channel_message(
+fn append(state: &mut cayenchat_app::AppState, channel: &str, text: &str) {
+    state.append_channel_message(
         NetworkId(1),
         channel,
         "bob",
@@ -76,11 +76,11 @@ fn select_b_follows_bottom(
     cx: &mut VisualTestContext,
 ) -> bool {
     chat.update_in(cx, |chat, window, cx| {
-        let b = chat.state.conversations()[1].id;
+        let b = chat.state.read(cx).conversations()[1].id;
         if unread {
-            append(chat, "#b", "new");
+            append(&mut chat.state.as_mut(cx), "#b", "new");
         }
-        assert_eq!(chat.state.is_unread(b), unread);
+        assert_eq!(chat.state.read(cx).is_unread(b), unread);
         chat.dispatch(Command::SelectChannel(b), window, cx);
         let list = &chat.channel_log.read(cx).lists[&Selection::Channel(b)];
         list.state.logical_scroll_top().item_ix >= list.state.item_count()

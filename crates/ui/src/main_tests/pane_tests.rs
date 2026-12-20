@@ -19,10 +19,10 @@ fn the_title_shows_the_member_count_of_a_channel(cx: &mut TestAppContext) {
     chat.update(cx, |chat, cx| {
         // Before any connection the title names no server or channel.
         assert!(
-            chat.window_title().starts_with("Not connected — ")
-                || chat.window_title().starts_with("未接続 — "),
+            chat.window_title(cx).starts_with("Not connected — ")
+                || chat.window_title(cx).starts_with("未接続 — "),
             "{}",
-            chat.window_title()
+            chat.window_title(cx)
         );
         chat.handle_events(
             NetworkId(1),
@@ -37,28 +37,33 @@ fn the_title_shows_the_member_count_of_a_channel(cx: &mut TestAppContext) {
             Worker::Running,
             cx,
         );
-        let channel = chat.state.conversations()[0].id;
+        let channel = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
         // Without a roster there is no count to show.
         assert!(
-            chat.window_title().starts_with("#a @ "),
+            chat.window_title(cx).starts_with("#a @ "),
             "{}",
-            chat.window_title()
+            chat.window_title(cx)
         );
         let members = crate::support::members(&["@op", "alice", "bob"]);
-        chat.state.set_members(NetworkId(1), "#a", members);
+        chat.state
+            .as_mut(cx)
+            .set_members(NetworkId(1), "#a", members);
         assert!(
-            chat.window_title().starts_with("#a (3) @ "),
+            chat.window_title(cx).starts_with("#a (3) @ "),
             "{}",
-            chat.window_title()
+            chat.window_title(cx)
         );
-        chat.state.set_topic(NetworkId(1), "#a", "Welcome");
+        chat.state
+            .as_mut(cx)
+            .set_topic(NetworkId(1), "#a", "Welcome");
         assert!(
-            chat.window_title().starts_with("#a (3) @ ")
-                && chat.window_title().contains(": Welcome"),
+            chat.window_title(cx).starts_with("#a (3) @ ")
+                && chat.window_title(cx).contains(": Welcome"),
             "{}",
-            chat.window_title()
+            chat.window_title(cx)
         );
     });
 }
@@ -78,8 +83,8 @@ fn rosters_around_a_case_mapping_change_update_both_conversations(cx: &mut TestA
             users: vec![cayenchat_model::Member::plain(user)],
         })
     };
-    let rosters = |chat: &ChatWindow| {
-        chat.state
+    let rosters = |state: &cayenchat_app::AppState| {
+        state
             .conversations()
             .iter()
             .map(|c| (c.name.clone(), crate::support::labels(&c.members)))
@@ -124,11 +129,11 @@ fn rosters_around_a_case_mapping_change_update_both_conversations(cx: &mut TestA
             chat.handle_events(NetworkId(1), vec![event], Worker::Running, cx);
         }
     });
-    let expected = separate.read_with(cx, |chat, _| rosters(chat));
+    let expected = separate.read_with(cx, |chat, cx| rosters(chat.state.read(cx)));
     chat.update(cx, |chat, cx| {
         chat.handle_events(NetworkId(1), setup(), Worker::Running, cx);
         chat.handle_events(NetworkId(1), events(), Worker::Running, cx);
-        assert_eq!(rosters(chat), expected);
+        assert_eq!(rosters(chat.state.read(cx)), expected);
     });
     assert!(
         expected.iter().any(|(_, m)| m == &["before"]),
@@ -174,8 +179,9 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
             }),
             cx,
         );
-        let channel = chat.state.conversations()[0].id;
+        let channel = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
         cx.notify();
     });
@@ -189,7 +195,7 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
     let none = Modifiers::none();
     let chosen = |chat: &gpui::Entity<ChatWindow>, cx: &mut gpui::VisualTestContext| {
         chat.read_with(cx, |chat, cx| {
-            let channel = chat.state.selected_channel().unwrap();
+            let channel = chat.state.read(cx).selected_channel().unwrap();
             chat.member_list.read(cx).selection.nicknames(
                 cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
                 channel.id,
@@ -287,8 +293,8 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     let (chat, cx) = cx.add_window_view(|window, cx| {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
-    let say = |chat: &mut ChatWindow, channel: &str, text: &str| {
-        chat.state.append_channel_message(
+    let say = |state: &mut cayenchat_app::AppState, channel: &str, text: &str| {
+        state.append_channel_message(
             NetworkId(1),
             channel,
             "bob",
@@ -316,12 +322,15 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
             cx,
         );
         let members = crate::support::members(&["@op", "alice", "bob"]);
-        chat.state.set_members(NetworkId(1), "#a", members);
-        let channel = chat.state.conversations()[0].id;
         chat.state
+            .as_mut(cx)
+            .set_members(NetworkId(1), "#a", members);
+        let channel = chat.state.read(cx).conversations()[0].id;
+        chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
-        say(chat, "#a", "here");
-        say(chat, "#b", "there");
+        say(&mut chat.state.as_mut(cx), "#a", "here");
+        say(&mut chat.state.as_mut(cx), "#b", "there");
         cx.notify();
     });
     cx.run_until_parked();
@@ -359,7 +368,7 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
         let menu = crate::member_list::MemberMenu {
             position: row(1),
             network: NetworkId(1),
-            conversation: chat.state.channel_id(NetworkId(1), "#a").unwrap(),
+            conversation: chat.state.read(cx).channel_id(NetworkId(1), "#a").unwrap(),
             nickname: "alice".into(),
             channel: "#a".into(),
             private: false,
@@ -386,7 +395,7 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     // A member list update changes nothing a log shows.
     let pane_renders = chat.read_with(cx, |chat, _| chat.pane_renders);
     chat.update(cx, |chat, cx| {
-        chat.state.set_members(
+        chat.state.as_mut(cx).set_members(
             NetworkId(1),
             "#a",
             crate::support::members(&["@op", "alice", "bob", "carol"]),
@@ -443,7 +452,7 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     // A line in the selected channel redraws its log alone, one elsewhere
     // the combined log alone.
     chat.update(cx, |chat, cx| {
-        say(chat, "#a", "more");
+        say(&mut chat.state.as_mut(cx), "#a", "more");
         cx.notify();
     });
     cx.run_until_parked();
@@ -451,7 +460,7 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     assert!(after_line.0 > before.0);
     assert_eq!(after_line.1, before.1);
     chat.update(cx, |chat, cx| {
-        say(chat, "#b", "more");
+        say(&mut chat.state.as_mut(cx), "#b", "more");
         cx.notify();
     });
     cx.run_until_parked();
@@ -461,7 +470,7 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
 
     // History put above the lines shown redraws their log.
     chat.update(cx, |chat, cx| {
-        chat.state.history_requested(NetworkId(1), "#a");
+        chat.state.as_mut(cx).history_requested(NetworkId(1), "#a");
         let older = cayenchat_app::timeline::TimelineLine {
             sender: "bob".into(),
             text: "older".into(),
@@ -472,6 +481,7 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
         };
         let added = chat
             .state
+            .as_mut(cx)
             .insert_channel_history(NetworkId(1), "#a", vec![older]);
         assert_eq!(added, 1);
         cx.notify();
@@ -519,12 +529,14 @@ fn avatar_metadata_only_redraws_a_member_list_that_shows_that_member(cx: &mut Te
         );
         let channel = chat
             .state
+            .read(cx)
             .conversations()
             .iter()
             .find(|conversation| conversation.name == "#b")
             .unwrap()
             .id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
     });
     cx.run_until_parked();
@@ -634,12 +646,14 @@ fn a_private_peer_rename_redraws_the_selected_member_list(cx: &mut TestAppContex
         );
         let conversation = chat
             .state
+            .read(cx)
             .conversations()
             .iter()
             .find(|conversation| conversation.is_private())
             .unwrap()
             .id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(conversation));
         cx.notify();
     });
@@ -661,8 +675,8 @@ fn a_private_peer_rename_redraws_the_selected_member_list(cx: &mut TestAppContex
         "the selected member list redraws when its private peer's display name changes"
     );
     assert_eq!(
-        chat.read_with(cx, |chat, _| {
-            chat.state.selected_channel().unwrap().name.clone()
+        chat.read_with(cx, |chat, cx| {
+            chat.state.read(cx).selected_channel().unwrap().name.clone()
         }),
         "ChArLiE"
     );
@@ -705,12 +719,14 @@ fn disconnecting_a_private_peer_refreshes_only_its_member_avatar(cx: &mut TestAp
         );
         let id = chat
             .state
+            .read(cx)
             .conversations()
             .iter()
             .find(|c| c.is_private())
             .unwrap()
             .id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(id));
         cx.notify();
     });
@@ -842,8 +858,9 @@ fn member_rows_do_not_overlap(cx: &mut TestAppContext) {
                 Worker::Running,
                 cx,
             );
-            let channel = chat.state.conversations()[0].id;
+            let channel = chat.state.read(cx).conversations()[0].id;
             chat.state
+                .as_mut(cx)
                 .dispatch(cayenchat_app::Command::SelectChannel(channel));
             cx.notify();
         });
@@ -889,15 +906,19 @@ fn focused_lists_take_the_standard_movement_keys(cx: &mut TestAppContext) {
             }));
         }
         chat.handle_events(NetworkId(1), events, Worker::Running, cx);
-        let first = chat.state.conversations()[0].id;
+        let first = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(first));
         cx.notify();
     });
     cx.run_until_parked();
     let selected = |cx: &mut gpui::VisualTestContext| {
-        chat.read_with(cx, |chat, _| {
-            chat.state.selected_channel().map(|c| c.name.clone())
+        chat.read_with(cx, |chat, cx| {
+            chat.state
+                .read(cx)
+                .selected_channel()
+                .map(|c| c.name.clone())
         })
     };
     // The draft keeps J/K as text and Up/Down as history.
@@ -918,20 +939,20 @@ fn focused_lists_take_the_standard_movement_keys(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("home");
     // The first row is the server.
     assert_eq!(
-        chat.read_with(cx, |chat, _| chat.state.selection()),
+        chat.read_with(cx, |chat, cx| chat.state.read(cx).selection()),
         Selection::Server(NetworkId(1))
     );
     cx.simulate_keystrokes("right");
     assert_eq!(selected(cx).as_deref(), Some("#a"));
     cx.simulate_keystrokes("left");
     assert_eq!(
-        chat.read_with(cx, |chat, _| chat.state.selection()),
+        chat.read_with(cx, |chat, cx| chat.state.read(cx).selection()),
         Selection::Server(NetworkId(1))
     );
     cx.simulate_keystrokes("down enter");
     assert!(
         chat.update_in(cx, |chat, window, cx| chat
-            .draft_for(chat.state.selection(), cx)
+            .draft_for(chat.state.read(cx).selection(), cx)
             .focus_handle(cx)
             .is_focused(window)),
         "Enter activates the channel and returns to the draft"
@@ -941,7 +962,7 @@ fn focused_lists_take_the_standard_movement_keys(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("down down");
     let chosen = |cx: &mut gpui::VisualTestContext| {
         chat.read_with(cx, |chat, cx| {
-            let channel = chat.state.selected_channel().unwrap();
+            let channel = chat.state.read(cx).selected_channel().unwrap();
             chat.member_list.read(cx).selection.nicknames(
                 cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
                 channel.id,
@@ -976,7 +997,7 @@ fn typing_in_the_log_goes_to_the_draft(cx: &mut TestAppContext) {
     chat.update_in(cx, |chat, window, cx| window.focus(&chat.log_focus, cx));
     cx.simulate_keystrokes("h i");
     let (text, focused) = chat.update_in(cx, |chat, window, cx| {
-        let input = chat.draft_for(chat.state.selection(), cx);
+        let input = chat.draft_for(chat.state.read(cx).selection(), cx);
         (
             input.read(cx).text().to_owned(),
             input.focus_handle(cx).is_focused(window),
@@ -1001,7 +1022,7 @@ fn composing_in_the_log_goes_to_the_draft(cx: &mut TestAppContext) {
         pane.replace_text_in_range(None, "日本", window, cx);
     });
     let (text, focused) = chat.update_in(cx, |chat, window, cx| {
-        let input = chat.draft_for(chat.state.selection(), cx);
+        let input = chat.draft_for(chat.state.read(cx).selection(), cx);
         (
             input.read(cx).text().to_owned(),
             input.focus_handle(cx).is_focused(window),
@@ -1020,21 +1041,23 @@ fn delayed_pane_input_stays_with_its_draft_without_taking_focus(cx: &mut TestApp
     });
     chat.update_in(cx, |chat, window, cx| {
         window.focus(&chat.log_focus, cx);
-        let original = chat.draft_for(chat.state.selection(), cx);
+        let original = chat.draft_for(chat.state.read(cx).selection(), cx);
         let mut pane =
             PaneInput::new(&chat.draft_input, &chat.log_focus, Default::default(), cx).unwrap();
 
         // The same log pane now shows another conversation.
         let channel = chat
             .state
+            .read(cx)
             .conversations()
             .iter()
-            .find(|c| Selection::Channel(c.id) != chat.state.selection())
+            .find(|c| Selection::Channel(c.id) != chat.state.read(cx).selection())
             .unwrap()
             .id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
-        let selection = chat.state.selection();
+        let selection = chat.state.read(cx).selection();
         chat.draft_input
             .update(cx, |draft, cx| draft.select(selection, cx));
         let current = chat.draft_for(selection, cx);
@@ -1063,7 +1086,7 @@ fn a_delayed_input_target_cannot_edit_a_replaced_draft(cx: &mut TestAppContext) 
     let (target, old, new) = chat.update_in(cx, |chat, window, cx| {
         window.focus(&chat.log_focus, cx);
         let drafts = &chat.draft_input;
-        let selection = chat.state.selection();
+        let selection = chat.state.read(cx).selection();
         let old = chat.draft_for(selection, cx);
         let mut pane = PaneInput::new(drafts, &chat.log_focus, Default::default(), cx).unwrap();
         let target = pane.input_target(window, cx).unwrap();
@@ -1086,7 +1109,7 @@ fn pane_input_ignores_a_forgotten_draft_and_its_replacement(cx: &mut TestAppCont
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
     chat.update_in(cx, |chat, window, cx| {
-        let selection = Selection::Channel(chat.state.conversations()[0].id);
+        let selection = Selection::Channel(chat.state.read(cx).conversations()[0].id);
         let drafts = &chat.draft_input;
         drafts.update(cx, |draft, cx| draft.select(selection, cx));
         // Keep the old editor alive as a cached frame might.
@@ -1111,7 +1134,7 @@ fn the_log_input_handler_mirrors_a_non_empty_draft(cx: &mut TestAppContext) {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
     chat.update_in(cx, |chat, window, cx| {
-        let input = chat.draft_for(chat.state.selection(), cx);
+        let input = chat.draft_for(chat.state.read(cx).selection(), cx);
         input.update(cx, |input, cx| input.set_text("abc", cx));
         window.focus(&chat.log_focus, cx);
         // The cursor and composition are the draft's, not an empty log's.
@@ -1147,7 +1170,7 @@ fn the_list_panes_forward_typing_and_candidate_position(cx: &mut TestAppContext)
     });
     for pane in ["members", "tree"] {
         chat.update_in(cx, |chat, window, cx| {
-            let input = chat.draft_for(chat.state.selection(), cx);
+            let input = chat.draft_for(chat.state.read(cx).selection(), cx);
             input.update(cx, |input, cx| input.set_text("", cx));
             match pane {
                 "members" => window.focus(&chat.members_focus, cx),
@@ -1156,7 +1179,7 @@ fn the_list_panes_forward_typing_and_candidate_position(cx: &mut TestAppContext)
         });
         cx.simulate_keystrokes("h i");
         let (text, focused) = chat.update_in(cx, |chat, window, cx| {
-            let input = chat.draft_for(chat.state.selection(), cx);
+            let input = chat.draft_for(chat.state.read(cx).selection(), cx);
             (
                 input.read(cx).text().to_owned(),
                 input.focus_handle(cx).is_focused(window),
@@ -1167,7 +1190,7 @@ fn the_list_panes_forward_typing_and_candidate_position(cx: &mut TestAppContext)
     }
     // The candidate window follows the draft, not the pane that forwards.
     chat.update_in(cx, |chat, window, cx| {
-        let input = chat.draft_for(chat.state.selection(), cx);
+        let input = chat.draft_for(chat.state.read(cx).selection(), cx);
         let own = input.read(cx).last_bounds().expect("the draft was painted");
         let stray = gpui::Bounds::new(gpui::point(px(900.), px(5.)), gpui::size(px(10.), px(10.)));
         let mut pane = PaneInput::new(&chat.draft_input, &chat.tree_focus, stray, cx).unwrap();
@@ -1214,8 +1237,9 @@ fn member_keys_scroll_only_when_the_row_leaves_the_view(cx: &mut TestAppContext)
             Worker::Running,
             cx,
         );
-        let first = chat.state.conversations()[0].id;
+        let first = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(first));
         cx.notify();
     });
@@ -1229,7 +1253,7 @@ fn member_keys_scroll_only_when_the_row_leaves_the_view(cx: &mut TestAppContext)
     };
     let chosen = |cx: &mut gpui::VisualTestContext| {
         chat.read_with(cx, |chat, cx| {
-            let channel = chat.state.selected_channel().unwrap();
+            let channel = chat.state.read(cx).selected_channel().unwrap();
             chat.member_list.read(cx).selection.anchor_index(
                 cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
                 channel.id,
@@ -1322,15 +1346,16 @@ fn a_member_who_leaves_stays_unchosen_when_the_nickname_is_taken_again(cx: &mut 
             Worker::Running,
             cx,
         );
-        let channel = chat.state.conversations()[0].id;
+        let channel = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
         cx.notify();
     });
     cx.run_until_parked();
     let chosen = |chat: &gpui::Entity<ChatWindow>, cx: &mut gpui::VisualTestContext| {
         chat.read_with(cx, |chat, cx| {
-            let channel = chat.state.selected_channel().unwrap();
+            let channel = chat.state.read(cx).selected_channel().unwrap();
             chat.member_list.read(cx).selection.nicknames(
                 cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
                 channel.id,
@@ -1374,8 +1399,8 @@ fn a_member_who_leaves_stays_unchosen_when_the_nickname_is_taken_again(cx: &mut 
     });
     cx.run_until_parked();
     assert!(chosen(&chat, cx).is_empty());
-    chat.read_with(cx, |chat, _| {
-        let members = &chat.state.selected_channel().unwrap().members;
+    chat.read_with(cx, |chat, cx| {
+        let members = &chat.state.read(cx).selected_channel().unwrap().members;
         assert_eq!(
             crate::support::labels(members),
             ["@op", "alice", "bob", "carol"]
@@ -1461,11 +1486,16 @@ fn a_click_on_a_stale_member_row_does_nothing(cx: &mut TestAppContext) {
             cx,
         );
         let members = crate::support::members(&["me", "alice"]);
-        chat.state.set_members(NetworkId(1), "#a", members);
-        let members = crate::support::members(&["me", "bob"]);
-        chat.state.set_members(NetworkId(1), "#b", members);
-        let channel = chat.state.conversations()[0].id;
         chat.state
+            .as_mut(cx)
+            .set_members(NetworkId(1), "#a", members);
+        let members = crate::support::members(&["me", "bob"]);
+        chat.state
+            .as_mut(cx)
+            .set_members(NetworkId(1), "#b", members);
+        let channel = chat.state.read(cx).conversations()[0].id;
+        chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
         cx.notify();
     });
@@ -1478,23 +1508,22 @@ fn a_click_on_a_stale_member_row_does_nothing(cx: &mut TestAppContext) {
     let unchanged = |cx: &mut gpui::VisualTestContext| {
         chat.read_with(cx, |chat, cx| {
             let list = chat.member_list.read(cx);
-            let channel = chat.state.selected_channel().unwrap().id;
+            let channel = chat.state.read(cx).selected_channel().unwrap().id;
             assert!(list.menu.is_none());
             assert_eq!(list.selection.count(channel), 0);
         })
     };
-    let changes: [fn(&mut ChatWindow); 2] = [
+    let changes: [fn(&mut cayenchat_app::AppState); 2] = [
         // Another conversation is selected.
-        |chat| {
-            let channel = chat.state.conversations()[1].id;
-            chat.state
-                .dispatch(cayenchat_app::Command::SelectChannel(channel));
+        |state| {
+            let channel = state.conversations()[1].id;
+            state.dispatch(cayenchat_app::Command::SelectChannel(channel));
         },
         // The same conversation, with another member on the clicked row.
-        |chat| {
-            let name = chat.state.selected_channel().unwrap().name.clone();
+        |state| {
+            let name = state.selected_channel().unwrap().name.clone();
             let members = crate::support::members(&["me", "aaron", "alice"]);
-            chat.state.set_members(NetworkId(1), &name, members);
+            state.set_members(NetworkId(1), &name, members);
         },
     ];
     // The position does hit a member's row while the frame is current.
@@ -1513,20 +1542,29 @@ fn a_click_on_a_stale_member_row_does_nothing(cx: &mut TestAppContext) {
             // Draw the rows of the state before the change.
             let before = chat.update(cx, |chat, cx| {
                 cx.notify();
-                let conversation = chat.state.selected_channel().unwrap();
+                let conversation = chat.state.read(cx).selected_channel().unwrap();
                 (conversation.id, conversation.members.clone())
             });
             cx.simulate_mouse_move(second, None, none);
             cx.run_until_parked();
-            chat.update(cx, |chat, _| change(chat));
+            chat.update(cx, |chat, cx| change(&mut chat.state.as_mut(cx)));
             cx.simulate_mouse_down(second, button, none);
             cx.simulate_mouse_up(second, button, none);
             cx.run_until_parked();
             unchanged(cx);
-            chat.update(cx, |chat, _| {
-                let name = chat.state.conversation(before.0).unwrap().name.clone();
-                chat.state.set_members(NetworkId(1), &name, before.1);
+            chat.update(cx, |chat, cx| {
+                let name = chat
+                    .state
+                    .read(cx)
+                    .conversation(before.0)
+                    .unwrap()
+                    .name
+                    .clone();
                 chat.state
+                    .as_mut(cx)
+                    .set_members(NetworkId(1), &name, before.1);
+                chat.state
+                    .as_mut(cx)
                     .dispatch(cayenchat_app::Command::SelectChannel(before.0));
             });
         }
@@ -2144,7 +2182,7 @@ fn repeated_message_ids_are_shown_and_notified_once(cx: &mut TestAppContext) {
             cx,
         );
         assert_eq!(chat.notifier.shown.len(), 2);
-        let b = &chat.state.conversations()[1];
+        let b = &chat.state.read(cx).conversations()[1];
         assert_eq!(b.messages.len(), 2);
         let ids: Vec<_> = b
             .messages
@@ -2277,7 +2315,7 @@ fn requested_history_is_inserted_quietly_before_newer_lines(cx: &mut TestAppCont
             cx,
         );
         assert_eq!(chat.notifier.shown.len(), 1, "only the live mention");
-        let b = &chat.state.conversations()[1];
+        let b = &chat.state.read(cx).conversations()[1];
         let texts: Vec<_> = b.messages.iter().map(|m| m.text.as_str()).collect();
         assert_eq!(
             texts,
@@ -2308,6 +2346,7 @@ fn requested_history_is_inserted_quietly_before_newer_lines(cx: &mut TestAppCont
         for sequence in [live, older] {
             assert_eq!(
                 chat.state
+                    .as_mut(cx)
                     .dispatch(cayenchat_app::Command::NextNotifiedMessage),
                 [cayenchat_app::commands::Effect::Reveal {
                     conversation: id,
@@ -2315,11 +2354,11 @@ fn requested_history_is_inserted_quietly_before_newer_lines(cx: &mut TestAppCont
                 }]
             );
         }
-        let b = &chat.state.conversations()[1];
+        let b = &chat.state.read(cx).conversations()[1];
         // The combined log shows every line the conversation holds, history
         // included, in time order.
         let rows = super::newest_lines(
-            chat.state.conversations(),
+            chat.state.read(cx).conversations(),
             None,
             10,
             &mut Default::default(),
@@ -2356,9 +2395,10 @@ fn the_combined_log_orders_late_history_by_its_time(cx: &mut TestAppContext) {
                 })
             }));
             chat.handle_events(NetworkId(1), events, Worker::Running, cx);
-            let [c, d] =
-                ["#c", "#d"].map(|name| chat.state.channel_id(NetworkId(1), name).unwrap());
+            let [c, d] = ["#c", "#d"]
+                .map(|name| chat.state.read(cx).channel_id(NetworkId(1), name).unwrap());
             chat.state
+                .as_mut(cx)
                 .dispatch(cayenchat_app::Command::SelectChannel(d));
             let now = SystemTime::now();
             let at = |ago: u64| Some(now - Duration::from_secs(ago));
@@ -2414,6 +2454,7 @@ fn the_combined_log_orders_late_history_by_its_time(cx: &mut TestAppContext) {
             let [earlier, later] = replies;
             chat.handle_events(NetworkId(1), earlier, Worker::Running, cx);
             chat.state
+                .as_mut(cx)
                 .append_conversation_activity(c, "activity".into());
             chat.handle_events(NetworkId(1), vec![said("last", None)], Worker::Running, cx);
             chat.handle_events(NetworkId(1), later, Worker::Running, cx);
@@ -2428,14 +2469,14 @@ fn the_combined_log_orders_late_history_by_its_time(cx: &mut TestAppContext) {
                 "last",
             ];
             let text = |id, index: usize| {
-                chat.state.conversation(id).unwrap().messages[index]
+                chat.state.read(cx).conversation(id).unwrap().messages[index]
                     .text
                     .clone()
             };
             // The newest lines are chosen in this order too: late history
             // does not push recent lines out.
             let newest = super::newest_lines(
-                chat.state.conversations(),
+                chat.state.read(cx).conversations(),
                 Some(d),
                 2,
                 &mut Default::default(),
@@ -2453,7 +2494,7 @@ fn the_combined_log_orders_late_history_by_its_time(cx: &mut TestAppContext) {
                 .iter()
                 .filter_map(|row| match *row {
                     super::CombinedRow::Line(id, index) => Some(
-                        chat.state.conversation(id).unwrap().messages[index]
+                        chat.state.read(cx).conversation(id).unwrap().messages[index]
                             .text
                             .clone(),
                     ),
@@ -2496,14 +2537,15 @@ fn history_inserted_later_reaches_the_combined_log(cx: &mut TestAppContext) {
             Worker::Running,
             cx,
         );
-        let a = chat.state.channel_id(NetworkId(1), "#a").unwrap();
+        let a = chat.state.read(cx).channel_id(NetworkId(1), "#a").unwrap();
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(a));
         chat.sync_log_lists(cx);
         let before = chat.combined_log.read(cx).rows.len();
         // The history is appended with an ordinary sequence; the combined
         // log must be rebuilt.
-        let sequence = chat.state.last_message_sequence();
+        let sequence = chat.state.read(cx).last_message_sequence();
         chat.handle_events(
             NetworkId(1),
             latest_reply(
@@ -2523,7 +2565,7 @@ fn history_inserted_later_reaches_the_combined_log(cx: &mut TestAppContext) {
             Worker::Running,
             cx,
         );
-        assert_eq!(chat.state.last_message_sequence(), sequence + 1);
+        assert_eq!(chat.state.read(cx).last_message_sequence(), sequence + 1);
         chat.sync_log_lists(cx);
         assert_eq!(chat.combined_log.read(cx).rows.len(), before + 1);
     });
@@ -2604,10 +2646,19 @@ fn discovered_direct_messages_open_quietly_and_overlap_is_dropped(cx: &mut TestA
                 nick,
             )
         };
-        let carol = chat.state.private_id(NetworkId(1), &key("carol")).unwrap();
-        let bob = chat.state.private_id(NetworkId(1), &key("bob")).unwrap();
+        let carol = chat
+            .state
+            .read(cx)
+            .private_id(NetworkId(1), &key("carol"))
+            .unwrap();
+        let bob = chat
+            .state
+            .read(cx)
+            .private_id(NetworkId(1), &key("bob"))
+            .unwrap();
         let texts = |id| -> Vec<String> {
             chat.state
+                .read(cx)
                 .conversations()
                 .iter()
                 .find(|c| c.id == id)
@@ -2621,6 +2672,7 @@ fn discovered_direct_messages_open_quietly_and_overlap_is_dropped(cx: &mut TestA
         // No second Bob conversation, and the repeated live line is dropped.
         assert_eq!(
             chat.state
+                .read(cx)
                 .conversations()
                 .iter()
                 .filter(|c| c.is_private())
@@ -2631,10 +2683,11 @@ fn discovered_direct_messages_open_quietly_and_overlap_is_dropped(cx: &mut TestA
         // request was made, after the live line that was already there.
         assert_eq!(texts(bob), ["live", "missed"]);
         // History is context: no unread mark, notification or highlight.
-        assert!(!chat.state.is_unread(carol));
+        assert!(!chat.state.read(cx).is_unread(carol));
         assert_eq!(chat.notifier.shown.len(), 1, "only Bob's live line");
         let messages = &chat
             .state
+            .read(cx)
             .conversations()
             .iter()
             .find(|c| c.id == carol)
@@ -2701,8 +2754,9 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
             Worker::Running,
             cx,
         );
-        let b = chat.state.channel_id(NetworkId(1), "#b").unwrap();
+        let b = chat.state.read(cx).channel_id(NetworkId(1), "#b").unwrap();
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(b));
         chat.sync_log_lists(cx);
         (
@@ -2714,10 +2768,10 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
 
-    let (log, a) = chat.read_with(cx, |chat, _| {
+    let (log, a) = chat.read_with(cx, |chat, cx| {
         (
             chat.channel_log.clone(),
-            chat.state.channel_id(NetworkId(1), "#a").unwrap(),
+            chat.state.read(cx).channel_id(NetworkId(1), "#a").unwrap(),
         )
     });
     let mut events = cx.events::<crate::log_view::ChannelLogEvent, _>(&log);
@@ -2728,24 +2782,30 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
     log.update(cx, |_, cx| {
         cx.emit(crate::log_view::ChannelLogEvent::OlderHistory(a));
     });
-    chat.read_with(cx, |chat, _| {
-        assert!(chat.state.older_history_in_flight(b).is_none());
-        assert!(chat.state.older_history_in_flight(a).is_none());
+    chat.read_with(cx, |chat, cx| {
+        assert!(chat.state.read(cx).older_history_in_flight(b).is_none());
+        assert!(chat.state.read(cx).older_history_in_flight(a).is_none());
     });
     // Scrolling near the top asks for one page, even across multiple events.
     log.update(cx, |log, cx| log.scrolled(b, 0, cx));
-    let request = chat.read_with(cx, |chat, _| {
-        chat.state.older_history_in_flight(b).expect("asked")
+    let request = chat.read_with(cx, |chat, cx| {
+        chat.state
+            .read(cx)
+            .older_history_in_flight(b)
+            .expect("asked")
     });
     log.update(cx, |log, cx| log.scrolled(b, 1, cx));
-    chat.read_with(cx, |chat, _| {
-        assert_eq!(chat.state.older_history_in_flight(b), Some(request))
+    chat.read_with(cx, |chat, cx| {
+        assert_eq!(
+            chat.state.read(cx).older_history_in_flight(b),
+            Some(request)
+        )
     });
     chat.update(cx, |chat, cx| {
         // The user has selected text in the line that is on screen.
         let on_screen = (
             cayenchat_app::LineKind::Message,
-            chat.state.conversation(b).unwrap().messages[0].sequence,
+            chat.state.read(cx).conversation(b).unwrap().messages[0].sequence,
         );
         chat.channel_log.update(cx, |log, _| {
             log.selection = Some(LogSelection {
@@ -2791,13 +2851,13 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
             cx,
         );
         assert_eq!(chat.notifier.shown.len(), before, "history never notifies");
-        let texts: Vec<_> = chat.state.conversations()[1]
+        let texts: Vec<_> = chat.state.read(cx).conversations()[1]
             .messages
             .iter()
             .map(|m| m.text.as_str())
             .collect();
         assert_eq!(texts, ["alice: older mention", "recent", "live"]);
-        let older = &chat.state.conversations()[1].messages[0];
+        let older = &chat.state.read(cx).conversations()[1].messages[0];
         assert!(older.is_history());
         let marked: Vec<_> = older
             .highlights
@@ -2806,9 +2866,9 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
             .map(|r| &older.text[r.clone()])
             .collect();
         assert_eq!(marked, ["alice"]);
-        assert!(!chat.state.is_highlighted(b));
+        assert!(!chat.state.read(cx).is_highlighted(b));
         let selection = chat.channel_log.read(cx).selection.unwrap();
-        let recent = &chat.state.conversations()[1].messages[1];
+        let recent = &chat.state.read(cx).conversations()[1].messages[1];
         assert_eq!(recent.text, "recent");
         assert_eq!(
             (selection.anchor.row, selection.cursor.row),
@@ -2829,7 +2889,7 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
     // The beginning was reached: scrolling asks nothing more.
     log.update(cx, |log, cx| log.scrolled(b, 0, cx));
     chat.update(cx, |chat, cx| {
-        assert!(chat.state.older_history_in_flight(b).is_none());
+        assert!(chat.state.read(cx).older_history_in_flight(b).is_none());
         // A page answering an old request is ignored.
         chat.handle_events(
             NetworkId(1),
@@ -2842,7 +2902,7 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
             Worker::Running,
             cx,
         );
-        assert_eq!(chat.state.conversations()[1].messages.len(), 3);
+        assert_eq!(chat.state.read(cx).conversations()[1].messages.len(), 3);
     });
 }
 
@@ -2884,9 +2944,9 @@ fn sent_messages_are_confirmed_in_place_and_unconfirmed_ones_are_marked(cx: &mut
             Worker::Running,
             cx,
         );
-        let id = chat.state.channel_id(NetworkId(1), "#a").unwrap();
-        let lines = |chat: &ChatWindow| {
-            chat.state
+        let id = chat.state.read(cx).channel_id(NetworkId(1), "#a").unwrap();
+        let lines = |state: &cayenchat_app::AppState| {
+            state
                 .conversations()
                 .iter()
                 .find(|c| c.id == id)
@@ -2896,12 +2956,12 @@ fn sent_messages_are_confirmed_in_place_and_unconfirmed_ones_are_marked(cx: &mut
                 .map(|m| (m.text.clone(), m.delivery_failed))
                 .collect::<Vec<_>>()
         };
-        let pending = |chat: &ChatWindow| {
-            crate::session::app_session(&chat.state, NetworkId(1))
+        let pending = |state: &cayenchat_app::AppState| {
+            crate::session::app_session(state, NetworkId(1))
                 .pending_sends
                 .len()
         };
-        assert_eq!(pending(chat), 3);
+        assert_eq!(pending(chat.state.read(cx)), 3);
         chat.handle_events(
             NetworkId(1),
             vec![
@@ -2922,17 +2982,18 @@ fn sent_messages_are_confirmed_in_place_and_unconfirmed_ones_are_marked(cx: &mut
         );
         // Replaced in place, not added again.
         assert_eq!(
-            lines(chat)
+            lines(chat.state.read(cx))
                 .iter()
                 .filter(|(text, _)| text.starts_with("hello"))
                 .collect::<Vec<_>>(),
             [&("hello world".to_owned(), false)]
         );
-        assert!(lines(chat).contains(&("rejected".to_owned(), true)));
-        assert_eq!(pending(chat), 1);
+        assert!(lines(chat.state.read(cx)).contains(&("rejected".to_owned(), true)));
+        assert_eq!(pending(chat.state.read(cx)), 1);
         // The rejection is also said in the server log.
         assert!(
             chat.state
+                .read(cx)
                 .server_messages(NetworkId(1))
                 .iter()
                 .any(|m| m.text.contains("Cannot send to channel"))
@@ -2946,17 +3007,17 @@ fn sent_messages_are_confirmed_in_place_and_unconfirmed_ones_are_marked(cx: &mut
             Worker::Running,
             cx,
         );
-        assert!(lines(chat).contains(&("never answered".to_owned(), true)));
-        assert!(lines(chat).contains(&("no echo-message here".to_owned(), false)));
-        assert_eq!(pending(chat), 0);
+        assert!(lines(chat.state.read(cx)).contains(&("never answered".to_owned(), true)));
+        assert!(lines(chat.state.read(cx)).contains(&("no echo-message here".to_owned(), false)));
+        assert_eq!(pending(chat.state.read(cx)), 0);
         // The channel log shows where the connection was lost, once.
-        let lost = |chat: &ChatWindow| {
-            lines(chat)
+        let lost = |state: &cayenchat_app::AppState| {
+            lines(state)
                 .iter()
                 .filter(|(text, _)| text.starts_with("Disconnected"))
                 .count()
         };
-        assert_eq!(lost(chat), 1);
+        assert_eq!(lost(chat.state.read(cx)), 1);
         chat.handle_events(
             NetworkId(1),
             vec![Event::Connection(
@@ -2965,7 +3026,7 @@ fn sent_messages_are_confirmed_in_place_and_unconfirmed_ones_are_marked(cx: &mut
             Worker::Running,
             cx,
         );
-        assert_eq!(lost(chat), 1);
+        assert_eq!(lost(chat.state.read(cx)), 1);
     });
 }
 
@@ -3002,11 +3063,11 @@ fn tracked_accounts_fill_whois_and_are_forgotten_with_the_connection(cx: &mut Te
             Worker::Running,
             cx,
         );
-        let accounts = |chat: &ChatWindow| {
-            crate::session::app_session(&chat.state, NetworkId(1)).user_accounts
+        let accounts = |state: &cayenchat_app::AppState| {
+            crate::session::app_session(state, NetworkId(1)).user_accounts
         };
-        assert_eq!(accounts(chat).len(), 1, "casemapped removal");
-        let tracked = accounts(chat);
+        assert_eq!(accounts(chat.state.read(cx)).len(), 1, "casemapped removal");
+        let tracked = accounts(chat.state.read(cx));
         let mut info = WhoisInfo {
             nickname: "bob".into(),
             username: Some("u".into()),
@@ -3038,7 +3099,7 @@ fn tracked_accounts_fill_whois_and_are_forgotten_with_the_connection(cx: &mut Te
             Worker::Running,
             cx,
         );
-        assert!(accounts(chat).is_empty());
+        assert!(accounts(chat.state.read(cx)).is_empty());
     });
 }
 
@@ -3103,7 +3164,7 @@ fn a_reconnect_recovers_missed_lines_after_the_disconnect_line(cx: &mut TestAppC
             cx,
         );
         // The next connection resumes #a after its last line.
-        let config = chat.reconnect_config(NetworkId(1)).unwrap();
+        let config = chat.reconnect_config(NetworkId(1), cx).unwrap();
         assert_eq!(config.resume_history.len(), 1);
         assert_eq!(config.resume_history[0].channel, "#a");
         assert_eq!(config.resume_history[0].after.msgid.as_deref(), Some("m1"));
@@ -3147,7 +3208,7 @@ fn a_reconnect_recovers_missed_lines_after_the_disconnect_line(cx: &mut TestAppC
             shown,
             "recovered lines never notify"
         );
-        let texts: Vec<_> = chat.state.conversations()[0]
+        let texts: Vec<_> = chat.state.read(cx).conversations()[0]
             .messages
             .iter()
             .map(|m| m.text.as_str())
@@ -3162,9 +3223,9 @@ fn a_reconnect_recovers_missed_lines_after_the_disconnect_line(cx: &mut TestAppC
                 "alice: while you were away",
             ]
         );
-        assert!(chat.state.history_resume(NetworkId(1)).is_empty());
+        assert!(chat.state.read(cx).history_resume(NetworkId(1)).is_empty());
         assert!(
-            chat.reconnect_config(NetworkId(1))
+            chat.reconnect_config(NetworkId(1), cx)
                 .unwrap()
                 .resume_history
                 .is_empty()
@@ -3194,7 +3255,10 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
         })
     };
     chat.update(cx, |chat, cx| {
-        let (one, two) = (chat.state.networks()[0].id, chat.state.networks()[1].id);
+        let (one, two) = (
+            chat.state.read(cx).networks()[0].id,
+            chat.state.read(cx).networks()[1].id,
+        );
         for network in [one, two] {
             chat.handle_events(
                 network,
@@ -3258,7 +3322,7 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
             cx,
         );
 
-        let conversations = chat.state.conversations();
+        let conversations = chat.state.read(cx).conversations();
         let names: Vec<_> = conversations
             .iter()
             .map(|c| (c.network, c.name.as_str(), c.is_private()))
@@ -3273,7 +3337,7 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
             ]
         );
         let texts = |index: usize| -> Vec<(String, String)> {
-            chat.state.conversations()[index]
+            chat.state.read(cx).conversations()[index]
                 .messages
                 .iter()
                 .map(|m| (m.sender.clone(), m.text.clone()))
@@ -3290,9 +3354,10 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
                 ("bob".into(), "[NOTICE] psst".into()),
             ]
         );
-        assert!(chat.state.conversations()[2].messages[0].is_history());
+        assert!(chat.state.read(cx).conversations()[2].messages[0].is_history());
         assert!(
             chat.state
+                .read(cx)
                 .server_messages(one)
                 .iter()
                 .any(|m| m.text == "-NickServ- This nickname is registered")
@@ -3300,19 +3365,21 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
         assert!(
             !chat
                 .state
+                .read(cx)
                 .server_messages(one)
                 .iter()
                 .any(|m| m.text.contains("hello")),
             "not duplicated in the server log"
         );
-        let bob = chat.state.conversations()[1].id;
-        assert!(chat.state.is_unread(bob) && chat.state.is_highlighted(bob));
+        let bob = chat.state.read(cx).conversations()[1].id;
+        assert!(chat.state.read(cx).is_unread(bob) && chat.state.read(cx).is_highlighted(bob));
         // Two live PRIVMSGs from bob and one from the other server's bob;
         // the replayed one and the notices do not notify.
         assert_eq!(chat.notifier.shown.len(), 3);
 
         // Reading the conversation in the focused window silences it.
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(bob));
         chat.window_active = true;
         chat.handle_events(
@@ -3322,7 +3389,7 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
             cx,
         );
         assert_eq!(chat.notifier.shown.len(), 3);
-        assert!(!chat.state.is_highlighted(bob));
+        assert!(!chat.state.read(cx).is_highlighted(bob));
 
         // Nick changes follow the peer; a quit leaves a boundary line.
         chat.handle_event(
@@ -3333,7 +3400,10 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
             }),
             cx,
         );
-        assert_eq!(chat.state.conversation(bob).unwrap().name, "robert");
+        assert_eq!(
+            chat.state.read(cx).conversation(bob).unwrap().name,
+            "robert"
+        );
         chat.handle_events(
             one,
             vec![
@@ -3352,6 +3422,7 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
         );
         let robert = chat
             .state
+            .read(cx)
             .conversations()
             .iter()
             .find(|c| c.id == bob)
@@ -3371,7 +3442,7 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
                 (true, "Bob is now known as robert")
             ]
         );
-        let new_bob = chat.state.private_id(one, "bob").unwrap();
+        let new_bob = chat.state.read(cx).private_id(one, "bob").unwrap();
         assert_ne!(new_bob, bob);
 
         // Closing drops the conversation and its draft.
@@ -3385,7 +3456,7 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
             groups_open: false,
         });
         chat.close_private_conversation(cx);
-        assert!(chat.state.private_id(one, "bob").is_none());
+        assert!(chat.state.read(cx).private_id(one, "bob").is_none());
         assert!(
             chat.draft_input
                 .read(cx)
@@ -3467,23 +3538,23 @@ fn moving_channels_is_saved_per_server_and_restored(cx: &mut TestAppContext) {
     });
     chat.update(cx, |chat, cx| {
         let profile = chat.saved.selected_profile().unwrap().id.clone();
-        let c = chat.state.conversations()[2].id;
+        let c = chat.state.read(cx).conversations()[2].id;
         // Without a path nothing is written, but the tree still moves.
         chat.move_conversation(c, cayenchat_app::MoveTo::First, cx);
         assert!(!file.exists());
         chat.order_file = Some(file.clone());
         chat.move_conversation(c, cayenchat_app::MoveTo::Last, cx);
-        let names = |chat: &ChatWindow| {
-            chat.state
+        let names = |state: &cayenchat_app::AppState| {
+            state
                 .conversations()
                 .iter()
                 .map(|c| c.name.clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(names(chat), ["#a", "#b", "#c"]);
-        let a = chat.state.conversations()[0].id;
+        assert_eq!(names(chat.state.read(cx)), ["#a", "#b", "#c"]);
+        let a = chat.state.read(cx).conversations()[0].id;
         chat.move_conversation(a, cayenchat_app::MoveTo::Down, cx);
-        assert_eq!(names(chat), ["#b", "#a", "#c"]);
+        assert_eq!(names(chat.state.read(cx)), ["#b", "#a", "#c"]);
         let saved = cayenchat_storage::order::load_orders_from(&file);
         assert_eq!(saved.order(&profile), ["#b", "#a", "#c"]);
     });
@@ -3523,7 +3594,10 @@ fn colored_mentions_highlight_where_they_are_drawn(cx: &mut TestAppContext) {
             Worker::Running,
             cx,
         );
-        let message = chat.state.conversations()[0].messages.last().unwrap();
+        let message = chat.state.read(cx).conversations()[0]
+            .messages
+            .last()
+            .unwrap();
         let shown: Vec<_> = message
             .highlights
             .as_slice()
@@ -3573,8 +3647,9 @@ fn notices_are_shown_without_highlight_or_unread(cx: &mut TestAppContext) {
             cx,
         );
         // Select the other channel so #a counts as unselected.
-        let b = chat.state.conversations()[1].id;
+        let b = chat.state.read(cx).conversations()[1].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(b));
         chat.handle_events(
             NetworkId(1),
@@ -3595,9 +3670,9 @@ fn notices_are_shown_without_highlight_or_unread(cx: &mut TestAppContext) {
             Worker::Running,
             cx,
         );
-        let a = chat.state.conversations()[0].id;
-        let channel = &chat.state.conversations()[0];
-        let server = chat.state.server_messages(NetworkId(1));
+        let a = chat.state.read(cx).conversations()[0].id;
+        let channel = &chat.state.read(cx).conversations()[0];
+        let server = chat.state.read(cx).server_messages(NetworkId(1));
         for message in [channel.messages.last(), server.last()] {
             let message = message.unwrap();
             assert!(
@@ -3606,7 +3681,7 @@ fn notices_are_shown_without_highlight_or_unread(cx: &mut TestAppContext) {
                 message.text
             );
         }
-        assert!(!chat.state.is_unread(a) && !chat.state.is_highlighted(a));
+        assert!(!chat.state.read(cx).is_unread(a) && !chat.state.read(cx).is_highlighted(a));
 
         // An existing private conversation shows the NOTICE without unread.
         chat.handle_events(
@@ -3625,12 +3700,21 @@ fn notices_are_shown_without_highlight_or_unread(cx: &mut TestAppContext) {
             Worker::Running,
             cx,
         );
-        let carol = chat.state.conversations().last().unwrap().id;
+        let carol = chat.state.read(cx).conversations().last().unwrap().id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(carol));
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(b));
-        let before = chat.state.conversations().last().unwrap().messages.len();
+        let before = chat
+            .state
+            .read(cx)
+            .conversations()
+            .last()
+            .unwrap()
+            .messages
+            .len();
         chat.handle_events(
             NetworkId(1),
             vec![Event::Message(
@@ -3647,7 +3731,7 @@ fn notices_are_shown_without_highlight_or_unread(cx: &mut TestAppContext) {
             Worker::Running,
             cx,
         );
-        let conversation = chat.state.conversations().last().unwrap();
+        let conversation = chat.state.read(cx).conversations().last().unwrap();
         assert_eq!(conversation.messages.len(), before + 1);
         assert!(
             conversation
@@ -3658,7 +3742,9 @@ fn notices_are_shown_without_highlight_or_unread(cx: &mut TestAppContext) {
                 .as_slice()
                 .is_empty()
         );
-        assert!(!chat.state.is_unread(carol) && !chat.state.is_highlighted(carol));
+        assert!(
+            !chat.state.read(cx).is_unread(carol) && !chat.state.read(cx).is_highlighted(carol)
+        );
     });
 }
 
@@ -3700,8 +3786,8 @@ fn action_verbs_and_senders_are_not_keywords_and_old_lines_stay(cx: &mut TestApp
             Worker::Running,
             cx,
         );
-        let shown = |chat: &ChatWindow, index: usize| -> Vec<String> {
-            let message = &chat.state.conversations()[0].messages[index];
+        let shown = |state: &cayenchat_app::AppState, index: usize| -> Vec<String> {
+            let message = &state.conversations()[0].messages[index];
             message
                 .highlights
                 .as_slice()
@@ -3709,9 +3795,9 @@ fn action_verbs_and_senders_are_not_keywords_and_old_lines_stay(cx: &mut TestApp
                 .map(|range| message.text[range.clone()].to_owned())
                 .collect()
         };
-        let waves = chat.state.conversations()[0].messages.len() - 2;
-        assert!(shown(chat, waves).is_empty());
-        assert_eq!(shown(chat, waves + 1), ["deploy"]);
+        let waves = chat.state.read(cx).conversations()[0].messages.len() - 2;
+        assert!(shown(chat.state.read(cx), waves).is_empty());
+        assert_eq!(shown(chat.state.read(cx), waves + 1), ["deploy"]);
 
         // New keywords and a new nickname apply to later lines only.
         chat.notification_rules.keywords = vec!["hello".into()];
@@ -3726,9 +3812,9 @@ fn action_verbs_and_senders_are_not_keywords_and_old_lines_stay(cx: &mut TestApp
             Worker::Running,
             cx,
         );
-        assert_eq!(shown(chat, waves + 1), ["deploy"]);
-        let last = chat.state.conversations()[0].messages.len() - 1;
-        assert_eq!(shown(chat, last), ["hello", "carol"]);
+        assert_eq!(shown(chat.state.read(cx), waves + 1), ["deploy"]);
+        let last = chat.state.read(cx).conversations()[0].messages.len() - 1;
+        assert_eq!(shown(chat.state.read(cx), last), ["hello", "carol"]);
     });
 }
 
@@ -3756,7 +3842,7 @@ fn a_nickname_inside_a_link_is_not_a_mention(cx: &mut TestAppContext) {
         );
         let found = |text: &str| {
             let found = chat
-                .incoming_context()
+                .incoming_context(cx)
                 .find_mentions(NetworkId(1), "bob", text);
             let shown: Vec<_> = found
                 .ranges
@@ -3816,7 +3902,7 @@ fn excluded_text_cancels_overlapping_mentions_and_keywords(cx: &mut TestAppConte
         );
         let found = |text: &str| {
             let found = chat
-                .incoming_context()
+                .incoming_context(cx)
                 .find_mentions(NetworkId(1), "bob", text);
             let shown: Vec<_> = found
                 .ranges
@@ -3882,9 +3968,10 @@ fn highlights_and_private_messages_notify_unless_visible(cx: &mut TestAppContext
             Worker::Running,
             cx,
         );
-        chat.state.dispatch(cayenchat_app::Command::SelectChannel(
-            chat.state.conversations()[0].id,
-        ));
+        let id = chat.state.read(cx).conversations()[0].id;
+        chat.state
+            .as_mut(cx)
+            .dispatch(cayenchat_app::Command::SelectChannel(id));
         chat.window_active = true;
         chat.handle_events(
             NetworkId(1),
@@ -3982,11 +4069,11 @@ fn highlights_and_private_messages_notify_unless_visible(cx: &mut TestAppContext
             ]
         );
         let (a, b) = (
-            &chat.state.conversations()[0],
-            &chat.state.conversations()[1],
+            &chat.state.read(cx).conversations()[0],
+            &chat.state.read(cx).conversations()[1],
         );
-        assert!(!chat.state.is_highlighted(a.id));
-        assert!(chat.state.is_highlighted(b.id));
+        assert!(!chat.state.read(cx).is_highlighted(a.id));
+        assert!(chat.state.read(cx).is_highlighted(b.id));
         // The highlighted parts of each message, with their offsets.
         let highlights = |index: usize| -> Vec<(usize, &str)> {
             let message = &b.messages[index];
@@ -4009,8 +4096,10 @@ fn highlights_and_private_messages_notify_unless_visible(cx: &mut TestAppContext
         // Replayed history leaves an unselected channel unmarked.
         let (a, b) = (a.id, b.id);
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(b));
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(a));
         chat.handle_events(
             NetworkId(1),
@@ -4029,7 +4118,7 @@ fn highlights_and_private_messages_notify_unless_visible(cx: &mut TestAppContext
             Worker::Running,
             cx,
         );
-        assert!(!chat.state.is_highlighted(b));
+        assert!(!chat.state.read(cx).is_highlighted(b));
     });
 }
 
@@ -4067,9 +4156,10 @@ fn old_server_times_display_locally_and_still_notify(cx: &mut TestAppContext) {
             Worker::Running,
             cx,
         );
-        chat.state.dispatch(cayenchat_app::Command::SelectChannel(
-            chat.state.conversations()[0].id,
-        ));
+        let id = chat.state.read(cx).conversations()[0].id;
+        chat.state
+            .as_mut(cx)
+            .dispatch(cayenchat_app::Command::SelectChannel(id));
         chat.handle_events(
             NetworkId(1),
             vec![
@@ -4097,11 +4187,11 @@ fn old_server_times_display_locally_and_still_notify(cx: &mut TestAppContext) {
             Worker::Running,
             cx,
         );
-        let b = &chat.state.conversations()[1];
+        let b = &chat.state.read(cx).conversations()[1];
         assert_eq!(b.messages[1].text, "alice: from years ago");
         assert!(b.messages[0].sequence < b.messages[1].sequence);
         assert_eq!(b.messages[1].time, local(old));
-        assert!(chat.state.is_unread(b.id));
+        assert!(chat.state.read(cx).is_unread(b.id));
         assert_eq!(
             chat.notifier.shown.len(),
             1,
@@ -4163,11 +4253,11 @@ fn safe_channel_events_keep_messages_and_members_in_the_channel(cx: &mut TestApp
             Worker::Running,
             cx,
         );
-        let conversations = chat.state.conversations();
+        let conversations = chat.state.read(cx).conversations();
         assert_eq!(conversations.len(), 1);
         let conversation = &conversations[0];
         assert_eq!(conversation.name, channel);
-        assert!(chat.state.is_active_channel(conversation.id));
+        assert!(chat.state.read(cx).is_active_channel(conversation.id));
         assert_eq!(
             crate::support::labels(&conversation.members),
             ["@alice", "bob"]
@@ -4185,6 +4275,7 @@ fn safe_channel_events_keep_messages_and_members_in_the_channel(cx: &mut TestApp
         );
         let id = conversation.id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(id));
         chat.handle_events(
             NetworkId(1),
@@ -4194,8 +4285,8 @@ fn safe_channel_events_keep_messages_and_members_in_the_channel(cx: &mut TestApp
             Worker::Running,
             cx,
         );
-        assert!(!chat.state.is_active_channel(id));
-        assert!(chat.state.conversations()[0].members.is_empty());
+        assert!(!chat.state.read(cx).is_active_channel(id));
+        assert!(chat.state.read(cx).conversations()[0].members.is_empty());
     });
     cx.run_until_parked();
     // The server and the joined channel.
@@ -4258,7 +4349,7 @@ fn events_stay_with_their_server_and_removed_servers_disappear(cx: &mut TestAppC
         ]
     };
     chat.update(cx, |chat, cx| {
-        assert_eq!(chat.state.networks().len(), 2);
+        assert_eq!(chat.state.read(cx).networks().len(), 2);
         assert_eq!(chat.sessions[&custom_net].profile_id, custom);
         chat.handle_events(
             custom_net,
@@ -4267,8 +4358,8 @@ fn events_stay_with_their_server_and_removed_servers_disappear(cx: &mut TestAppC
             cx,
         );
         chat.handle_events(ircnet, session_events("#a", "ircnet"), Worker::Running, cx);
-        fn texts(chat: &ChatWindow, network: NetworkId) -> Vec<String> {
-            chat.state
+        fn texts(state: &cayenchat_app::AppState, network: NetworkId) -> Vec<String> {
+            state
                 .conversations()
                 .iter()
                 .filter(|c| c.network == network)
@@ -4276,10 +4367,11 @@ fn events_stay_with_their_server_and_removed_servers_disappear(cx: &mut TestAppC
                 .collect()
         }
         // Same channel name on two servers: separate conversations.
-        assert_eq!(texts(chat, custom_net), ["custom"]);
-        assert_eq!(texts(chat, ircnet), ["ircnet"]);
+        assert_eq!(texts(chat.state.read(cx), custom_net), ["custom"]);
+        assert_eq!(texts(chat.state.read(cx), ircnet), ["ircnet"]);
         let wire = |network| {
             chat.state
+                .read(cx)
                 .server_messages(network)
                 .iter()
                 .filter(|message| message.sender == cayenchat_app::DIAGNOSTIC_SENDER)
@@ -4298,14 +4390,18 @@ fn events_stay_with_their_server_and_removed_servers_disappear(cx: &mut TestAppC
             cx,
         );
         assert!(matches!(
-            chat.state.status(custom_net),
+            chat.state.read(cx).status(custom_net),
             Some(ConnectionStatus::Disconnected(_))
         ));
-        assert_eq!(chat.state.status(ircnet), Some(&ConnectionStatus::Online));
+        assert_eq!(
+            chat.state.read(cx).status(ircnet),
+            Some(&ConnectionStatus::Online)
+        );
 
         // Removing the server from the settings drops it and its state.
         let removed: Vec<_> = chat
             .state
+            .read(cx)
             .conversations()
             .iter()
             .filter(|c| c.network == custom_net)
@@ -4314,7 +4410,7 @@ fn events_stay_with_their_server_and_removed_servers_disappear(cx: &mut TestAppC
         let mut next = settings.clone();
         next.remove_selected_server();
         chat.apply_servers(next, cx);
-        assert_eq!(chat.state.networks().len(), 1);
+        assert_eq!(chat.state.read(cx).networks().len(), 1);
         assert!(!chat.sessions.contains_key(&custom_net));
         assert!(removed.iter().all(|id| {
             chat.draft_input
@@ -4322,7 +4418,7 @@ fn events_stay_with_their_server_and_removed_servers_disappear(cx: &mut TestAppC
                 .input(Selection::Channel(*id))
                 .is_none()
         }));
-        assert_eq!(texts(chat, ircnet), ["ircnet"]);
+        assert_eq!(texts(chat.state.read(cx), ircnet), ["ircnet"]);
     });
     cx.run_until_parked();
 }
@@ -4420,8 +4516,8 @@ fn starts_without_servers_and_shows_one_once_added(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     chat.read_with(cx, |chat, cx| {
-        assert!(chat.state.networks().is_empty());
-        assert_eq!(chat.state.selection(), Selection::None);
+        assert!(chat.state.read(cx).networks().is_empty());
+        assert_eq!(chat.state.read(cx).selection(), Selection::None);
         assert_eq!(
             chat.panes
                 .as_ref()
@@ -4444,8 +4540,8 @@ fn starts_without_servers_and_shows_one_once_added(cx: &mut TestAppContext) {
     chat.update(cx, |chat, cx| chat.apply_servers(settings, cx));
     cx.run_until_parked();
     chat.read_with(cx, |chat, cx| {
-        assert_eq!(chat.state.networks().len(), 1);
-        assert_eq!(chat.state.networks()[0].name, "irc.ircnet.com");
+        assert_eq!(chat.state.read(cx).networks().len(), 1);
+        assert_eq!(chat.state.read(cx).networks()[0].name, "irc.ircnet.com");
         assert_eq!(
             chat.panes
                 .as_ref()
@@ -4476,8 +4572,9 @@ fn typing_reuses_panes_and_new_messages_redraw_them(cx: &mut TestAppContext) {
         cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
     cx.run_until_parked();
     let (channel, input) = chat.update(cx, |chat, cx| {
-        let channel = chat.state.conversations()[0].id;
+        let channel = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
         (channel, chat.draft_for(Selection::Channel(channel), cx))
     });
@@ -4517,8 +4614,8 @@ fn typing_reuses_panes_and_new_messages_redraw_them(cx: &mut TestAppContext) {
     assert_eq!(chat.read_with(cx, |chat, _| chat.pane_renders), rendered);
 
     chat.update(cx, |chat, cx| {
-        let name = chat.state.conversations()[0].name.clone();
-        chat.state.append_channel_message(
+        let name = chat.state.read(cx).conversations()[0].name.clone();
+        chat.state.as_mut(cx).append_channel_message(
             NetworkId(1),
             &name,
             "bob",
@@ -4614,7 +4711,9 @@ fn quitting_asks_first_only_when_switched_on(cx: &mut TestAppContext) {
     chat.read_with(cx, |chat, _| assert!(!chat.quit_prompt_open));
 
     chat.update(cx, |chat, _| chat.confirm_quit = true);
-    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
+    let input = chat.read_with(cx, |chat, cx| {
+        chat.draft_for(chat.state.read(cx).selection(), cx)
+    });
     cx.update(|window, cx| window.focus(&input.focus_handle(cx), cx));
     cx.simulate_input("unsent");
 
@@ -4802,7 +4901,9 @@ fn quit_dialog_window(
 #[gpui::test]
 fn quit_question_keeps_enter_and_space_on_cancel(cx: &mut TestAppContext) {
     let (chat, cx) = quit_dialog_window(cx);
-    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
+    let input = chat.read_with(cx, |chat, cx| {
+        chat.draft_for(chat.state.read(cx).selection(), cx)
+    });
     // The question is already open; cancel it, then focus the input, which
     // is where the focus must come back to.
     cx.simulate_keystrokes("escape");
@@ -4825,7 +4926,9 @@ fn quit_question_keeps_enter_and_space_on_cancel(cx: &mut TestAppContext) {
 #[gpui::test]
 fn quit_question_quits_only_through_the_confirm_button(cx: &mut TestAppContext) {
     let (chat, cx) = quit_dialog_window(cx);
-    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
+    let input = chat.read_with(cx, |chat, cx| {
+        chat.draft_for(chat.state.read(cx).selection(), cx)
+    });
     // Tab goes to the confirm button and a second Tab back to Cancel, where
     // Enter cancels.
     cx.simulate_keystrokes("tab tab enter");
@@ -4964,7 +5067,7 @@ fn actions_are_kept_as_their_own_text_on_every_path(cx: &mut TestAppContext) {
             cx,
         );
         let shown = |conversation: usize| -> Vec<(bool, bool, String)> {
-            chat.state.conversations()[conversation]
+            chat.state.read(cx).conversations()[conversation]
                 .messages
                 .iter()
                 .filter(|message| !message.activity)
@@ -4983,7 +5086,7 @@ fn actions_are_kept_as_their_own_text_on_every_path(cx: &mut TestAppContext) {
                 (true, false, "left".to_owned()),
             ]
         );
-        let private = chat.state.conversations().len() - 1;
+        let private = chat.state.read(cx).conversations().len() - 1;
         assert_eq!(shown(private), [(true, false, "sighs".to_owned())]);
     });
 }
@@ -5006,7 +5109,7 @@ fn member_prompt_buttons_follow_the_os_order(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     chat.update_in(cx, |chat, window, cx| {
-        let network = chat.selected_network_id().unwrap();
+        let network = chat.selected_network_id(cx).unwrap();
         chat.show_member_prompt(
             network,
             String::new(),
@@ -5134,20 +5237,21 @@ fn the_title_leads_with_the_known_modes_of_the_selected_channel(cx: &mut TestApp
             Worker::Running,
             cx,
         );
-        let channel = chat.state.conversations()[0].id;
+        let channel = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
         // Unknown modes are left out rather than shown as `[+]`.
-        assert!(chat.window_title().starts_with("#a @ "));
+        assert!(chat.window_title(cx).starts_with("#a @ "));
         chat.handle_events(NetworkId(1), vec![modes("+snt")], Worker::Running, cx);
         assert!(
-            chat.window_title().starts_with("[+snt] #a @ "),
+            chat.window_title(cx).starts_with("[+snt] #a @ "),
             "{}",
-            chat.window_title()
+            chat.window_title(cx)
         );
         // Known and empty: no brackets.
         chat.handle_events(NetworkId(1), vec![modes("")], Worker::Running, cx);
-        assert!(chat.window_title().starts_with("#a @ "));
+        assert!(chat.window_title(cx).starts_with("#a @ "));
         // Leaving forgets the modes.
         chat.handle_events(NetworkId(1), vec![modes("+m")], Worker::Running, cx);
         chat.handle_events(
@@ -5159,16 +5263,16 @@ fn the_title_leads_with_the_known_modes_of_the_selected_channel(cx: &mut TestApp
             cx,
         );
         assert!(
-            !chat.window_title().contains("[+"),
+            !chat.window_title(cx).contains("[+"),
             "{}",
-            chat.window_title()
+            chat.window_title(cx)
         );
         // A late reply for a channel that is no longer joined is ignored.
         chat.handle_events(NetworkId(1), vec![modes("+m")], Worker::Running, cx);
         assert!(
-            !chat.window_title().contains("[+"),
+            !chat.window_title(cx).contains("[+"),
             "{}",
-            chat.window_title()
+            chat.window_title(cx)
         );
     });
 }
@@ -5192,21 +5296,21 @@ fn server_settings_open_the_clicked_server_not_the_selected_one(cx: &mut TestApp
         // entity to the settings window drawing it.
         cx.update(|window, cx| {
             chat.update(cx, |chat, cx| {
-                let before = chat.state.selection();
-                let network = chat.state.networks()[index].id;
+                let before = chat.state.read(cx).selection();
+                let network = chat.state.read(cx).networks()[index].id;
                 chat.server_menu = Some(ServerMenu {
                     position: gpui::point(gpui::px(10.), gpui::px(10.)),
                     network,
                 });
                 chat.open_server_settings(window, cx);
                 assert!(chat.server_menu.is_none());
-                assert_eq!(chat.state.selection(), before);
+                assert_eq!(chat.state.read(cx).selection(), before);
             })
         });
-        let (tab, profile) = chat.read_with(cx, |chat, _| {
+        let (tab, profile) = chat.read_with(cx, |chat, cx| {
             let handle = chat.settings_window.unwrap();
             handle
-                .read_with(&*cx, |settings, _| {
+                .read_with(cx, |settings, _| {
                     (
                         settings.tab,
                         settings.settings.values.selected_server.clone(),
@@ -5248,14 +5352,14 @@ fn the_regain_setting_reaches_an_automatic_reconnect(cx: &mut TestAppContext) {
             Worker::Running,
             cx,
         );
-        let config = chat.reconnect_config(NetworkId(1)).unwrap();
+        let config = chat.reconnect_config(NetworkId(1), cx).unwrap();
         assert!(config.regain_ops);
         // Switched off in the settings while connected: the reconnect obeys.
         chat.apply_servers(off, cx);
-        let config = chat.reconnect_config(NetworkId(1)).unwrap();
+        let config = chat.reconnect_config(NetworkId(1), cx).unwrap();
         assert!(!config.regain_ops);
         chat.apply_servers(on, cx);
-        let config = chat.reconnect_config(NetworkId(1)).unwrap();
+        let config = chat.reconnect_config(NetworkId(1), cx).unwrap();
         assert!(config.regain_ops);
     });
 }
@@ -5314,7 +5418,7 @@ fn saved_credential_transport_policies_reach_an_automatic_reconnect(cx: &mut Tes
         chat.apply_servers(safer.clone(), cx);
         for (index, server) in safer.servers.iter().enumerate().take(2) {
             let network = NetworkId(index as u32 + 1);
-            let config = chat.reconnect_config(network).unwrap();
+            let config = chat.reconnect_config(network, cx).unwrap();
             assert_eq!(
                 config.verify_tls_certificates,
                 server.verify_tls_certificates
@@ -5411,10 +5515,10 @@ fn nicknames_are_compared_under_the_networks_casemapping(cx: &mut TestAppContext
         );
         let net = NetworkId(1);
         // RFC 1459 until the server says otherwise: `me{m}` is us.
-        assert!(chat.is_own_nickname(net, "ME{M}"));
+        assert!(chat.state.read(cx).is_own_nickname(net, "ME{M}"));
         assert!(
             !chat
-                .incoming_context()
+                .incoming_context(cx)
                 .find_mentions(net, "bob", "hi me{m}")
                 .ranges
                 .is_empty()
@@ -5429,24 +5533,24 @@ fn nicknames_are_compared_under_the_networks_casemapping(cx: &mut TestAppContext
         );
         // ASCII: `me{m}` is someone else, whose line notifies and whose
         // avatar key is not ours.
-        assert!(chat.is_own_nickname(net, "ME[M]"));
-        assert!(!chat.is_own_nickname(net, "me{m}"));
+        assert!(chat.state.read(cx).is_own_nickname(net, "ME[M]"));
+        assert!(!chat.state.read(cx).is_own_nickname(net, "me{m}"));
         assert!(
-            chat.incoming_context()
+            chat.incoming_context(cx)
                 .find_mentions(net, "bob", "hi me{m}")
                 .ranges
                 .is_empty()
         );
         assert!(
             !chat
-                .incoming_context()
+                .incoming_context(cx)
                 .find_mentions(net, "me{m}", "hi me[m]")
                 .ranges
                 .is_empty()
         );
         assert_ne!(
-            cayenchat_irc_core::text::nickname_key(chat.state.name_rule(net), "me[m]"),
-            cayenchat_irc_core::text::nickname_key(chat.state.name_rule(net), "me{m}")
+            cayenchat_irc_core::text::nickname_key(chat.state.read(cx).name_rule(net), "me[m]"),
+            cayenchat_irc_core::text::nickname_key(chat.state.read(cx).name_rule(net), "me{m}")
         );
     });
 }
@@ -5483,10 +5587,14 @@ fn a_reloaded_auto_join_name_keeps_its_id_through_the_join(cx: &mut TestAppConte
         let mut next = settings.clone();
         next.servers[0].channels = "#a,#late".into();
         chat.apply_servers(next.clone(), cx);
-        let late = chat.state.channel_id(network, "#late").expect("a row");
+        let late = chat
+            .state
+            .read(cx)
+            .channel_id(network, "#late")
+            .expect("a row");
         // The same list again adds nothing.
         chat.apply_servers(next, cx);
-        assert_eq!(chat.state.channel_id(network, "#late"), Some(late));
+        assert_eq!(chat.state.read(cx).channel_id(network, "#late"), Some(late));
         chat.handle_event(
             network,
             cayenchat_irc_core::Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
@@ -5494,7 +5602,7 @@ fn a_reloaded_auto_join_name_keeps_its_id_through_the_join(cx: &mut TestAppConte
             }),
             cx,
         );
-        assert_eq!(chat.state.channel_id(network, "#late"), Some(late));
-        assert!(chat.state.is_active_channel(late));
+        assert_eq!(chat.state.read(cx).channel_id(network, "#late"), Some(late));
+        assert!(chat.state.read(cx).is_active_channel(late));
     });
 }

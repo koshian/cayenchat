@@ -81,13 +81,15 @@ impl ChatWindow {
             notifications: &self.notification_rules,
             window_active: self.window_active,
         };
-        let effects = cayenchat_runtime::events::apply_event(
-            &mut self.conversation_ids,
-            &mut self.state,
-            network,
-            event,
-            &context,
-        );
+        let effects = self.state.update(cx, |state, _| {
+            cayenchat_runtime::events::apply_event(
+                &mut self.conversation_ids,
+                state,
+                network,
+                event,
+                &context,
+            )
+        });
         self.run_effects(network, effects, cx);
     }
 
@@ -96,7 +98,7 @@ impl ChatWindow {
         for effect in effects {
             let source = LogSource {
                 ids: &self.conversation_ids,
-                state: &self.state,
+                state: self.state.read(cx),
                 servers: &self.saved.servers,
                 profile_id: self
                     .sessions
@@ -153,7 +155,7 @@ impl ChatWindow {
                     | cayenchat_irc_core::MetadataEvent::AvatarsReset
             )
         );
-        let affected = |pane| avatar_event && self.avatar_event_affects(pane, network, &event);
+        let affected = |pane| avatar_event && self.avatar_event_affects(pane, network, &event, cx);
         let member_avatar_changed = affected(avatars::Pane::MemberList);
         let log_avatar_changed = affected(avatars::Pane::ChannelLog);
         // Our own joins, parts and renames are facts with no words; the
@@ -195,14 +197,21 @@ impl ChatWindow {
         }
     }
 
-    fn avatar_event_affects(&self, pane: avatars::Pane, network: NetworkId, event: &Event) -> bool {
-        let Some(channel) = self.state.selected_channel() else {
+    fn avatar_event_affects(
+        &self,
+        pane: avatars::Pane,
+        network: NetworkId,
+        event: &Event,
+        cx: &App,
+    ) -> bool {
+        let state = self.state.read(cx);
+        let Some(channel) = state.selected_channel() else {
             return false;
         };
         if channel.network != network || !self.avatars_shown(network) {
             return false;
         }
-        let mapping = self.state.name_rule(network);
+        let mapping = state.name_rule(network);
         let matches_sender = |nickname: &str| {
             self.avatars
                 .rows
@@ -233,17 +242,17 @@ impl ChatWindow {
     ) -> Option<app::Event> {
         match event {
             Event::Connection(event) => self.connection_event(network, event, cx),
-            Event::Channel(event) => self.channel_event(network, event),
+            Event::Channel(event) => self.channel_event(network, event, cx),
             Event::Roster(event) => Some(cayenchat_runtime::events::translate_roster_event(event)),
             Event::Message(event) => Some(cayenchat_runtime::events::translate_message_event(
                 network,
                 event,
-                &self.incoming_context(),
+                &self.incoming_context(cx),
             )),
             Event::History(event) => cayenchat_runtime::events::translate_history_event(
                 network,
                 event,
-                &self.incoming_context(),
+                &self.incoming_context(cx),
             ),
             Event::Metadata(event) => self.metadata_event(network, event, cx),
             Event::Diagnostic(event) => self.diagnostic_event(network, event, cx),
@@ -334,17 +343,23 @@ impl ChatWindow {
             notifications: &self.notification_rules,
             window_active: self.window_active,
         };
-        let effects = cayenchat_runtime::events::apply_session_end(
-            &mut self.conversation_ids,
-            &mut self.state,
-            network,
-            wording,
-            &context,
-        );
-        self.run_effects(network, effects, cx);
-        let selected_dm = self.state.selected_channel().is_some_and(|channel| {
-            channel.network == network && channel.is_private() && self.avatars_shown(network)
+        let effects = self.state.update(cx, |state, _| {
+            cayenchat_runtime::events::apply_session_end(
+                &mut self.conversation_ids,
+                state,
+                network,
+                wording,
+                &context,
+            )
         });
+        self.run_effects(network, effects, cx);
+        let selected_dm = self
+            .state
+            .read(cx)
+            .selected_channel()
+            .is_some_and(|channel| {
+                channel.network == network && channel.is_private() && self.avatars_shown(network)
+            });
         if selected_dm {
             self.member_list.update(cx, |list, _| {
                 list.avatar_revision = list.avatar_revision.wrapping_add(1);
@@ -372,7 +387,7 @@ impl ChatWindow {
         announce: bool,
         cx: &mut Context<Self>,
     ) {
-        if announce && self.selected_network_id() == Some(network) {
+        if announce && self.selected_network_id(cx) == Some(network) {
             self.raise_error(Some(network), line, notices::Origin::Background, cx);
         }
     }
@@ -381,16 +396,17 @@ impl ChatWindow {
         &mut self,
         network: NetworkId,
         event: cayenchat_irc_core::ChannelEvent,
+        cx: &App,
     ) -> Option<app::Event> {
         if let Some(session) = self.sessions.get_mut(&network) {
-            session.observe_channel_event(&event, self.state.name_rule(network));
+            session.observe_channel_event(&event, self.state.read(cx).name_rule(network));
         }
         cayenchat_runtime::events::translate_channel_event(event, self)
     }
 
-    pub(super) fn incoming_context(&self) -> IncomingContext<'_> {
+    pub(super) fn incoming_context<'a>(&'a self, cx: &'a App) -> IncomingContext<'a> {
         IncomingContext {
-            state: &self.state,
+            state: self.state.read(cx),
             notification_rules: &self.notification_rules,
             sessions: &self.sessions,
             i18n: &self.i18n,
@@ -408,12 +424,12 @@ impl ChatWindow {
         Some(match event {
             E::UserAvatar { nickname, url } => {
                 let route = cayenchat_irc_core::AvatarRoute::Metadata;
-                self.note_avatar_answer(network, &nickname, route, url.as_deref());
+                self.note_avatar_answer(network, &nickname, route, url.as_deref(), cx);
                 app::Event::Avatar { nickname, url }
             }
             E::PeerAvatar { nickname, url } => {
                 let route = cayenchat_irc_core::AvatarRoute::Ctcp;
-                self.note_avatar_answer(network, &nickname, route, url.as_deref());
+                self.note_avatar_answer(network, &nickname, route, url.as_deref(), cx);
                 app::Event::PeerAvatar { nickname, url }
             }
             E::AvatarLookup {
@@ -453,16 +469,13 @@ impl ChatWindow {
     }
 
     fn whois_event(&mut self, network: NetworkId, info: Box<WhoisInfo>, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
         let mut info = *info;
         // Live tracking fills what WHOIS did not report.
-        if let Some(session) = self.state.session(network) {
-            complete_whois(
-                self.state.name_rule(network),
-                &mut info,
-                &session.user_accounts,
-            );
+        if let Some(session) = state.session(network) {
+            complete_whois(state.name_rule(network), &mut info, &session.user_accounts);
         }
-        let key = (network, self.state.name_rule(network).fold(&info.nickname));
+        let key = (network, state.name_rule(network).fold(&info.nickname));
         let requested = self
             .sessions
             .get_mut(&network)

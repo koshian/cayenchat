@@ -106,6 +106,7 @@ fn a_channel_double_click_leaves_at_once_when_switched_off(cx: &mut TestAppConte
     chat.update_in(cx, |chat, window, cx| {
         let a = chat
             .state
+            .read(cx)
             .conversations()
             .iter()
             .find(|c| c.name == "#a")
@@ -130,6 +131,7 @@ fn the_channel_dont_ask_is_saved_only_when_leaving_is_confirmed(cx: &mut TestApp
     chat.update_in(cx, |chat, window, cx| {
         let a = chat
             .state
+            .read(cx)
             .conversations()
             .iter()
             .find(|c| c.name == "#a")
