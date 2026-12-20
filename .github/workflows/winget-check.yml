@@ -81,8 +81,10 @@ jobs:
           winget upgrade --manifest "$new" --architecture ${{ matrix.arch }} @args_
           Show-Data 'after upgrade'
           Test-Launch 'v1.2.0'
-          $p = Start-Process "$env:LOCALAPPDATA\Microsoft\WinGet\Links\cayenchat.exe" -ArgumentList 'translate','--help' -PassThru -Wait
-          "translate --help: exit code=$($p.ExitCode)"
+          $p = Start-Process "$env:LOCALAPPDATA\Microsoft\WinGet\Links\cayenchat.exe" -ArgumentList 'translate','--help' -PassThru -RedirectStandardOutput target/tmp/shots/help.txt -RedirectStandardError target/tmp/shots/help.stderr.txt
+          $null = $p.Handle
+          if ($p.WaitForExit(30000)) { "translate --help: exit code=$($p.ExitCode)" } else { "translate --help: no exit in 30 s"; $p.Kill() }
+          Get-Content target/tmp/shots/help.txt, target/tmp/shots/help.stderr.txt
           Show-Data 'before uninstall'
           winget uninstall --name CayenChat -e --disable-interactivity
           Show-Data 'after uninstall'
