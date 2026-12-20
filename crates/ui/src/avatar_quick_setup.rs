@@ -198,12 +198,12 @@ impl SettingsWindow {
         if let Ok(chat) = self.owner.read(cx) {
             wanted = chat.avatars.icon_wanted();
             registered = icon_content(&profile.avatar_url, || {
-                let shown = chat.avatars.lookup_icon(&profile.avatar_url, pixels);
+                let shown = chat.avatars.rows.lookup_icon(&profile.avatar_url, pixels);
                 pending = matches!(shown, Shown::Pending);
                 shown
             });
             if registered.is_none() {
-                fallback = Some(chat.avatars.default_sized(&nick, pixels));
+                fallback = Some(chat.avatars.rows.default_sized(&nick, pixels));
             }
         }
         // Holds the one registered image this window draws, and queues a
@@ -854,7 +854,7 @@ mod tests {
         let nick = form.read_with(cx, |form, _| form.settings.nickname.clone());
         let state = |form: &SettingsWindow, cx: &gpui::App| {
             (
-                form.owner.read(cx).unwrap().avatars.defaults_made(),
+                form.owner.read(cx).unwrap().avatars.rows.defaults_made(),
                 form.settings.values.clone(),
             )
         };
