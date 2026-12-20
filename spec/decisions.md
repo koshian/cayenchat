@@ -1379,13 +1379,18 @@ use `upload`/`ExternalUploader` or GPUI's URL image loader.
 default avatar whatever went wrong; the reason is in that user's WHOIS
 window only (one line, folded details, "Copy details", "Fetch again"), not
 in the server's connection diagnostics. IRC core reports how asking goes
-(`MetadataEvent::AvatarLookup`, both routes), the UI keeps it per network
-and name (dropped when the user leaves or renames, and on a new
-connection), and records image loads per URL apart from the image cache, so
-opening the window, which looks the image up and may retry it, never loses
-the last failure. Both are memory only and bounded (2048 names per network,
-256 URLs). Silence is "no reply", never "no avatar", and neither URLs nor
-server or library messages are shown or copied. "Fetch again" drops the
+(`MetadataEvent::AvatarLookup`, both routes, with the time a rate-limited
+lookup is asked again), and the UI keeps it per network, name and route
+(dropped when the user leaves or on a new connection, moved on a rename).
+The image is diagnosed only if the user holding the name gave its URL: a
+CTCP picture kept from before (D058) is shown but its loads are not
+reported, and past attempts older than their answer are left out. The
+current image state is the image cache's for the size the window draws;
+only the last attempt and failure are recorded apart, per URL, so opening
+the window, which may retry the image, never loses the last failure. All
+is memory only and bounded (2048 names per network, 256 URLs). Silence is
+"no reply", never "no avatar", and neither URLs nor server or library
+messages are shown or copied. "Fetch again" drops the
 URL's cached image and loads it under the same policy and limits, and also
 sends the CTCP AVATAR query where it could before; there is no manual
 metadata `GET`.

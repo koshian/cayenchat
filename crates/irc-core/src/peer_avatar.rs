@@ -707,7 +707,9 @@ impl PeerAvatars {
                     .partition(|probe| probe.kind == ProbeKind::Who);
                 self.in_flight = rest;
                 for probe in who.iter().filter(|probe| !probe.stale) {
-                    self.step(&probe.nickname, AvatarLookupStep::Refused);
+                    // Dropped, not asked again.
+                    let step = AvatarLookupStep::RateLimited { retry_after: None };
+                    self.step(&probe.nickname, step);
                 }
                 self.next_probe = Some(now + TRY_AGAIN_PAUSE);
                 Some(Handled {

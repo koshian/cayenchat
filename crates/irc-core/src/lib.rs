@@ -1220,6 +1220,9 @@ pub enum MetadataEvent {
         route: AvatarRoute,
         step: AvatarLookupStep,
     },
+    /// A user we saw changed nickname: what is known about finding their
+    /// avatar is now about `to`, and nothing is about `from`.
+    AvatarLookupRenamed { from: String, to: String },
 }
 
 /// How a user's avatar is asked for.
@@ -1245,7 +1248,9 @@ pub enum AvatarLookupStep {
     NoMark,
     /// The server refused, or said the user is not there.
     Refused,
-    /// The user left or gave up the name: forget what was said about it.
+    /// The server limited our rate; `retry_after` when we will ask again.
+    RateLimited { retry_after: Option<Duration> },
+    /// The user left: forget what was said about the name.
     Gone,
 }
 
@@ -3528,9 +3533,8 @@ impl Worker {
         self.emit_all(steps).await
     }
 
-    /// Names whose user is no longer the one asked about: they left our
-    /// channels or changed nickname. Judged before the roster applies
-    /// `message`.
+    /// Users who left our channels or changed nickname, for the avatar
+    /// diagnosis. Judged before the roster applies `message`.
     fn gone_users(&self, message: &IrcMessage, live: bool) -> Vec<Event> {
         if !live || (self.peers.is_none() && !self.metadata_enabled) {
             return Vec::new();
@@ -3539,19 +3543,24 @@ impl Worker {
             return Vec::new();
         };
         let same = |a: &str, b: &str| self.isupport.casemapping.same(a, b);
-        let gone = match &message.command {
-            IrcCommand::NICK(new) if !same(actor, new) => vec![actor.to_owned()],
-            _ => self
-                .roster
-                .presence
-                .departed(message, actor, |nick| same(nick, &self.current_nick)),
-        };
+        if let IrcCommand::NICK(new) = &message.command {
+            if same(actor, new) {
+                return Vec::new();
+            }
+            return vec![Event::Metadata(MetadataEvent::AvatarLookupRenamed {
+                from: actor.to_owned(),
+                to: new.clone(),
+            })];
+        }
         let route = if self.peers.is_some() {
             AvatarRoute::Ctcp
         } else {
             AvatarRoute::Metadata
         };
-        gone.iter()
+        self.roster
+            .presence
+            .departed(message, actor, |nick| same(nick, &self.current_nick))
+            .iter()
             .map(|nickname| avatar_step(nickname, route, AvatarLookupStep::Gone))
             .collect()
     }
@@ -4748,19 +4757,15 @@ impl Worker {
         // Peer avatars follow who is present before metadata's events for
         // the same message are looked at, so a departed user's peer state
         // cannot stand in for their metadata.
-        let mut lifecycle = self
-            .peers
-            .as_mut()
-            .filter(|_| live)
-            .map(|peers| {
-                let mut events =
-                    peers.lifecycle(&message, &self.roster.presence, &self.current_nick);
-                if !replayed {
-                    events.extend(peers.joined(&message, &self.current_nick));
-                }
-                events
-            })
-            .unwrap_or_default();
+        // Departures and renames of the diagnosis go first, so that what the
+        // same message says about a name is recorded after them.
+        let mut lifecycle = self.gone_users(&message, live);
+        if let Some(peers) = self.peers.as_mut().filter(|_| live) {
+            lifecycle.extend(peers.lifecycle(&message, &self.roster.presence, &self.current_nick));
+            if !replayed {
+                lifecycle.extend(peers.joined(&message, &self.current_nick));
+            }
+        }
         // The speaker's user@host, for the remembered pictures.
         let speaker_identity = self
             .peers
@@ -4799,7 +4804,6 @@ impl Worker {
         } else {
             Vec::new()
         };
-        lifecycle.extend(self.gone_users(&message, live));
         lifecycle.extend(merged(&mut self.peers, metadata_events));
         let whois_reply = self.whois.observe(&message, &self.isupport);
         self.track_own_membership(&message, in_history_batch)

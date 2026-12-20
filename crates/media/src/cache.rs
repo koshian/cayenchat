@@ -309,6 +309,33 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
         }
     }
 
+    /// What [`PreviewCache::request`] would show for `source` as it stands,
+    /// without looking it up: nothing is queued, retried or kept longer.
+    pub fn peek(&self, source: &K) -> Lookup<'_, T> {
+        match self.records.get(source).map(|record| &record.state) {
+            Some(State::Ready { value, .. }) => Lookup::Ready(value),
+            Some(State::Failed { error, .. }) => Lookup::Failed(error.clone()),
+            Some(State::Queued | State::Loading(..)) => Lookup::Pending { slow: false },
+            None => Lookup::None,
+        }
+    }
+
+    /// When a request will next retry `source`'s transient failure.
+    pub fn retry_due(&self, source: &K) -> Option<Instant> {
+        match self.records.get(source) {
+            Some(Record {
+                state: State::Failed { at, error },
+                attempts,
+                ..
+            }) if error.is_transient()
+                && self.limits.max_attempts.is_none_or(|max| *attempts < max) =>
+            {
+                Some(*at + self.limits.retry_after)
+            }
+            _ => None,
+        }
+    }
+
     /// Queues a transient failure again because the user asked, whatever the
     /// automatic retries have used up. Returns whether it was queued.
     pub fn retry(&mut self, source: &K, waiter: R) -> bool {

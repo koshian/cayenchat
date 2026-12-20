@@ -512,7 +512,10 @@ impl WhoisWindow {
         let ask = info.avatar_mark && self.can_request_avatar && !self.diagnosis.own;
         let reloadable = matches!(
             self.diagnosis.image.state,
-            AvatarImage::NotTried | AvatarImage::Ready { .. } | AvatarImage::Failed(_)
+            AvatarImage::Earlier
+                | AvatarImage::NotTried
+                | AvatarImage::Ready { .. }
+                | AvatarImage::Failed(_)
         );
         let summary = self.diagnosis.summary(&self.i18n);
         let avatar_row = self.row(

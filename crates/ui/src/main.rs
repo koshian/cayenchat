@@ -3403,7 +3403,12 @@ impl ChatWindow {
             self.pump_avatars(cx);
         }
         for (handle, network, nickname, image, default) in shown {
-            let diagnosis = self.diagnose_avatar(network, &nickname);
+            let pixels = handle
+                .update(cx, |_, window, _| {
+                    whois::avatar_pixels(window.scale_factor())
+                })
+                .unwrap_or_else(|_| whois::avatar_pixels(1.));
+            let diagnosis = self.diagnose_avatar(network, &nickname, pixels);
             let can_request = self.peer_avatars_on(network);
             let _ = handle.update(cx, |view, _, cx| {
                 view.set_avatar(image, default, can_request, diagnosis, cx)

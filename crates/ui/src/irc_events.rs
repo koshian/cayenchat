@@ -444,12 +444,12 @@ impl ChatWindow {
         Some(match event {
             E::UserAvatar { nickname, url } => {
                 let route = cayenchat_irc_core::AvatarRoute::Metadata;
-                self.note_avatar_answer(network, &nickname, route, url.is_some());
+                self.note_avatar_answer(network, &nickname, route, url.as_deref());
                 app::Event::Avatar { nickname, url }
             }
             E::PeerAvatar { nickname, url } => {
                 let route = cayenchat_irc_core::AvatarRoute::Ctcp;
-                self.note_avatar_answer(network, &nickname, route, url.is_some());
+                self.note_avatar_answer(network, &nickname, route, url.as_deref());
                 app::Event::PeerAvatar { nickname, url }
             }
             E::AvatarLookup {
@@ -458,6 +458,10 @@ impl ChatWindow {
                 step,
             } => {
                 self.note_avatar_step(network, &nickname, route, step, cx);
+                return None;
+            }
+            E::AvatarLookupRenamed { from, to } => {
+                self.note_avatar_rename(network, &from, &to, cx);
                 return None;
             }
             E::AvatarMoved { from, to } => app::Event::AvatarMoved { from, to },

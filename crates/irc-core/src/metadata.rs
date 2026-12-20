@@ -644,7 +644,9 @@ impl MetadataState {
                 .position(|lookup| lookup.key == key && lookup.state != LookupState::Waiting)
             {
                 let lookup = &mut self.lookups[index];
-                if code == "RATE_LIMITED" && lookup.attempts < MAX_LOOKUP_ATTEMPTS {
+                // An abandoned lookup's user left: nothing to report.
+                let asking = lookup.state == LookupState::Sent;
+                let step = if code == "RATE_LIMITED" && lookup.attempts < MAX_LOOKUP_ATTEMPTS {
                     let delay = retry_after()
                         .map(Duration::from_secs)
                         .unwrap_or(DEFAULT_SYNC_DELAY)
@@ -656,10 +658,19 @@ impl MetadataState {
                         self.next_lookup
                             .map_or(now + delay, |next| next.max(now + delay)),
                     );
-                    self.step(target, AvatarLookupStep::Queued);
+                    AvatarLookupStep::RateLimited {
+                        retry_after: Some(delay),
+                    }
                 } else {
                     self.lookups.remove(index);
-                    self.step(target, AvatarLookupStep::Refused);
+                    match code {
+                        "KEY_NOT_SET" => AvatarLookupStep::NoAvatar,
+                        "RATE_LIMITED" => AvatarLookupStep::RateLimited { retry_after: None },
+                        _ => AvatarLookupStep::Refused,
+                    }
+                };
+                if asking {
+                    self.step(target, step);
                 }
             }
         }
@@ -1929,5 +1940,26 @@ mod tests {
         sent(&mut state, later);
         sent(&mut state, later + LOOKUP_TIMEOUT);
         assert_eq!(steps(&mut state), [Queued, Sent, TimedOut]);
+
+        // A rate limit says when it asks again; an unset key is no refusal.
+        join(&mut state, "dave", later);
+        let later = later + LOOKUP_TIMEOUT * 3;
+        sent(&mut state, later);
+        observe(
+            &mut state,
+            ":srv FAIL METADATA RATE_LIMITED dave avatar 60 :slow",
+            later,
+        );
+        let limited = AvatarLookupStep::RateLimited {
+            retry_after: Some(Duration::from_secs(60)),
+        };
+        assert_eq!(steps(&mut state), [Queued, Sent, limited]);
+        sent(&mut state, later + Duration::from_secs(60));
+        observe(
+            &mut state,
+            ":srv FAIL METADATA KEY_NOT_SET dave avatar :not set",
+            later,
+        );
+        assert_eq!(steps(&mut state), [Sent, NoAvatar]);
     }
 }
