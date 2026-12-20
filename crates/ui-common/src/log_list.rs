@@ -234,6 +234,11 @@ impl<K: Ord + Copy> LogList<K> {
         changed
     }
 
+    /// Key of a virtual row, excluding any unkeyed prefix.
+    pub fn key_at(&self, row: usize) -> Option<K> {
+        self.sequences.get(row.checked_sub(self.prefix)?).copied()
+    }
+
     /// Like [`sync`](Self::sync) for keys in any order, such as the channel
     /// tree after the user reordered it. Rows equal at the start and at the
     /// end of both lists are kept; the span between them is replaced. The row
@@ -412,6 +417,8 @@ mod tests {
         log.sync_unordered(0, &[1, 5, 2, 3, 4, 6]);
         assert_eq!(log.state.item_count(), 6);
         assert_eq!(log.sequences, [1, 5, 2, 3, 4, 6]);
+        assert_eq!(log.key_at(1), Some(5));
+        assert_eq!(log.key_at(6), None);
         assert_eq!(log.state.logical_scroll_top().item_ix, 1);
         log.sync_unordered(0, &[6, 1, 5, 2, 3]);
         assert_eq!(log.state.item_count(), 5);

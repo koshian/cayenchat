@@ -12,6 +12,7 @@
 //! in [`TreeData`].
 
 use super::*;
+use cayenchat_panes::tree;
 use channel_groups::{GroupEditTarget, highlight_icon, tree_icon};
 
 /// Keys of the tree's rows (`LogList::sync_unordered`): a server's rows have
@@ -567,20 +568,7 @@ impl ChannelTree {
                 let tree = cx.weak_entity();
                 let (drop_chat, menu_chat, click_chat) =
                     (self.chat.clone(), self.chat.clone(), self.chat.clone());
-                div()
-                    .id(("channel", id.0))
-                    .relative()
-                    // The whole row width is the drop area, also while the
-                    // digit gutter makes it a flex row.
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .when(dragging, |d| d.pl_1())
-                    .when(!dragging, |d| d.pl_4())
-                    .pr_2()
-                    .py(px(2.))
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(theme.selected))
+                tree::channel_row(id, dragging, selected.then_some(theme.selected))
                     .when(!joined, |d| d.text_color(theme.text_muted))
                     .when(highlighted, |d| d.text_color(theme.panes.highlight))
                     .hover(|d| d.bg(theme.hover_strong))
@@ -596,14 +584,7 @@ impl ChannelTree {
                     .when(highlighted, |d| {
                         d.child(highlight_icon(theme.panes.highlight))
                     })
-                    .child(
-                        // Only the name is bold when unread; the server label
-                        // and the drag digit keep the normal weight.
-                        div()
-                            .min_w_0()
-                            .when(unread, |d| d.font_weight(FontWeight::BOLD))
-                            .child(display::neutralize_bidi(&name).into_owned()),
-                    )
+                    .child(tree::channel_name(&name, unread, None))
                     .when_some(server_label, |d, label| {
                         d.child(
                             div()
@@ -748,11 +729,7 @@ impl ChannelTree {
             self.chat.clone(),
         );
         let tree = cx.weak_entity();
-        div()
-            .id(("server", server_id.0))
-            .px_2()
-            .pt_2()
-            .pb_1()
+        tree::server_row(server_id)
             .when(marks.unread, |d| d.font_weight(FontWeight::BOLD))
             .cursor_pointer()
             .when(
@@ -765,7 +742,6 @@ impl ChannelTree {
                 |d| d.bg(theme.selected),
             )
             .when(marks.highlighted, |d| d.text_color(theme.panes.highlight))
-            .flex()
             .items_center()
             .child(
                 // The arrow alone folds the server; a click on it
@@ -811,7 +787,7 @@ impl ChannelTree {
             .when(marks.highlighted, |d| {
                 d.child(highlight_icon(theme.panes.highlight))
             })
-            .child(div().min_w_0().truncate().child(label))
+            .child(tree::server_name(label))
             .on_drag_move(
                 cx.listener(move |tree, event: &DragMoveEvent<DraggedChannel>, _, cx| {
                     let dragged = event.drag(cx);
