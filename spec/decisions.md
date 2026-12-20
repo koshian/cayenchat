@@ -1386,10 +1386,10 @@ The image is diagnosed only if the user holding the name gave its URL: a
 CTCP picture kept from before (D058) is shown but its loads are not
 reported. The current image state is the image cache's for the size the
 window draws. The cache is shared by URL, but the last attempt and failure
-are kept in the record of each network and name whose rows or WHOIS window
-were being shown the picture (or that opens WHOIS while the cache holds a
-failure), so another user's or network's loads are not theirs, and opening
-the window, which may retry the image, never loses the last failure. A
+are recorded only for rows and WHOIS windows that requested a pending
+image (up to 32 distinct waiters per size and URL). A cache hit never
+copies another user's attempt or failure into their history. A retry
+on opening the window preserves their previous failure. A
 CTCP query out across a rename is still waited for under the new name; a
 `WHO` out then is given up and said so.
 All is memory only and bounded (2048 names per network, one picture's

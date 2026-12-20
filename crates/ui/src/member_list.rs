@@ -663,7 +663,6 @@ impl ChatWindow {
                 if track_avatar_inputs {
                     self.avatars.record_nickname(
                         avatars::Pane::MemberList,
-                        network,
                         self.state.name_rule(network),
                         &member.nickname,
                     );
@@ -699,6 +698,7 @@ impl ChatWindow {
                     .when(!selected, |d| d.hover(|d| d.bg(theme.hover)))
                     .when_some(avatar, |row, avatar| {
                         row.flex().items_center().gap_1().child(self.avatar_slot(
+                            network,
                             avatar,
                             &nickname,
                             avatars::Pane::MemberList,

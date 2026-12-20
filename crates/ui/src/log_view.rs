@@ -784,7 +784,6 @@ impl ChannelLog {
         if track_avatar_inputs {
             chat.avatars.record_nickname(
                 avatars::Pane::ChannelLog,
-                network,
                 chat.state.name_rule(network),
                 &message.sender,
             );
@@ -792,6 +791,7 @@ impl ChannelLog {
         let avatar =
             (!message.activity && avatars_on && lead == reiwa_group::Lead::Header).then(|| {
                 chat.avatar_slot(
+                    network,
                     chat.own_avatar_for(network, &message.sender)
                         .unwrap_or_else(|| {
                             chat.state

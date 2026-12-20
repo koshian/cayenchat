@@ -8,14 +8,16 @@
 //! a name kept from before (D058) is shown, but its loads are not reported.
 //! The image's current state is read from the image cache for the size the
 //! window draws. The cache is shared by URL; the last attempt and failure are
-//! kept in the record of each user who was being shown the picture, so
+//! kept only for users who requested a pending load, so
 //! opening the window never loses them and a load made for one user or
 //! network is not another's history. Everything is bounded and memory
 //! only. Neither a URL nor anything a server or library said is shown or
 //! copied: only the kinds below.
 
 use std::{
+    cell::{OnceCell, RefCell},
     collections::{HashMap, HashSet},
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -80,7 +82,48 @@ pub struct Lookup {
 pub struct UserRecord {
     metadata: Option<Lookup>,
     ctcp: Option<Lookup>,
-    image: Option<ImageHistory>,
+    image: OnceCell<ImageLog>,
+}
+
+type ImageLog = Rc<RefCell<Option<ImageHistory>>>;
+
+/// A cache waiter belongs to this specific user record. A rename moves it;
+/// if they leave, a late load cannot reach the next holder of the nickname.
+pub(crate) struct ImageRequest {
+    log: ImageLog,
+    requested: SystemTime,
+}
+
+impl PartialEq for ImageRequest {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.log, &other.log)
+    }
+}
+
+impl ImageRequest {
+    pub fn loaded(
+        self,
+        source: &MediaRef,
+        started: SystemTime,
+        failure: Option<(LoadError, SystemTime)>,
+    ) {
+        // Joining a load in progress is an attempt only from that point on.
+        let at = started.max(self.requested);
+        let mut log = self.log.borrow_mut();
+        let image = match &mut *log {
+            Some(image) if image.source == *source => image,
+            Some(image) if image.attempted > at => return,
+            other => other.insert(ImageHistory {
+                source: source.clone(),
+                attempted: at,
+                failure: None,
+            }),
+        };
+        image.attempted = image.attempted.max(at);
+        if failure.is_some() {
+            image.failure = failure;
+        }
+    }
 }
 
 /// The loads of one user's picture, as far as they were shown to them.
@@ -134,6 +177,8 @@ impl UserRecord {
 #[derive(Default)]
 pub struct UserLog {
     users: HashMap<NetworkId, HashMap<String, UserRecord>>,
+    // Our own saved icon has no peer lookup and follows the connection.
+    own: RefCell<HashMap<NetworkId, ImageLog>>,
     /// Networks whose server pushes avatar metadata.
     metadata: HashSet<NetworkId>,
     clock: u64,
@@ -168,44 +213,19 @@ impl UserLog {
         lookup
     }
 
-    /// A load of `source`, the picture of the user under `key`, ended or
-    /// stands failed as of `at`.
-    pub fn loaded(
-        &mut self,
+    fn image_log(
+        &self,
         network: NetworkId,
         key: &str,
-        source: &MediaRef,
-        at: SystemTime,
-        error: Option<LoadError>,
-    ) {
-        let record = self.record(network, key);
-        let image = match &mut record.image {
-            Some(image) if image.source == *source => image,
-            other => other.insert(ImageHistory {
-                source: source.clone(),
-                attempted: at,
-                failure: None,
-            }),
-        };
-        image.attempted = image.attempted.max(at);
-        if let Some(error) = error
-            && image.failure.as_ref().is_none_or(|(_, time)| *time <= at)
-        {
-            image.failure = Some((error, at));
+        avatar: &str,
+        own: bool,
+    ) -> Option<ImageLog> {
+        if own {
+            return Some(self.own.borrow_mut().entry(network).or_default().clone());
         }
-    }
-
-    /// The last attempt and failure of `source` shown to the user.
-    fn history(&self, network: NetworkId, key: &str, source: &MediaRef) -> ImageReport {
-        let image = self
-            .get(network, key)
-            .and_then(|record| record.image.as_ref())
-            .filter(|image| image.source == *source);
-        ImageReport {
-            attempted: image.map(|image| image.attempted),
-            failure: image.and_then(|image| image.failure.clone()),
-            ..ImageReport::default()
-        }
+        let user = self.get(network, key)?;
+        user.gave(avatar)?;
+        Some(user.image.get_or_init(Default::default).clone())
     }
 
     /// Records one step; returns whether anything may show differently.
@@ -329,6 +349,7 @@ impl UserLog {
     /// A new connection, or a removed server.
     pub fn clear(&mut self, network: NetworkId) {
         self.users.remove(&network);
+        self.own.get_mut().remove(&network);
         self.metadata.remove(&network);
     }
 }
@@ -576,66 +597,19 @@ impl ChatWindow {
         }
     }
 
-    /// Whether `source` is the picture here of `nickname`, as given by the
-    /// user who holds the name now (or our own).
-    fn gave_picture(&self, network: NetworkId, nickname: &str, source: &MediaRef) -> bool {
-        let (Some(avatar), own) = self.whois_avatar(network, nickname) else {
-            return false;
-        };
-        self.avatars_shown(network)
-            && policy::avatar_url(&avatar, avatars::ORIGINAL_PIXELS).as_ref() == Some(source)
-            && (own
-                || self
-                    .avatar_lookups
-                    .get(network, &self.avatar_key(network, nickname))
-                    .is_some_and(|record| record.gave(&avatar).is_some()))
-    }
-
-    /// A load of `source` at `pixels`, started at `at`, ended: it goes in
-    /// the record of each user being shown that picture at that size.
-    pub(crate) fn note_avatar_load(
-        &mut self,
-        source: &MediaRef,
-        pixels: u32,
-        at: SystemTime,
-        error: Option<LoadError>,
-        cx: &mut Context<Self>,
-    ) {
-        let mut shown = self.avatars.shown_in_panes(source, pixels);
-        for ((network, key), handle) in &self.whois_windows {
-            let drawn = handle.update(cx, |_, window, _| {
-                crate::whois::avatar_pixels(window.scale_factor())
-            });
-            if drawn.is_ok_and(|drawn| drawn == pixels) {
-                shown.push((*network, key.clone()));
-            }
-        }
-        for (network, nickname) in shown {
-            if self.gave_picture(network, &nickname, source) {
-                let key = self.avatar_key(network, &nickname);
-                self.avatar_lookups
-                    .loaded(network, &key, source, at, error.clone());
-            }
-        }
-    }
-
-    /// A WHOIS window of `nickname` is about to draw: a failure the cache
-    /// holds for their picture is theirs too, and the draw may retry it.
-    pub(crate) fn adopt_avatar_failure(&mut self, network: NetworkId, nickname: &str, pixels: u32) {
-        let Some(source) = self
-            .whois_avatar(network, nickname)
-            .0
-            .and_then(|avatar| policy::avatar_url(&avatar, avatars::ORIGINAL_PIXELS))
-        else {
-            return;
-        };
-        if let Some((at, error)) = self.avatars.failed_at(&source, pixels)
-            && self.gave_picture(network, nickname, &source)
-        {
-            let key = self.avatar_key(network, nickname);
-            self.avatar_lookups
-                .loaded(network, &key, &source, system_time(at), Some(error));
-        }
+    pub(crate) fn avatar_request(
+        &self,
+        network: NetworkId,
+        nickname: &str,
+        avatar: &str,
+    ) -> Option<ImageRequest> {
+        let key = self.avatar_key(network, nickname);
+        let own = self.is_own_nickname(network, nickname);
+        let log = self.avatar_lookups.image_log(network, &key, avatar, own)?;
+        Some(ImageRequest {
+            log,
+            requested: SystemTime::now(),
+        })
     }
 
     /// The avatar reference a WHOIS window of `nickname` draws, and whether
@@ -673,12 +647,19 @@ impl ChatWindow {
             .and_then(|(record, avatar)| record.gave(avatar));
         let has_url = avatar.is_some() && (own || route.is_some());
         let image = if has_url {
-            self.avatars
-                .image_report(avatar.as_deref(), self.avatars_shown(network), pixels)
-                .with_history(avatar.as_deref().and_then(|avatar| {
-                    let source = policy::avatar_url(avatar, avatars::ORIGINAL_PIXELS)?;
-                    Some(self.avatar_lookups.history(network, &key, &source))
-                }))
+            let mut report =
+                self.avatars
+                    .image_report(avatar.as_deref(), self.avatars_shown(network), pixels);
+            if let Some(avatar) = avatar.as_deref()
+                && let Some(log) = self.avatar_lookups.image_log(network, &key, avatar, own)
+                && let Some(image) = log.borrow().as_ref()
+                && policy::avatar_url(avatar, avatars::ORIGINAL_PIXELS).as_ref()
+                    == Some(&image.source)
+            {
+                report.attempted = Some(image.attempted);
+                report.failure = image.failure.clone();
+            }
+            report
         } else {
             ImageReport {
                 state: if avatar.is_some() {
@@ -736,20 +717,6 @@ impl ChatWindow {
             (true, false) => Key::WhoisAvatarReloading,
             (false, _) => Key::WhoisAvatarAsked,
         }))
-    }
-}
-
-impl ImageReport {
-    /// This current state with the user's past attempt and failure.
-    fn with_history(self, history: Option<ImageReport>) -> Self {
-        match history {
-            Some(history) => Self {
-                attempted: history.attempted,
-                failure: history.failure,
-                ..self
-            },
-            None => self,
-        }
     }
 }
 
@@ -877,23 +844,40 @@ mod tests {
     fn image_history_is_kept_per_user_and_follows_them() {
         let mut log = UserLog::default();
         let source = policy::avatar_url(URL, avatars::ORIGINAL_PIXELS).unwrap();
-        log.loaded(A, "bob", &source, at(2), Some(LoadError::Status(503)));
-        log.loaded(A, "bob", &source, at(3), None);
-        let history = log.history(A, "bob", &source);
-        assert_eq!(history.attempted, Some(at(3)));
-        assert_eq!(history.failure, Some((LoadError::Status(503), at(2))));
-        for (network, key) in [(B, "bob"), (A, "alice")] {
-            assert_eq!(log.history(network, key, &source), ImageReport::default());
-        }
+        log.answered(A, "bob", Route::Ctcp, Some(URL));
+        log.answered(B, "bob", Route::Ctcp, Some(URL));
+        let request = |log: &UserLog| ImageRequest {
+            log: log.image_log(A, "bob", URL, false).unwrap(),
+            requested: at(2),
+        };
+        let first = request(&log);
+        let second = request(&log);
+        let late = request(&log);
         log.renamed(A, "bob", "rob");
-        assert_eq!(log.history(A, "rob", &source), history);
-        // Another URL starts its own history.
-        let other = policy::avatar_url("https://example.com/b", avatars::ORIGINAL_PIXELS).unwrap();
-        log.loaded(A, "rob", &other, at(4), None);
-        assert_eq!(log.history(A, "rob", &other).failure, None);
-        assert_eq!(log.history(A, "rob", &source), ImageReport::default());
+        first.loaded(&source, at(1), Some((LoadError::Status(503), at(3))));
+        let history = log.image_log(A, "rob", URL, false).unwrap();
+        assert_eq!(history.borrow().as_ref().unwrap().attempted, at(2));
+        second.loaded(&source, at(4), None);
+        assert_eq!(history.borrow().as_ref().unwrap().attempted, at(4));
+        assert_eq!(
+            history.borrow().as_ref().unwrap().failure,
+            Some((LoadError::Status(503), at(3)))
+        );
+        assert!(
+            log.image_log(B, "bob", URL, false)
+                .unwrap()
+                .borrow()
+                .is_none()
+        );
         log.step(A, "rob", Route::Ctcp, Step::Gone, at(5));
-        assert!(log.get(A, "rob").is_none());
+        log.answered(A, "rob", Route::Ctcp, Some(URL));
+        late.loaded(&source, at(4), Some((LoadError::Network, at(6))));
+        assert!(
+            log.image_log(A, "rob", URL, false)
+                .unwrap()
+                .borrow()
+                .is_none()
+        );
     }
 
     #[test]

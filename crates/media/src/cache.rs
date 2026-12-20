@@ -320,14 +320,6 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
         }
     }
 
-    /// When `source` last failed and why, while that is how it stands.
-    pub fn failed_at(&self, source: &K) -> Option<(Instant, LoadError)> {
-        match self.records.get(source).map(|record| &record.state) {
-            Some(State::Failed { at, error }) => Some((*at, error.clone())),
-            _ => None,
-        }
-    }
-
     /// When a request will next retry `source`'s transient failure.
     pub fn retry_due(&self, source: &K) -> Option<Instant> {
         match self.records.get(source) {

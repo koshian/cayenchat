@@ -3371,7 +3371,7 @@ impl ChatWindow {
             return;
         }
         let mut pending = false;
-        let windows: Vec<_> = self
+        let shown: Vec<_> = self
             .whois_windows
             .iter()
             .map(|((network, key), handle)| {
@@ -3383,21 +3383,19 @@ impl ChatWindow {
                         )
                     })
                     .unwrap_or_else(|_| (key.clone(), whois::avatar_pixels(1.)));
-                (*handle, *network, nickname, pixels)
-            })
-            .collect();
-        // Before the lookups below, which may retry a failure away.
-        for (_, network, nickname, pixels) in &windows {
-            self.adopt_avatar_failure(*network, nickname, *pixels);
-        }
-        let shown: Vec<_> = windows
-            .into_iter()
-            .map(|(handle, network, nickname, pixels)| {
+                let network = *network;
                 let shown = self
                     .whois_avatar(network, &nickname)
                     .0
                     .filter(|_| self.avatars_shown(network))
-                    .map(|avatar| self.avatars.lookup(&avatar, pixels))
+                    .map(|avatar| {
+                        self.avatars.lookup_for(
+                            None,
+                            &avatar,
+                            pixels,
+                            self.avatar_request(network, &nickname, &avatar),
+                        )
+                    })
                     .unwrap_or(avatars::Shown::None);
                 // Loading keeps the slot empty; no image falls back to the
                 // icon made from the nickname as the server reported it
@@ -3405,19 +3403,14 @@ impl ChatWindow {
                 let (image, default, loading) =
                     whois::slot_contents(shown, || self.avatars.default_sized(&nickname, pixels));
                 pending |= loading;
-                (handle, network, nickname, image, default)
+                (*handle, network, nickname, pixels, image, default)
             })
             .collect();
         // Loads start before they are reported, so they show as under way.
         if pending {
             self.pump_avatars(cx);
         }
-        for (handle, network, nickname, image, default) in shown {
-            let pixels = handle
-                .update(cx, |_, window, _| {
-                    whois::avatar_pixels(window.scale_factor())
-                })
-                .unwrap_or_else(|_| whois::avatar_pixels(1.));
+        for (handle, network, nickname, pixels, image, default) in shown {
             let diagnosis = self.diagnose_avatar(network, &nickname, pixels);
             let can_request = self.peer_avatars_on(network);
             let _ = handle.update(cx, |view, _, cx| {
@@ -7575,6 +7568,7 @@ impl ChatWindow {
     #[allow(clippy::too_many_arguments)] // The row, its pane and its window.
     fn avatar_slot(
         &self,
+        network: NetworkId,
         avatar: Option<Arc<str>>,
         nickname: &str,
         pane: avatars::Pane,
@@ -7592,7 +7586,12 @@ impl ChatWindow {
             .overflow_hidden();
         let pixels = avatars::pixels_for(size, scale_factor);
         let shown = match (&avatar, track_input) {
-            (Some(avatar), true) => self.avatars.lookup_pane(pane, avatar, pixels),
+            (Some(avatar), true) => self.avatars.lookup_for(
+                Some(pane),
+                avatar,
+                pixels,
+                self.avatar_request(network, nickname, avatar),
+            ),
             (Some(_), false) => avatars::Shown::Pending,
             (None, _) => avatars::Shown::None,
         };
