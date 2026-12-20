@@ -4,6 +4,7 @@ pub mod activity;
 pub mod amazon;
 pub mod attachments;
 pub mod avatars;
+mod chat_state;
 pub mod commands;
 pub mod events;
 pub mod groups;
@@ -27,6 +28,7 @@ use cayenchat_model::{
     Message, NativeMessageId, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display,
     names::NameRule,
 };
+pub use chat_state::ChatState;
 pub use commands::Command;
 pub use groups::{
     ChannelGroup, DisplayTree, GroupId, GroupMember, GroupSpec, HeadingMarks, Parent,
@@ -143,23 +145,18 @@ enum ChannelFilter {
 }
 
 pub struct AppState {
-    networks: Vec<Network>,
-    conversations: Vec<Conversation>,
+    chat: ChatState,
     name_rules: HashMap<NetworkId, NameRule>,
     /// What each user interface keeps for itself: selection, unread marks,
     /// notified lines and the join it waits to select (see [`views`]).
     views: BTreeMap<ViewId, ViewState>,
     next_view: u32,
-    active_channels: HashSet<ConversationId>,
     active_servers: HashSet<NetworkId>,
-    statuses: HashMap<NetworkId, ConnectionStatus>,
     server_messages: HashMap<NetworkId, Vec<Message>>,
     /// Server lines that are also shown in the combined log (CTCP requests
     /// and replies), oldest first; the same lines stay in `server_messages`.
     system_messages: VecDeque<(NetworkId, Message)>,
     next_message_sequence: u64,
-    /// The newest [`Conversation::revision`] handed out.
-    log_revision: u64,
     #[cfg(any(test, feature = "test-support"))]
     fixture_next_id: u32,
     /// User avatars per network, tied to message sequences.
@@ -338,8 +335,7 @@ impl AppState {
         channel_ids: Vec<(NetworkId, String, ConversationId)>,
     ) -> Self {
         let mut state = Self {
-            networks: Vec::new(),
-            conversations: Vec::new(),
+            chat: ChatState::default(),
             name_rules: HashMap::new(),
             views: BTreeMap::from([(
                 ViewId::PRIMARY,
@@ -350,13 +346,10 @@ impl AppState {
                 ),
             )]),
             next_view: 1,
-            active_channels: HashSet::new(),
             active_servers: HashSet::new(),
-            statuses: HashMap::new(),
             server_messages: HashMap::new(),
             system_messages: VecDeque::new(),
             next_message_sequence: SEQUENCE_ORIGIN,
-            log_revision: 0,
             #[cfg(any(test, feature = "test-support"))]
             fixture_next_id: 1,
             avatars: avatars::AvatarDirectory::default(),
@@ -377,7 +370,7 @@ impl AppState {
             stream: stream::Hub::default(),
         };
         state.sync_networks_with_ids(&networks, &channel_ids);
-        if let Some(first) = state.conversations.first() {
+        if let Some(first) = state.chat.conversations.first() {
             state.primary_mut().selected = Selection::Channel(first.id);
         }
         state
@@ -400,6 +393,7 @@ impl AppState {
         channel_ids: &[(NetworkId, String, ConversationId)],
     ) -> Vec<ConversationId> {
         let removed_networks: Vec<NetworkId> = self
+            .chat
             .networks
             .iter()
             .map(|network| network.id)
@@ -407,12 +401,18 @@ impl AppState {
             .collect();
         let added: Vec<&NetworkConfig> = networks
             .iter()
-            .filter(|config| !self.networks.iter().any(|network| network.id == config.id))
+            .filter(|config| {
+                !self
+                    .chat
+                    .networks
+                    .iter()
+                    .any(|network| network.id == config.id)
+            })
             .collect();
         let mut removed = Vec::new();
         for id in removed_networks.iter().copied() {
             removed.extend(self.remove_conversations(id));
-            self.statuses.remove(&id);
+            self.chat.statuses.remove(&id);
             self.server_messages.remove(&id);
             self.system_messages.retain(|(network, _)| *network != id);
             self.active_servers.remove(&id);
@@ -428,7 +428,7 @@ impl AppState {
                 group.members.retain(|member| member.network != id);
             }
         }
-        self.networks = networks
+        self.chat.networks = networks
             .iter()
             .map(|config| Network {
                 id: config.id,
@@ -439,7 +439,8 @@ impl AppState {
             self.publish_network_removed(id);
         }
         for config in networks {
-            self.statuses
+            self.chat
+                .statuses
                 .entry(config.id)
                 .or_insert_with(|| ConnectionStatus::Disconnected("Not connected.".into()));
         }
@@ -453,7 +454,7 @@ impl AppState {
         // network too, so it keeps that ID until a JOIN. Rows that cannot be
         // made (the limit) are forgotten by the host.
         for (network, name, id) in channel_ids {
-            if self.networks.iter().any(|known| known.id == *network) {
+            if self.chat.networks.iter().any(|known| known.id == *network) {
                 self.ensure_channel_with_id(*network, name, *id);
             }
         }
@@ -488,7 +489,7 @@ impl AppState {
         network: NetworkId,
         channels: Vec<(String, ConversationId)>,
     ) -> Vec<ConversationId> {
-        if !self.networks.iter().any(|server| server.id == network) {
+        if !self.chat.networks.iter().any(|server| server.id == network) {
             return Vec::new();
         }
         let selected_here: Vec<ViewId> = self
@@ -498,12 +499,14 @@ impl AppState {
             .collect();
         let requested: HashSet<_> = channels.iter().map(|(_, id)| *id).collect();
         let previous_names: HashMap<_, _> = self
+            .chat
             .conversations
             .iter()
             .filter(|conversation| conversation.network == network)
             .map(|conversation| (conversation.id, conversation.name.clone()))
             .collect();
         let removed: Vec<_> = self
+            .chat
             .conversations
             .iter()
             .filter(|conversation| {
@@ -515,6 +518,7 @@ impl AppState {
             self.drop_conversation(id);
         }
         let retained: Vec<_> = self
+            .chat
             .conversations
             .iter()
             .filter(|conversation| conversation.network == network)
@@ -526,11 +530,11 @@ impl AppState {
             self.history_blocks.remove(&id);
             self.remove_older_history(network, id);
             self.resume_points.remove(&id);
-            self.active_channels.remove(&id);
+            self.chat.active_channels.remove(&id);
             // Its log is gone, so are the marks about that log.
             self.forget_in_views(id, network);
-            if let Some(position) = self.conversation_position(id) {
-                let conversation = self.changed_conversation(position);
+            if let Some(position) = self.chat.conversation_position(id) {
+                let conversation = self.chat.changed_conversation(position);
                 conversation.messages.clear();
                 conversation.members.clear();
                 conversation.topic.clear();
@@ -546,7 +550,9 @@ impl AppState {
         self.active_servers.remove(&network);
         // The logs that could show old avatars are gone.
         self.avatars.remove_network(network);
-        self.statuses.insert(network, ConnectionStatus::Connecting);
+        self.chat
+            .statuses
+            .insert(network, ConnectionStatus::Connecting);
         self.publish_network(network);
         let mut first = None;
         for (channel, id) in channels {
@@ -568,6 +574,7 @@ impl AppState {
 
     fn remove_conversations(&mut self, network: NetworkId) -> Vec<ConversationId> {
         let removed: Vec<ConversationId> = self
+            .chat
             .conversations
             .iter()
             .filter(|channel| channel.network == network)
@@ -576,7 +583,8 @@ impl AppState {
         for id in &removed {
             self.publish_removed(*id);
         }
-        self.conversations
+        self.chat
+            .conversations
             .retain(|channel| channel.network != network);
         for id in &removed {
             self.duplicates.remove(id);
@@ -584,7 +592,7 @@ impl AppState {
             self.history_blocks.remove(id);
             self.remove_older_history(network, *id);
             self.resume_points.remove(id);
-            self.active_channels.remove(id);
+            self.chat.active_channels.remove(id);
             self.forget_in_views(*id, network);
         }
         removed
@@ -599,8 +607,9 @@ impl AppState {
                 .position(|server| server.id == network)
                 .unwrap_or(usize::MAX)
         };
-        let networks = &self.networks;
-        self.conversations
+        let networks = &self.chat.networks;
+        self.chat
+            .conversations
             .sort_by_key(|channel| position(channel.network, networks));
     }
 
@@ -608,20 +617,20 @@ impl AppState {
     /// private conversations), as the range they occupy. Each group is
     /// contiguous in `conversations`.
     fn group_range(&self, id: ConversationId) -> Option<std::ops::Range<usize>> {
-        let at = self.conversations.iter().position(|c| c.id == id)?;
+        let at = self.chat.conversations.iter().position(|c| c.id == id)?;
         let (network, private) = (
-            self.conversations[at].network,
-            self.conversations[at].is_private(),
+            self.chat.conversations[at].network,
+            self.chat.conversations[at].is_private(),
         );
         let same = |c: &Conversation| c.network == network && c.is_private() == private;
-        let start = self.conversations[..at]
+        let start = self.chat.conversations[..at]
             .iter()
             .rposition(|c| !same(c))
             .map_or(0, |i| i + 1);
-        let end = self.conversations[at..]
+        let end = self.chat.conversations[at..]
             .iter()
             .position(|c| !same(c))
-            .map_or(self.conversations.len(), |i| at + i);
+            .map_or(self.chat.conversations.len(), |i| at + i);
         Some(start..end)
     }
 
@@ -648,25 +657,31 @@ impl AppState {
         // Channels shown in a group are not in the server's part of the tree.
         let shown: Vec<usize> = range
             .clone()
-            .filter(|&i| tree.parent_of(self.conversations[i].id) == Some(Parent::Server(network)))
+            .filter(|&i| {
+                tree.parent_of(self.chat.conversations[i].id) == Some(Parent::Server(network))
+            })
             .collect();
-        let from_shown = shown.iter().position(|&i| self.conversations[i].id == id)?;
+        let from_shown = shown
+            .iter()
+            .position(|&i| self.chat.conversations[i].id == id)?;
         let last = shown.len() - 1;
         let target = match to {
             MoveTo::Up => shown[from_shown.saturating_sub(1)],
             MoveTo::Down => shown[(from_shown + 1).min(last)],
             MoveTo::First => shown[0],
             MoveTo::Last => shown[last],
-            MoveTo::Place(other) => *shown.iter().find(|&&i| self.conversations[i].id == other)?,
+            MoveTo::Place(other) => *shown
+                .iter()
+                .find(|&&i| self.chat.conversations[i].id == other)?,
         };
         let from = shown[from_shown];
         if target == from {
             return None;
         }
         if from < target {
-            self.conversations[from..=target].rotate_left(1);
+            self.chat.conversations[from..=target].rotate_left(1);
         } else {
-            self.conversations[target..=from].rotate_right(1);
+            self.chat.conversations[target..=from].rotate_right(1);
         }
         if !self.conversation(id)?.is_private() {
             let order = self.merged_channel_order(network);
@@ -680,6 +695,7 @@ impl AppState {
     /// that preceded them.
     fn merged_channel_order(&self, network: NetworkId) -> Vec<String> {
         let mut order: Vec<String> = self
+            .chat
             .conversations
             .iter()
             .filter(|c| c.network == network && !c.is_private())
@@ -747,7 +763,7 @@ impl AppState {
                 .unwrap_or(usize::MAX)
         };
         let new = rank(name);
-        start + self.conversations[start..end].partition_point(|c| rank(&c.name) <= new)
+        start + self.chat.conversations[start..end].partition_point(|c| rank(&c.name) <= new)
     }
 
     fn apply_channel_order(&mut self, network: NetworkId) {
@@ -761,29 +777,35 @@ impl AppState {
                 .unwrap_or(usize::MAX)
         };
         let Some(start) = self
+            .chat
             .conversations
             .iter()
             .position(|c| c.network == network && !c.is_private())
         else {
             return;
         };
-        let end = self.conversations[start..]
+        let end = self.chat.conversations[start..]
             .iter()
             .position(|c| c.network != network || c.is_private())
-            .map_or(self.conversations.len(), |i| start + i);
-        self.conversations[start..end].sort_by_cached_key(|c| rank(&c.name));
+            .map_or(self.chat.conversations.len(), |i| start + i);
+        self.chat.conversations[start..end].sort_by_cached_key(|c| rank(&c.name));
     }
 
     fn repair_selection(&mut self) {
         let first = self
+            .chat
             .networks
             .first()
             .map_or(Selection::None, |network| Selection::Server(network.id));
         for state in self.views.values_mut() {
             let valid = match state.selected {
-                Selection::Server(id) => self.networks.iter().any(|server| server.id == id),
-                Selection::Channel(id) => self.conversations.iter().any(|channel| channel.id == id),
-                Selection::None => self.networks.is_empty(),
+                Selection::Server(id) => self.chat.networks.iter().any(|server| server.id == id),
+                Selection::Channel(id) => self
+                    .chat
+                    .conversations
+                    .iter()
+                    .any(|channel| channel.id == id),
+                Selection::None => self.chat.networks.is_empty(),
             };
             if !valid {
                 state.selected = first;
@@ -792,7 +814,7 @@ impl AppState {
     }
 
     pub fn status(&self, id: NetworkId) -> Option<&ConnectionStatus> {
-        self.statuses.get(&id)
+        self.chat.status(id)
     }
 
     pub fn server_messages(&self, id: NetworkId) -> &[Message] {
@@ -803,8 +825,8 @@ impl AppState {
     }
 
     pub fn set_status(&mut self, id: NetworkId, status: ConnectionStatus) {
-        if self.networks.iter().any(|network| network.id == id) {
-            if self.statuses.get(&id) == Some(&status) {
+        if self.chat.networks.iter().any(|network| network.id == id) {
+            if self.chat.statuses.get(&id) == Some(&status) {
                 return;
             }
             let mut changed = Vec::new();
@@ -812,9 +834,9 @@ impl AppState {
             if status == ConnectionStatus::Online {
                 self.active_servers.insert(id);
                 // Private conversations need no join: usable once registered.
-                for conversation in &self.conversations {
+                for conversation in &self.chat.conversations {
                     if conversation.network == id && conversation.is_private() {
-                        self.active_channels.insert(conversation.id);
+                        self.chat.active_channels.insert(conversation.id);
                         changed.push(conversation.id);
                     }
                 }
@@ -827,11 +849,12 @@ impl AppState {
                 self.older_history_targets
                     .retain(|(owner, _), _| *owner != id);
                 for channel in self
+                    .chat
                     .conversations
                     .iter_mut()
                     .filter(|channel| channel.network == id)
                 {
-                    self.active_channels.remove(&channel.id);
+                    self.chat.active_channels.remove(&channel.id);
                     changed.push(channel.id);
                     // A reply can only come from the connection that ended.
                     self.pending_history.remove(&channel.id);
@@ -844,7 +867,7 @@ impl AppState {
                     channel.mode_label = None;
                 }
             }
-            self.statuses.insert(id, status);
+            self.chat.statuses.insert(id, status);
             self.publish_network(id);
             for conversation in changed {
                 self.publish_conversation(conversation);
@@ -864,6 +887,7 @@ impl AppState {
     /// each log shows where the connection was lost.
     pub fn append_network_activity(&mut self, id: NetworkId, text: &str) {
         let ids: Vec<_> = self
+            .chat
             .conversations
             .iter()
             .filter(|conversation| conversation.network == id)
@@ -881,7 +905,7 @@ impl AppState {
     /// Like [`AppState::append_server_message`], keeping the source's time,
     /// identifier and provenance from `meta`.
     pub fn append_server_message_at(&mut self, id: NetworkId, text: String, meta: MessageMeta) {
-        if !self.networks.iter().any(|network| network.id == id) {
+        if !self.chat.networks.iter().any(|network| network.id == id) {
             return;
         }
         let mut message = new_message("server".into(), text, Line::Text, meta);
@@ -893,7 +917,7 @@ impl AppState {
     /// Adds a system line to `id`'s server log and to the combined log. It
     /// never marks anything unread or notifies.
     pub fn append_system_message(&mut self, id: NetworkId, text: String) {
-        if !self.networks.iter().any(|network| network.id == id) {
+        if !self.chat.networks.iter().any(|network| network.id == id) {
             return;
         }
         let mut message = new_message("server".into(), text, Line::Activity, MessageMeta::live());
@@ -914,7 +938,7 @@ impl AppState {
     /// notifies no one and is not in the combined log. It shares the server
     /// log's retention limit.
     pub fn append_diagnostic_message(&mut self, id: NetworkId, text: String) {
-        if !self.networks.iter().any(|network| network.id == id) {
+        if !self.chat.networks.iter().any(|network| network.id == id) {
             return;
         }
         let mut message = new_message(
@@ -968,7 +992,8 @@ impl AppState {
     /// Convenience lookup for setting up assertions on fixture data only.
     #[cfg(any(test, feature = "test-support"))]
     pub fn channel_id(&self, network: NetworkId, name: &str) -> Option<ConversationId> {
-        self.conversations
+        self.chat
+            .conversations
             .iter()
             .find(|row| {
                 row.network == network
@@ -986,7 +1011,8 @@ impl AppState {
     /// The private conversation with `peer_key` on `network`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn private_id(&self, network: NetworkId, peer_key: &str) -> Option<ConversationId> {
-        self.conversations
+        self.chat
+            .conversations
             .iter()
             .find(|conversation| {
                 conversation.network == network
@@ -1047,21 +1073,22 @@ impl AppState {
             if conversation.network != network || !conversation.is_private() {
                 return None;
             }
-            if let Some(position) = self.conversation_position(id) {
-                let conversation = &mut self.conversations[position];
+            if let Some(position) = self.chat.conversation_position(id) {
+                let conversation = &mut self.chat.conversations[position];
                 if set_private_identity(
                     &mut conversation.kind,
                     &mut conversation.name,
                     peer_key,
                     name,
                 ) {
-                    self.changed_conversation(position);
+                    self.chat.changed_conversation(position);
                     self.publish_conversation(id);
                 }
             }
             return Some(id);
         }
         if self
+            .chat
             .conversations
             .iter()
             .filter(|conversation| conversation.network == network && conversation.is_private())
@@ -1079,7 +1106,7 @@ impl AppState {
             id,
         )?;
         if self.status(network) == Some(&ConnectionStatus::Online) {
-            self.active_channels.insert(id);
+            self.chat.active_channels.insert(id);
         }
         self.publish_conversation_added(id);
         Some(id)
@@ -1101,14 +1128,14 @@ impl AppState {
             && let Some(other) = self.private_id(network, to_key)
             && other != id
         {
-            if let Some(position) = self.conversation_position(id) {
-                self.changed_conversation(position).name = to_name.to_owned();
+            if let Some(position) = self.chat.conversation_position(id) {
+                self.chat.changed_conversation(position).name = to_name.to_owned();
                 self.publish_conversation(id);
             }
             return None;
         }
-        let position = self.conversation_position(id)?;
-        let conversation = self.changed_conversation(position);
+        let position = self.chat.conversation_position(id)?;
+        let conversation = self.chat.changed_conversation(position);
         set_private_identity(
             &mut conversation.kind,
             &mut conversation.name,
@@ -1128,16 +1155,16 @@ impl AppState {
         id: ConversationId,
         to_name: &str,
     ) -> bool {
-        let Some(position) = self.conversation_position(id) else {
+        let Some(position) = self.chat.conversation_position(id) else {
             return false;
         };
-        if self.conversations[position].network != network
-            || !self.conversations[position].is_private()
+        if self.chat.conversations[position].network != network
+            || !self.chat.conversations[position].is_private()
         {
             return false;
         }
         let to_key = self.name_rule(network).fold(to_name);
-        let conversation = self.changed_conversation(position);
+        let conversation = self.chat.changed_conversation(position);
         set_private_identity(
             &mut conversation.kind,
             &mut conversation.name,
@@ -1176,17 +1203,17 @@ impl AppState {
     /// Takes conversation `id` and the state kept for it away; selects its
     /// server when it was selected. Whether it existed.
     fn drop_conversation(&mut self, id: ConversationId) -> bool {
-        let Some(index) = self.conversations.iter().position(|c| c.id == id) else {
+        let Some(index) = self.chat.conversations.iter().position(|c| c.id == id) else {
             return false;
         };
-        let network = self.conversations.remove(index).network;
+        let network = self.chat.conversations.remove(index).network;
         self.publish_removed(id);
         self.duplicates.remove(&id);
         self.pending_history.remove(&id);
         self.history_blocks.remove(&id);
         self.remove_older_history(network, id);
         self.resume_points.remove(&id);
-        self.active_channels.remove(&id);
+        self.chat.active_channels.remove(&id);
         self.forget_in_views(id, network);
         true
     }
@@ -1237,7 +1264,7 @@ impl AppState {
     /// Marks conversation `id` highlighted until it is selected.
     /// Every view that is not showing it marks it.
     pub fn highlight(&mut self, id: ConversationId) {
-        if self.conversations.iter().any(|c| c.id == id) {
+        if self.chat.conversations.iter().any(|c| c.id == id) {
             for state in self.views.values_mut() {
                 if state.selected != Selection::Channel(id) {
                     state.highlighted.insert(id);
@@ -1278,14 +1305,16 @@ impl AppState {
         name: &str,
         id: ConversationId,
     ) -> Option<ConversationId> {
-        if !self.networks.iter().any(|server| server.id == network)
+        if !self.chat.networks.iter().any(|server| server.id == network)
             || self
+                .chat
                 .conversations
                 .iter()
                 .filter(|channel| channel.network == network)
                 .count()
                 >= MAX_CONVERSATIONS_PER_NETWORK
             || self
+                .chat
                 .conversations
                 .iter()
                 .any(|conversation| conversation.id == id)
@@ -1298,32 +1327,40 @@ impl AppState {
         }
         let private = kind != ConversationKind::Channel;
         let index = self
+            .chat
             .conversations
             .iter()
             .rposition(|c| c.network == network && (private || !c.is_private()))
             .map(|index| index + 1)
             .or_else(|| {
                 // A network's first channel goes before its private ones.
-                self.conversations.iter().position(|c| c.network == network)
+                self.chat
+                    .conversations
+                    .iter()
+                    .position(|c| c.network == network)
             })
             .unwrap_or_else(|| {
                 let order = self
+                    .chat
                     .networks
                     .iter()
                     .position(|server| server.id == network)
                     .unwrap_or(usize::MAX);
-                self.conversations
+                self.chat
+                    .conversations
                     .iter()
                     .position(|channel| {
-                        self.networks
+                        self.chat
+                            .networks
                             .iter()
                             .position(|server| server.id == channel.network)
                             .unwrap_or(usize::MAX)
                             > order
                     })
-                    .unwrap_or(self.conversations.len())
+                    .unwrap_or(self.chat.conversations.len())
             });
         let index = match self
+            .chat
             .conversations
             .iter()
             .position(|c| c.network == network && !c.is_private())
@@ -1331,7 +1368,7 @@ impl AppState {
             Some(start) if !private => self.channel_slot(network, name, start, index),
             _ => index,
         };
-        self.conversations.insert(
+        self.chat.conversations.insert(
             index,
             Conversation {
                 id,
@@ -1364,7 +1401,7 @@ impl AppState {
         }) {
             return false;
         }
-        if self.active_channels.insert(id) {
+        if self.chat.active_channels.insert(id) {
             if let Some(channel) = self.conversation_mut(id) {
                 channel.mode_label = None;
             }
@@ -1390,7 +1427,7 @@ impl AppState {
         label: &str,
     ) {
         if self.channel_is(network, id)
-            && self.active_channels.contains(&id)
+            && self.chat.active_channels.contains(&id)
             && let Some(channel) = self.conversation_mut(id)
         {
             channel.mode_label = Some(label.to_owned());
@@ -1404,10 +1441,10 @@ impl AppState {
         // A CASEMAPPING change can make multiple rows share an index key.
         // Resolve only among joined rows so an exact but unjoined row cannot
         // shadow the channel the server actually removed us from.
-        let joined = self.conversations.iter().filter(|conversation| {
+        let joined = self.chat.conversations.iter().filter(|conversation| {
             conversation.network == network
                 && conversation.kind == ConversationKind::Channel
-                && self.active_channels.contains(&conversation.id)
+                && self.chat.active_channels.contains(&conversation.id)
                 && rule.same(&conversation.name, name)
         });
         let exact = joined
@@ -1425,10 +1462,10 @@ impl AppState {
     }
 
     pub fn parted_channel_for(&mut self, network: NetworkId, id: ConversationId) -> bool {
-        if !self.channel_is(network, id) || !self.active_channels.contains(&id) {
+        if !self.channel_is(network, id) || !self.chat.active_channels.contains(&id) {
             return false;
         }
-        self.active_channels.remove(&id);
+        self.chat.active_channels.remove(&id);
         // A page asked for while joined is not accepted after leaving,
         // and a channel left on purpose has nothing to recover.
         self.remove_older_history(network, id);
@@ -1727,10 +1764,10 @@ impl AppState {
         kind: Kind,
         meta: MessageMeta,
     ) -> bool {
-        let Some((position, index)) = self.line_position(id, sequence) else {
+        let Some((position, index)) = self.chat.line_position(id, sequence) else {
             return false;
         };
-        let message = &mut self.changed_conversation(position).messages[index];
+        let message = &mut self.chat.changed_conversation(position).messages[index];
         if let Some(text) = text {
             let text = display::neutralize_bidi_owned(text);
             message.text = if kind.is_notice() {
@@ -1761,38 +1798,12 @@ impl AppState {
 
     /// Marks our message `sequence` of conversation `id` as not delivered.
     pub fn fail_message(&mut self, id: ConversationId, sequence: u64) {
-        if let Some((position, index)) = self.line_position(id, sequence)
-            && !self.conversations[position].messages[index].delivery_failed
+        if let Some((position, index)) = self.chat.line_position(id, sequence)
+            && !self.chat.conversations[position].messages[index].delivery_failed
         {
-            self.changed_conversation(position).messages[index].delivery_failed = true;
+            self.chat.changed_conversation(position).messages[index].delivery_failed = true;
             self.publish_lines(id, sequence, sequence.saturating_add(1), false);
         }
-    }
-
-    fn conversation_position(&self, id: ConversationId) -> Option<usize> {
-        self.conversations
-            .iter()
-            .position(|conversation| conversation.id == id)
-    }
-
-    /// Where the line `sequence` of conversation `id` is: the conversation's
-    /// and the message's index.
-    fn line_position(&self, id: ConversationId, sequence: u64) -> Option<(usize, usize)> {
-        let position = self.conversation_position(id)?;
-        let index = self.conversations[position]
-            .messages
-            .binary_search_by_key(&sequence, |message| message.sequence)
-            .ok()?;
-        Some((position, index))
-    }
-
-    /// The conversation at `position`, marked as changed in its name or lines
-    /// ([`Conversation::revision`]). Every such change goes through here.
-    fn changed_conversation(&mut self, position: usize) -> &mut Conversation {
-        self.log_revision += 1;
-        let conversation = &mut self.conversations[position];
-        conversation.revision = self.log_revision;
-        conversation
     }
 
     /// Appends to a conversation's bounded log unless its duplicate filter
@@ -1800,6 +1811,7 @@ impl AppState {
     /// sequence.
     fn append_to_conversation(&mut self, id: ConversationId, mut message: Message) -> bool {
         let Some(position) = self
+            .chat
             .conversations
             .iter()
             .position(|conversation| conversation.id == id)
@@ -1813,7 +1825,10 @@ impl AppState {
         }
         message.sequence = self.next_sequence();
         let sequence = message.sequence;
-        let trimmed = push_bounded(&mut self.changed_conversation(position).messages, message);
+        let trimmed = push_bounded(
+            &mut self.chat.changed_conversation(position).messages,
+            message,
+        );
         self.publish_lines(id, sequence, sequence.saturating_add(1), trimmed);
         if trimmed {
             self.prune_attention(id);
@@ -1948,12 +1963,12 @@ impl AppState {
     /// channels this session joined are dropped. Channels not joined are
     /// left alone (the session ended before rejoining them).
     fn cut_off_channels(&mut self, network: NetworkId, could_page: bool) {
-        for position in 0..self.conversations.len() {
-            let conversation = &self.conversations[position];
+        for position in 0..self.chat.conversations.len() {
+            let conversation = &self.chat.conversations[position];
             let id = conversation.id;
             if conversation.network != network
                 || conversation.is_private()
-                || !self.active_channels.contains(&id)
+                || !self.chat.active_channels.contains(&id)
             {
                 continue;
             }
@@ -1985,7 +2000,8 @@ impl AppState {
     /// Conversations of `network` to resume on its next connection (see
     /// [`HistoryResume`]).
     pub fn history_resume(&self, network: NetworkId) -> Vec<HistoryResume> {
-        self.conversations
+        self.chat
+            .conversations
             .iter()
             .filter(|conversation| conversation.network == network)
             .filter_map(|conversation| {
@@ -2153,7 +2169,7 @@ impl AppState {
         attention: bool,
     ) {
         let sequence = message.sequence;
-        let messages = &mut self.changed_conversation(position).messages;
+        let messages = &mut self.chat.changed_conversation(position).messages;
         replace_lines(messages, sequence, sequence, [message]);
         let trimmed = trim_retained(messages);
         if attention {
@@ -2180,7 +2196,7 @@ impl AppState {
         end: u64,
         note: Option<Message>,
     ) -> usize {
-        let messages = &mut self.conversations[position].messages;
+        let messages = &mut self.chat.conversations[position].messages;
         let arrived = replace_lines(messages, first, end, []);
         let order = server_time_order(arrived.iter().map(|message| message.timestamp));
         let shift = usize::from(note.is_some());
@@ -2220,10 +2236,10 @@ impl AppState {
                     }
                 });
             }
-            self.changed_conversation(position);
+            self.chat.changed_conversation(position);
         }
         replace_lines(
-            &mut self.conversations[position].messages,
+            &mut self.chat.conversations[position].messages,
             first,
             first,
             block,
@@ -2234,7 +2250,7 @@ impl AppState {
     /// Whether `network`'s backend can page back through history now (IRC:
     /// registered with `draft/chathistory`). Disconnecting turns it off.
     pub fn set_history_paging(&mut self, network: NetworkId, available: bool) {
-        if available && self.networks.iter().any(|server| server.id == network) {
+        if available && self.chat.networks.iter().any(|server| server.id == network) {
             self.history_paging.insert(network);
         } else {
             self.history_paging.remove(&network);
@@ -2256,7 +2272,7 @@ impl AppState {
         let state = self.older_history.get(&id).copied().unwrap_or_default();
         if !self.history_paging.contains(&network)
             || conversation.is_private()
-            || !self.active_channels.contains(&id)
+            || !self.chat.active_channels.contains(&id)
             || self.pending_history.contains_key(&id)
             || state.in_flight.is_some()
             || state.finished
@@ -2350,7 +2366,7 @@ impl AppState {
         {
             return false;
         }
-        let Some(position) = self.conversations.iter().position(|c| c.id == id) else {
+        let Some(position) = self.chat.conversations.iter().position(|c| c.id == id) else {
             return false;
         };
         if !self
@@ -2365,7 +2381,7 @@ impl AppState {
             // received recently. Neither grows: older lines are not
             // recorded in the conversation's filter, which is kept for
             // what arrives live.
-            let messages = &self.conversations[position].messages;
+            let messages = &self.chat.conversations[position].messages;
             let mut near_top = DuplicateFilter::default();
             for message in messages[..messages.len().min(OLDER_PAGE_OVERLAP_WINDOW)]
                 .iter()
@@ -2437,7 +2453,7 @@ impl AppState {
         let mut added = 0;
         if let Some(block) = self.history_blocks.remove(&id)
             && block.request == request
-            && let Some(position) = self.conversations.iter().position(|c| c.id == id)
+            && let Some(position) = self.chat.conversations.iter().position(|c| c.id == id)
         {
             let end = block.start + HISTORY_RESERVE as u64;
             added = self.settle_block(id, position, block.start, end, None);
@@ -2502,22 +2518,27 @@ impl AppState {
         &self.avatars
     }
 
+    /// The host's current values. Borrowing them opens no subscription.
+    pub fn chat(&self) -> &ChatState {
+        &self.chat
+    }
+
     pub fn networks(&self) -> &[Network] {
-        &self.networks
+        self.chat.networks()
     }
 
     pub fn conversations(&self) -> &[Conversation] {
-        &self.conversations
+        self.chat.conversations()
     }
 
     pub fn conversation(&self, id: ConversationId) -> Option<&Conversation> {
-        self.conversations.iter().find(|c| c.id == id)
+        self.chat.conversation(id)
     }
 
     /// For what no log shows (members, topic, modes); a change of the name or
-    /// lines goes through [`Self::changed_conversation`].
+    /// lines goes through `ChatState::changed_conversation`.
     fn conversation_mut(&mut self, id: ConversationId) -> Option<&mut Conversation> {
-        self.conversations.iter_mut().find(|c| c.id == id)
+        self.chat.conversations.iter_mut().find(|c| c.id == id)
     }
 
     /// The selection of the primary view.
@@ -2546,7 +2567,8 @@ impl AppState {
             Selection::None => return None,
         };
         Some(
-            self.networks
+            self.chat
+                .networks
                 .iter()
                 .find(|network| network.id == id)
                 .expect("selected network exists"),
@@ -2570,12 +2592,17 @@ impl AppState {
     }
 
     pub fn is_active_channel(&self, id: ConversationId) -> bool {
-        self.active_channels.contains(&id)
+        self.chat.is_active_channel(id)
     }
 
     /// Marks conversation `id` unread in every view that is not showing it.
     pub fn mark_unread(&mut self, id: ConversationId) {
-        if self.conversations.iter().any(|channel| channel.id == id) {
+        if self
+            .chat
+            .conversations
+            .iter()
+            .any(|channel| channel.id == id)
+        {
             for state in self.views.values_mut() {
                 if state.selected != Selection::Channel(id) {
                     state.unread.insert(id);
@@ -2585,7 +2612,12 @@ impl AppState {
     }
 
     pub(crate) fn select_channel(&mut self, view: ViewId, id: ConversationId) {
-        if !self.conversations.iter().any(|channel| channel.id == id) {
+        if !self
+            .chat
+            .conversations
+            .iter()
+            .any(|channel| channel.id == id)
+        {
             return;
         }
         let Some(state) = self.views.get_mut(&view) else {
@@ -2602,7 +2634,7 @@ impl AppState {
     }
 
     pub(crate) fn select_server(&mut self, view: ViewId, id: NetworkId) {
-        if !self.networks.iter().any(|server| server.id == id) {
+        if !self.chat.networks.iter().any(|server| server.id == id) {
             return;
         }
         let Some(state) = self.views.get_mut(&view) else {
@@ -2657,7 +2689,7 @@ impl AppState {
             let id = order[index];
             let matches = match filter {
                 ChannelFilter::All => true,
-                ChannelFilter::Active => self.active_channels.contains(&id),
+                ChannelFilter::Active => self.chat.active_channels.contains(&id),
                 ChannelFilter::Unread => self.is_unread_in(view, id),
             };
             if matches {
@@ -2690,7 +2722,7 @@ impl AppState {
         };
         let Some(current) = current_parent.and_then(|p| headings.iter().position(|h| *h == p))
         else {
-            if let Some(first) = self.networks.first().map(|network| network.id) {
+            if let Some(first) = self.chat.networks.first().map(|network| network.id) {
                 self.select_server(view, first);
             }
             return;
@@ -2714,7 +2746,7 @@ impl AppState {
                     let target = tree
                         .children(Parent::Group(id))
                         .iter()
-                        .find(|c| !active_only || self.active_channels.contains(c))
+                        .find(|c| !active_only || self.chat.active_channels.contains(c))
                         .copied();
                     if let Some(target) = target {
                         self.select_channel(view, target);

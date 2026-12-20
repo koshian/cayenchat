@@ -159,7 +159,7 @@ impl AppState {
             let members = spec
                 .members
                 .into_iter()
-                .filter(|m| self.networks.iter().any(|n| n.id == m.network))
+                .filter(|m| self.chat.networks.iter().any(|n| n.id == m.network))
                 .collect();
             let id = self.new_group_id();
             self.groups.push(ChannelGroup {
@@ -250,6 +250,7 @@ impl AppState {
         let mut grouped = HashSet::new();
         if self.any_grouped() {
             let index: HashMap<(NetworkId, String), ConversationId> = self
+                .chat
                 .conversations
                 .iter()
                 .filter(|c| !c.is_private())
@@ -270,8 +271,9 @@ impl AppState {
         } else {
             tree.groups = self.groups.iter().map(|g| (g.id, Vec::new())).collect();
         }
-        for network in &self.networks {
+        for network in &self.chat.networks {
             let children = self
+                .chat
                 .conversations
                 .iter()
                 .filter(|c| c.network == network.id && !grouped.contains(&c.id))
@@ -294,6 +296,7 @@ impl AppState {
         match group {
             Some(at) => Some(Parent::Group(self.groups[at].id)),
             None => self
+                .chat
                 .networks
                 .iter()
                 .any(|n| n.id == conversation.network)
@@ -420,13 +423,13 @@ impl AppState {
                     return false;
                 }
                 self.return_to_server(id);
-                let from = self.conversations.iter().position(|c| c.id == id);
-                let to = self.conversations.iter().position(|c| c.id == other);
+                let from = self.chat.conversations.iter().position(|c| c.id == id);
+                let to = self.chat.conversations.iter().position(|c| c.id == other);
                 if let (Some(from), Some(to)) = (from, to) {
-                    let conversation = self.conversations.remove(from);
+                    let conversation = self.chat.conversations.remove(from);
                     let at = if from < to { to - 1 } else { to };
-                    self.conversations.insert(at, conversation);
-                    let network = self.conversations[at].network;
+                    self.chat.conversations.insert(at, conversation);
+                    let network = self.chat.conversations[at].network;
                     let order = self.merged_channel_order(network);
                     self.store_channel_order(network, order);
                 }

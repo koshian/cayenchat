@@ -191,7 +191,7 @@ impl AppState {
                 }
             }
             Command::SelectServerAt(index) => {
-                if let Some(id) = self.networks.get(index).map(|server| server.id) {
+                if let Some(id) = self.chat.networks.get(index).map(|server| server.id) {
                     self.select_server(view, id);
                 }
             }

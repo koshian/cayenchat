@@ -88,8 +88,8 @@ fn mock() -> AppState {
             Provenance::Live,
         );
     }
-    state.active_channels = state.conversations.iter().map(|c| c.id).collect();
-    state.active_servers = state.networks.iter().map(|n| n.id).collect();
+    state.chat.active_channels = state.conversations().iter().map(|c| c.id).collect();
+    state.active_servers = state.networks().iter().map(|n| n.id).collect();
     state.primary_mut().unread = HashSet::from([ConversationId(2), ConversationId(4)]);
     state
 }
@@ -241,7 +241,7 @@ fn unread_navigation_consumes_unread_and_skips_read_channels() {
 #[test]
 fn previous_selection_toggles_and_active_navigation_filters() {
     let mut state = mock();
-    state.active_channels.remove(&ConversationId(2));
+    state.chat.active_channels.remove(&ConversationId(2));
     state.dispatch(Command::NextActiveChannel);
     assert_eq!(state.selection(), Selection::Channel(ConversationId(3)));
     state.dispatch(Command::PreviousSelectedChannel);
@@ -319,7 +319,7 @@ fn live_events_update_channel_roster_unread_and_connection_state() {
         state.status(NetworkId(1)),
         Some(&ConnectionStatus::Disconnected("closed".into()))
     );
-    assert!(state.active_channels.is_empty());
+    assert!(state.chat.active_channels.is_empty());
     assert!(state.selected_channel().unwrap().members.is_empty());
 }
 
@@ -361,7 +361,7 @@ fn channel_messages_keep_arrival_order_across_channels() {
 #[test]
 fn highlights_mark_unselected_channels_until_selected() {
     let mut state = live_state("irc.example".into(), vec!["#a".into(), "#b".into()]);
-    let (a, b) = (state.conversations[0].id, state.conversations[1].id);
+    let (a, b) = (state.conversations()[0].id, state.conversations()[1].id);
     state.dispatch(Command::SelectChannel(a));
     state.mark_highlighted(NetworkId(1), "#a");
     state.mark_highlighted(NetworkId(1), "#b");
@@ -506,13 +506,13 @@ fn a_folded_part_clears_only_a_unique_joined_row() {
     state.set_name_rule(network, BRACKETS);
 
     assert_eq!(state.parted_channel(network, "#ROOM{"), None);
-    assert!(state.active_channels.contains(&square));
-    assert!(state.active_channels.contains(&curly));
+    assert!(state.is_active_channel(square));
+    assert!(state.is_active_channel(curly));
 
     // An identical spelling is the exact row.
     assert_eq!(state.parted_channel(network, "#room{"), Some(curly));
-    assert!(state.active_channels.contains(&square));
-    assert!(!state.active_channels.contains(&curly));
+    assert!(state.is_active_channel(square));
+    assert!(!state.is_active_channel(curly));
 
     // Only one is joined now, so the folded match is unique.
     assert_eq!(state.parted_channel(network, "#ROOM{"), Some(square));
@@ -1937,6 +1937,69 @@ fn history_lines_flagged_for_attention_are_visited_at_their_own_place() {
 }
 
 #[test]
+fn subscribed_lines_track_history_and_corrections_without_exposing_accounts() {
+    let (mut state, _, id) = paging_channel();
+    let account = cayenchat_model::ServicesAccount::new("alice").unwrap();
+    let append = |state: &mut AppState| {
+        let mut meta = MessageMeta::live();
+        meta.account = Some(account.clone());
+        assert!(state.append_conversation_message(
+            id,
+            "alice",
+            "same",
+            Kind::Message,
+            meta,
+            Unread::Leave,
+        ));
+    };
+    append(&mut state);
+    let sub = state
+        .subscribe(&stream::Scope {
+            detail: vec![id],
+            lines: stream::MAX_SYNC_LINES,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut received = ChatState::default();
+    let mut sync = stream::ChatStateSync::default();
+    let mut check = |state: &mut AppState| {
+        for item in state.poll_subscription(sub, usize::MAX).unwrap() {
+            sync.feed(&mut received, sub, item);
+        }
+        let host = &state.chat().conversation(id).unwrap().messages;
+        let lines = received.lines(id).unwrap();
+        assert_eq!(lines.len(), host.len());
+        for (line, original) in lines.iter().zip(host) {
+            assert_eq!(line.sequence, original.sequence);
+            assert_eq!(line.text, original.text);
+            assert_eq!(line.sender, original.sender);
+            assert_eq!(line.time, original.time);
+            assert_eq!(line.action, original.action);
+            assert_eq!(line.account, None);
+        }
+        assert_eq!(host.last().unwrap().account.as_ref(), Some(&account));
+    };
+    check(&mut state);
+    append(&mut state);
+    let last = state.last_message_sequence();
+    check(&mut state);
+    let request = state.request_older_history(id).unwrap();
+    assert_eq!(
+        state.insert_older_history(id, request.request, page(400..403), false),
+        3
+    );
+    check(&mut state);
+    assert!(state.confirm_message(
+        id,
+        last,
+        Some("corrected".into()),
+        Kind::Action,
+        MessageMeta::live()
+    ));
+    check(&mut state);
+}
+
+#[test]
 fn older_pages_refer_to_the_oldest_line_and_go_before_everything() {
     let (mut state, network, id) = paging_channel();
     let before: Vec<u64> = state.conversations()[0]
@@ -2991,11 +3054,11 @@ fn server_cycle_enters_a_collapsed_group() {
 fn active_server_cycle_needs_an_active_channel_in_a_group() {
     let (mut state, _) = grouped_mock();
     state.dispatch(Command::SelectServer(NetworkId(2)));
-    state.active_channels = HashSet::from([ConversationId(2)]);
+    state.chat.active_channels = HashSet::from([ConversationId(2)]);
     state.dispatch(Command::NextActiveServer);
     assert_eq!(state.selection(), Selection::Channel(ConversationId(2)));
     // No active channel in the group: it is passed over.
-    state.active_channels.clear();
+    state.chat.active_channels.clear();
     state.dispatch(Command::SelectServer(NetworkId(2)));
     state.dispatch(Command::NextActiveServer);
     assert_eq!(state.selection(), Selection::Server(NetworkId(1)));
