@@ -2299,6 +2299,82 @@ mod tests {
     }
 
     #[test]
+    fn ordering_an_older_page_never_hands_a_sequence_to_another_line() {
+        let line = |millis: u64| crate::timeline::TimelineLine {
+            sender: "bob".into(),
+            text: millis.to_string(),
+            notice: false,
+            action: false,
+            attention: millis == 300,
+            meta: MessageMeta {
+                server_time: Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(millis)),
+                native_id: cayenchat_model::NativeMessageId::new(&format!("m{millis}")),
+                ..MessageMeta::live()
+            },
+        };
+        let shown = |replica: &Receiver| -> Vec<(u64, String)> {
+            replica
+                .chat
+                .lines(CHANNEL)
+                .unwrap()
+                .iter()
+                .map(|line| (line.sequence, line.text.clone()))
+                .collect()
+        };
+        // Out of server-time order, then in it.
+        for (arrivals, reordered) in [([300, 100, 200], true), ([100, 200, 300], false)] {
+            let mut state = state();
+            state.set_history_paging(NETWORK, true);
+            state.joined_channel(NETWORK, "#room");
+            state.history_requested(NETWORK, "#room");
+            state.insert_channel_history(NETWORK, "#room", vec![line(500)]);
+            let subscription = state
+                .subscribe(&Scope {
+                    detail: vec![CHANNEL],
+                    lines: MAX_SYNC_LINES,
+                    ..Scope::default()
+                })
+                .unwrap();
+            let mut replica = Receiver::default();
+            drain(&mut state, subscription, &mut replica);
+            let request = state.request_older_history(CHANNEL).unwrap().request;
+            for millis in arrivals {
+                assert!(state.push_older_history_line(CHANNEL, request, line(millis)));
+            }
+            drain(&mut state, subscription, &mut replica);
+            let during = shown(&replica);
+
+            state.finish_older_history(CHANNEL, request, false);
+            drain(&mut state, subscription, &mut replica);
+            let after = shown(&replica);
+
+            let texts: Vec<&str> = after.iter().map(|(_, text)| text.as_str()).collect();
+            assert_eq!(texts, ["100", "200", "300", "500"]);
+            assert!(after.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            for (sequence, text) in &during {
+                assert!(
+                    after.iter().all(|(s, t)| s != sequence || t == text),
+                    "{sequence} named {text}, then another line"
+                );
+            }
+            assert_eq!(during == after, !reordered);
+            let host: Vec<(u64, String)> = state.conversations()[0]
+                .messages
+                .iter()
+                .map(|line| (line.sequence, line.text.clone()))
+                .collect();
+            assert_eq!(after, host);
+            let noted: Vec<u64> = state
+                .primary_mut()
+                .attention
+                .iter()
+                .map(|&(_, sequence)| sequence)
+                .collect();
+            assert_eq!(noted, [after[2].0], "the notified line is still 300");
+        }
+    }
+
+    #[test]
     fn detail_scope_reports_conversations_beyond_its_limit() {
         let mut state = crate::AppState::with_networks(vec![NetworkConfig {
             id: NETWORK,

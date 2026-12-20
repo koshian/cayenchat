@@ -2524,8 +2524,8 @@ respective backends. `model::Message` is what the logs render and knows no
 protocol:
 
 - `sequence` (`u64`) is the application's identity for a message and its
-  order key: unique for the run, never reused, assigned when the message is
-  added. Conversation and server logs keep arrival order and are never
+  order key: unique for the run, never reused (a sequence never names another
+  line), assigned when the message is added. Conversation and server logs keep arrival order and are never
   re-sorted by timestamp; `LogList`, previews and avatar occupancy key on
   it (the combined log's `LogList` keys on `(ordered_at, sequence)`). Ordinary messages count up from 2^62; older history pages, which go
   before everything a conversation holds, count down from it (see Channel
@@ -2859,7 +2859,12 @@ conversation's own filter (checked, not recorded, so paging does not push
 out the keys live traffic needs). The rest is inserted line by line as it
 arrives into a block of 256 sequences taken below everything the log holds
 when the page's first line arrives; at the end the block is ordered by
-server time (see the principle above). Nothing outside the page moves, is
+server time (see the principle above). If that moves any line (a server
+sending out of order), the whole page takes a new block of 256 sequences
+below the first one, so a sequence held from before names the same line or
+none, never another one; notified lines follow, and a reading position,
+selection or preview held on a line of that page is not carried over. In
+order, the sequences stay. Nothing outside the page moves, is
 renumbered or re-sorted, and live lines arriving meanwhile stay at the
 bottom. When the log would hold 2,000 lines the page stops being added
 (lines arriving later are dropped); paging resumes once live traffic trims

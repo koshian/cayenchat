@@ -233,7 +233,8 @@ pub struct HistoryResume {
 
 /// The sequences an older page fills as its lines arrive:
 /// `start..start + HISTORY_RESERVE`, set aside when its first line arrived.
-/// When the page ends, the lines inside are put in server-time order and
+/// When the page ends, the lines inside are put in server-time order (under
+/// new sequences if that moves any, see `AppState::settle_block`) and
 /// nothing outside moves.
 #[derive(Debug)]
 struct HistoryBlock {
@@ -2185,56 +2186,41 @@ impl AppState {
     /// server-time order, keeping lines of equal time in arrival order. A
     /// line without a time counts as having its predecessor's time (one at
     /// the start has none and stays before every timed line), so it stays
-    /// where it arrived relative to it. The sequences of the block are
-    /// handed out again in the new order; nothing outside the block moves.
-    /// `note` goes first. Returns how many lines the block holds.
-    fn settle_block(
-        &mut self,
-        id: ConversationId,
-        position: usize,
-        first: u64,
-        end: u64,
-        note: Option<Message>,
-    ) -> usize {
+    /// where it arrived relative to it. A sequence never names another
+    /// line, so when the order changes the whole block takes new sequences
+    /// below every one given out; nothing outside the block moves.
+    /// Publishes the block and returns how many lines it holds.
+    fn settle_block(&mut self, id: ConversationId, position: usize, first: u64, end: u64) -> usize {
         let messages = &mut self.chat.conversations[position].messages;
         let arrived = replace_lines(messages, first, end, []);
         let order = server_time_order(arrived.iter().map(|message| message.timestamp));
-        let shift = usize::from(note.is_some());
-        let reordered = shift == 1 || order.iter().enumerate().any(|(at, &from)| at != from);
+        let reordered = order.iter().enumerate().any(|(at, &from)| at != from);
         let old: Vec<u64> = arrived.iter().map(|message| message.sequence).collect();
         let mut slots: Vec<Option<Message>> = arrived.into_iter().map(Some).collect();
-        let mut block: Vec<Message> = note.into_iter().collect();
-        block.extend(
-            order
-                .iter()
-                .map(|&index| slots[index].take().expect("each line once")),
-        );
-        block.truncate((end - first) as usize);
-        for (offset, message) in block.iter_mut().enumerate() {
-            message.sequence = first + offset as u64;
-        }
+        let mut block: Vec<Message> = order
+            .iter()
+            .map(|&index| slots[index].take().expect("each line once"))
+            .collect();
         let added = block.len();
+        let mut start = first;
         if reordered {
-            // Where each arrived line went; lines cut off the end are gone.
-            let mut moved = HashMap::new();
-            for (at, &from) in order.iter().enumerate() {
-                let to = at + shift;
-                moved.insert(old[from], (to < added).then(|| first + to as u64));
+            start = self.reserve_older_block();
+            for (message, sequence) in block.iter_mut().zip(start..) {
+                message.sequence = sequence;
             }
+            let moved: HashMap<u64, u64> = order
+                .iter()
+                .zip(&block)
+                .map(|(&from, message)| (old[from], message.sequence))
+                .collect();
             for state in self.views.values_mut() {
-                state.attention.retain_mut(|(conversation, sequence)| {
-                    if *conversation != id || !(first..end).contains(sequence) {
-                        return true;
+                for (conversation, sequence) in &mut state.attention {
+                    if *conversation == id
+                        && let Some(&to) = moved.get(sequence)
+                    {
+                        *sequence = to;
                     }
-                    match moved.get(sequence) {
-                        Some(Some(to)) => {
-                            *sequence = *to;
-                            true
-                        }
-                        Some(None) => false,
-                        None => true,
-                    }
-                });
+                }
             }
             self.chat.changed_conversation(position);
         }
@@ -2244,7 +2230,15 @@ impl AppState {
             first,
             block,
         );
+        // From `start` to `end`: the old sequences go from every copy.
+        self.publish_lines(id, start, end, false);
         added
+    }
+
+    /// Sets aside the sequences of one older page, below all given out.
+    fn reserve_older_block(&mut self) -> u64 {
+        self.older_sequence_floor -= HISTORY_RESERVE as u64;
+        self.older_sequence_floor
     }
 
     /// Whether `network`'s backend can page back through history now (IRC:
@@ -2389,17 +2383,15 @@ impl AppState {
             {
                 near_top.admit(message);
             }
-            let start = self.older_sequence_floor - HISTORY_RESERVE as u64;
-            self.older_sequence_floor = start;
+            let room = MAX_RETAINED.saturating_sub(messages.len());
+            let start = self.reserve_older_block();
             self.history_blocks.insert(
                 id,
                 HistoryBlock {
                     start,
                     next: start,
                     request,
-                    room: MAX_RETAINED
-                        .saturating_sub(messages.len())
-                        .min(HISTORY_RESERVE),
+                    room: room.min(HISTORY_RESERVE),
                     near_top,
                 },
             );
@@ -2427,8 +2419,10 @@ impl AppState {
     /// The answer to older-history request `request` for conversation `id`
     /// ended: the page's lines are put in server-time order among
     /// themselves (see [`AppState::settle_block`]) and the request is over.
-    /// Returns how many lines the page added. `beginning` says the source
-    /// has nothing older; a page that adds nothing new ends paging as well,
+    /// A line that arrived out of that order gets a new sequence, so a
+    /// reader holding one finds its own line or none. Returns how many lines
+    /// the page added. `beginning` says the source has nothing older; a page
+    /// that adds nothing new ends paging as well,
     /// so the same request is not repeated. An answer to another request
     /// changes nothing.
     pub fn finish_older_history(
@@ -2456,8 +2450,7 @@ impl AppState {
             && let Some(position) = self.chat.conversations.iter().position(|c| c.id == id)
         {
             let end = block.start + HISTORY_RESERVE as u64;
-            added = self.settle_block(id, position, block.start, end, None);
-            self.publish_lines(id, block.start, end, false);
+            added = self.settle_block(id, position, block.start, end);
         }
         if beginning || added == 0 {
             self.older_history.insert(
