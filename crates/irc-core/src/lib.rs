@@ -4033,6 +4033,7 @@ impl Worker {
         }
         let handled = self.ctcp.request(
             self.isupport.casemapping,
+            &self.current_nick,
             nick,
             tag,
             args,

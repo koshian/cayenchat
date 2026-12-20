@@ -2395,7 +2395,9 @@ PING with a token and keeps at most eight pending pings with their
 monotonic send time. A NOTICE echoing the token from the same nick becomes
 the round trip line; `CtcpReplies::next_deadline`/`tick` report pings
 without a reply after 30 seconds, and the pending list ends with the
-worker. Each
+worker. A request
+to our own nick is answered inside `request` without the server, except a
+timed PING, whose return is the round trip (D029). Each
 admitted request or reply becomes one `Event::CtcpLine`
 (`CTCP VERSION request from bob`), which the UI keeps in the server log and
 in `AppState::system_messages`, from where the combined log shows it as
