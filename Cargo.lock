@@ -1144,9 +1144,13 @@ version = "1.3.0"
 dependencies = [
  "cayenchat-model",
  "gpui-pre",
+ "objc2 0.6.4",
+ "objc2-foundation 0.3.2",
+ "objc2-service-management",
  "serde_json",
  "sys-locale",
  "unicode-segmentation",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1230,6 +1234,8 @@ dependencies = [
  "gpui-pre-platform",
  "image",
  "log",
+ "objc2 0.6.4",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]

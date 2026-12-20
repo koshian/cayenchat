@@ -677,6 +677,39 @@ beside the same commit's CayenChat packages; update over an older Cayenslate;
 removal of each product with the other left working; and the
 copy-twice and Keychain checks listed in #1588.
 
+##### Checking the background copy helper in a package (#1695)
+
+Use the macOS and Windows packages (an ordinary Test Build shares the real
+Cayenslate's settings; in an isolated one set `CAYENCHAT_TEST_DIR` for the
+whole user session, or the helper started at login reads an empty directory).
+In Settings, "Other apps", turn on "Translate from other apps" and then "Keep
+it on while Cayenslate is not running", and check:
+
+1. Close Cayenslate: copying twice starts it once and shows the text. With it
+   open and text being edited, the edit is kept.
+2. Log out and in: only `cayenslate-gui copy-helper --resident` runs (no
+   window, no `cayenslated`), and copying twice still works.
+3. With Cayenslate open (a second helper of its own waits beside the
+   background one), change the key, turn off "Keep it on", then the watch:
+   one `--resident` helper with the new key, then none and no registration,
+   then no helper at all.
+4. Turn the registration off in the system (macOS: System Settings > General >
+   Login Items & Extensions; Windows: Task Manager, Startup apps), with the
+   settings window closed: copying twice still works while Cayenslate is open
+   and not after it is closed. The settings window says so, and Cayenslate
+   does not turn it on again.
+
+The registration is the launch agent
+`~/Library/LaunchAgents/com.cayenchat.cayenslate.copy-helper.plist` on macOS
+(`com.cayenchat.cayenslate.test.copy-helper.plist` for a test package;
+`launchctl print gui/$UID/<name without .plist>` once loaded at login) and the
+value `Cayenslate` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+on Windows. On macOS move a downloaded app (to Applications, say) before turning
+the switch on. To remove the registration, turn the switch off before deleting
+the app; after deleting it first, delete the plist or the value by hand. On
+Windows the running helper keeps `cayenslate-gui.exe` open, so turn the switch
+off before updating too.
+
 #### Changes that need a person's confirmation
 
 Most changes are verified without a person: tests, CI on every platform,
