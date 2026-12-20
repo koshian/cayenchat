@@ -126,6 +126,9 @@ pub struct TranslatePair {
     /// caret move (both notify the field).
     seen_source: String,
     seen_translated: String,
+    /// The original as it was last put here from outside, to tell what the
+    /// user changed. Not what stops the automatic update: that is `manual`.
+    loaded: String,
     pub progress: Progress,
     /// The translation was edited by hand: it is not replaced until asked.
     pub manual: bool,
@@ -177,6 +180,7 @@ impl TranslatePair {
             chosen: false,
             source,
             translated,
+            loaded: seen_source.clone(),
             seen_source,
             seen_translated: String::new(),
             progress: Progress::Idle,
@@ -191,6 +195,12 @@ impl TranslatePair {
             standalone,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Whether the user changed the original or the translation since the
+    /// last text from outside.
+    pub fn edited(&self, cx: &App) -> bool {
+        self.manual || self.source.read(cx).text() != self.loaded
     }
 
     /// Every input, for the composition check.
@@ -584,6 +594,7 @@ pub fn load<H: Host>(
     // The field's notification is not an edit by the user: no wait is
     // started that would cancel this request.
     pair.seen_source = pair.source.read(cx).text().to_owned();
+    pair.loaded = pair.seen_source.clone();
     flash_source(host, cx);
     run(host, cx);
 }

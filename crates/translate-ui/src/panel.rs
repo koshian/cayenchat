@@ -65,8 +65,8 @@ pub struct Panel<H: PanelHost> {
     copy_close: FocusHandle,
     keep: FocusHandle,
     overwrite: FocusHandle,
-    /// A text that waits for the user to let it replace a translation edited
-    /// by hand (#1734). The fields are untouched while it waits.
+    /// A text that waits for the user to let it replace what they edited
+    /// (#1734). The fields are untouched while it waits.
     asking: Option<Asking>,
 }
 
@@ -165,25 +165,22 @@ impl<H: PanelHost> Panel<H> {
         );
     }
 
-    /// Whether a text from outside belongs in this window. Not while an input
-    /// method is composing in a window with nothing edited by hand: that one
-    /// is left alone, and the host opens another for the text.
-    pub fn takes_text(&self, cx: &App) -> bool {
-        self.pair.manual
-            || !(self.pair.source.read(cx).is_composing()
-                || self.pair.translated.read(cx).is_composing())
-    }
-
     /// A text from outside for this open window. It replaces the fields at
-    /// once, unless the translation was edited by hand: then the user is
-    /// asked first, and a later text takes the place of the one asked about.
+    /// once, unless the user edited either of them or an input method is
+    /// composing in one: then the user is asked first, and a later text takes
+    /// the place of the one asked about.
     pub fn receive(&mut self, request: &Request, cx: &mut Context<Self>) {
-        if !self.pair.manual {
-            self.load(request, cx);
-            return;
-        }
         match &mut self.asking {
             Some(asking) => asking.request = request.clone(),
+            None if !self.pair.edited(cx)
+                && !self
+                    .pair
+                    .inputs()
+                    .any(|input| input.read(cx).is_composing()) =>
+            {
+                self.load(request, cx);
+                return;
+            }
             None => {
                 self.asking = Some(Asking {
                     request: request.clone(),
@@ -871,19 +868,45 @@ mod tests {
     }
 
     #[gpui::test]
-    fn an_untouched_window_being_composed_in_does_not_take_a_text(cx: &mut TestAppContext) {
-        let (_host, panel, cx) = open(cx);
-        assert!(panel.read_with(cx, |panel, cx| panel.takes_text(cx)));
-        let source = panel.read_with(cx, |panel, _| panel.pair.source.clone());
-        cx.update(|window, cx| {
-            source.update(cx, |source, cx| {
-                source.replace_and_mark_text_in_range(None, "かな", None, window, cx);
-            });
-        });
-        assert!(!panel.read_with(cx, |panel, cx| panel.takes_text(cx)));
-        // With a translation edited by hand, the window takes it and asks.
-        edit_translation(&panel, cx);
-        assert!(panel.read_with(cx, |panel, cx| panel.takes_text(cx)));
+    fn an_edited_original_stays_unless_overwriting_is_chosen(cx: &mut TestAppContext) {
+        // Typed into an empty window, and changed after a text from outside.
+        for loaded in [false, true] {
+            let (host, panel, cx) = open(cx);
+            if loaded {
+                receive(&panel, "first", cx);
+            }
+            let source = panel.read_with(cx, |panel, _| panel.pair.source.clone());
+            source.update(cx, |source, cx| source.replace_text("typed", cx));
+            cx.run_until_parked();
+            // The automatic translation still follows the edit, and its
+            // answer does not make the edit any less the user's.
+            cx.executor().advance_clock(crate::pair::AUTO_UPDATE_DELAY);
+            cx.run_until_parked();
+            let asked = usize::from(loaded) + 1;
+            assert_eq!(host.read_with(cx, |host, _| host.0), asked);
+            assert!(!panel.read_with(cx, |panel, _| panel.pair.manual));
+            let kept = fields(&panel, cx);
+            assert_eq!(kept.0, "typed");
+
+            receive(&panel, "second", cx);
+            assert!(cx.debug_bounds("translate-panel-question").is_some());
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert_eq!(fields(&panel, cx), kept);
+            assert_eq!(host.read_with(cx, |host, _| host.0), asked);
+
+            receive(&panel, "second", cx);
+            click("translate-panel-overwrite", cx);
+            cx.executor().advance_clock(crate::pair::AUTO_UPDATE_DELAY);
+            cx.run_until_parked();
+            assert_eq!(fields(&panel, cx).0, "second");
+            assert_eq!(host.read_with(cx, |host, _| host.0), asked + 1);
+
+            // What was just loaded is not an edit.
+            receive(&panel, "third", cx);
+            assert!(cx.debug_bounds("translate-panel-question").is_none());
+            assert_eq!(fields(&panel, cx).0, "third");
+        }
     }
 
     #[gpui::test]
@@ -891,9 +914,6 @@ mod tests {
         for in_translation in [false, true] {
             let (_host, panel, cx) = open(cx);
             receive(&panel, "first", cx);
-            if !in_translation {
-                edit_translation(&panel, cx);
-            }
             let input = panel.read_with(cx, |panel, _| {
                 if in_translation {
                     panel.pair.translated.clone()
