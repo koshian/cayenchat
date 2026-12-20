@@ -139,6 +139,13 @@ const RESTART_AFTER: Duration = Duration::from_millis(200);
 /// Longest pause between starts of a daemon that keeps failing.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
+/// How long a client waits for an answer that needs no inference (the
+/// settings, the models, starting or stopping a download) before it says the
+/// daemon is not responding (#1736). A translation waits far longer
+/// ([`CALL_DEADLINE`]), so it asks for the settings first and fails on a
+/// daemon that answers nothing. Generous for a machine that is swapping.
+const ANSWER_DEADLINE: Duration = Duration::from_secs(30);
+
 fn device_code(device: Device) -> &'static str {
     match device {
         Device::Cpu => "cpu",
@@ -867,6 +874,8 @@ pub struct Client {
     starts: Mutex<Starts>,
     /// [`START_WAIT`], shorter in a test.
     start_wait: Duration,
+    /// [`ANSWER_DEADLINE`], shorter in a test.
+    answer_within: Duration,
 }
 
 impl Client {
@@ -884,6 +893,7 @@ impl Client {
             idle: IDLE_EXIT,
             starts: Mutex::default(),
             start_wait: START_WAIT,
+            answer_within: ANSWER_DEADLINE,
         }
     }
 
@@ -948,6 +958,7 @@ impl Client {
         )
         .into_bytes();
         message.extend_from_slice(request.text.as_bytes());
+        self.check_answers(cancel)?;
         let received = self.exchange(&message, cancel, consumed)?;
         Ok(Translation {
             device: received.tag.as_deref().and_then(ran_from_code),
@@ -962,24 +973,60 @@ impl Client {
         cancel: &CancelToken,
         consumed: Option<&mut bool>,
     ) -> Result<ipc::Received, Error> {
-        self.exchange_raw(message, cancel, consumed)
+        self.exchange_within(CALL_DEADLINE, message, cancel, consumed)
             .map_err(Called::into_error)
     }
 
-    /// [`Client::exchange`] that says which refusal it was.
-    fn exchange_raw(
+    /// [`Client::exchange`] for a request that needs no inference.
+    fn ask_now(&self, message: &str) -> Result<ipc::Received, Error> {
+        let cancel = CancelToken::new();
+        self.exchange_within(self.answer_within, message.as_bytes(), &cancel, None)
+            .map_err(Called::into_error)
+    }
+
+    /// [`Client::exchange`] that waits at most `within` and says which
+    /// refusal it was.
+    fn exchange_within(
         &self,
+        within: Duration,
         message: &[u8],
         cancel: &CancelToken,
         consumed: Option<&mut bool>,
     ) -> Result<ipc::Received, Called> {
         let epoch = self.starts().epoch;
-        let stream = match self.connect() {
-            Ok(stream) => stream,
-            Err(error) if not_running(&error) => self.start(epoch, cancel)?,
-            Err(error) => return Err(unreachable_daemon(&error).into()),
-        };
-        self.call(stream, message, epoch, cancel, consumed)
+        let stream = self.open(epoch, cancel)?;
+        self.call(stream, within, message, epoch, cancel, consumed)
+    }
+
+    /// Connects to the daemon, starting it when there is none.
+    fn open(&self, epoch: u64, cancel: &CancelToken) -> Result<Box<dyn Duplex>, Error> {
+        match self.connect() {
+            Ok(stream) => Ok(stream),
+            Err(error) if not_running(&error) => self.start(epoch, cancel),
+            Err(error) => Err(unreachable_daemon(&error)),
+        }
+    }
+
+    /// Fails when the daemon does not answer even for its settings, so a
+    /// translation, which may rightly take minutes, does not wait that long
+    /// for a daemon that is stuck (#1736). Any other failure is left to the
+    /// request itself, which counts it.
+    fn check_answers(&self, cancel: &CancelToken) -> Result<(), Error> {
+        let epoch = self.starts().epoch;
+        let mut stream = self.open(epoch, cancel)?;
+        let deadline = Instant::now() + self.answer_within;
+        // Declared after the stream: dropped (and ended) before it closes.
+        let watchdog = Watchdog::start_cancellable(stream.as_ref(), deadline, Some(cancel.clone()))
+            .map_err(|error| unreachable_daemon(&error))?;
+        let message = format!("{PROTOCOL} settings - -\n");
+        let answered = ipc::send(stream.as_mut(), message.as_bytes()).is_ok();
+        if cancel.is_cancelled() {
+            Err(Error::Cancelled)
+        } else if !answered && watchdog.fired() {
+            Err(Error::NotResponding)
+        } else {
+            Ok(())
+        }
     }
 
     /// The settings the daemon holds, starting it when there is none.
@@ -996,7 +1043,7 @@ impl Client {
             update.model.map_or("-", ModelId::code),
             update.device.map_or("-", DeviceChoice::code),
         );
-        let received = self.exchange(message.as_bytes(), &CancelToken::new(), None)?;
+        let received = self.ask_now(&message)?;
         Settings::from_text(&received.text).ok_or_else(|| {
             Error::Engine("the translation daemon's settings were not understood".into())
         })
@@ -1074,6 +1121,7 @@ impl Client {
         )
         .into_bytes();
         message.extend_from_slice(request.text.as_bytes());
+        self.check_answers(cancel)?;
         self.exchange(&message, cancel, None).map(|r| r.text)
     }
 
@@ -1082,7 +1130,7 @@ impl Client {
     /// daemon is doing for each. Starts the daemon when there is none.
     pub fn models(&self) -> Result<Vec<ModelStatus>, Error> {
         let message = format!("{PROTOCOL} models\n");
-        let received = self.exchange(message.as_bytes(), &CancelToken::new(), None)?;
+        let received = self.ask_now(&message)?;
         models::statuses_from_text(&received.text).ok_or_else(|| {
             Error::Engine("the translation daemon's model list was not understood".into())
         })
@@ -1121,7 +1169,13 @@ impl Client {
 
     fn on_model(&self, operation: &str, model: ModelId) -> Result<String, ModelError> {
         let message = format!("{PROTOCOL} {operation} {}\n", model.code());
-        self.exchange_raw(message.as_bytes(), &CancelToken::new(), None)
+        // A removal waits for the engine to let go of the model.
+        let within = if operation == "remove" {
+            CALL_DEADLINE
+        } else {
+            self.answer_within
+        };
+        self.exchange_within(within, message.as_bytes(), &CancelToken::new(), None)
             .map(|received| received.text)
             .map_err(Called::into_model_error)
     }
@@ -1152,9 +1206,17 @@ impl Client {
             thread::sleep(PEER_POLL);
         };
         let message = format!("{PROTOCOL} release {}\n", model.code());
-        self.call(stream, message.as_bytes(), epoch, &CancelToken::new(), None)
-            .map(drop)
-            .map_err(Called::into_error)
+        let cancel = CancelToken::new();
+        self.call(
+            stream,
+            CALL_DEADLINE,
+            message.as_bytes(),
+            epoch,
+            &cancel,
+            None,
+        )
+        .map(drop)
+        .map_err(Called::into_error)
     }
 
     fn connect(&self) -> io::Result<Box<dyn Duplex>> {
@@ -1168,6 +1230,7 @@ impl Client {
     fn call(
         &self,
         mut stream: Box<dyn Duplex>,
+        within: Duration,
         message: &[u8],
         epoch: u64,
         cancel: &CancelToken,
@@ -1176,7 +1239,7 @@ impl Client {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled.into());
         }
-        let deadline = Instant::now() + CALL_DEADLINE;
+        let deadline = Instant::now() + within;
         // Declared after the stream: dropped (and ended) before it closes.
         let watchdog = Watchdog::start_cancellable(stream.as_ref(), deadline, Some(cancel.clone()))
             .map_err(|error| unreachable_daemon(&error))?;
@@ -1202,9 +1265,7 @@ impl Client {
                 Err(Called::Refused(reason))
             }
             Err(_) if cancel.is_cancelled() => Err(Error::Cancelled.into()),
-            Err(_) if watchdog.fired() => {
-                Err(Error::Engine("the translation daemon did not answer in time".into()).into())
-            }
+            Err(_) if watchdog.fired() => Err(Error::NotResponding.into()),
             Err(error) => {
                 starts.failed(epoch, Instant::now());
                 Err(Error::Engine(format!(
@@ -1370,6 +1431,10 @@ fn not_running(error: &io::Error) -> bool {
 }
 
 fn unreachable_daemon(error: &io::Error) -> Error {
+    // A daemon that accepts nobody fills its backlog.
+    if error.kind() == io::ErrorKind::TimedOut {
+        return Error::NotResponding;
+    }
     Error::Engine(format!("could not reach the translation daemon: {error}"))
 }
 

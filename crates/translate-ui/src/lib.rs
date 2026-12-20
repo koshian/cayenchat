@@ -32,6 +32,7 @@ pub enum Failure {
     Engine,
     ModelDamaged,
     Server,
+    NotResponding,
 }
 
 impl Failure {
@@ -46,6 +47,7 @@ impl Failure {
             Error::Engine(_) | Error::GpuContextInit(_) => Some(Self::Engine),
             Error::ModelMismatch | Error::Server => Some(Self::Server),
             Error::ModelDamaged => Some(Self::ModelDamaged),
+            Error::NotResponding => Some(Self::NotResponding),
         }
     }
 
@@ -58,6 +60,7 @@ impl Failure {
             Self::Engine => "translation_error_engine",
             Self::ModelDamaged => "translation_error_model_damaged",
             Self::Server => "translation_error_server",
+            Self::NotResponding => "translation_error_not_responding",
         })
     }
 }

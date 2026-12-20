@@ -246,6 +246,9 @@ pub enum Error {
     /// could not be reached or did not answer in time, or it refused the
     /// request (an HTTP error status, such as a wrong API key).
     Server,
+    /// The daemon took the connection but did not answer (#1736). Its
+    /// settings and models are files: ending its process loses neither.
+    NotResponding,
 }
 
 impl fmt::Display for Error {
@@ -270,6 +273,10 @@ impl fmt::Display for Error {
             Error::Server => {
                 f.write_str("the translation server could not be reached or refused the request")
             }
+            Error::NotResponding => f.write_str(
+                "the translation service (cayenslated) is not responding; force quit the \
+                 cayenslated process and try again (settings and models are kept)",
+            ),
         }
     }
 }

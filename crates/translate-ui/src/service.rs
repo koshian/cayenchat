@@ -94,6 +94,8 @@ pub struct Shared {
     in_flight: bool,
     /// What was asked meanwhile, as one request: a later item wins.
     queued: Option<Update>,
+    /// The daemon did not answer the last request (#1736): the rows say so.
+    not_responding: bool,
 }
 
 impl Shared {
@@ -122,6 +124,7 @@ impl Shared {
     /// Takes in the answer of the request in flight; returns the settings it
     /// gave and the request to send next, if one was asked meanwhile.
     fn settle(&mut self, result: Result<Settings, Error>) -> (Option<Settings>, Option<Update>) {
+        self.not_responding = matches!(result, Err(Error::NotResponding));
         let settings = result.ok().map(|settings| *self.value.insert(settings));
         self.in_flight = self.queued.is_some();
         (settings, self.queued.take())
@@ -163,8 +166,8 @@ fn send<V: 'static>(
             let (settings, next) = shared(this).settle(result);
             if let Some(settings) = settings {
                 done(this, settings, cx);
-                cx.notify();
             }
+            cx.notify();
             if let Some(next) = next {
                 send(again, next, shared, done, cx);
             }
@@ -177,6 +180,8 @@ fn send<V: 'static>(
 pub struct Labels {
     /// That the rows are the same in CayenChat and Cayenslate.
     pub shared_note: String,
+    /// Shown under the note while the daemon does not answer.
+    pub not_responding: String,
     pub model_title: String,
     pub model_hint: String,
     pub device_title: String,
@@ -210,6 +215,7 @@ pub fn items<V: 'static>(
 ) -> Vec<SettingItem> {
     let Labels {
         shared_note,
+        not_responding,
         model_title,
         model_hint,
         device_title,
@@ -217,12 +223,18 @@ pub fn items<V: 'static>(
         models,
         devices,
     } = labels;
-    let note = kit::element_item(this, move |_, _, cx| {
+    let note = kit::element_item(this, move |this, _, cx| {
         use gpui::{IntoElement as _, ParentElement as _, Styled as _, div};
         use gpui_component::ActiveTheme as _;
+        let silent = (host.shared)(this).not_responding;
         div()
             .text_color(cx.theme().muted_foreground)
             .child(shared_note.clone())
+            .children(silent.then(|| {
+                div()
+                    .text_color(cx.theme().warning)
+                    .child(not_responding.clone())
+            }))
             .into_any_element()
     });
     let model = row(

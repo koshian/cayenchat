@@ -588,6 +588,7 @@ impl SettingsWindow {
             },
             service::Labels {
                 shared_note: i18n.text(Key::TranslationSharedNote),
+                not_responding: i18n.text(Key::TranslationErrorNotResponding),
                 model_title: i18n.text(Key::TranslationDefaultModel),
                 model_hint: i18n.text(Key::TranslationDefaultModelHint),
                 device_title: i18n.text(Key::TranslationDevice),
