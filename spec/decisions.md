@@ -7078,3 +7078,38 @@ separate web server, still on loopback only and without authentication; SSH
 forwarding or an authenticating HTTPS reverse proxy is how it is reached from
 elsewhere. It is distributed for Linux x86_64 as its own archive, built on
 Ubuntu 22.04 to keep the glibc requirement low. It is not an IRC bouncer.
+
+## D136 — Cayenslate's copy helper in the background (#1695)
+
+**Status:** Accepted
+
+The issue and [the translation service design](translation-service.md) ask for
+watching while Cayenslate is not running, only when the user turns it on.
+
+- **One process follows the settings.** The background helper
+  (`copy-helper --resident`) reads the settings file and the system's
+  registration every second and ends itself when they no longer ask for it or
+  ask for another key; it reads them again at each double copy or key press,
+  before it reads the clipboard. The
+  window never has to find or kill it. A lock of its own keeps one of them.
+  Cost, accepted: a small file and the registration are read once a second
+  while it runs.
+- **The window keeps its own helper too**, whether or not a background one
+  runs. The watch lock lets one of them serve, and the window's takes over
+  when the background one ends (turned off in the system, say), so the window
+  need not track whether it is alive. Cost, accepted: a second idle process
+  while the window is open.
+- **The window starts the background one at once**, also on macOS, where the
+  agent's registration starts one too; the lock makes the second one wait and
+  end.
+- **macOS uses a launch agent**, not the app's login item: the login item would
+  start the window. It is a plist written to `~/Library/LaunchAgents`, naming
+  this executable, like the Windows `Run` value. Registering an agent inside the
+  bundle with `SMAppService` failed on an ad hoc signed package ("Operation not
+  permitted"); `SMAppService` is only asked whether the user turned the plist
+  off. An app running from App Translocation is not registered.
+- **A registration the user turned off** in the system's settings is left as it
+  is, and the helper runs with the window only. CayenChat's explicit startup
+  checkbox keeps its own behavior on Windows.
+- **The text** reaches the window by `cayenslate --panel`'s road
+  (`cayenslate::panel::open_panel`): sent once, never to another program.

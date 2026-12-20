@@ -4,7 +4,9 @@
 //! this for its services through [`PanelHost`].
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cayenchat_translate::daemon::{Settings as DaemonSettings, Update};
@@ -14,11 +16,13 @@ use cayenchat_translate::{CancelToken, ModelId, Request, Translator};
 use cayenchat_translate_ui::service::{self, Shared};
 use cayenchat_translate_ui::{PanelHost, TextCatalog, TextKey, copy_helper, panel::Panel};
 use cayenchat_ui_common::key_recorder;
+use cayenchat_ui_common::login_item::Status;
 use cayenchat_ui_common::theme::UiTheme;
 use cayenslate::{Server, Settings, backend, settings};
 use futures_util::StreamExt;
 use gpui::{prelude::*, *};
 
+use crate::background::{self, System, Want};
 use crate::ipc::{self, Job};
 use crate::settings_window::SettingsView;
 use crate::text::Text;
@@ -45,11 +49,23 @@ pub struct Cayenslate {
     last_panel_request: Option<Instant>,
     door: CancelToken,
     _listening: Option<Listening>,
-    /// The copy-twice helper, while its setting is on.
-    copy_helper: Option<copy_helper::Helper>,
-    /// What `copy_helper` was started for: `None` off, `Some(None)` the
-    /// double copy, `Some(Some(key))` that key.
-    copy_helper_want: Option<Option<String>>,
+    /// The copy-twice helper tied to this program, while the watch is on
+    /// (`Some(None)`: it could not be started).
+    copy_helper: Option<Option<copy_helper::Helper>>,
+    /// The background helper this program started (#1695), which outlives it.
+    resident: Option<JoinHandle<()>>,
+    /// What `copy_helper` is for, as the settings asked.
+    copy_helper_want: Option<Want>,
+    /// The login registration as the system last answered (#1695).
+    pub registration: Option<Result<Status, String>>,
+    system: Arc<dyn System>,
+    /// Whether the registration is wanted, as the newest change said; the
+    /// calls that make it so run one at a time and read it then.
+    register_wanted: Arc<AtomicBool>,
+    registering: Arc<Mutex<()>>,
+    /// Counts the changes of the registration: an older answer is dropped.
+    registration_generation: u64,
+    pending_registration: Option<Task<()>>,
     /// What this app knows of the daemon's default model and device (D131).
     service: Shared,
 }
@@ -100,11 +116,20 @@ impl Cayenslate {
             door: CancelToken::new(),
             _listening: None,
             copy_helper: None,
+            resident: None,
             copy_helper_want: None,
+            registration: None,
+            system: Arc::new(background::Os),
+            register_wanted: Arc::default(),
+            registering: Arc::default(),
+            registration_generation: 0,
+            pending_registration: None,
             service: Shared::default(),
         };
         this.listen(cx);
-        this.sync_copy_helper();
+        // Also with the helper off, so that no registration is left over.
+        this.copy_helper_want = background::wanted(&this.settings);
+        this.apply_copy_helper(cx);
         this
     }
 
@@ -125,33 +150,95 @@ impl Cayenslate {
             door: CancelToken::new(),
             _listening: None,
             copy_helper: None,
+            resident: None,
             copy_helper_want: None,
+            registration: None,
+            system: Arc::new(background::fake::Fake::default()),
+            register_wanted: Arc::default(),
+            registering: Arc::default(),
+            registration_generation: 0,
+            pending_registration: None,
             service: Shared::default(),
         }
     }
 
-    /// Runs the copy-twice helper while the setting is on (macOS and
-    /// Windows). It hands the text to this program's own door only
-    /// (`copy_helper::take_the_watch` makes one helper watch at a time).
-    fn sync_copy_helper(&mut self) {
-        let want = self
-            .settings
-            .copy_helper
-            .then(|| usable_saved_key(self.settings.copy_helper_key.as_deref()).map(str::to_owned));
-        // Only a change of the switch or of the key starts a helper (again):
-        // one that ended on its own is not started over by an unrelated
-        // setting, and a running one is never doubled.
+    /// Runs the copy-twice helper as the settings ask (macOS and Windows).
+    /// Only a change of a switch or of the key starts a helper (again): one
+    /// that ended on its own is not started over by an unrelated setting, and
+    /// a running one is never doubled.
+    fn sync_copy_helper(&mut self, cx: &mut Context<Self>) {
+        let want = background::wanted(&self.settings);
         if want == self.copy_helper_want {
             return;
         }
-        self.copy_helper = None;
-        if let Some(key) = &want {
-            self.copy_helper = cayenchat_storage::cayenslate_ipc_path()
-                .ok()
-                .zip(cayenchat_storage::copy_helper_lock_path().ok())
-                .and_then(|(door, lock)| copy_helper::Helper::start(&door, &lock, key.as_deref()));
-        }
         self.copy_helper_want = want;
+        self.apply_copy_helper(cx);
+    }
+
+    fn apply_copy_helper(&mut self, cx: &mut Context<Self>) {
+        self.copy_helper = None;
+        // A background helper for what was asked before ends by itself.
+        self.resident = None;
+        self.registration = None;
+        // At once, and whatever becomes of the background one, which waits
+        // for the system's answer.
+        self.copy_helper = self
+            .copy_helper_want
+            .as_ref()
+            .map(|want| self.system.start(want));
+        self.register_copy_helper(cx);
+    }
+
+    /// The user may have changed the registration in the system's settings.
+    pub fn recheck_copy_helper(&mut self, cx: &mut Context<Self>) {
+        if self.wants_background() {
+            self.register_copy_helper(cx);
+        }
+    }
+
+    fn wants_background(&self) -> bool {
+        self.copy_helper_want
+            .as_ref()
+            .is_some_and(|want| want.background)
+    }
+
+    /// Brings the login registration to what the settings ask, off the UI
+    /// thread, then starts the background helper, only when the system says
+    /// the registration is on.
+    fn register_copy_helper(&mut self, cx: &mut Context<Self>) {
+        // Settings that cannot be read say nothing about the registration.
+        if self.unreadable.is_some() {
+            return;
+        }
+        self.register_wanted
+            .store(self.wants_background(), Ordering::SeqCst);
+        self.registration_generation += 1;
+        let generation = self.registration_generation;
+        let (system, wanted, order) = (
+            self.system.clone(),
+            self.register_wanted.clone(),
+            self.registering.clone(),
+        );
+        let change = cx.background_executor().spawn(async move {
+            let _order = order.lock().unwrap_or_else(PoisonError::into_inner);
+            background::reconcile(wanted.load(Ordering::SeqCst), system.as_ref())
+        });
+        self.pending_registration = Some(cx.spawn(async move |this, cx| {
+            let result = change.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.registration_generation != generation {
+                    return;
+                }
+                if this.wants_background()
+                    && result == Ok(Status::Enabled)
+                    && this.resident.as_ref().is_none_or(JoinHandle::is_finished)
+                {
+                    this.resident = this.system.start_resident();
+                }
+                this.registration = Some(result);
+                cx.notify();
+            });
+        }));
     }
 
     /// Whether the helper that the settings ask for is not running: it could
@@ -159,14 +246,9 @@ impl Cayenslate {
     /// Looks at the process, so the settings window asks again from time to
     /// time.
     pub fn copy_helper_failed(&mut self) -> bool {
-        if self
-            .copy_helper
+        self.copy_helper
             .as_mut()
-            .is_some_and(|helper| helper.has_ended())
-        {
-            self.copy_helper = None;
-        }
-        self.copy_helper_want.is_some() && self.copy_helper.is_none()
+            .is_some_and(|helper| helper.as_mut().is_none_or(|helper| helper.has_ended()))
     }
 
     /// Opens the door `cayenslate --panel` knocks on.
@@ -299,29 +381,40 @@ impl Cayenslate {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         change(&mut self.settings);
-        self.sync_copy_helper();
         if rebuild {
             self.translator = None;
         } else if let Some(translator) = &self.translator {
             translator.set_device(backend::engine_device(self.settings.device));
         }
         cx.notify();
-        if let Some(error) = &self.unreadable {
-            return Err(self.i18n.format(
+        let saved = match &self.unreadable {
+            Some(error) => Err(self.i18n.format(
                 "cayenslate_settings_unreadable",
                 &[("error", error.as_str())],
-            ));
-        }
-        settings::save(&self.settings).map_err(|error| {
-            self.i18n
-                .format("cayenslate_settings_not_saved", &[("error", &error)])
-        })
+            )),
+            None => settings::save(&self.settings).map_err(|error| {
+                self.i18n
+                    .format("cayenslate_settings_not_saved", &[("error", &error)])
+            }),
+        };
+        // After saving: a background helper reads the file.
+        self.sync_copy_helper(cx);
+        saved
     }
 
     /// Ends the program. Shared server changes are committed to the service
     /// before the settings window reports success.
     pub fn quit(&mut self, cx: &mut Context<Self>) {
-        cx.quit();
+        // A registration under way is finished, and its helper started.
+        match self.pending_registration.take() {
+            Some(registration) => cx
+                .spawn(async move |_, cx| {
+                    registration.await;
+                    cx.update(|cx| cx.quit());
+                })
+                .detach(),
+            None => cx.quit(),
+        }
     }
 
     /// The files of the models were looked at again.
@@ -630,5 +723,133 @@ mod tests {
         assert_eq!(usable_saved_key(Some("shift-a")), None);
         assert_eq!(usable_saved_key(Some("ctrl-shift-t")), Some("ctrl-shift-t"));
         assert_eq!(usable_saved_key(Some("f9")), Some("f9"));
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use std::sync::Arc;
+
+    use cayenslate::Settings;
+    use gpui::{AppContext as _, Entity};
+
+    use super::Cayenslate;
+    use crate::background::fake::Fake;
+
+    /// An application on a fake system, with settings it may act on. Its
+    /// changes go to `sync_copy_helper` directly, so nothing is saved.
+    fn app(cx: &mut gpui::TestAppContext) -> (Entity<Cayenslate>, Arc<Fake>) {
+        let fake = Arc::new(Fake::default());
+        let system = fake.clone();
+        let app = cx.new(|_| {
+            let mut app = Cayenslate::for_test(Settings::default());
+            app.unreadable = None;
+            app.system = system;
+            app
+        });
+        (app, fake)
+    }
+
+    fn switch(
+        app: &Entity<Cayenslate>,
+        copy_helper: bool,
+        background: bool,
+        cx: &mut gpui::TestAppContext,
+    ) {
+        app.update(cx, |app, cx| {
+            app.settings.copy_helper = copy_helper;
+            app.settings.copy_helper_background = background;
+            app.sync_copy_helper(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// How many helpers were started: tied to the window, and background.
+    fn started(fake: &Fake) -> (usize, usize) {
+        let state = fake.state.lock().unwrap();
+        (state.started.len(), state.residents.len())
+    }
+
+    #[gpui::test]
+    fn the_switches_register_and_start_the_matching_helpers(cx: &mut gpui::TestAppContext) {
+        let (app, fake) = app(cx);
+        switch(&app, true, false, cx);
+        assert!(!fake.state.lock().unwrap().registered);
+        assert_eq!(started(&fake), (1, 0));
+        // The window keeps a helper of its own beside the background one, so
+        // one that ends (turned off in the system, say) is covered with no
+        // settings window open.
+        switch(&app, true, true, cx);
+        assert!(fake.state.lock().unwrap().registered);
+        assert_eq!(started(&fake), (2, 1));
+        // An unrelated change starts nothing again, nor does another look.
+        switch(&app, true, true, cx);
+        app.update(cx, |app, cx| app.recheck_copy_helper(cx));
+        cx.run_until_parked();
+        assert_eq!(started(&fake), (2, 1));
+        switch(&app, true, false, cx);
+        assert!(!fake.state.lock().unwrap().registered);
+        switch(&app, false, false, cx);
+        assert_eq!(started(&fake), (3, 1));
+        assert!(app.read_with(cx, |app, _| app.copy_helper.is_none()));
+    }
+
+    #[gpui::test]
+    fn an_ended_background_helper_is_started_again(cx: &mut gpui::TestAppContext) {
+        let (app, fake) = app(cx);
+        switch(&app, true, true, cx);
+        fake.state.lock().unwrap().residents[0].send(()).unwrap();
+        app.read_with(cx, |app, _| {
+            while !app.resident.as_ref().unwrap().is_finished() {
+                std::thread::yield_now();
+            }
+        });
+        app.update(cx, |app, cx| app.recheck_copy_helper(cx));
+        cx.run_until_parked();
+        assert_eq!(started(&fake), (1, 2));
+    }
+
+    #[gpui::test]
+    fn without_a_registration_the_helper_stays_with_the_window(cx: &mut gpui::TestAppContext) {
+        let (app, fake) = app(cx);
+        fake.state.lock().unwrap().refuse = true;
+        switch(&app, true, true, cx);
+        assert_eq!(
+            app.read_with(cx, |app, _| app.registration.clone()),
+            Some(Err("refused".into()))
+        );
+        assert_eq!(started(&fake), (1, 0));
+
+        // Turned off in the system: left so, until the user turns it on there.
+        {
+            let mut state = fake.state.lock().unwrap();
+            state.refuse = false;
+            state.registered = true;
+            state.disabled_by_user = true;
+        }
+        app.update(cx, |app, cx| app.recheck_copy_helper(cx));
+        cx.run_until_parked();
+        assert_eq!(fake.state.lock().unwrap().registrations, 0);
+        assert_eq!(started(&fake), (1, 0));
+        fake.state.lock().unwrap().disabled_by_user = false;
+        app.update(cx, |app, cx| app.recheck_copy_helper(cx));
+        cx.run_until_parked();
+        assert_eq!(started(&fake), (1, 1));
+    }
+
+    /// Off and on again before the system answered: the last wish is made.
+    #[gpui::test]
+    fn quick_changes_end_in_the_last_one(cx: &mut gpui::TestAppContext) {
+        let (app, fake) = app(cx);
+        app.update(cx, |app, cx| {
+            app.settings.copy_helper = true;
+            for background in [true, false, true] {
+                app.settings.copy_helper_background = background;
+                app.sync_copy_helper(cx);
+            }
+        });
+        cx.run_until_parked();
+        assert!(fake.state.lock().unwrap().registered);
+        assert_eq!(started(&fake).1, 1);
     }
 }

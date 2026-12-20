@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The copy-twice helper (#1179, experimental; macOS and Windows).
 //!
-//! `copy-helper` is a small process of its own, started by CayenChat or by
-//! Cayenslate (#1587; the code is shared, each runs its own executable) while
-//! the translation and the helper's switch of that product are on. It
-//! watches the system clipboard for changes (macOS's change count, Windows'
-//! clipboard update message). When it sees a double copy, it hands the text
-//! then on the clipboard to the product that started it, over that product's
-//! translation socket, which opens its translation window with it. It loads
-//! no model and starts no window, and does nothing when the product is not
-//! running. The text goes to that product only, never to the other one,
-//! whose settings (a server of its own) the user has not allowed for this.
-//! Only one helper of the user watches at a time ([`take_the_watch`]), so a
-//! copy never opens two windows.
+//! `copy-helper` is a small process of its own, started by Cayenslate (#1587)
+//! while the helper's switch is on. It watches the system clipboard for
+//! changes (macOS's change count, Windows' clipboard update message) and loads
+//! no model. Only one helper of the user watches at a time
+//! ([`take_the_watch`]), so a copy never opens two windows.
+//!
+//! It runs in one of two ways. Tied to the window ([`Helper::start`]), it ends
+//! with the window, hands the text to the window's socket only and does
+//! nothing when nobody listens. In the background (#1695,
+//! [`spawn_detached`]), it outlives the window: its program decides when it
+//! ends and how the text reaches the window ([`run`]). Both may run; the one
+//! holding the watch serves, and the other takes over when it goes. The text
+//! goes to Cayenslate only, never to another program, whose settings (a server
+//! of its own) the user has not allowed for this.
 //!
 //! A double copy is two copies within [`INTERVAL`]. A change of the clipboard
 //! counts only with the keys of a copy down: it also changes without the user
@@ -45,6 +47,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cayenchat_translate::{MAX_INPUT_BYTES, Request, ipc};
@@ -174,20 +177,33 @@ fn usable(text: &str) -> bool {
 }
 
 /// Watches `source` and calls `fire` with the text of each double copy. The
-/// text is read only then.
-pub(crate) fn watch(source: &mut (impl Source + ?Sized), mut fire: impl FnMut(String)) {
+/// text is read only then, and only if `allowed` still says so.
+pub(crate) fn watch(
+    source: &mut (impl Source + ?Sized),
+    mut allowed: impl FnMut() -> bool,
+    mut fire: impl FnMut(String),
+) {
     while source.next_double_copy() {
-        if let Some(text) = source.read().filter(|text| usable(text)) {
+        if allowed()
+            && let Some(text) = source.read().filter(|text| usable(text))
+        {
             fire(text);
         }
     }
 }
 
 /// Waits for the hotkey and calls `fire` with the text on the clipboard at
-/// each press. The text is read only then.
-pub(crate) fn watch_key(source: &mut (impl Source + ?Sized), mut fire: impl FnMut(String)) {
+/// each press. The text is read only then, and only if `allowed` still says
+/// so.
+pub(crate) fn watch_key(
+    source: &mut (impl Source + ?Sized),
+    mut allowed: impl FnMut() -> bool,
+    mut fire: impl FnMut(String),
+) {
     while source.next_change().is_some() {
-        if let Some(text) = source.read().filter(|text| usable(text)) {
+        if allowed()
+            && let Some(text) = source.read().filter(|text| usable(text))
+        {
             fire(text);
         }
     }
@@ -208,6 +224,16 @@ const TAKEOVER_POLL: Duration = Duration::from_secs(2);
 /// is no telling whether another helper watches, so this one does not (the
 /// error is the caller's to report).
 pub(crate) fn take_the_watch(path: &Path, poll: Duration) -> std::io::Result<File> {
+    loop {
+        if let Some(file) = lock_within(path, poll, Duration::MAX)? {
+            return Ok(file);
+        }
+    }
+}
+
+/// Locks `path`, asking again every `poll`; `None` when another process still
+/// holds it after `wait`.
+pub fn lock_within(path: &Path, poll: Duration, wait: Duration) -> std::io::Result<Option<File>> {
     if let Some(directory) = path.parent() {
         let _ = std::fs::create_dir_all(directory);
     }
@@ -216,10 +242,12 @@ pub(crate) fn take_the_watch(path: &Path, poll: Duration) -> std::io::Result<Fil
         .truncate(false)
         .write(true)
         .open(path)?;
+    let started = Instant::now();
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(poll),
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) if started.elapsed() < wait => std::thread::sleep(poll),
+            Err(TryLockError::WouldBlock) => return Ok(None),
             Err(TryLockError::Error(error)) => return Err(error),
         }
     }
@@ -229,22 +257,63 @@ pub(crate) fn take_the_watch(path: &Path, poll: Duration) -> std::io::Result<Fil
 /// Nothing happens when it is not running, the translation is off or the
 /// model is missing: the helper says nothing.
 fn open_panel(door: &Path, text: String) {
+    let _ = ipc::open_panel(door, &panel_request(text));
+}
+
+/// The request that opens the translation window with a copied `text`.
+pub fn panel_request(text: String) -> Request {
     // The window's own defaults: the language of the original is detected
     // and the translation is into the user's locale. The same language on
     // both sides is the window's to handle (it shows the original as it is).
-    let request = Request {
+    Request {
         text,
         source: None,
         target: Some(system_language()),
         // The app keeps the open translation window's model; a new window
         // starts with the settings'.
         model: None,
-    };
-    let _ = ipc::open_panel(door, &request);
+    }
 }
 
-/// The process entry of `copy-helper` of CayenChat and of Cayenslate; the
-/// result is the exit status.
+/// Takes the watch at `lock` (waiting for another helper to end), then calls
+/// `fire` with the text of each double copy, or of each press of `key`.
+/// `allowed` is asked at each, before the clipboard is read. Must run on the
+/// main thread. The result is the exit status.
+pub fn run(
+    lock: &Path,
+    key: Option<&str>,
+    allowed: impl FnMut() -> bool,
+    fire: impl FnMut(String),
+) -> i32 {
+    let key = key.and_then(Hotkey::parse);
+    let _watch = match take_the_watch(lock, TAKEOVER_POLL) {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("copy-helper: the watch cannot be locked: {error}");
+            return 1;
+        }
+    };
+    let source: Result<Box<dyn Source>, String> = match &key {
+        Some(key) => platform::hotkey_source(key).map(|source| Box::new(source) as _),
+        None => platform::source().map(|source| Box::new(source) as _),
+    };
+    let mut source = match source {
+        Ok(source) => source,
+        Err(message) => {
+            eprintln!("copy-helper: {message}");
+            return 1;
+        }
+    };
+    if key.is_some() {
+        watch_key(&mut *source, allowed, fire);
+    } else {
+        watch(&mut *source, allowed, fire);
+    }
+    0
+}
+
+/// The process entry of a `copy-helper` tied to the program that starts it;
+/// the result is the exit status.
 pub fn main(args: &[std::ffi::OsString]) -> i32 {
     let mut stdin_ends_it = false;
     let mut key = None;
@@ -259,11 +328,11 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
                 eprintln!("copy-helper: {KEY} needs a key");
                 return 2;
             };
-            let Some(hotkey) = Hotkey::parse(value) else {
+            if Hotkey::parse(value).is_none() {
                 eprintln!("copy-helper: {value:?} cannot be used as a key");
                 return 2;
-            };
-            key = Some(hotkey);
+            }
+            key = Some(value.to_owned());
         } else if arg == DOOR || arg == LOCK {
             let Some(value) = args.next() else {
                 eprintln!("copy-helper: {arg:?} needs a path");
@@ -293,31 +362,13 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
         std::process::exit(0);
     });
     // Only now: a helper that waits for the watch ends with its app too.
-    let _watch = match take_the_watch(&lock, TAKEOVER_POLL) {
-        Ok(file) => file,
-        Err(error) => {
-            eprintln!("copy-helper: the watch cannot be locked: {error}");
-            return 1;
-        }
-    };
-    let source: Result<Box<dyn Source>, String> = match &key {
-        Some(key) => platform::hotkey_source(key).map(|source| Box::new(source) as _),
-        None => platform::source().map(|source| Box::new(source) as _),
-    };
-    let mut source = match source {
-        Ok(source) => source,
-        Err(message) => {
-            eprintln!("copy-helper: {message}");
-            return 1;
-        }
-    };
-    let fire = |text| open_panel(&door, text);
-    if key.is_some() {
-        watch_key(&mut *source, fire);
-    } else {
-        watch(&mut *source, fire);
-    }
-    0
+    // Its app ends it as soon as the settings no longer ask for it.
+    run(
+        &lock,
+        key.as_deref(),
+        || true,
+        |text| open_panel(&door, text),
+    )
 }
 
 /// The key the helper is to wait for: `key` when it can be registered, else
@@ -326,19 +377,34 @@ pub fn effective_key(key: Option<&str>) -> Option<&str> {
     key.filter(|key| Hotkey::parse(key).is_some())
 }
 
-/// The running helper, owned by the chat window. Dropping it ends it.
+/// Starts `command` as a helper that outlives this program. It is collected
+/// when it ends, so none is left as a zombie; the answered thread is finished
+/// from then on. `None` when it could not be started.
+pub fn spawn_detached(mut command: Command) -> Option<JoinHandle<()>> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // A group of its own: a signal to the window's terminal is not for it.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    match command.spawn() {
+        Ok(mut child) => Some(std::thread::spawn(move || {
+            let _ = child.wait();
+        })),
+        Err(error) => {
+            log::warn!("could not start the background copy helper: {error}");
+            None
+        }
+    }
+}
+
+/// A helper tied to the program that started it. Dropping it ends it.
 pub struct Helper {
     child: Child,
-    /// The key it waits for (`None`: a double copy), as it was asked for.
-    key: Option<String>,
 }
 
 impl Helper {
-    /// The key this helper waits for, as it was asked for.
-    pub fn key(&self) -> Option<&str> {
-        self.key.as_deref()
-    }
-
     /// Whether the helper has ended by itself: it could not take the key or
     /// the clipboard (another program has the key) and says nothing else. A
     /// helper waiting for the watch of another one is still running.
@@ -370,10 +436,7 @@ impl Helper {
             .stderr(Stdio::null())
             .spawn()
         {
-            Ok(child) => Some(Self {
-                child,
-                key: key.map(str::to_owned),
-            }),
+            Ok(child) => Some(Self { child }),
             Err(error) => {
                 log::warn!("could not start the copy helper: {error}");
                 None

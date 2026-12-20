@@ -328,8 +328,37 @@ fn watched(millis: &[u64], text: Option<&str>) -> (Vec<String>, usize) {
         reads: 0,
     };
     let mut fired = Vec::new();
-    watch(&mut source, |text| fired.push(text));
+    watch(&mut source, || true, |text| fired.push(text));
     (fired, source.reads)
+}
+
+#[test]
+fn what_is_no_longer_allowed_is_never_read() {
+    let start = Instant::now();
+    for key in [false, true] {
+        // Two events: allowed at the first, turned off before the second.
+        let millis: &[u64] = if key { &[0, 0] } else { &[0, 100, 1000, 1100] };
+        let mut source = Fake {
+            changes: millis
+                .iter()
+                .map(|&millis| at(start, millis))
+                .collect::<Vec<_>>()
+                .into_iter(),
+            text: Some("hello".to_owned()),
+            reads: 0,
+        };
+        let mut answers = [true, false].into_iter();
+        let allowed = || answers.next().unwrap();
+        let mut fired = Vec::new();
+        if key {
+            watch_key(&mut source, allowed, |text| fired.push(text));
+        } else {
+            watch(&mut source, allowed, |text| fired.push(text));
+        }
+        assert_eq!(fired, ["hello"]);
+        assert_eq!(source.reads, 1);
+        assert_eq!(answers.next(), None);
+    }
 }
 
 #[test]
@@ -377,7 +406,7 @@ fn pressed(times: usize, text: Option<&str>) -> (Vec<String>, usize) {
         reads: 0,
     };
     let mut fired = Vec::new();
-    watch_key(&mut source, |text| fired.push(text));
+    watch_key(&mut source, || true, |text| fired.push(text));
     (fired, source.reads)
 }
 
@@ -467,4 +496,18 @@ fn a_lock_that_cannot_be_opened_gives_no_watch() {
     let path = directory.path().join("copy-helper.lock");
     std::fs::create_dir(&path).unwrap();
     assert!(take_the_watch(&path, Duration::from_millis(10)).is_err());
+}
+
+/// A background helper that ends is collected, not left a zombie.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_ended_background_helper_is_collected() {
+    let mut command = Command::new("sh");
+    command.args(["-c", "exit 0"]);
+    let collected = spawn_detached(command).expect("sh starts");
+    let started = Instant::now();
+    while !collected.is_finished() {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
