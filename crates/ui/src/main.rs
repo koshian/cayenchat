@@ -24,7 +24,6 @@ mod autostart;
 mod avatar_editor;
 mod avatar_quick_setup;
 mod avatars;
-mod button_order;
 mod channel_groups;
 mod channel_keys;
 mod channel_look;
@@ -148,7 +147,7 @@ use cayenchat_storage::{
 };
 use cayenchat_translate_ui::pair as translate_pair;
 use cayenchat_ui_common::input::select_unit;
-use cayenchat_ui_common::{key_recorder, list_keys, splitter};
+use cayenchat_ui_common::{button_order, key_recorder, list_keys, splitter};
 use channel_groups::GroupMenu;
 use draft_input::DraftInput;
 use futures_util::StreamExt;

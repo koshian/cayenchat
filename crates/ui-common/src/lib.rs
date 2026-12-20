@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Reusable GPUI components shared by CayenChat and Cayenslate.
 
+pub mod button_order;
 pub mod dialog;
 #[path = "input/focus_reveal.rs"]
 pub mod focus_reveal;

@@ -1399,5 +1399,7 @@
   "translate_panel_copy": "訳文をコピー",
   "translate_panel_copy_close": "コピーして閉じる",
   "translate_panel_swap": "入れ替え",
+  "translate_panel_overwrite_question": "編集した内容があります。新しい文章を翻訳すると、現在の原文と訳文が置き換わります。上書きしますか？",
+  "translate_panel_overwrite": "上書きして翻訳",
   "translate_panel_no_model_hint": "先に設定の Experimental タブでモデルを取得してください。"
 }

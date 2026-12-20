@@ -5335,10 +5335,18 @@ the app (D098); the command and any helper only hand text over.
   Windows machine by hand).
 - **Panel.** A text from outside replaces the original as one undoable edit
   (what was typed can be brought back) and goes through the window's display
-  gate (`shown_lines`: controls, formatting codes and bidi controls). A window
-  that holds a translation edited by hand, or text still being composed,
-  is not reused: a new window opens for the text and the old one stays (it is
-  closed with the others when the switch goes off).
+  gate (`shown_lines`: controls, formatting codes and bidi controls). The open
+  window always takes the text; a second one is never opened for it. A window
+  whose original or translation the user edited, or that has text still being
+  composed, is raised and asks before anything is replaced (#1734):
+  "Overwrite and translate" loads the text and translates it once, Cancel (the
+  focused button, and Escape) keeps both fields and drops the text, and a
+  later text takes the place of the one asked about. The original counts as
+  edited when it differs from the last text from outside; the automatic
+  translation of that edit still runs and does not change this. While the
+  focused field holds text still being composed, the question waits for the
+  composition to end (taking the focus would end it); showing it closes the
+  fields' right-click menus.
 - **Panel rate limit (maintainer's decision, #1227).** The door cannot tell the
   helper from another process of the same user, so a runaway script could raise
   the app and replace the original again and again. A `panel` request within
@@ -5580,8 +5588,7 @@ the user's own.
   no setting. A text that comes from outside (the double copy, the key,
   `cayenslate --panel`) that names no model keeps the model selected in the
   window it goes into, until that window closes (#1235); a new window (none
-  open, or the open one holds a hand edit or text being composed) starts from
-  the window's setting. One that names a model gets it, and it becomes the
+  open) starts from the window's setting. One that names a model gets it, and it becomes the
   window's selection. The check for a downloaded model is on the model so
   chosen, not on the setting.
 - **Socket and command.** The header of D102 is now

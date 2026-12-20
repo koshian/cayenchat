@@ -1399,5 +1399,7 @@
   "translate_panel_copy": "Copy translation",
   "translate_panel_copy_close": "Copy and close",
   "translate_panel_swap": "Swap",
+  "translate_panel_overwrite_question": "You have edited this text. Translating the new text replaces the current original and translation. Overwrite them?",
+  "translate_panel_overwrite": "Overwrite and translate",
   "translate_panel_no_model_hint": "Download the model under Settings > Experimental first."
 }

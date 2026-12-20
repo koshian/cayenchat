@@ -2,11 +2,11 @@
 //! Shared translation-panel layout. Hosts supply localized text, controls,
 //! and colors; window creation and decoration stay with each application.
 
-use cayenchat_ui_common::{dialog, theme::UiTheme};
+use cayenchat_ui_common::{button_order, dialog, theme::UiTheme};
 use gpui::{prelude::*, *};
 use std::sync::Arc;
 
-use cayenchat_translate::{Language, ModelId, Translator};
+use cayenchat_translate::{Language, ModelId, Request, Translator};
 use cayenchat_ui_common::input::TextInput;
 
 use crate::pair::{self, Host, Side, StatusKind, TextCatalog, TextKey, TranslatePair};
@@ -63,6 +63,20 @@ pub struct Panel<H: PanelHost> {
     again: FocusHandle,
     copy: FocusHandle,
     copy_close: FocusHandle,
+    keep: FocusHandle,
+    overwrite: FocusHandle,
+    /// A text that waits for the user to let it replace what they edited
+    /// (#1734). The fields are untouched while it waits.
+    asking: Option<Asking>,
+}
+
+struct Asking {
+    request: Request,
+    /// The question is on screen. It waits for an input method to finish:
+    /// taking the focus would end the composition.
+    shown: bool,
+    /// Where the focus goes back to when the question is answered.
+    focus: Option<FocusHandle>,
 }
 
 impl<H: PanelHost> Host for Panel<H> {
@@ -121,6 +135,9 @@ impl<H: PanelHost> Panel<H> {
             again: cx.focus_handle().tab_stop(true),
             copy: cx.focus_handle().tab_stop(true),
             copy_close: cx.focus_handle().tab_stop(true),
+            keep: cx.focus_handle().tab_stop(true),
+            overwrite: cx.focus_handle().tab_stop(true),
+            asking: None,
         }
     }
 
@@ -134,7 +151,9 @@ impl<H: PanelHost> Panel<H> {
         }
     }
 
-    pub fn load(&mut self, request: &cayenchat_translate::Request, cx: &mut Context<Self>) {
+    pub fn load(&mut self, request: &Request, cx: &mut Context<Self>) {
+        // A text still waiting to be asked about is older than this one.
+        self.asking = None;
         self.model_open = false;
         pair::load(
             self,
@@ -146,10 +165,104 @@ impl<H: PanelHost> Panel<H> {
         );
     }
 
-    pub fn holds_user_work(&self, cx: &App) -> bool {
-        self.pair.manual
-            || self.pair.source.read(cx).is_composing()
-            || self.pair.translated.read(cx).is_composing()
+    /// A text from outside for this open window. It replaces the fields at
+    /// once, unless the user edited either of them or an input method is
+    /// composing in one: then the user is asked first, and a later text takes
+    /// the place of the one asked about.
+    pub fn receive(&mut self, request: &Request, cx: &mut Context<Self>) {
+        match &mut self.asking {
+            Some(asking) => asking.request = request.clone(),
+            None if !self.pair.edited(cx)
+                && !self
+                    .pair
+                    .inputs()
+                    .any(|input| input.read(cx).is_composing()) =>
+            {
+                self.load(request, cx);
+                return;
+            }
+            None => {
+                self.asking = Some(Asking {
+                    request: request.clone(),
+                    shown: false,
+                    focus: None,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn asked(&self) -> bool {
+        self.asking.as_ref().is_some_and(|asking| asking.shown)
+    }
+
+    /// Puts a waiting question on screen, unless the focused field is being
+    /// composed in. The end of the composition draws the window again.
+    fn show_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let inputs = [self.pair.source.clone(), self.pair.translated.clone()];
+        // An unfocused field drops its composition as it is drawn.
+        let composing = inputs.iter().any(|input| {
+            input.read(cx).is_composing() && input.focus_handle(cx).is_focused(window)
+        });
+        let Some(asking) = self.asking.as_mut().filter(|asking| !asking.shown) else {
+            return;
+        };
+        if composing {
+            return;
+        }
+        asking.shown = true;
+        asking.focus = window.focused(cx);
+        // Enter right away keeps what was edited.
+        window.focus(&self.keep, cx);
+        // Nothing may stay open above the question and edit the fields.
+        pair::close_picker(self, cx);
+        self.model_open = false;
+        for input in inputs {
+            input.update(cx, |input, cx| input.close_menu(cx));
+        }
+    }
+
+    fn answer(&mut self, overwrite: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(asking) = self.asking.take() else {
+            return;
+        };
+        if let Some(focus) = &asking.focus {
+            window.focus(focus, cx);
+        }
+        if overwrite {
+            self.load(&asking.request, cx);
+        }
+        cx.notify();
+    }
+
+    fn question(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = self.theme(cx);
+        let overwrite = dialog::confirm_button(
+            "translate-panel-overwrite",
+            self.text("translate_panel_overwrite", cx),
+            &self.overwrite,
+            &theme,
+            |this: &mut Self, window, cx| this.answer(true, window, cx),
+            cx,
+        );
+        let keep = dialog::cancel_button(
+            "translate-panel-keep",
+            self.text("cancel", cx),
+            &self.keep,
+            &theme,
+            |this: &mut Self, window, cx| this.answer(false, window, cx),
+            cx,
+        );
+        dialog::overlay("translate-panel-question", &theme).child(
+            dialog::dialog_box(&theme)
+                .w(dialog::box_width(px(420.), window))
+                .child(self.text("translate_panel_overwrite_question", cx))
+                .child(
+                    button_order::row(div().flex().flex_wrap().gap_2())
+                        .child(overwrite)
+                        .child(keep),
+                ),
+        )
     }
 
     /// The default model changed: what this window shows follows it unless a
@@ -235,6 +348,16 @@ impl<H: PanelHost> Panel<H> {
     }
 
     fn step_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // The question keeps the focus: two buttons, either direction.
+        if self.asked() {
+            let next = if self.keep.is_focused(window) {
+                &self.overwrite
+            } else {
+                &self.keep
+            };
+            window.focus(next, cx);
+            return;
+        }
         let mut order = vec![
             self.from_button.clone(),
             self.pair.source.focus_handle(cx),
@@ -336,6 +459,7 @@ impl<H: PanelHost> Render for Panel<H> {
             let source = self.pair.source.focus_handle(cx);
             window.focus(&source, cx);
         }
+        self.show_question(window, cx);
         let theme = self.theme(cx);
         let status = self.pair.status().map(|(key, kind)| {
             let color = match kind {
@@ -438,7 +562,10 @@ impl<H: PanelHost> Render for Panel<H> {
             .child(copy)
             .child(copy_close)
             .into_any_element();
+        let question = self.asked().then(|| self.question(window, cx));
         let content = div()
+            .size_full()
+            .relative()
             .key_context("TranslatePanel")
             .on_action(cx.listener(|this, _: &PanelFocusNext, window, cx| {
                 this.step_focus(true, window, cx);
@@ -446,9 +573,12 @@ impl<H: PanelHost> Render for Panel<H> {
             .on_action(cx.listener(|this, _: &PanelFocusPrevious, window, cx| {
                 this.step_focus(false, window, cx);
             }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
-                if pair::picker_key(this, key, cx)
+                if key == "escape" && this.asked() {
+                    this.answer(false, window, cx);
+                    cx.stop_propagation();
+                } else if pair::picker_key(this, key, cx)
                     || (key == "escape" && pair::close_picker(this, cx))
                 {
                     cx.stop_propagation();
@@ -474,6 +604,7 @@ impl<H: PanelHost> Render for Panel<H> {
                 text: theme.text.into(),
                 warning: theme.warning.into(),
             }))
+            .children(question)
             .into_any_element();
         let title = self.text("translate_panel_title", cx);
         self.host
@@ -585,4 +716,257 @@ pub fn render(view: View) -> AnyElement {
         .child(div().flex_1().min_h(px(80.)).child(view.translated))
         .child(view.actions)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Panel, PanelHost, PlainCatalog};
+    use crate::pair::{TextCatalog, TextKey};
+    use cayenchat_translate::{Language, ModelId, Request, Translator};
+    use cayenchat_ui_common::theme::UiTheme;
+    use gpui::{
+        AnyElement, App, AppContext, Context, Entity, EntityInputHandler, Focusable, Hsla,
+        Modifiers, MouseButton, TestAppContext, VisualTestContext, Window, black,
+    };
+    use std::sync::Arc;
+
+    /// Counts the translations asked for: each asks for the translator once.
+    struct Services(usize);
+
+    impl PanelHost for Services {
+        fn translator(&mut self, _: &mut Context<Self>) -> Option<Arc<Translator>> {
+            self.0 += 1;
+            None
+        }
+        fn animation_ms(&self) -> u32 {
+            0
+        }
+        fn highlight_color(&self, _: &App) -> Hsla {
+            black()
+        }
+        fn model_usable(&self, _: Option<ModelId>) -> bool {
+            true
+        }
+        fn server_active(&self) -> bool {
+            false
+        }
+        fn model_installed(&self, _: ModelId) -> bool {
+            true
+        }
+        fn initial_model(&self) -> ModelId {
+            ModelId::default()
+        }
+        fn engine_available() -> bool {
+            true
+        }
+        fn text(&self, key: TextKey) -> String {
+            key.0.into()
+        }
+        fn text_catalog(&self) -> Box<dyn TextCatalog> {
+            Box::new(PlainCatalog)
+        }
+        fn time_color(&self, _: &App) -> Hsla {
+            black()
+        }
+        fn ui_theme(&self, cx: &App) -> UiTheme {
+            cayenchat_ui_common::theme::current(cx)
+        }
+        fn decorate(&self, content: AnyElement, _: String, _: &mut Window, _: &App) -> AnyElement {
+            content
+        }
+    }
+
+    fn request(text: &str) -> Request {
+        Request {
+            text: text.into(),
+            source: None,
+            target: Some(Language::Japanese),
+            model: None,
+        }
+    }
+
+    fn open(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Services>,
+        Entity<Panel<Services>>,
+        &mut VisualTestContext,
+    ) {
+        let host = cx.new(|_| Services(0));
+        let weak = host.downgrade();
+        let (panel, cx) = cx.add_window_view(|_, cx| Panel::new(weak, cx));
+        cx.run_until_parked();
+        (host, panel, cx)
+    }
+
+    fn receive(panel: &Entity<Panel<Services>>, text: &str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            window.activate_window();
+            panel.update(cx, |panel, cx| panel.receive(&request(text), cx));
+        });
+        cx.run_until_parked();
+    }
+
+    fn fields(panel: &Entity<Panel<Services>>, cx: &mut VisualTestContext) -> (String, String) {
+        panel.read_with(cx, |panel, cx| {
+            (
+                panel.pair.source.read(cx).text().to_owned(),
+                panel.pair.translated.read(cx).text().to_owned(),
+            )
+        })
+    }
+
+    fn edit_translation(panel: &Entity<Panel<Services>>, cx: &mut VisualTestContext) {
+        let translated = panel.read_with(cx, |panel, _| panel.pair.translated.clone());
+        translated.update(cx, |translated, cx| translated.set_text("by hand", cx));
+        cx.run_until_parked();
+    }
+
+    fn click(id: &'static str, cx: &mut VisualTestContext) {
+        let bounds = cx.debug_bounds(id).unwrap();
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_text_replaces_an_unedited_translation_without_asking(cx: &mut TestAppContext) {
+        let (host, panel, cx) = open(cx);
+        receive(&panel, "first", cx);
+        receive(&panel, "second", cx);
+        assert_eq!(fields(&panel, cx).0, "second");
+        assert!(cx.debug_bounds("translate-panel-question").is_none());
+        assert_eq!(host.read_with(cx, |host, _| host.0), 2);
+    }
+
+    #[gpui::test]
+    fn a_hand_edited_translation_stays_unless_overwriting_is_chosen(cx: &mut TestAppContext) {
+        let (host, panel, cx) = open(cx);
+        receive(&panel, "first", cx);
+        edit_translation(&panel, cx);
+        let kept = ("first".to_owned(), "by hand".to_owned());
+
+        // Enter lands on Cancel; Escape cancels too.
+        for key in ["enter", "escape"] {
+            receive(&panel, "second", cx);
+            assert!(cx.debug_bounds("translate-panel-question").is_some());
+            assert_eq!(fields(&panel, cx), kept);
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("translate-panel-question").is_none());
+            assert_eq!(fields(&panel, cx), kept);
+        }
+        assert_eq!(host.read_with(cx, |host, _| host.0), 1);
+
+        // The newest of the texts that arrived is the one loaded, once.
+        receive(&panel, "second", cx);
+        receive(&panel, "third", cx);
+        click("translate-panel-overwrite", cx);
+        assert_eq!(fields(&panel, cx).0, "third");
+        assert!(!panel.read_with(cx, |panel, _| panel.pair.manual));
+        assert!(cx.debug_bounds("translate-panel-question").is_none());
+        assert_eq!(host.read_with(cx, |host, _| host.0), 2);
+    }
+
+    #[gpui::test]
+    fn an_edited_original_stays_unless_overwriting_is_chosen(cx: &mut TestAppContext) {
+        // Typed into an empty window, and changed after a text from outside.
+        for loaded in [false, true] {
+            let (host, panel, cx) = open(cx);
+            if loaded {
+                receive(&panel, "first", cx);
+            }
+            let source = panel.read_with(cx, |panel, _| panel.pair.source.clone());
+            source.update(cx, |source, cx| source.replace_text("typed", cx));
+            cx.run_until_parked();
+            // The automatic translation still follows the edit, and its
+            // answer does not make the edit any less the user's.
+            cx.executor().advance_clock(crate::pair::AUTO_UPDATE_DELAY);
+            cx.run_until_parked();
+            let asked = usize::from(loaded) + 1;
+            assert_eq!(host.read_with(cx, |host, _| host.0), asked);
+            assert!(!panel.read_with(cx, |panel, _| panel.pair.manual));
+            let kept = fields(&panel, cx);
+            assert_eq!(kept.0, "typed");
+
+            receive(&panel, "second", cx);
+            assert!(cx.debug_bounds("translate-panel-question").is_some());
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert_eq!(fields(&panel, cx), kept);
+            assert_eq!(host.read_with(cx, |host, _| host.0), asked);
+
+            receive(&panel, "second", cx);
+            click("translate-panel-overwrite", cx);
+            cx.executor().advance_clock(crate::pair::AUTO_UPDATE_DELAY);
+            cx.run_until_parked();
+            assert_eq!(fields(&panel, cx).0, "second");
+            assert_eq!(host.read_with(cx, |host, _| host.0), asked + 1);
+
+            // What was just loaded is not an edit.
+            receive(&panel, "third", cx);
+            assert!(cx.debug_bounds("translate-panel-question").is_none());
+            assert_eq!(fields(&panel, cx).0, "third");
+        }
+    }
+
+    #[gpui::test]
+    fn the_question_waits_for_the_composition_to_end(cx: &mut TestAppContext) {
+        for in_translation in [false, true] {
+            let (_host, panel, cx) = open(cx);
+            receive(&panel, "first", cx);
+            let input = panel.read_with(cx, |panel, _| {
+                if in_translation {
+                    panel.pair.translated.clone()
+                } else {
+                    panel.pair.source.clone()
+                }
+            });
+            cx.update(|window, cx| {
+                let focus = input.focus_handle(cx);
+                window.focus(&focus, cx);
+                input.update(cx, |input, cx| {
+                    input.replace_and_mark_text_in_range(None, "かな", None, window, cx);
+                });
+            });
+            cx.run_until_parked();
+            receive(&panel, "second", cx);
+            assert!(cx.debug_bounds("translate-panel-question").is_none());
+            assert!(input.read_with(cx, |input, _| input.is_composing()));
+
+            cx.update(|window, cx| {
+                input.update(cx, |input, cx| input.unmark_text(window, cx));
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("translate-panel-question").is_some());
+            let composed = fields(&panel, cx);
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert_eq!(fields(&panel, cx), composed);
+            cx.update(|window, cx| assert!(input.focus_handle(cx).is_focused(window)));
+        }
+    }
+
+    #[gpui::test]
+    fn the_question_closes_an_open_edit_menu(cx: &mut TestAppContext) {
+        let (_host, panel, cx) = open(cx);
+        receive(&panel, "first", cx);
+        edit_translation(&panel, cx);
+        for side in [false, true] {
+            let input = panel.read_with(cx, |panel, _| {
+                if side {
+                    panel.pair.translated.clone()
+                } else {
+                    panel.pair.source.clone()
+                }
+            });
+            let at = input.read_with(cx, |input, _| input.last_bounds().unwrap().center());
+            cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+            cx.run_until_parked();
+            assert!(input.read_with(cx, |input, _| input.has_menu()));
+            receive(&panel, "second", cx);
+            assert!(!input.read_with(cx, |input, _| input.has_menu()));
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+        }
+    }
 }

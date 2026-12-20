@@ -45,7 +45,6 @@ pub struct Cayenslate {
     translator: Option<Arc<Translator>>,
     installed: HashSet<ModelId>,
     panel: Option<WindowHandle<Panel<Cayenslate>>>,
-    panels_aside: Vec<WindowHandle<Panel<Cayenslate>>>,
     settings_window: Option<WindowHandle<SettingsView>>,
     last_panel_request: Option<Instant>,
     door: CancelToken,
@@ -112,7 +111,6 @@ impl Cayenslate {
             translator: None,
             installed: models_on_disk(),
             panel: None,
-            panels_aside: Vec::new(),
             settings_window: None,
             last_panel_request: None,
             door: CancelToken::new(),
@@ -147,7 +145,6 @@ impl Cayenslate {
             translator: None,
             installed: HashSet::new(),
             panel: None,
-            panels_aside: Vec::new(),
             settings_window: None,
             last_panel_request: None,
             door: CancelToken::new(),
@@ -369,7 +366,6 @@ impl Cayenslate {
     fn chosen_panel_model(&self, cx: &App) -> Option<ModelId> {
         self.panel
             .and_then(|handle| handle.read(cx).ok())
-            .filter(|panel| !panel.holds_user_work(cx))
             .filter(|panel| panel.pair.chosen)
             .map(|panel| panel.pair.model)
     }
@@ -434,7 +430,7 @@ impl Cayenslate {
     /// A model's file is gone: what translates with it stops.
     pub fn model_lost(&mut self, model: ModelId, cx: &mut Context<Self>) {
         self.refresh_models(cx);
-        for handle in self.panel.into_iter().chain(self.panels_aside.clone()) {
+        if let Some(handle) = self.panel {
             let _ = handle.update(cx, |panel, _, cx| panel.stop(&[model], cx));
         }
     }
@@ -576,17 +572,13 @@ fn follow_appearance(window: &mut Window, cx: &mut App) {
 fn raise(handle: WindowHandle<Panel<Cayenslate>>, text: &Option<Request>, cx: &mut App) -> bool {
     handle
         .update(cx, |panel, window, cx| {
-            if text.is_some() && panel.holds_user_work(cx) {
-                return false;
-            }
             cx.activate(true);
             window.activate_window();
             if let Some(request) = text {
-                panel.load(request, cx);
+                panel.receive(request, cx);
             }
-            true
         })
-        .unwrap_or(false)
+        .is_ok()
 }
 
 fn open_panel_window(app: WeakEntity<Cayenslate>, text: Option<Request>, cx: &mut App) {
@@ -627,15 +619,7 @@ fn open_panel_window(app: WeakEntity<Cayenslate>, text: Option<Request>, cx: &mu
         Ok(handle) => {
             cx.activate(true);
             let _ = handle.update(cx, |_, window, _| window.activate_window());
-            let _ = owner.update(cx, |app, cx| {
-                if let Some(kept) = app.panel.replace(handle) {
-                    app.panels_aside
-                        .retain(|aside| aside.update(cx, |_, _, _| ()).is_ok());
-                    if kept.update(cx, |_, _, _| ()).is_ok() {
-                        app.panels_aside.push(kept);
-                    }
-                }
-            });
+            let _ = owner.update(cx, |app, _| app.panel = Some(handle));
         }
         Err(error) => log::warn!("Could not open the translation window: {error}"),
     }
