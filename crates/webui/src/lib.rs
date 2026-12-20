@@ -418,6 +418,7 @@ impl BrowserChat {
             );
             for conversation in conversations.remove(&network).unwrap_or_default() {
                 let id = conversation.id;
+                let scope = self.id_space.clone();
                 rows.push(
                     div()
                         // GPUI keeps the pressed state by element ID. The ID
@@ -437,8 +438,11 @@ impl BrowserChat {
                             row.bg(rgb(SELECTED))
                         })
                         .child(display::shown_line(&conversation.name, Some(1024)))
+                        // Between a snapshot and the next frame GPUI still
+                        // dispatches to this listener; ignore it once the
+                        // host's ID space has changed.
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.select_conversation(id) {
+                            if this.id_space == scope && this.select_conversation(id) {
                                 cx.notify();
                             }
                         }))
