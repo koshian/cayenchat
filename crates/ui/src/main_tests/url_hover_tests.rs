@@ -470,7 +470,9 @@ fn a_right_click_on_a_url_offers_to_copy_it(cx: &mut TestAppContext) {
     // On the nickname prefix: no URL.
     right_click(cx, point(bounds.origin.x + px(2.), bounds.center().y));
     chat.read_with(cx, |chat, _| {
-        assert!(chat.log_menu.as_ref().unwrap().url.is_none());
+        let menu = chat.log_menu.as_ref().unwrap();
+        assert_eq!(menu.sender.as_deref(), Some("bob"));
+        assert!(menu.url.is_none());
     });
     // On the link.
     right_click(cx, point(bounds.origin.x + px(60.), bounds.center().y));
@@ -489,6 +491,39 @@ fn a_right_click_on_a_url_offers_to_copy_it(cx: &mut TestAppContext) {
             .as_deref(),
         Some("https://example.org/x")
     );
+}
+
+#[gpui::test]
+fn a_menu_request_cannot_move_to_another_log(cx: &mut TestAppContext) {
+    use crate::log_view::ChannelLogEvent;
+    let (chat, cx) = open_with_url(cx);
+    let log = chat.read_with(cx, |chat, _| chat.channel_log.clone());
+    log.update(cx, |_, cx| {
+        cx.emit(ChannelLogEvent::Menu {
+            source: cayenchat_app::Selection::Server(NetworkId(1)),
+            position: point(px(10.), px(10.)),
+            sender: None,
+            url: None,
+            translate: None,
+        });
+    });
+    chat.read_with(cx, |chat, _| assert!(chat.log_menu.is_none()));
+    chat.update(cx, |chat, cx| {
+        chat.state
+            .dispatch(cayenchat_app::Command::SelectServer(NetworkId(1)));
+        chat.state
+            .append_server_message(NetworkId(1), "server line".into());
+        chat.sync_log_lists(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let bounds = cx.debug_bounds("server-text-0").expect("server row drawn");
+    right_click(cx, bounds.center());
+    chat.read_with(cx, |chat, _| {
+        let menu = chat.log_menu.as_ref().unwrap();
+        assert_eq!(menu.source, cayenchat_app::Selection::Server(NetworkId(1)));
+        assert!(menu.sender.is_none() && menu.url.is_none() && menu.translate.is_none());
+    });
 }
 
 #[gpui::test]

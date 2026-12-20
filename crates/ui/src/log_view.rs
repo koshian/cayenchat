@@ -22,7 +22,8 @@
 
 use super::*;
 
-// `LogList` overdraws 400 px; rows are at least 16 px high.
+/// Scrolling within this many messages of the top asks for an older page.
+const OLDER_HISTORY_TRIGGER_ROWS: usize = 5;
 
 /// What the cached Reiwa mode leads of a channel were derived from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +127,14 @@ impl CombinedData {
 /// has since changed. The host owns translation jobs and the preview cache.
 #[derive(Clone)]
 pub(crate) enum ChannelLogEvent {
+    OlderHistory(ConversationId),
+    Menu {
+        source: Selection,
+        position: Point<Pixels>,
+        sender: Option<String>,
+        url: Option<String>,
+        translate: Option<u64>,
+    },
     Translate(translation::Key),
     RemoveTranslation(translation::Key),
     PreviewsQueued,
@@ -199,6 +208,20 @@ impl ChannelLog {
             drawn: None,
             #[cfg(test)]
             renders: 0,
+        }
+    }
+
+    /// Called only for a user scroll, after GPUI releases the borrowed list.
+    pub(crate) fn scrolled(
+        &self,
+        id: ConversationId,
+        first_visible: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lists.get(&Selection::Channel(id)).is_some_and(|list| {
+            list.message_rows_above(first_visible) <= OLDER_HISTORY_TRIGGER_ROWS
+        }) {
+            cx.emit(ChannelLogEvent::OlderHistory(id));
         }
     }
 
@@ -385,9 +408,11 @@ impl ChannelLog {
                     }
                     // Only this log shows the line, and only while its
                     // conversation is selected.
-                    if this.chat.upgrade().is_some_and(|chat| {
-                        chat.read(cx).state.selected_channel().map(|c| c.id) == Some(id)
-                    }) {
+                    if this
+                        .drawn
+                        .as_ref()
+                        .is_some_and(|data| data.selection == Selection::Channel(id))
+                    {
                         cx.notify();
                     }
                     more
@@ -469,7 +494,7 @@ impl ChannelLog {
                         cx,
                     )
                 }
-                None => self.server_row(chat, log, index, &style, cx),
+                None => self.server_row(chat, log, index, &style),
             },
         }
     }
@@ -480,7 +505,6 @@ impl ChannelLog {
         log: &WeakEntity<Self>,
         index: usize,
         style: &LogStyle,
-        cx: &mut Context<ChatWindow>,
     ) -> AnyElement {
         let Some(network) = chat.selected_network_id() else {
             return div().into_any_element();
@@ -526,6 +550,7 @@ impl ChannelLog {
         // A connection diagnostic line is drawn muted, apart
         // from the server's own notices.
         let diagnostic = message.sender == cayenchat_app::DIAGNOSTIC_SENDER;
+        let menu_log = log.clone();
         let text = div()
             .debug_selector(move || format!("server-text-{index}"))
             .flex_1()
@@ -572,13 +597,18 @@ impl ChannelLog {
             .when(style.alternate_rows && index % 2 == 1, |d| {
                 channel_look::alternate_row(d, style.channel_alt, style.slice.as_ref())
             })
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.open_log_menu(event.position, None, window, cx);
-                    cx.stop_propagation();
-                }),
-            )
+            .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                let _ = menu_log.update(cx, |_, cx| {
+                    cx.emit(ChannelLogEvent::Menu {
+                        source,
+                        position: event.position,
+                        sender: None,
+                        url: None,
+                        translate: None,
+                    })
+                });
+                cx.stop_propagation();
+            })
             .child(style.time(message.time))
             .child(text)
             .children(probe)
@@ -827,6 +857,7 @@ impl ChannelLog {
         // Only a message line names a speaker to open a conversation with;
         // activity lines (JOIN, MODE, ...) offer the rest of the menu only.
         let speaker = (!message.activity).then(|| message.sender.clone());
+        let menu_log = log.clone();
         let flash = self
             .reveal_flash
             .filter(|&(id, sequence, _)| id == selected_channel && sequence == message.sequence)
@@ -866,28 +897,30 @@ impl ChannelLog {
                     strength,
                 ))
             })
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    // On a link (not the nickname prefix) the menu offers
-                    // to copy it.
-                    let url = menu_layout
-                        .index_for_position(event.position)
-                        .ok()
-                        .and_then(|raw| raw.checked_sub(prefix_len))
-                        .and_then(|byte| {
-                            menu_urls
-                                .iter()
-                                .find(|(range, _)| range.contains(&byte))
-                                .map(|(_, url)| url.clone())
-                        });
-                    this.open_log_menu_on(event.position, speaker.as_deref(), url, window, cx);
-                    if let Some(menu) = this.log_menu.as_mut() {
-                        menu.translate = translatable.then_some(sequence);
-                    }
-                    cx.stop_propagation();
-                }),
-            );
+            .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                // On a link (not the nickname prefix) the menu offers
+                // to copy it.
+                let url = menu_layout
+                    .index_for_position(event.position)
+                    .ok()
+                    .and_then(|raw| raw.checked_sub(prefix_len))
+                    .and_then(|byte| {
+                        menu_urls
+                            .iter()
+                            .find(|(range, _)| range.contains(&byte))
+                            .map(|(_, url)| url.clone())
+                    });
+                let _ = menu_log.update(cx, |_, cx| {
+                    cx.emit(ChannelLogEvent::Menu {
+                        source: Selection::Channel(selected_channel),
+                        position: event.position,
+                        sender: speaker.clone(),
+                        url,
+                        translate: translatable.then_some(sequence),
+                    })
+                });
+                cx.stop_propagation();
+            });
         // Reiwa mode keeps one lead column left of the text, so it starts at
         // the same x on every line: the avatar, the time of a continuation in
         // another minute, or blank. It is as wide as a time (`StyleCtx::time`)
@@ -993,7 +1026,7 @@ impl ChannelLog {
                         }
                     });
                 })
-                .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                .on_click(move |event, _, cx| {
                     if event.click_count() == 2 {
                         // A click on the nickname prefix is not on a link.
                         let Some(byte) = click_layout
@@ -1008,7 +1041,7 @@ impl ChannelLog {
                             cx.open_url(url);
                         }
                     }
-                }));
+                });
             match preview {
                 None => text.into_any_element(),
                 Some(preview) => div()
@@ -1170,13 +1203,11 @@ impl Render for ChannelLog {
             .expect("synced before drawing");
         let unfilled = main.unfilled_from();
         if let Selection::Channel(id) = selection {
-            let chat = chat.downgrade();
+            let log = this.clone();
             main.on_scroll(move |first_visible, cx| {
-                let chat = chat.clone();
+                let log = log.clone();
                 cx.defer(move |cx| {
-                    let _ = chat.update(cx, |chat, cx| {
-                        chat.scrolled_channel_log(id, first_visible, cx);
-                    });
+                    let _ = log.update(cx, |log, cx| log.scrolled(id, first_visible, cx));
                 });
             });
         }

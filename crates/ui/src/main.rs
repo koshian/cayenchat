@@ -648,10 +648,6 @@ impl ChatWindow {
     }
 }
 
-/// Message rows between the top of the channel log and the first visible row
-/// within which scrolling asks for older history.
-const OLDER_HISTORY_TRIGGER_ROWS: usize = 5;
-
 /// What a row of the combined log shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CombinedRow {
@@ -1560,14 +1556,41 @@ impl ChatWindow {
             .window_handle()
             .downcast::<ChatWindow>()
             .expect("the draft belongs to the chat window");
-        cx.subscribe(&this.channel_log, |this, _, event, cx| match event {
-            ChannelLogEvent::Translate((id, sequence)) => {
-                this.press_translation(*id, *sequence, cx)
-            }
-            ChannelLogEvent::RemoveTranslation(key) => this.remove_translation(*key, cx),
-            ChannelLogEvent::PreviewsQueued => this.pump_previews(cx),
-            ChannelLogEvent::RetryPreview(row, link) => this.retry_preview(link, *row, cx),
-        })
+        cx.subscribe_in(
+            &this.channel_log,
+            window,
+            |this, _, event, window, cx| match event {
+                ChannelLogEvent::OlderHistory(id) => {
+                    if this.state.selection() == Selection::Channel(*id) {
+                        this.load_older_history(*id);
+                    }
+                }
+                ChannelLogEvent::Menu {
+                    source,
+                    position,
+                    sender,
+                    url,
+                    translate,
+                } => {
+                    if this.state.selection() == *source {
+                        this.open_log_menu_on(
+                            *position,
+                            sender.as_deref(),
+                            url.clone(),
+                            *translate,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                ChannelLogEvent::Translate((id, sequence)) => {
+                    this.press_translation(*id, *sequence, cx)
+                }
+                ChannelLogEvent::RemoveTranslation(key) => this.remove_translation(*key, cx),
+                ChannelLogEvent::PreviewsQueued => this.pump_previews(cx),
+                ChannelLogEvent::RetryPreview(row, link) => this.retry_preview(link, *row, cx),
+            },
+        )
         .detach();
         cx.subscribe(&draft_input, move |this, _, event, cx| {
             match event {
@@ -3459,7 +3482,7 @@ impl ChatWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_log_menu_on(position, sender, None, window, cx);
+        self.open_log_menu_on(position, sender, None, None, window, cx);
     }
 
     /// `open_log_menu` for a click that may be on a link: `url` is offered by
@@ -3469,6 +3492,7 @@ impl ChatWindow {
         position: Point<Pixels>,
         sender: Option<&str>,
         url: Option<String>,
+        translate: Option<u64>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -3513,7 +3537,7 @@ impl ChatWindow {
             sender,
             url,
             can_paste: self.can_paste_into_input(cx),
-            translate: None,
+            translate,
         });
         cx.notify();
     }
@@ -4824,24 +4848,6 @@ impl ChatWindow {
             .filter_map(|session| session.irc.as_ref())
         {
             connection.set_transcript(on);
-        }
-    }
-
-    /// The user scrolled conversation `id`'s channel log so that row
-    /// `first_visible` is at its top. Close to the oldest line, one older
-    /// page is asked for; nothing is asked while the log is only open, and
-    /// nothing while a page is on its way or history has run out.
-    fn scrolled_channel_log(&mut self, id: ConversationId, first_visible: usize, cx: &App) {
-        let near_top = self
-            .channel_log
-            .read(cx)
-            .lists
-            .get(&Selection::Channel(id))
-            .is_some_and(|list| {
-                list.message_rows_above(first_visible) <= OLDER_HISTORY_TRIGGER_ROWS
-            });
-        if near_top && self.state.selection() == Selection::Channel(id) {
-            self.load_older_history(id);
         }
     }
 

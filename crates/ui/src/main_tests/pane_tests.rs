@@ -2714,19 +2714,32 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
 
-    let request = chat.update(cx, |chat, cx| {
-        // Far from the top, or another conversation: nothing is asked.
-        chat.scrolled_channel_log(b, 40, cx);
-        let a = chat.state.channel_id(NetworkId(1), "#a").unwrap();
-        chat.scrolled_channel_log(a, 0, cx);
+    let (log, a) = chat.read_with(cx, |chat, _| {
+        (
+            chat.channel_log.clone(),
+            chat.state.channel_id(NetworkId(1), "#a").unwrap(),
+        )
+    });
+    let mut events = cx.events(&log);
+    // Far from the top the log emits no request.
+    log.update(cx, |log, cx| log.scrolled(b, 40, cx));
+    assert!(events.try_recv().is_err());
+    // A request from a previously selected conversation is ignored.
+    log.update(cx, |_, cx| {
+        cx.emit(crate::log_view::ChannelLogEvent::OlderHistory(a));
+    });
+    chat.read_with(cx, |chat, _| {
         assert!(chat.state.older_history_in_flight(b).is_none());
         assert!(chat.state.older_history_in_flight(a).is_none());
-        // Scrolled to the top: one page is asked for, and only one.
-        chat.scrolled_channel_log(b, 0, cx);
-        let request = chat.state.older_history_in_flight(b).expect("asked");
-        chat.scrolled_channel_log(b, 1, cx);
-        assert_eq!(chat.state.older_history_in_flight(b), Some(request));
-        request
+    });
+    // Scrolling near the top asks for one page, even across multiple events.
+    log.update(cx, |log, cx| log.scrolled(b, 0, cx));
+    let request = chat.read_with(cx, |chat, _| {
+        chat.state.older_history_in_flight(b).expect("asked")
+    });
+    log.update(cx, |log, cx| log.scrolled(b, 1, cx));
+    chat.read_with(cx, |chat, _| {
+        assert_eq!(chat.state.older_history_in_flight(b), Some(request))
     });
     chat.update(cx, |chat, cx| {
         // The user has selected text in the line that is on screen.
@@ -2812,8 +2825,10 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
                 .item_count(),
             channel_log_rows + 2
         );
-        // The beginning was reached: scrolling asks nothing more.
-        chat.scrolled_channel_log(b, 0, cx);
+    });
+    // The beginning was reached: scrolling asks nothing more.
+    log.update(cx, |log, cx| log.scrolled(b, 0, cx));
+    chat.update(cx, |chat, cx| {
         assert!(chat.state.older_history_in_flight(b).is_none());
         // A page answering an old request is ignored.
         chat.handle_events(
