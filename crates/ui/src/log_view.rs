@@ -199,8 +199,7 @@ struct ChannelDraw {
     translation_ready: bool,
     auto_phrase: bool,
     menu_open: bool,
-    avatars: Option<Entity<avatar_diagnostics::UserLog>>,
-    own_avatar: Option<Arc<str>>,
+    avatars: Option<avatars::AvatarDraw>,
 }
 
 impl ChannelDraw {
@@ -218,14 +217,6 @@ impl ChannelDraw {
             )
             .into()
         };
-        let network = state
-            .selected_channel()
-            .map(|channel| channel.network)
-            .filter(|&network| chat.avatars_shown(network));
-        let own_avatar = network.and_then(|network| {
-            let nickname = data.own_nickname.as_deref()?;
-            chat.own_avatar_for(network, nickname, state).flatten()
-        });
         Self {
             rows: data.rows,
             style: chat.channel_log_style(theme, cx),
@@ -235,8 +226,7 @@ impl ChannelDraw {
             translation_ready: chat.translation.ready(),
             auto_phrase: data.auto_phrase,
             menu_open: data.menu_open,
-            avatars: network.map(|_| chat.avatar_lookups.clone()),
-            own_avatar,
+            avatars: avatars::AvatarDraw::selected(chat, state),
         }
     }
 }
@@ -681,21 +671,11 @@ impl ChannelLog {
             .avatars
             .as_ref()
             .filter(|_| !message.activity && lead == reiwa_group::Lead::Header)
-            .map(|lookups| {
-                let url = if state.is_own_nickname(network, &message.sender) {
-                    draw.own_avatar.clone()
-                } else {
-                    state
-                        .avatars()
-                        .for_message(
-                            network,
-                            &cayenchat_irc_core::text::nickname_key(mapping, &message.sender),
-                            message.sequence,
-                        )
-                        .cloned()
-                };
+            .map(|avatars| {
+                let url = avatars.url(state, network, &message.sender, Some(message.sequence));
                 let request = url.as_deref().and_then(|url| {
-                    lookups
+                    avatars
+                        .lookups
                         .read(cx)
                         .avatar_request(network, &message.sender, url, state)
                 });

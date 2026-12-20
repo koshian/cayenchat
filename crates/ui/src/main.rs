@@ -1402,7 +1402,7 @@ impl ChatWindow {
             channel_log: cx.insert_entity(log, |_| {
                 ChannelLog::new(
                     &chat,
-                    state,
+                    state.clone(),
                     log_focus.clone(),
                     previews.rows.clone(),
                     avatars.rows.clone(),
@@ -1410,7 +1410,7 @@ impl ChatWindow {
             }),
             combined_log: cx.new(|cx| CombinedLog::new(&chat, cx)),
             member_list: cx.insert_entity(members, |cx| {
-                member_list::MemberList::new(&chat, avatars.rows.clone(), cx)
+                member_list::MemberList::new(&chat, state, avatars.rows.clone(), cx)
             }),
             wallpapers: channel_look::Wallpapers::default(),
             panes: None,
