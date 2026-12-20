@@ -211,10 +211,14 @@ fn a_model_is_downloaded_verified_and_installed_by_the_daemon() {
             work: Work::Idle
         }
     );
-    client.fetch_model(MODEL).unwrap();
-    until(|| installed(&client));
+    let job = client.fetch_model(MODEL).unwrap();
+    // The file is there before the job ends: wait for the job itself.
+    until(|| status(&client).installed_by == job);
     let done = status(&client);
-    assert_eq!((done.partial, done.work), (0, Work::Idle));
+    assert_eq!(
+        (done.installed, done.partial, done.work),
+        (true, 0, Work::Idle)
+    );
     assert_eq!(fs::read(store(&daemon).path()).unwrap(), body());
     // Nothing to get now: no second request to the server.
     client.fetch_model(MODEL).unwrap();
