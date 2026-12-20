@@ -306,6 +306,12 @@ and translation controls. Browser links have no click handler. The browser
 uses the supplied byte ranges for links and highlights only if display
 sanitization left the text unchanged.
 
+Both hosts use `panes::members::member_row` inside a GPUI `UniformList`.
+Rank and name pass through `display::shown_line` and stay on one line,
+with space for a picture when supplied. The browser draws the received
+roster in order and keeps its 256-character display limit. Desktop supplies
+its local participant order, avatars, selection, tooltips and actions.
+
 Desktop and WebUI use `ui-common::log_list::LogList` to reconcile virtual
 rows by sequence and keep their measured heights. A new browser log starts
 at the top. On subsequent snapshots `sync_snapshot` follows the end if it
@@ -1155,7 +1161,10 @@ chat window.
 The member list is its own `MemberList` entity (#1509, `ui` `member_list.rs`):
 it owns the virtual list's scroll position, the chosen members and the member
 context menu (the popup itself is drawn by the chat window, above the panes).
-The list builds its own rows. The window supplies `MemberData` with the
+The list reads participants from the shared `AppState` entity. Like the
+channel log it receives `AvatarDraw` for one draw and needs no window
+borrow to build virtual rows. The list uses current avatars, the log looks
+up avatars at the message sequence. The window supplies `MemberData` with the
 selection, conversation and member revision, private peer's display name,
 own nickname, name rule, avatar setting and appearance. The list borrows
 these inputs for comparison and keeps an owned copy only when it draws.

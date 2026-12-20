@@ -7,6 +7,7 @@ use cayenchat_model::{ConversationId, Member, Message, NetworkId, display};
 use cayenchat_panes::log::{
     LogColors, TimeColumn, message_row, message_text, sender_prefix, styled_log_text,
 };
+use cayenchat_panes::members::member_row;
 use cayenchat_ui_common::{log_list::LogList, splitter};
 use gpui::{
     Context, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _,
@@ -361,9 +362,9 @@ impl BrowserChat {
             .flex_col()
             .flex_none()
             .h(px(height))
-            .px_2()
             .child(
                 div()
+                    .px_2()
                     .flex_none()
                     .text_sm()
                     .text_color(rgb(MUTED))
@@ -376,11 +377,9 @@ impl BrowserChat {
                     cx.processor(|this, range: std::ops::Range<usize>, _, _| {
                         let members = this.members().unwrap_or_default();
                         range
-                            .filter_map(|index| members.get(index))
-                            .map(|member| {
-                                div()
-                                    .truncate()
-                                    .child(display::shown_line(&member.label(), Some(256)))
+                            .filter_map(|index| {
+                                let member = members.get(index)?;
+                                Some(member_row(index, member, Some(256), None))
                             })
                             .collect::<Vec<_>>()
                     }),

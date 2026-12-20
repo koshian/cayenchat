@@ -259,9 +259,6 @@ impl MemberList {
                 }
                 let selected = selection.contains(mapping, conversation, &member);
                 let nickname: SharedString = member.nickname.clone().into();
-                let label: SharedString = display::neutralize_bidi(&member.label())
-                    .into_owned()
-                    .into();
                 let avatar = drawn.avatars.as_ref().map(|draw| {
                     let url = draw.url(state, network, &nickname, None);
                     self.avatars.slot(
@@ -280,72 +277,55 @@ impl MemberList {
                         track_avatar_inputs,
                     )
                 });
-                let has_avatar = avatar.is_some();
                 let (click_chat, menu_chat) = (self.chat.clone(), self.chat.clone());
                 let clicked = nickname.clone();
-                exclusive_row(div().id(("member", index)))
-                    .debug_selector(move || format!("member-row-{index}"))
-                    .px_2()
-                    .py(px(1.))
-                    .when(selected, |d| d.bg(theme.selected))
-                    .when(!selected, |d| d.hover(|d| d.bg(theme.hover)))
-                    .when_some(avatar, |row, avatar| {
-                        row.flex().items_center().gap_1().child(avatar)
+                exclusive_row(cayenchat_panes::members::member_row(
+                    index, &member, None, avatar,
+                ))
+                .when(selected, |d| d.bg(theme.selected))
+                .when(!selected, |d| d.hover(|d| d.bg(theme.hover)))
+                // A shortened name is read in full on hover.
+                .when(!member_menu_open, |row| {
+                    row.tooltip({
+                        move |_, cx| {
+                            let full = display::shown_line(&member.label(), None).into();
+                            cx.new(|_| tooltip::TextTooltip(full)).into()
+                        }
                     })
-                    // The list gives every row the height of the first, so a
-                    // nickname that wrapped would overlap the next row.
-                    // Beside an avatar the row is a flex row and the name
-                    // takes what is left of it; without one the row is a
-                    // block and the name is as wide as the row.
-                    .child(
-                        div()
-                            .when(has_avatar, |name| name.flex_1())
-                            .min_w_0()
-                            .truncate()
-                            .child(label.clone()),
-                    )
-                    // A shortened name is read in full on hover.
-                    .when(!member_menu_open, |row| {
-                        row.tooltip({
-                            move |_, cx| {
-                                let full = label.clone();
-                                cx.new(|_| tooltip::TextTooltip(full)).into()
-                            }
-                        })
-                    })
-                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                        let click = if event.modifiers.secondary(cx) {
-                            Click::Toggle
-                        } else if event.modifiers.shift {
-                            Click::Range
-                        } else {
-                            Click::Only
-                        };
-                        let _ = click_chat.update(cx, |chat, cx| {
-                            // The row blocks the pane's own handler below it.
-                            window.focus(&chat.members_focus, cx);
-                            if chat.member_row_is_current(conversation, index, &clicked, cx) {
-                                chat.click_member(index, click, cx);
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                        cx.stop_propagation();
-                        let _ = menu_chat.update(cx, |chat, cx| {
-                            if !chat.member_row_is_current(conversation, index, &nickname, cx) {
-                                return;
-                            }
-                            chat.open_member_menu(
-                                index,
-                                nickname.to_string(),
-                                event.position,
-                                window,
-                                cx,
-                            );
-                        });
-                    })
-                    .into_any_element()
+                })
+                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    let click = if event.modifiers.secondary(cx) {
+                        Click::Toggle
+                    } else if event.modifiers.shift {
+                        Click::Range
+                    } else {
+                        Click::Only
+                    };
+                    let _ = click_chat.update(cx, |chat, cx| {
+                        // The row blocks the pane's own handler below it.
+                        window.focus(&chat.members_focus, cx);
+                        if chat.member_row_is_current(conversation, index, &clicked, cx) {
+                            chat.click_member(index, click, cx);
+                        }
+                        cx.notify();
+                    });
+                })
+                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    cx.stop_propagation();
+                    let _ = menu_chat.update(cx, |chat, cx| {
+                        if !chat.member_row_is_current(conversation, index, &nickname, cx) {
+                            return;
+                        }
+                        chat.open_member_menu(
+                            index,
+                            nickname.to_string(),
+                            event.position,
+                            window,
+                            cx,
+                        );
+                    });
+                })
+                .into_any_element()
             })
             .collect();
         self.avatars.finish_rows(queued, window, cx);
