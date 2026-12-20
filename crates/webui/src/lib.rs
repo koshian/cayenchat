@@ -420,7 +420,13 @@ impl BrowserChat {
                 let id = conversation.id;
                 rows.push(
                     div()
-                        .id(("conversation", id.0 as usize))
+                        // GPUI keeps the pressed state by element ID. The ID
+                        // scope is part of it, so a press begun on another
+                        // host's row is not finished on this one's.
+                        .id(SharedString::from(format!(
+                            "conversation-{}-{}",
+                            self.id_space, id.0
+                        )))
                         .debug_selector(move || format!("conversation-{}", id.0))
                         .flex_none()
                         .pl_4()
