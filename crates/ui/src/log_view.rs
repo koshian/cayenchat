@@ -1800,12 +1800,12 @@ mod row_tests {
                 state.set_status(network, ConnectionStatus::Online);
                 state.dispatch(cayenchat_app::Command::SelectChannel(id));
             });
-            for count in 1..=2 {
+            for (row, sender) in ["alex", "bob"].into_iter().enumerate() {
                 chat.state.update(cx, |state, _| {
                     state.append_channel_message_at(
                         network,
                         "#a",
-                        "alex",
+                        sender,
                         "live",
                         Kind::Message,
                         MessageMeta::live(),
@@ -1817,15 +1817,18 @@ mod row_tests {
                 let mapping = state.name_rule(network);
                 chat.channel_log.update(cx, |log, cx| {
                     log.sync(false, cx);
-                    assert_eq!(log.lists[&Selection::Channel(id)].state.item_count(), count);
+                    assert_eq!(
+                        log.lists[&Selection::Channel(id)].state.item_count(),
+                        row + 1
+                    );
                     // The real virtual-list callback must be able to build a row
                     // without borrowing the parent again. A blank row would
                     // skip recording the sender.
-                    let _ = log.row(&draw, count - 1, window, cx);
+                    let _ = log.row(&draw, row, window, cx);
                     assert!(log.avatars.pane_shows_nickname(
                         crate::avatars::Pane::ChannelLog,
                         mapping,
-                        "alex"
+                        sender
                     ));
                 });
             }
