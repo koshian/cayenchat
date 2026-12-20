@@ -7551,10 +7551,7 @@ impl ChatWindow {
         if tree_changed {
             panes.channel_tree.update(cx, |_, cx| cx.notify());
         }
-        let members_changed = self
-            .member_list
-            .read_with(cx, |list, _| list.needs_redraw(self));
-        if members_changed {
+        if self.member_list_needs_redraw(cx) {
             self.member_list.update(cx, |_, cx| cx.notify());
         }
     }

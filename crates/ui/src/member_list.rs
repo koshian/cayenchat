@@ -61,80 +61,67 @@ pub(crate) struct MemberList {
     pub(crate) selection_revision: u64,
     pub(crate) avatar_revision: u64,
     pub(crate) menu: Option<MemberMenu>,
-    drawn: Option<MemberData>,
+    drawn: Option<DrawnMembers>,
     _theme_changed: Subscription,
 }
 
-#[derive(PartialEq)]
-struct MemberData {
-    selection: Selection,
-    conversation: Option<ConversationId>,
-    peer_name: Option<String>,
-    members_revision: u64,
-    network: Option<NetworkId>,
-    avatar_revision: u64,
-    own_nickname: Option<String>,
-    name_rule: Option<names::NameRule>,
-    avatars_shown: bool,
-    appearance: Appearance,
+struct DrawnMembers {
+    data: MemberData<'static>,
     selection_revision: u64,
+    avatar_revision: u64,
     menu_open: bool,
 }
 
-impl MemberData {
-    fn of(
-        chat: &ChatWindow,
-        selection_revision: u64,
-        avatar_revision: u64,
-        menu_open: bool,
-    ) -> Self {
-        let channel = chat.state.selected_channel();
+/// Host inputs for one draw. Window notifications only borrow strings and
+/// settings for comparison. Only the last actual draw keeps an owned copy.
+#[derive(PartialEq)]
+struct MemberData<'a> {
+    selection: Selection,
+    conversation: Option<ConversationId>,
+    peer_name: Option<Cow<'a, str>>,
+    members_revision: u64,
+    network: Option<NetworkId>,
+    own_nickname: Option<Cow<'a, str>>,
+    name_rule: Option<names::NameRule>,
+    avatars_shown: bool,
+    appearance: Cow<'a, Appearance>,
+}
+
+impl ChatWindow {
+    pub(crate) fn member_list_needs_redraw(&self, cx: &App) -> bool {
+        self.member_list.read(cx).needs_redraw(self.member_data())
+    }
+
+    fn member_data(&self) -> MemberData<'_> {
+        let state = &self.state;
+        let channel = state.selected_channel();
         let network = channel.map(|channel| channel.network);
-        Self {
-            selection: chat.state.selection(),
+        MemberData {
+            selection: state.selection(),
             conversation: channel.map(|channel| channel.id),
             peer_name: channel
                 .filter(|channel| channel.is_private())
-                .map(|channel| channel.name.clone()),
+                .map(|channel| Cow::Borrowed(channel.name.as_str())),
             members_revision: channel.map_or(0, |channel| channel.members_revision),
             network,
-            avatar_revision,
             own_nickname: network
-                .and_then(|network| chat.state.own_nickname(network))
-                .map(str::to_owned),
-            name_rule: network.map(|network| chat.state.name_rule(network)),
-            avatars_shown: network.is_some_and(|network| chat.avatars_shown(network)),
-            appearance: chat.appearance.clone(),
-            selection_revision,
-            menu_open,
+                .and_then(|network| state.own_nickname(network))
+                .map(Cow::Borrowed),
+            name_rule: network.map(|network| state.name_rule(network)),
+            avatars_shown: network.is_some_and(|network| self.avatars_shown(network)),
+            appearance: Cow::Borrowed(&self.appearance),
         }
     }
+}
 
-    fn matches(
-        &self,
-        chat: &ChatWindow,
-        selection_revision: u64,
-        avatar_revision: u64,
-        menu_open: bool,
-    ) -> bool {
-        let channel = chat.state.selected_channel();
-        let network = channel.map(|channel| channel.network);
-        self.selection == chat.state.selection()
-            && self.conversation == channel.map(|channel| channel.id)
-            && self.peer_name.as_deref()
-                == channel
-                    .filter(|channel| channel.is_private())
-                    .map(|channel| channel.name.as_str())
-            && self.members_revision == channel.map_or(0, |channel| channel.members_revision)
-            && self.network == network
-            && self.avatar_revision == avatar_revision
-            && self.own_nickname.as_deref()
-                == network.and_then(|network| chat.state.own_nickname(network))
-            && self.name_rule == network.map(|network| chat.state.name_rule(network))
-            && self.avatars_shown == network.is_some_and(|network| chat.avatars_shown(network))
-            && self.appearance == chat.appearance
-            && self.selection_revision == selection_revision
-            && self.menu_open == menu_open
+impl MemberData<'_> {
+    fn into_owned(self) -> MemberData<'static> {
+        MemberData {
+            peer_name: self.peer_name.map(|name| Cow::Owned(name.into_owned())),
+            own_nickname: self.own_nickname.map(|name| Cow::Owned(name.into_owned())),
+            appearance: Cow::Owned(self.appearance.into_owned()),
+            ..self
+        }
     }
 }
 
@@ -160,14 +147,12 @@ impl MemberList {
         }
     }
 
-    pub(crate) fn needs_redraw(&self, chat: &ChatWindow) -> bool {
-        self.drawn.as_ref().is_none_or(|data| {
-            !data.matches(
-                chat,
-                self.selection_revision,
-                self.avatar_revision,
-                self.menu.is_some(),
-            )
+    fn needs_redraw(&self, data: MemberData<'_>) -> bool {
+        self.drawn.as_ref().is_none_or(|drawn| {
+            drawn.selection_revision != self.selection_revision
+                || drawn.avatar_revision != self.avatar_revision
+                || drawn.menu_open != self.menu.is_some()
+                || drawn.data != data
         })
     }
 
@@ -379,12 +364,12 @@ impl Render for MemberList {
         #[cfg(test)]
         chat.update(cx, |chat, _| chat.pane_renders += 1);
         self.avatar_visible_start = self.scroll.0.borrow().base_handle.logical_scroll_top().0;
-        self.drawn = Some(MemberData::of(
-            chat.read(cx),
-            self.selection_revision,
-            self.avatar_revision,
-            self.menu.is_some(),
-        ));
+        self.drawn = Some(DrawnMembers {
+            data: chat.read(cx).member_data().into_owned(),
+            selection_revision: self.selection_revision,
+            avatar_revision: self.avatar_revision,
+            menu_open: self.menu.is_some(),
+        });
         self.avatars
             .begin_draw(avatars::Pane::MemberList, window, cx);
         let member_count = selected_participants(&chat.read(cx).state).len();
