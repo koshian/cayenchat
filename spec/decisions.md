@@ -1738,6 +1738,15 @@ each, one refusal line and no disconnection. Not checked against other
 servers' flood limits; ten NOTICEs per ten seconds is below the defaults of
 common servers.
 
+**Amendment 2026-12-20 (issue 1757): `/ctcp` to our own nick.** The request
+came back from the server under our own nick and was dropped like an echo,
+so only the PING timeout showed. A request to ourselves (case-mapped) is now
+answered in the worker with what others would get, shown as the usual reply
+line, and nothing is sent: with `echo-message` a returning copy cannot be
+told from the echo, and answering both would double every line. A timed PING
+still goes to the server; its first return from ourselves to ourselves is the
+round trip and a second copy is dropped.
+
 **Amendment 2026-10-19 (issue 497): CTCP lines also in the combined log.**
 Every CTCP line (requests, replies, round trips, timeouts, refusals and
 "not sent" notes; `Event::CtcpLine`, not `Event::ServerLine`) stays in the

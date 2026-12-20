@@ -17,7 +17,8 @@
 //! interpreted) and AVATAR while peer avatars are off get no answer.
 //! Replies are NOTICEs and are never answered, so ERRMSG cannot loop.
 //! Channel requests, replayed history, our own echoes and requests from
-//! servers are never answered.
+//! servers are never answered; our own `/ctcp` to ourselves is answered
+//! locally ([`CtcpReplies::request`]).
 //!
 //! [`CtcpReplies::request`] sends our own requests (`/ctcp`, `/ping`). A
 //! CTCP PING with no arguments carries a token and is timed with the
@@ -158,9 +159,15 @@ impl CtcpReplies {
     /// Sends our own CTCP request `tag` with `args` to `nick`. `PING` with no
     /// arguments is timed. A refusal is one server line and nothing is sent.
     /// Nicknames are compared under `mapping`.
+    ///
+    /// A request to `current_nick` is answered here with what others would
+    /// get, and nothing is sent: what comes back from the server cannot be
+    /// told from our own echo. Only a timed PING goes to the server, and
+    /// its return is the round trip.
     pub(crate) fn request(
         &mut self,
         mapping: CaseMapping,
+        current_nick: &str,
         nick: &str,
         tag: &str,
         args: &str,
@@ -208,15 +215,26 @@ impl CtcpReplies {
         } else {
             format!("{tag} {args}")
         };
-        handled.send.push(IrcCommand::PRIVMSG(
-            nick.to_owned(),
-            format!("\u{1}{body}\u{1}"),
-        ));
+        let local = !timed && mapping.same(nick, current_nick);
+        if !local {
+            handled.send.push(IrcCommand::PRIVMSG(
+                nick.to_owned(),
+                format!("\u{1}{body}\u{1}"),
+            ));
+        }
         handled
             .events
             .push(Event::Diagnostic(crate::DiagnosticEvent::CtcpLine(
                 format!("CTCP {tag} request sent to {}", plain(nick)),
             )));
+        if local && let Some(answer) = self.answer(&tag, args) {
+            let (tag, params) = answer.split_once(' ').unwrap_or((&answer, ""));
+            handled
+                .events
+                .push(Event::Diagnostic(crate::DiagnosticEvent::CtcpLine(
+                    reply_line(&shown_tag(tag), &plain(nick), "", params),
+                )));
+        }
         handled
     }
 
@@ -303,7 +321,21 @@ impl CtcpReplies {
             Some(Prefix::ServerName(name)) => (name.as_str(), false),
             None => ("server", false),
         };
-        if replayed || (user && mapping.same(sender, current_nick)) {
+        if replayed {
+            return Some(handled);
+        }
+        if user && mapping.same(sender, current_nick) {
+            // Our own timed PING to ourselves coming back. A second copy
+            // (`echo-message`) finds nothing pending.
+            if request
+                && mapping.same(target, current_nick)
+                && tag.eq_ignore_ascii_case("PING")
+                && let Some(line) = self.round_trip(mapping, sender, params, now)
+            {
+                handled
+                    .events
+                    .push(Event::Diagnostic(crate::DiagnosticEvent::CtcpLine(line)));
+            }
             return Some(handled);
         }
         // STATUSMSG (`@#chan`) reaches part of a channel; still a channel.
@@ -348,16 +380,10 @@ impl CtcpReplies {
             Admission::Muted => return Some(handled),
         }
         if !request {
-            let params = shown_params(params);
-            let params = if params.is_empty() {
-                String::new()
-            } else {
-                format!(": {params}")
-            };
             handled
                 .events
                 .push(Event::Diagnostic(crate::DiagnosticEvent::CtcpLine(
-                    format!("{shown_tag} reply from {shown_sender}{to}{params}"),
+                    reply_line(&shown_tag, &shown_sender, &to, params),
                 )));
             return Some(handled);
         }
@@ -470,6 +496,16 @@ fn shown_tag(tag: &str) -> String {
         format!("CTCP {}", tag.to_ascii_uppercase())
     } else {
         "CTCP".into()
+    }
+}
+
+/// The server log line for a CTCP reply.
+fn reply_line(tag: &str, sender: &str, to: &str, params: &str) -> String {
+    let params = shown_params(params);
+    if params.is_empty() {
+        format!("{tag} reply from {sender}{to}")
+    } else {
+        format!("{tag} reply from {sender}{to}: {params}")
     }
 }
 
@@ -795,15 +831,15 @@ mod tests {
     fn requests_are_sent_and_ping_is_timed() {
         let now = Instant::now();
         let mut ctcp = replies();
-        let handled = ctcp.request(CaseMapping::default(), "bob", "version", "", now);
+        let handled = ctcp.request(CaseMapping::default(), ME, "bob", "version", "", now);
         assert_eq!(wire(&handled), ["PRIVMSG bob \u{1}VERSION\u{1}"]);
         assert_eq!(lines(&handled), ["CTCP VERSION request sent to bob"]);
-        let handled = ctcp.request(CaseMapping::default(), "bob", "FOO", "a b", now);
+        let handled = ctcp.request(CaseMapping::default(), ME, "bob", "FOO", "a b", now);
         assert_eq!(wire(&handled), ["PRIVMSG bob :\u{1}FOO a b\u{1}"]);
         assert!(ctcp.pending.is_empty());
 
         let mut ctcp = replies();
-        let handled = ctcp.request(CaseMapping::default(), "bob", "PING", "", now);
+        let handled = ctcp.request(CaseMapping::default(), ME, "bob", "PING", "", now);
         let token = sent_token(&handled);
         assert!(!token.is_empty() && ctcp.next_deadline() == Some(now + PING_TIMEOUT));
         // Unrelated, wrong-token, other-nick and channel replies are not it.
@@ -841,10 +877,10 @@ mod tests {
     fn pings_are_bounded_expire_and_do_not_pile_up() {
         let now = Instant::now();
         let mut ctcp = replies();
-        let first = ctcp.request(CaseMapping::default(), "bob", "PING", "", now);
+        let first = ctcp.request(CaseMapping::default(), ME, "bob", "PING", "", now);
         let token = sent_token(&first);
         // One ping per nick at a time.
-        let second = ctcp.request(CaseMapping::default(), "Bob", "PING", "", now);
+        let second = ctcp.request(CaseMapping::default(), ME, "Bob", "PING", "", now);
         assert!(second.send.is_empty());
         assert!(lines(&second)[0].contains("not sent"));
         // A late reply after the timeout is reported as timed out and the
@@ -870,6 +906,7 @@ mod tests {
         for index in 0..20 {
             let handled = ctcp.request(
                 CaseMapping::default(),
+                ME,
                 &format!("user{index}"),
                 "PING",
                 "",
@@ -881,9 +918,16 @@ mod tests {
         assert_eq!(sent, MAX_PER_WINDOW);
         // Room again in the next window.
         assert_eq!(
-            ctcp.request(CaseMapping::default(), "user30", "PING", "", now + WINDOW)
-                .send
-                .len(),
+            ctcp.request(
+                CaseMapping::default(),
+                ME,
+                "user30",
+                "PING",
+                "",
+                now + WINDOW
+            )
+            .send
+            .len(),
             1
         );
     }
@@ -892,7 +936,7 @@ mod tests {
     fn late_reply_is_not_measured_even_before_the_timer_runs() {
         let now = Instant::now();
         let mut ctcp = replies();
-        let token = sent_token(&ctcp.request(CaseMapping::default(), "bob", "PING", "", now));
+        let token = sent_token(&ctcp.request(CaseMapping::default(), ME, "bob", "PING", "", now));
         let text = reply("bob", "alice", &format!("PING {token}"));
         // Just past the deadline, with no tick first.
         let late = now + PING_TIMEOUT;
@@ -900,7 +944,7 @@ mod tests {
         assert!(!line.contains(" ms"), "{line}");
         // Just inside it is a measurement.
         let mut ctcp = replies();
-        let token = sent_token(&ctcp.request(CaseMapping::default(), "bob", "PING", "", now));
+        let token = sent_token(&ctcp.request(CaseMapping::default(), ME, "bob", "PING", "", now));
         let text = reply("bob", "alice", &format!("PING {token}"));
         let early = now + PING_TIMEOUT - Duration::from_millis(1);
         let line = &lines(&observe(&mut ctcp, &text, early).unwrap())[0];
@@ -912,12 +956,12 @@ mod tests {
         let now = Instant::now();
         for (mapping, same) in [(CaseMapping::Ascii, false), (CaseMapping::Rfc1459, true)] {
             let mut ctcp = replies();
-            let handled = ctcp.request(mapping, "lat[", "PING", "", now);
+            let handled = ctcp.request(mapping, ME, "lat[", "PING", "", now);
             let token = wire(&handled)[0]
                 .trim_start_matches("PRIVMSG lat[ :\u{1}PING ")
                 .trim_end_matches('\u{1}')
                 .to_owned();
-            let again = ctcp.request(mapping, "lat{", "PING", "", now);
+            let again = ctcp.request(mapping, ME, "lat{", "PING", "", now);
             assert_eq!(again.send.is_empty(), same);
             let text = reply("lat{", "alice", &format!("PING {token}"));
             let message = text.parse().unwrap();
@@ -927,11 +971,66 @@ mod tests {
     }
 
     #[test]
+    fn requests_to_ourselves_are_answered() {
+        let now = Instant::now();
+        let mut ctcp = replies();
+        for (tag, args, expected) in [
+            (
+                "version",
+                "",
+                format!("CTCP VERSION reply from Alice: {VERSION}"),
+            ),
+            (
+                "time",
+                "",
+                format!("CTCP TIME reply from Alice: {}", fixed_time()),
+            ),
+            (
+                "foo",
+                "",
+                "CTCP ERRMSG reply from Alice: FOO :Unknown query".into(),
+            ),
+        ] {
+            let mut ctcp = replies();
+            let handled = ctcp.request(CaseMapping::default(), ME, "Alice", tag, args, now);
+            assert!(handled.send.is_empty(), "{tag}");
+            assert_eq!(lines(&handled)[1], expected);
+        }
+
+        // PING goes to the server; its first return is the round trip, and
+        // an `echo-message` copy of it adds nothing.
+        let handled = ctcp.request(CaseMapping::default(), ME, ME, "PING", "", now);
+        let body = wire(&handled)[0]
+            .trim_start_matches("PRIVMSG alice :")
+            .to_owned();
+        let back = format!(":alice!u@h PRIVMSG alice :{body}");
+        let replayed = ctcp
+            .observe(
+                &back.parse().unwrap(),
+                CaseMapping::default(),
+                ME,
+                true,
+                now,
+            )
+            .unwrap();
+        assert!(replayed.events.is_empty());
+        let first = observe(&mut ctcp, &back, now + Duration::from_millis(12)).unwrap();
+        assert!(first.send.is_empty());
+        assert_eq!(
+            lines(&first),
+            ["CTCP PING reply from alice on irc.test: 12.0 ms"]
+        );
+        let second = observe(&mut ctcp, &back, now).unwrap();
+        assert!(second.send.is_empty() && second.events.is_empty());
+        assert!(ctcp.next_deadline().is_none());
+    }
+
+    #[test]
     fn own_nick_exclusion_follows_the_connection_casemapping() {
         let now = Instant::now();
         for (mapping, own_echo) in [(CaseMapping::Ascii, false), (CaseMapping::Rfc1459, true)] {
             let mut ctcp = replies();
-            let handled = ctcp.request(mapping, "lat[", "PING", "", now);
+            let handled = ctcp.request(mapping, ME, "lat[", "PING", "", now);
             let token = wire(&handled)[0]
                 .trim_start_matches("PRIVMSG lat[ :\u{1}PING ")
                 .trim_end_matches('\u{1}')
