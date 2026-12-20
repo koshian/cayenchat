@@ -757,6 +757,20 @@ impl AvatarRows {
         });
     }
 
+    /// Whether the cache no longer knows an image the pane's last draw asked
+    /// for: the full queue dropped the request (or the record was evicted).
+    fn pane_lost_request(&self, pane: Pane) -> bool {
+        let cache = self.cache.borrow();
+        let sources = match pane {
+            Pane::ChannelLog => &self.channel_log_sources,
+            Pane::MemberList => &self.member_list_sources,
+        };
+        sources
+            .borrow()
+            .iter()
+            .any(|key| matches!(cache.peek(key), Lookup::None))
+    }
+
     fn pane_needs_release(&self, pane: Pane, key: &Key) -> bool {
         self.pane_shows_key(pane, key)
             || match pane {
@@ -884,6 +898,17 @@ impl ChatWindow {
         self.schedule_avatar_retry(cx);
         self.pump_avatars(cx);
         self.pump_previews(cx);
+        // Nothing else redraws a pane for a request that never became a
+        // job, so once the queue has drained it asks again. Waiting for an
+        // empty queue keeps the panes from pushing each other out in turn.
+        if !self.avatars.rows.queued() {
+            if self.avatars.rows.pane_lost_request(Pane::ChannelLog) {
+                self.redraw_channel_log(cx);
+            }
+            if self.avatars.rows.pane_lost_request(Pane::MemberList) {
+                App::notify(cx, self.member_list.entity_id());
+            }
+        }
     }
 
     /// Arms the single retry timer for the earliest transient failure still
@@ -2046,6 +2071,34 @@ mod tests {
             log_renders,
             "a member-only avatar retry leaves both logs cached"
         );
+    }
+
+    /// The log asks first, then the members fill the queue in the same draw
+    /// and push the log's request out. It is asked for again once the queue
+    /// drains, with no new message or input.
+    #[gpui::test]
+    fn a_log_avatar_pushed_out_of_the_queue_by_members_still_loads(cx: &mut TestAppContext) {
+        const ZED: &str = "https://avatars.example.com/zed";
+        let fetcher = Arc::new(FakeFetcher::default());
+        let (chat, cx) = open(cx, false, false, &fetcher);
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1980.)));
+        let mut batch = roster(60);
+        // zed is not in the roster: only the log asks for this image.
+        batch.extend([avatar("zed", Some(ZED)), say("zed", "hello")]);
+        events(&chat, cx, batch);
+        set_avatars(&chat, cx, true);
+
+        let calls = fetcher.calls();
+        assert!(calls.contains(&ZED.to_owned()), "{calls:?}");
+        assert!(calls.len() <= 61, "each image once: {}", calls.len());
+        let rendered = chat.read_with(cx, |chat, _| {
+            let cache = chat.avatars.cache();
+            assert!(cache.stats().dropped_from_queue > 0, "the queue overflowed");
+            assert_eq!((cache.in_flight(), cache.queued()), (0, 0));
+            chat.pane_renders
+        });
+        cx.run_until_parked();
+        assert_eq!(chat.read_with(cx, |chat, _| chat.pane_renders), rendered);
     }
 
     #[gpui::test]

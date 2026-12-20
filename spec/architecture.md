@@ -1039,6 +1039,9 @@ and texture release. Each pane reports its redraw directly to that cache.
 When a row makes the queue nonempty the pane emits `avatars::Queued` after
 the read ends. The window starts loads under the shared media limit and
 owns the original downloads, WHOIS diagnostics and retry timer.
+The bounded queue may drop a request before it starts. When a load finishes
+with the queue empty, the window redraws a pane whose last draw asked for an
+image the cache no longer knows, so it asks again.
 The channel log emits `ChannelLogEvent` when the user presses the translation
 button, closes a translation or retries a preview. Events identify the drawn
 message by its conversation and sequence. The window handles them after the
