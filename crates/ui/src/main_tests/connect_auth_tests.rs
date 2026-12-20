@@ -153,7 +153,7 @@ fn a_reconnect_after_the_settings_changed_does_not_use_the_new_secrets(cx: &mut 
         chat.prepare_for_sleep(cx);
         assert!(!chat.sessions[&NET].lifecycle.asleep());
         chat.check_connections_after_wake(crate::wake::WakeSource::Os, cx);
-        let messages = chat.state.server_messages(NET);
+        let messages = chat.state.read(cx).server_messages(NET);
         let errors = messages.iter().filter(|line| line.text == error).count();
         assert_eq!(errors, 1, "not tried again");
     });
@@ -463,7 +463,7 @@ fn a_464_asks_for_the_server_password_and_does_not_retry(cx: &mut TestAppContext
         );
     });
     cx.run_until_parked();
-    chat.update(cx, |chat, _| {
+    chat.update(cx, |chat, cx| {
         assert!(!chat.sessions[&NET].lifecycle.retry_pending());
         let prompt = &chat.credential_prompts[0];
         assert!(prompt.server.is_some());
@@ -471,7 +471,7 @@ fn a_464_asks_for_the_server_password_and_does_not_retry(cx: &mut TestAppContext
         assert!(prompt.sasl.is_some(), "the SASL password is missing too");
         assert_eq!(prompt.title_key(), Key::CredentialPromptServer);
         assert!(chat.notices.all().is_empty(), "the dialog is the notice");
-        let log = chat.state.server_messages(NET);
+        let log = chat.state.read(cx).server_messages(NET);
         assert!(log.iter().any(|m| m.text.contains("464")), "still logged");
     });
 }
@@ -515,7 +515,7 @@ fn clicking_remembering_keeps_the_password_field_focused(cx: &mut TestAppContext
                 .is_empty()
         );
         assert!(
-            chat.draft_for(chat.state.selection(), cx)
+            chat.draft_for(chat.state.read(cx).selection(), cx)
                 .read(cx)
                 .text()
                 .is_empty(),
@@ -1310,7 +1310,9 @@ fn a_reconnect_whose_credential_read_fails_tells_only_its_own_current_attempt(
         chat.saved.servers[0].set_sasl_password_saved(true);
     });
     let lines = |chat: &gpui::Entity<ChatWindow>, network, cx: &mut gpui::VisualTestContext| {
-        chat.read_with(cx, |chat, _| chat.state.server_messages(network).len())
+        chat.read_with(cx, |chat, cx| {
+            chat.state.read(cx).server_messages(network).len()
+        })
     };
     let other = NetworkId(2);
     let finish = |cx: &mut gpui::VisualTestContext| {
@@ -1371,8 +1373,8 @@ fn a_reconnect_whose_credential_read_fails_tells_only_its_own_current_attempt(
     start(&chat, cx);
     release.send(()).unwrap();
     finish(cx);
-    chat.read_with(cx, |chat, _| {
-        let messages = chat.state.server_messages(NET);
+    chat.read_with(cx, |chat, cx| {
+        let messages = chat.state.read(cx).server_messages(NET);
         assert_eq!(messages.len(), before + 1);
         assert!(!messages[before].text.is_empty());
         assert!(!chat.sessions[&NET].lifecycle.retry_pending());

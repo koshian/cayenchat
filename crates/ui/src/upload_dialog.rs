@@ -404,7 +404,7 @@ impl ChatWindow {
 
     /// The dialog's title and what it says the upload means. For FILEHOST it
     /// also names the size and the conversation whose draft gets the link.
-    pub(crate) fn upload_dialog_question(&self) -> Option<[String; 2]> {
+    pub(crate) fn upload_dialog_question(&self, cx: &App) -> Option<[String; 2]> {
         let dialog = self.upload_dialog.as_ref()?;
         let name = display::shown_line(dialog.attachment.name(), Some(NAME_CHARS));
         let provider = dialog.provider.as_str();
@@ -421,7 +421,7 @@ impl ChatWindow {
                     ("name", &name),
                     ("size", &dialog.attachment.size_text()),
                     ("provider", provider),
-                    ("target", &self.upload_target_label(dialog.target)),
+                    ("target", &self.upload_target_label(dialog.target, cx)),
                 ],
             ),
             None => self.i18n.upload_confirm_detail(&name, provider),
@@ -431,15 +431,19 @@ impl ChatWindow {
 
     /// The conversation a draft belongs to, as the dialog names it:
     /// `#channel (server)`, or the server for its own draft.
-    fn upload_target_label(&self, target: cayenchat_app::Selection) -> String {
+    fn upload_target_label(&self, target: cayenchat_app::Selection, cx: &App) -> String {
         let label = match target {
-            cayenchat_app::Selection::Channel(channel) => {
-                self.state.conversation(channel).map(|conversation| {
-                    let server = self.prompt_server_label(conversation.network);
+            cayenchat_app::Selection::Channel(channel) => self
+                .state
+                .read(cx)
+                .conversation(channel)
+                .map(|conversation| {
+                    let server = self.prompt_server_label(conversation.network, cx);
                     format!("{} ({server})", conversation.name)
-                })
+                }),
+            cayenchat_app::Selection::Server(network) => {
+                Some(self.prompt_server_label(network, cx))
             }
-            cayenchat_app::Selection::Server(network) => Some(self.prompt_server_label(network)),
             cayenchat_app::Selection::None => None,
         };
         display::shown_line(&label.unwrap_or_default(), Some(NAME_CHARS))
@@ -488,7 +492,7 @@ impl ChatWindow {
         let theme = theme::current(cx);
         let [original, result] = self.upload_dialog_lines()?;
         let error = self.upload_dialog_error();
-        let [title, detail] = self.upload_dialog_question()?;
+        let [title, detail] = self.upload_dialog_question(cx)?;
         let dialog = self.upload_dialog.as_ref()?;
         let ready = matches!(dialog.ready, Some(Ok(_)));
         let confirm = dialog::confirm_button(

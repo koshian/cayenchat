@@ -38,8 +38,9 @@ pub(super) fn open_chat<'a>(
         )];
         events.extend(joined);
         chat.handle_events(NetworkId(1), events, Worker::Running, cx);
-        let channel = chat.state.conversations()[0].id;
+        let channel = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
     });
     (chat, cx, file)
@@ -55,7 +56,7 @@ pub(super) fn run(
             .unwrap()
             .map_err(|problem| chat.charset_problem(&problem))?;
         chat.run_charset(request, cx)?;
-        let channel = chat.state.selected_channel().unwrap();
+        let channel = chat.state.read(cx).selected_channel().unwrap();
         Ok(channel.messages.last().unwrap().text.clone())
     })
 }
@@ -141,8 +142,9 @@ fn bad_input_and_other_tabs_change_nothing(cx: &mut TestAppContext) {
     assert!(stored(&chat, cx).is_empty());
 
     // The server log has no channel to apply it to.
-    chat.update(cx, |chat, _| {
+    chat.update(cx, |chat, cx| {
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectServer(NetworkId(1)));
     });
     let error = run(&chat, cx, "/charset Big5").unwrap_err();
@@ -155,9 +157,10 @@ fn bad_input_and_other_tabs_change_nothing(cx: &mut TestAppContext) {
 fn each_channel_keeps_its_own(cx: &mut TestAppContext) {
     let (chat, cx, file) = open_chat(cx, "#a,#b");
     run(&chat, cx, "/charset Big5").unwrap();
-    chat.update(cx, |chat, _| {
-        let second = chat.state.conversations()[1].id;
+    chat.update(cx, |chat, cx| {
+        let second = chat.state.read(cx).conversations()[1].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(second));
     });
     let shown = run(&chat, cx, "/charset").unwrap();

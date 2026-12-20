@@ -24,8 +24,9 @@ fn open_chat(cx: &mut TestAppContext) -> (gpui::Entity<ChatWindow>, &mut gpui::V
             Worker::Running,
             cx,
         );
-        let channel = chat.state.conversations()[0].id;
+        let channel = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
     });
     (chat, cx)
@@ -61,12 +62,13 @@ fn opening_a_private_conversation_selects_it_and_sends_nothing(cx: &mut TestAppC
     chat.update_in(cx, |chat, window, cx| {
         let at = point(px(10.), px(10.));
         for _ in 0..2 {
-            let channel = chat.state.conversations()[0].id;
+            let channel = chat.state.read(cx).conversations()[0].id;
             chat.state
+                .as_mut(cx)
                 .dispatch(cayenchat_app::Command::SelectChannel(channel));
             chat.open_log_menu(at, Some("Bob"), window, cx);
             chat.log_menu_choice(LogMenuChoice::Private, window, cx);
-            let selected = chat.state.selected_channel().unwrap();
+            let selected = chat.state.read(cx).selected_channel().unwrap();
             assert!(selected.is_private());
             assert_eq!(selected.name, "Bob");
             assert!(selected.messages.is_empty());
@@ -74,6 +76,7 @@ fn opening_a_private_conversation_selects_it_and_sends_nothing(cx: &mut TestAppC
         // The second open found the first conversation.
         let privates = chat
             .state
+            .read(cx)
             .conversations()
             .iter()
             .filter(|c| c.is_private())
@@ -89,8 +92,8 @@ fn opening_a_private_conversation_selects_it_and_sends_nothing(cx: &mut TestAppC
 fn opening_the_menu_keeps_the_selection_and_copy_uses_it(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     chat.update_in(cx, |chat, window, cx| {
-        let channel = chat.state.selected_channel().unwrap().id;
-        chat.state.append_conversation_message(
+        let channel = chat.state.read(cx).selected_channel().unwrap().id;
+        chat.state.as_mut(cx).append_conversation_message(
             channel,
             "bob",
             "hello world",
@@ -100,7 +103,7 @@ fn opening_the_menu_keeps_the_selection_and_copy_uses_it(cx: &mut TestAppContext
         );
         let row = (
             cayenchat_app::LineKind::Message,
-            chat.state.selected_channel().unwrap().messages[0].sequence,
+            chat.state.read(cx).selected_channel().unwrap().messages[0].sequence,
         );
         let selection = LogSelection {
             source: cayenchat_app::Selection::Channel(channel),
@@ -126,7 +129,9 @@ fn opening_the_menu_keeps_the_selection_and_copy_uses_it(cx: &mut TestAppContext
 fn mode_and_topic_open_prompts_without_sending(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     chat.update_in(cx, |chat, window, cx| {
-        chat.state.set_topic(NetworkId(1), "#a", "old topic");
+        chat.state
+            .as_mut(cx)
+            .set_topic(NetworkId(1), "#a", "old topic");
         let at = point(px(10.), px(10.));
         chat.open_log_menu(at, None, window, cx);
         chat.log_menu_choice(LogMenuChoice::Topic, window, cx);
@@ -159,7 +164,7 @@ fn mode_and_topic_open_prompts_without_sending(cx: &mut TestAppContext) {
 fn escape_closes_the_menu_while_the_message_input_has_focus(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     chat.update_in(cx, |chat, window, cx| {
-        let input = chat.draft_for(chat.state.selection(), cx);
+        let input = chat.draft_for(chat.state.read(cx).selection(), cx);
         window.focus(&input.focus_handle(cx), cx);
         input.update(cx, |input, cx| input.set_text("draft", cx));
         chat.open_log_menu(point(px(10.), px(10.)), Some("bob"), window, cx);
@@ -169,7 +174,9 @@ fn escape_closes_the_menu_while_the_message_input_has_focus(cx: &mut TestAppCont
     chat.read_with(cx, |chat, cx| {
         assert!(chat.log_menu.is_none());
         assert_eq!(
-            chat.draft_for(chat.state.selection(), cx).read(cx).text(),
+            chat.draft_for(chat.state.read(cx).selection(), cx)
+                .read(cx)
+                .text(),
             "draft"
         );
     });
@@ -179,7 +186,7 @@ fn escape_closes_the_menu_while_the_message_input_has_focus(cx: &mut TestAppCont
 fn pasting_waits_for_a_finished_composition(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     chat.update_in(cx, |chat, window, cx| {
-        let input = chat.draft_for(chat.state.selection(), cx);
+        let input = chat.draft_for(chat.state.read(cx).selection(), cx);
         window.focus(&input.focus_handle(cx), cx);
         cx.write_to_clipboard(ClipboardItem::new_string("pasted".into()));
         input.update(cx, |input, cx| {
@@ -206,7 +213,9 @@ fn pasting_waits_for_a_finished_composition(cx: &mut TestAppContext) {
 #[gpui::test]
 fn pasting_replaces_the_selection_and_ignores_a_bare_image(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
-    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
+    let input = chat.read_with(cx, |chat, cx| {
+        chat.draft_for(chat.state.read(cx).selection(), cx)
+    });
     input.update(cx, |input, cx| {
         input.set_text("keep SEL end", cx);
         input.select_everything(cx);
@@ -235,7 +244,9 @@ fn clicking_the_edit_prompt_does_not_reach_the_message_input(cx: &mut TestAppCon
     let viewport = cx.update(|window, _| window.viewport_size());
     chat.update_in(cx, |chat, window, cx| {
         // Over the message input at the bottom of the window.
-        chat.state.set_topic(NetworkId(1), "#a", "old topic");
+        chat.state
+            .as_mut(cx)
+            .set_topic(NetworkId(1), "#a", "old topic");
         chat.open_log_menu(
             point(px(500.), viewport.height - px(140.)),
             None,
@@ -255,7 +266,7 @@ fn clicking_the_edit_prompt_does_not_reach_the_message_input(cx: &mut TestAppCon
             let prompt = chat.member_prompt.as_ref().expect("prompt stays open");
             assert!(prompt.input.focus_handle(cx).is_focused(window));
             assert_eq!(prompt.input.read(cx).text(), "old topic");
-            let draft = chat.draft_for(chat.state.selection(), cx);
+            let draft = chat.draft_for(chat.state.read(cx).selection(), cx);
             assert!(!draft.focus_handle(cx).is_focused(window));
             assert!(draft.read(cx).text().is_empty());
         });
@@ -266,14 +277,17 @@ fn clicking_the_edit_prompt_does_not_reach_the_message_input(cx: &mut TestAppCon
 fn server_log_selection_is_copied_and_not_taken_for_a_channel(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     chat.update_in(cx, |chat, window, cx| {
-        let channel = chat.state.selected_channel().unwrap().id;
+        let channel = chat.state.read(cx).selected_channel().unwrap().id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectServer(NetworkId(1)));
         chat.state
+            .as_mut(cx)
             .append_server_message(NetworkId(1), "first line".into());
         chat.state
+            .as_mut(cx)
             .append_server_message(NetworkId(1), "second line".into());
-        let messages = chat.state.server_messages(NetworkId(1));
+        let messages = chat.state.read(cx).server_messages(NetworkId(1));
         let (first, second) = (
             (
                 cayenchat_app::LineKind::Message,
@@ -304,7 +318,7 @@ fn server_log_selection_is_copied_and_not_taken_for_a_channel(cx: &mut TestAppCo
         assert!(chat.log_menu.is_some());
         chat.log_menu_choice(LogMenuChoice::Copy, window, cx);
         // Several lines carry the time drawn on each.
-        let all = chat.state.server_messages(NetworkId(1));
+        let all = chat.state.read(cx).server_messages(NetworkId(1));
         let times: Vec<_> = all[all.len() - 2..]
             .iter()
             .map(|m| m.time.to_string())
@@ -315,6 +329,7 @@ fn server_log_selection_is_copied_and_not_taken_for_a_channel(cx: &mut TestAppCo
         );
         // Another log never copies it.
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
         cx.write_to_clipboard(ClipboardItem::new_string("old".into()));
         chat.copy_selected_log(cx);

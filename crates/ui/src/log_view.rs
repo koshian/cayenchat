@@ -3,8 +3,9 @@
 //!
 //! Each owns what only its log needs: the scroll positions, the rows, the
 //! text selection, the hover and the jump emphasis. A change of that state
-//! redraws that log alone. The log reads [`ChatWindow`] to prepare the inputs
-//! of each visible row. Its row renderers share the preview and
+//! redraws that log alone. [`ChannelLog`] borrows messages directly from the
+//! shared [`AppState`]. It reads [`ChatWindow`] for row decorations such as
+//! search hits and translations. Its row renderers share the preview and
 //! avatar caches with the host and emit events for loads and user actions.
 //! The host resolves the channel log's appearance and wallpaper once per draw
 //! ([`LogStyle`]); its rows do not read them from the window.
@@ -172,15 +173,15 @@ pub(crate) struct ChannelData {
 }
 
 impl ChannelData {
-    pub(crate) fn of(chat: &ChatWindow) -> Self {
-        let network = chat.selected_network_id();
+    pub(crate) fn of(chat: &ChatWindow, state: &AppState) -> Self {
+        let network = state.selected_network().map(|n| n.id);
         Self {
-            rows: ChannelRows::of(&chat.state),
+            rows: ChannelRows::of(state),
             own_nickname: network
-                .and_then(|network| chat.state.own_nickname(network))
+                .and_then(|network| state.own_nickname(network))
                 .map(str::to_owned),
-            status: network.and_then(|network| chat.state.status(network).cloned()),
-            name_rule: network.map(|network| chat.state.name_rule(network)),
+            status: network.and_then(|network| state.status(network).cloned()),
+            name_rule: network.map(|network| state.name_rule(network)),
             auto_phrase: chat.auto_phrase,
             menu_open: chat.log_menu.is_some(),
             wallpaper: chat.wallpapers.channel_log.image_id(),
@@ -229,9 +230,9 @@ pub(crate) struct CombinedData {
 }
 
 impl CombinedData {
-    pub(crate) fn of(chat: &ChatWindow) -> Self {
+    pub(crate) fn of(chat: &ChatWindow, state: &AppState) -> Self {
         Self {
-            source: CombinedSource::of(&chat.state),
+            source: CombinedSource::of(state),
             wallpaper: chat.wallpapers.combined_log.image_id(),
         }
     }
@@ -261,6 +262,7 @@ impl EventEmitter<ChannelLogEvent> for ChannelLog {}
 
 /// The log of the selected conversation or server.
 pub(crate) struct ChannelLog {
+    state: Entity<AppState>,
     chat: WeakEntity<ChatWindow>,
     previews: Rc<previews::PreviewRows>,
     avatars: Rc<avatars::AvatarRows>,
@@ -305,11 +307,13 @@ impl ChannelLog {
     /// `focus` is the focus of the log's frame, which a selection takes.
     pub(crate) fn new(
         chat: &Entity<ChatWindow>,
+        state: Entity<AppState>,
         focus: FocusHandle,
         previews: Rc<previews::PreviewRows>,
         avatars: Rc<avatars::AvatarRows>,
     ) -> Self {
         Self {
+            state,
             chat: chat.downgrade(),
             previews,
             avatars,
@@ -352,7 +356,8 @@ impl ChannelLog {
 
     /// Updates the selected log's list to match application state before it
     /// lays out its visible rows.
-    pub(crate) fn sync(&mut self, state: &AppState, reiwa_mode: bool) {
+    pub(crate) fn sync(&mut self, reiwa_mode: bool, cx: &App) {
+        let state = self.state.read(cx);
         let mut shapes: Vec<u8> = Vec::new();
         let channel = state.selected_channel();
         let status = channel.is_none_or(|c| ChannelRows::show_status(state.chat(), c.network));
@@ -556,22 +561,28 @@ impl ChannelLog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(chat) = self.chat.upgrade() else {
-            return div().into_any_element();
-        };
         // `row` is supplied by the list's rendered range. Do not infer
         // visibility from the logical scroll anchor: while following the tail
         // that anchor is item_count, even though the list lays out many rows.
         let log = cx.weak_entity();
         let queued = self.previews.queued();
         let avatars_queued = self.avatars.queued();
-        let chat = chat.read(cx);
-        let state = &chat.state;
+        let state = self.state.read(cx);
         let Some(line) = rows.resolve(state.chat(), state.selection(), server_lines(state), row)
         else {
             return div().into_any_element();
         };
-        let element = self.build_row(chat, &log, style, line, window.scale_factor());
+        let Some(chat) = self.chat.upgrade() else {
+            return div().into_any_element();
+        };
+        let element = self.build_row(
+            chat.read(cx),
+            state,
+            &log,
+            style,
+            line,
+            window.scale_factor(),
+        );
         self.avatars.finish_rows(avatars_queued, window, cx);
         // Wake the host once when the queue becomes nonempty. Completions
         // keep draining it when all shared media slots are busy.
@@ -584,6 +595,7 @@ impl ChannelLog {
     fn build_row(
         &mut self,
         chat: &ChatWindow,
+        state: &AppState,
         log: &WeakEntity<Self>,
         style: &LogStyle,
         row: LogRow<'_>,
@@ -591,8 +603,8 @@ impl ChannelLog {
     ) -> AnyElement {
         match row {
             LogRow::Status => {
-                let text = match chat.selected_network_id() {
-                    Some(network) => chat.status_text(chat.state.status(network)),
+                let text = match state.selected_network().map(|n| n.id) {
+                    Some(network) => chat.status_text(state.status(network)),
                     None => format!(
                         "{} — {}",
                         chat.i18n.text(Key::NoServers),
@@ -601,7 +613,7 @@ impl ChannelLog {
                 };
                 div()
                     .w_full()
-                    .when(chat.state.selected_channel().is_some(), |d| {
+                    .when(state.selected_channel().is_some(), |d| {
                         d.text_color(style.theme.warning)
                     })
                     .child(text)
@@ -609,7 +621,7 @@ impl ChannelLog {
             }
             LogRow::Message(line) => {
                 let index = line.index;
-                let input = self.message_input(chat, line, style.reiwa_mode);
+                let input = self.message_input(chat, state, line, style.reiwa_mode);
                 self.message_row(log, index, style, scale_factor, input)
             }
             LogRow::Server(network, index, message) => {
@@ -622,6 +634,7 @@ impl ChannelLog {
     fn message_input<'a>(
         &self,
         chat: &'a ChatWindow,
+        state: &AppState,
         line: VisibleMessage<'a>,
         reiwa_mode: bool,
     ) -> MessageRow<'a> {
@@ -632,7 +645,7 @@ impl ChannelLog {
             above,
             ..
         } = line;
-        let mapping = chat.state.name_rule(network);
+        let mapping = state.name_rule(network);
         let lead = if reiwa_mode && !message.activity {
             reiwa_group::lead(above, message, mapping)
         } else {
@@ -644,9 +657,9 @@ impl ChannelLog {
         let avatar =
             (!message.activity && avatars_on && lead == reiwa_group::Lead::Header).then(|| {
                 let avatar = chat
-                    .own_avatar_for(network, &message.sender)
+                    .own_avatar_for(network, &message.sender, state)
                     .unwrap_or_else(|| {
-                        chat.state
+                        state
                             .avatars()
                             .for_message(
                                 network,
@@ -657,7 +670,7 @@ impl ChannelLog {
                     });
                 let request = avatar
                     .as_deref()
-                    .and_then(|url| chat.avatar_request(network, &message.sender, url));
+                    .and_then(|url| chat.avatar_request(network, &message.sender, url, state));
                 RowAvatar {
                     url: avatar,
                     request,
@@ -1302,8 +1315,8 @@ impl Render for ChannelLog {
         let (data, style, latest_name) = {
             let chat = chat.read(cx);
             (
-                ChannelData::of(chat),
-                chat.channel_log_style(theme),
+                ChannelData::of(chat, self.state.read(cx)),
+                chat.channel_log_style(theme, cx),
                 SharedString::from(chat.i18n.text(Key::ShortcutScrollToLatest)),
             )
         };
@@ -1475,13 +1488,13 @@ impl Render for CombinedLog {
         {
             self.renders += 1;
         }
-        let (data, slice) = chat.update(cx, |chat, _| {
+        let (data, slice) = chat.update(cx, |chat, cx| {
             #[cfg(test)]
             {
                 chat.pane_renders += 1;
             }
             (
-                CombinedData::of(chat),
+                CombinedData::of(chat, chat.state.read(cx)),
                 chat.wallpapers
                     .combined_log
                     .slice(combined_layers(&chat.appearance, &theme)),
@@ -1527,7 +1540,7 @@ fn combined_message_row(
     cx: &mut Context<ChatWindow>,
 ) -> AnyElement {
     let theme = theme::current(cx);
-    let Some(conversation) = chat.state.conversation(id) else {
+    let Some(conversation) = chat.state.read(cx).conversation(id) else {
         return div().into_any_element();
     };
     let Some(message) = conversation.messages.get(index) else {
@@ -1536,6 +1549,7 @@ fn combined_message_row(
     let sequence = message.sequence;
     let network = chat
         .state
+        .read(cx)
         .networks()
         .iter()
         .find(|network| network.id == conversation.network)
@@ -1619,13 +1633,22 @@ fn combined_message_row(
                 this.dispatch(Command::SelectChannel(id), window, cx);
                 // The line is found by its sequence, not by the row's
                 // index, which may have moved since this row was drawn.
-                if this.state.selected_channel().map(|channel| channel.id) == Some(id)
-                    && this.state.conversation(id).is_some_and(|conversation| {
-                        conversation
-                            .messages
-                            .binary_search_by_key(&sequence, |message| message.sequence)
-                            .is_ok()
-                    })
+                if this
+                    .state
+                    .read(cx)
+                    .selected_channel()
+                    .map(|channel| channel.id)
+                    == Some(id)
+                    && this
+                        .state
+                        .read(cx)
+                        .conversation(id)
+                        .is_some_and(|conversation| {
+                            conversation
+                                .messages
+                                .binary_search_by_key(&sequence, |message| message.sequence)
+                                .is_ok()
+                        })
                 {
                     this.reveal_message(id, sequence, cx);
                 }
@@ -1644,12 +1667,13 @@ fn combined_system_row(
     cx: &mut Context<ChatWindow>,
 ) -> AnyElement {
     let theme = theme::current(cx);
-    let Some((network_id, message)) = chat.state.system_messages().get(index) else {
+    let Some((network_id, message)) = chat.state.read(cx).system_messages().get(index) else {
         return div().into_any_element();
     };
     let network_id = *network_id;
     let network = chat
         .state
+        .read(cx)
         .networks()
         .iter()
         .find(|network| network.id == network_id)
@@ -1740,6 +1764,38 @@ mod row_tests {
         AppState, ChannelRows, ConnectionStatus, Kind, LogRow, MessageMeta, NetworkConfig,
         NetworkId, Selection, TimelineLine, names, server_lines,
     };
+
+    #[gpui::test]
+    fn channel_log_sync_reads_the_live_state_while_the_window_is_borrowed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (chat, cx) = crate::support::window(&crate::settings_with_channels("#a"), cx);
+        chat.update(cx, |chat, cx| {
+            let network = NetworkId(1);
+            let id = chat.state.read(cx).channel_id(network, "#a").unwrap();
+            chat.state.update(cx, |state, _| {
+                state.joined_channel(network, "#a");
+                state.set_status(network, ConnectionStatus::Online);
+                state.dispatch(cayenchat_app::Command::SelectChannel(id));
+            });
+            for count in 1..=2 {
+                chat.state.update(cx, |state, _| {
+                    state.append_channel_message_at(
+                        network,
+                        "#a",
+                        "alex",
+                        "live",
+                        Kind::Message,
+                        MessageMeta::live(),
+                    );
+                });
+                chat.channel_log.update(cx, |log, cx| {
+                    log.sync(false, cx);
+                    assert_eq!(log.lists[&Selection::Channel(id)].state.item_count(), count);
+                });
+            }
+        });
+    }
 
     #[test]
     fn delayed_rows_cannot_switch_logs_or_follow_shifted_indices() {

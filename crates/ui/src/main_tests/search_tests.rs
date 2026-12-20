@@ -55,8 +55,9 @@ fn open_chat_with_keys(
             }));
         }
         chat.handle_events(NetworkId(1), events, Worker::Running, cx);
-        let first = chat.state.conversations()[0].id;
+        let first = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(first));
         for (channel, text) in [
             ("#a", "first needle"),
@@ -64,7 +65,7 @@ fn open_chat_with_keys(
             ("#a", "nothing here"),
             ("#a", "needle and Needle again"),
         ] {
-            chat.state.append_channel_message(
+            chat.state.as_mut(cx).append_channel_message(
                 NetworkId(1),
                 channel,
                 "bob",
@@ -86,8 +87,8 @@ fn settle(cx: &mut VisualTestContext) {
 }
 
 fn selected_name(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> String {
-    chat.read_with(cx, |chat, _| {
-        chat.state.selected_channel().unwrap().name.clone()
+    chat.read_with(cx, |chat, cx| {
+        chat.state.read(cx).selected_channel().unwrap().name.clone()
     })
 }
 
@@ -128,7 +129,7 @@ fn typing_searches_this_channel_and_enter_steps_through_hits_without_sending(
     cx: &mut TestAppContext,
 ) {
     let (chat, cx) = open_chat(cx);
-    let before = chat.read_with(cx, |chat, _| chat.state.latest_sequence());
+    let before = chat.read_with(cx, |chat, cx| chat.state.read(cx).latest_sequence());
     cx.simulate_keystrokes(FIND);
     cx.simulate_input("needle");
     settle(cx);
@@ -162,7 +163,7 @@ fn typing_searches_this_channel_and_enter_steps_through_hits_without_sending(
     assert_eq!(search_state(&chat, cx).1, Some(hits[0]));
     // Nothing was sent or added to the log.
     assert_eq!(
-        chat.read_with(cx, |chat, _| chat.state.latest_sequence()),
+        chat.read_with(cx, |chat, cx| chat.state.read(cx).latest_sequence()),
         before
     );
     assert_eq!(selected_name(&chat, cx), "#a");
@@ -234,7 +235,7 @@ fn escape_closes_the_bar_and_returns_focus_to_the_draft(cx: &mut TestAppContext)
     cx.update(|window, cx| {
         chat.read_with(cx, |chat, cx| {
             assert!(!chat.search.as_ref().is_some_and(|s| s.is_open()));
-            let draft = chat.draft_for(chat.state.selection(), cx);
+            let draft = chat.draft_for(chat.state.read(cx).selection(), cx);
             assert!(draft.focus_handle(cx).is_focused(window));
             assert_eq!(
                 draft.read(cx).text(),
@@ -276,7 +277,7 @@ fn lines_that_arrive_or_vanish_never_misdirect_the_search(cx: &mut TestAppContex
     let (_, current, _) = search_state(&chat, cx);
     // A new matching line arrives: the count follows, the position stays.
     chat.update(cx, |chat, cx| {
-        chat.state.append_channel_message(
+        chat.state.as_mut(cx).append_channel_message(
             NetworkId(1),
             "#a",
             "bob",
@@ -293,14 +294,14 @@ fn lines_that_arrive_or_vanish_never_misdirect_the_search(cx: &mut TestAppContex
     // The conversation of the current hit goes away: stepping is a no-op or
     // lands on a line that still exists, never a panic.
     chat.update_in(cx, |chat, window, cx| {
-        let id = chat.state.conversations()[1].id;
-        chat.state.close_private(id);
+        let id = chat.state.read(cx).conversations()[1].id;
+        chat.state.as_mut(cx).close_private(id);
         chat.search_move(true, window, cx);
         chat.search_move(false, window, cx);
     });
     settle(cx);
     assert!(matches!(
-        chat.read_with(cx, |chat, _| chat.state.selection()),
+        chat.read_with(cx, |chat, cx| chat.state.read(cx).selection()),
         Selection::Channel(_)
     ));
 }
@@ -313,7 +314,7 @@ fn lines_arriving_all_the_time_do_not_hold_the_result_back(cx: &mut TestAppConte
     // A busy channel: a new line every 100 ms while the search settles.
     for n in 0..30 {
         chat.update(cx, |chat, cx| {
-            chat.state.append_channel_message(
+            chat.state.as_mut(cx).append_channel_message(
                 NetworkId(1),
                 "#a",
                 "bob",
@@ -330,9 +331,9 @@ fn lines_arriving_all_the_time_do_not_hold_the_result_back(cx: &mut TestAppConte
     assert_eq!(count, 2);
     assert!(current.is_some(), "the hit was chosen while lines arrived");
     // A line in another channel does not even restart a search of this one.
-    let revision = chat.read_with(cx, |chat, _| chat.search_revision(Scope::Selected));
+    let revision = chat.read_with(cx, |chat, cx| chat.search_revision(Scope::Selected, cx));
     chat.update(cx, |chat, cx| {
-        chat.state.append_channel_message(
+        chat.state.as_mut(cx).append_channel_message(
             NetworkId(1),
             "#b",
             "bob",
@@ -343,7 +344,7 @@ fn lines_arriving_all_the_time_do_not_hold_the_result_back(cx: &mut TestAppConte
         cx.notify();
     });
     assert_eq!(
-        chat.read_with(cx, |chat, _| chat.search_revision(Scope::Selected)),
+        chat.read_with(cx, |chat, cx| chat.search_revision(Scope::Selected, cx)),
         revision
     );
 }
@@ -379,7 +380,9 @@ fn the_emacs_key_theme_keeps_ctrl_f_for_the_cursor_and_opens_search_with_f3(
     cx.update(|_, cx| {
         chat.read_with(cx, |chat, cx| {
             assert_eq!(
-                chat.draft_for(chat.state.selection(), cx).read(cx).text(),
+                chat.draft_for(chat.state.read(cx).selection(), cx)
+                    .read(cx)
+                    .text(),
                 "aXb"
             );
         });
@@ -418,7 +421,7 @@ fn a_match_far_down_a_tall_line_is_scrolled_into_view_without_another_key(cx: &m
     chat.update(cx, |chat, cx| {
         let text = format!("{}INNER_TARGET", "long ".repeat(20_000));
         for text in [text.as_str(), "short last line"] {
-            chat.state.append_channel_message(
+            chat.state.as_mut(cx).append_channel_message(
                 NetworkId(1),
                 "#a",
                 "bob",
@@ -461,11 +464,15 @@ fn tall_server_line_is_revealed(scope: Scope, cx: &mut TestAppContext) {
         let (chat, cx) = open_chat(cx);
         chat.update(cx, |chat, cx| {
             let text = format!("{}SERVER_TARGET", "long ".repeat(20_000));
-            chat.state.append_server_message(NetworkId(1), text);
             chat.state
+                .as_mut(cx)
+                .append_server_message(NetworkId(1), text);
+            chat.state
+                .as_mut(cx)
                 .append_server_message(NetworkId(1), "short last line".into());
             if scope == Scope::Selected {
                 chat.state
+                    .as_mut(cx)
                     .dispatch(cayenchat_app::Command::SelectServer(NetworkId(1)));
             }
             cx.notify();
@@ -483,8 +490,11 @@ fn tall_server_line_is_revealed(scope: Scope, cx: &mut TestAppContext) {
             cx.update(|window, _| window.refresh());
             cx.run_until_parked();
         }
-        chat.read_with(cx, |chat, _| {
-            assert!(matches!(chat.state.selection(), Selection::Server(_)));
+        chat.read_with(cx, |chat, cx| {
+            assert!(matches!(
+                chat.state.read(cx).selection(),
+                Selection::Server(_)
+            ));
             let search = chat.search.as_ref().unwrap();
             assert!(search.revealed(), "the match was painted inside the log");
         });
@@ -513,12 +523,16 @@ fn with_diagnostics(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) {
     chat.update(cx, |chat, cx| {
         chat.debug_enabled = true;
         chat.state
+            .as_mut(cx)
             .append_diagnostic_message(NetworkId(1), "[1.0s] Sleep notice: idle".into());
         chat.state
+            .as_mut(cx)
             .append_server_message(NetworkId(1), "Handshake done".into());
         chat.state
+            .as_mut(cx)
             .append_diagnostic_message(NetworkId(1), "← :s NOTICE * :Wake-up".into());
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectServer(NetworkId(1)));
         cx.notify();
     });
@@ -550,8 +564,9 @@ fn the_server_log_search_finds_the_diagnostic_lines(cx: &mut TestAppContext) {
     cx.simulate_input("wake-up");
     settle(cx);
     assert_eq!(search_state(&chat, cx).0, 1);
-    chat.update(cx, |chat, _| {
+    chat.update(cx, |chat, cx| {
         chat.state
+            .as_mut(cx)
             .append_diagnostic_message(NetworkId(1), "→ PRIVMSG #a :wake-up".into())
     });
     for _ in 0..4 {

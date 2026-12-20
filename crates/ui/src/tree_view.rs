@@ -80,7 +80,7 @@ pub(crate) struct TreeData {
 impl TreeData {
     /// `naming_new_group` adds the row where a new group is named.
     fn of(chat: &ChatWindow, naming_new_group: bool, cx: &App) -> Self {
-        let state = &chat.state;
+        let state = chat.state.read(cx);
         let selection = state.selection();
         let fonts = chat.appearance.fonts(theme::current(cx).dark);
         let mut data = Self {

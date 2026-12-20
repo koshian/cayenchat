@@ -39,8 +39,9 @@ fn the_pointer_is_a_hand_over_a_url_in_the_channel_log(cx: &mut TestAppContext) 
             Worker::Running,
             cx,
         );
-        let channel = chat.state.conversations()[0].id;
+        let channel = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
         cx.notify();
     });
@@ -93,8 +94,9 @@ fn the_combined_log_flows_channel_network_and_nickname_into_the_text(cx: &mut Te
             Worker::Running,
             cx,
         );
-        let channel = chat.state.conversations()[0].id;
+        let channel = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
         cx.notify();
     });
@@ -144,8 +146,9 @@ fn a_decoded_reference_shows_its_original_and_copies_only_that(cx: &mut TestAppC
             Worker::Running,
             cx,
         );
-        let channel = chat.state.conversations()[0].id;
+        let channel = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
         cx.notify();
     });
@@ -205,11 +208,12 @@ fn selecting_decoded_text_copies_the_characters_shown(cx: &mut TestAppContext) {
             Worker::Running,
             cx,
         );
-        let channel = chat.state.conversations()[0].id;
+        let channel = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
-        let id = chat.state.conversations()[0].id;
-        let first = &chat.state.selected_channel().unwrap().messages[0];
+        let id = chat.state.read(cx).conversations()[0].id;
+        let first = &chat.state.read(cx).selected_channel().unwrap().messages[0];
         let (row, end) = (
             (cayenchat_app::LineKind::Message, first.sequence),
             first.text.len(),
@@ -262,11 +266,12 @@ fn copying_an_action_adds_the_prefix_only_when_it_is_selected_whole(cx: &mut Tes
             Worker::Running,
             cx,
         );
-        let channel = chat.state.conversations()[0].id;
+        let channel = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
         assert_eq!(
-            chat.state.selected_channel().unwrap().messages[0].text,
+            chat.state.read(cx).selected_channel().unwrap().messages[0].text,
             "waves"
         );
         channel
@@ -275,7 +280,7 @@ fn copying_an_action_adds_the_prefix_only_when_it_is_selected_whole(cx: &mut Tes
         chat.update(cx, |chat, cx| {
             let row = (
                 cayenchat_app::LineKind::Message,
-                chat.state.selected_channel().unwrap().messages[0].sequence,
+                chat.state.read(cx).selected_channel().unwrap().messages[0].sequence,
             );
             chat.channel_log.update(cx, |log, _| {
                 log.selection = Some(crate::LogSelection {
@@ -334,15 +339,17 @@ fn copying_several_lines_carries_the_time_and_sender_drawn_on_each(cx: &mut Test
             Worker::Running,
             cx,
         );
-        let id = chat.state.conversations()[0].id;
+        let id = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(id));
         chat.state
+            .as_mut(cx)
             .append_channel_activity(NetworkId(1), "#a", "carol joined".into());
         id
     });
-    let times: Vec<String> = chat.update(cx, |chat, _| {
-        let channel = chat.state.selected_channel().unwrap();
+    let times: Vec<String> = chat.update(cx, |chat, cx| {
+        let channel = chat.state.read(cx).selected_channel().unwrap();
         assert_eq!(channel.messages.len(), 5);
         channel
             .messages
@@ -358,6 +365,7 @@ fn copying_several_lines_carries_the_time_and_sender_drawn_on_each(cx: &mut Test
             chat.appearance.reiwa_mode = reiwa;
             let sequences: Vec<_> = chat
                 .state
+                .read(cx)
                 .selected_channel()
                 .unwrap()
                 .messages
@@ -442,8 +450,9 @@ fn open_with_url(
             Worker::Running,
             cx,
         );
-        let channel = chat.state.conversations()[0].id;
+        let channel = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
         cx.notify();
     });
@@ -510,8 +519,10 @@ fn a_menu_request_cannot_move_to_another_log(cx: &mut TestAppContext) {
     chat.read_with(cx, |chat, _| assert!(chat.log_menu.is_none()));
     chat.update(cx, |chat, cx| {
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectServer(NetworkId(1)));
         chat.state
+            .as_mut(cx)
             .append_server_message(NetworkId(1), "server line".into());
         chat.sync_log_lists(cx);
         cx.notify();

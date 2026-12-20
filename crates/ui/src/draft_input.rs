@@ -72,6 +72,11 @@ impl DraftInput {
             .collect()
     }
 
+    /// End the host state read before creating any GPUI entities.
+    pub(crate) fn missing_inputs(&self, keys: impl Iterator<Item = Selection>) -> Vec<Selection> {
+        keys.filter(|key| !self.inputs.contains_key(key)).collect()
+    }
+
     pub(crate) fn ensure_inputs(
         &mut self,
         keys: impl IntoIterator<Item = Selection>,

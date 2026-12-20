@@ -17,8 +17,8 @@ fn a_double_click_on_a_joined_row_asks_before_leaving(cx: &mut TestAppContext) {
     let (chat, cx) = cx.add_window_view(|window, cx| {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
-    let id = |chat: &ChatWindow, name: &str| {
-        chat.state
+    let id = |state: &cayenchat_app::AppState, name: &str| {
+        state
             .conversations()
             .iter()
             .find(|c| c.name == name)
@@ -27,7 +27,7 @@ fn a_double_click_on_a_joined_row_asks_before_leaving(cx: &mut TestAppContext) {
     };
     // Not connected: nothing happens.
     chat.update_in(cx, |chat, window, cx| {
-        let a = id(chat, "#a");
+        let a = id(chat.state.read(cx), "#a");
         chat.activate_channel_row(a, window, cx);
         assert!(chat.part_prompt.is_none());
         assert!(chat.notices.all().is_empty());
@@ -59,9 +59,10 @@ fn a_double_click_on_a_joined_row_asks_before_leaving(cx: &mut TestAppContext) {
         );
     });
     chat.update_in(cx, |chat, window, cx| {
-        let (a, b) = (id(chat, "#a"), id(chat, "#b"));
+        let (a, b) = (id(chat.state.read(cx), "#a"), id(chat.state.read(cx), "#b"));
         // The row clicked is the one acted on, whatever is selected.
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(b));
         chat.activate_channel_row(a, window, cx);
         let prompt = chat.part_prompt.as_ref().unwrap();
@@ -116,7 +117,7 @@ fn a_double_click_on_a_joined_row_asks_before_leaving(cx: &mut TestAppContext) {
             cx,
         );
         assert!(chat.sessions[&NetworkId(1)].pending_parts.is_empty());
-        let a = id(chat, "#a");
+        let a = id(chat.state.read(cx), "#a");
         chat.activate_channel_row(a, window, cx);
     });
     cx.run_until_parked();
@@ -187,6 +188,7 @@ fn the_reason_is_typed_tabbed_and_sent_literally(cx: &mut TestAppContext) {
         chat.update_in(cx, |chat, window, cx| {
             let a = chat
                 .state
+                .read(cx)
                 .conversations()
                 .iter()
                 .find(|c| c.name == "#a")

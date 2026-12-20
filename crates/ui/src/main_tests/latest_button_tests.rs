@@ -46,11 +46,12 @@ fn open_chat(
             }),
         ];
         chat.handle_events(NetworkId(1), events, Worker::Running, cx);
-        let first = chat.state.conversations()[0].id;
+        let first = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(first));
         for n in 0..lines {
-            chat.state.append_channel_message(
+            chat.state.as_mut(cx).append_channel_message(
                 NetworkId(1),
                 "#a",
                 "bob",
@@ -78,7 +79,7 @@ fn button_shown(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> bool {
 
 fn scroll_to_top(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) {
     chat.update(cx, |chat, cx| {
-        chat.channel_log.read(cx).lists[&chat.state.selection()]
+        chat.channel_log.read(cx).lists[&chat.state.read(cx).selection()]
             .state
             .scroll_to(ListOffset {
                 item_ix: 0,
@@ -90,7 +91,7 @@ fn scroll_to_top(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) {
 
 fn behind(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> bool {
     chat.read_with(cx, |chat, cx| {
-        chat.channel_log.read(cx).lists[&chat.state.selection()].is_behind_latest()
+        chat.channel_log.read(cx).lists[&chat.state.read(cx).selection()].is_behind_latest()
     })
 }
 
@@ -111,21 +112,23 @@ fn the_shortcut_returns_to_the_latest_line_and_leaves_the_draft_alone(cx: &mut T
     assert!(!button_shown(&chat, cx));
     // The draft, its caret and the focus stayed.
     chat.update_in(cx, |chat, window, cx| {
-        let input = chat.draft_for(chat.state.selection(), cx);
+        let input = chat.draft_for(chat.state.read(cx).selection(), cx);
         assert!(input.focus_handle(cx).is_focused(window));
         assert_eq!(input.read(cx).text(), "draft");
     });
     cx.simulate_input("!");
     chat.update(cx, |chat, cx| {
         assert_eq!(
-            chat.draft_for(chat.state.selection(), cx).read(cx).text(),
+            chat.draft_for(chat.state.read(cx).selection(), cx)
+                .read(cx)
+                .text(),
             "draft!"
         );
     });
 
     // New lines are followed again.
     chat.update(cx, |chat, cx| {
-        chat.state.append_channel_message(
+        chat.state.as_mut(cx).append_channel_message(
             NetworkId(1),
             "#a",
             "bob",
@@ -175,7 +178,7 @@ fn the_button_follows_a_resize_without_further_input(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx, 200);
     // One wheel step above the end of the log: the button shows.
     chat.update(cx, |chat, cx| {
-        chat.channel_log.read(cx).lists[&chat.state.selection()]
+        chat.channel_log.read(cx).lists[&chat.state.read(cx).selection()]
             .state
             .scroll_to(ListOffset {
                 item_ix: 150,
@@ -211,7 +214,7 @@ fn a_dialog_keeps_the_shortcut_from_moving_the_log(cx: &mut TestAppContext) {
     // What the button sends is turned away too.
     press_button(
         &chat,
-        chat.read_with(cx, |chat, _| chat.state.selection()),
+        chat.read_with(cx, |chat, cx| chat.state.read(cx).selection()),
         cx,
     );
     assert!(behind(&chat, cx));
@@ -228,14 +231,16 @@ fn press_button(chat: &Entity<ChatWindow>, source: Selection, cx: &mut VisualTes
 fn a_button_drawn_before_a_switch_leaves_both_logs_alone(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx, 200);
     scroll_to_top(&chat, cx);
-    let old = chat.read_with(cx, |chat, _| chat.state.selection());
+    let old = chat.read_with(cx, |chat, cx| chat.state.read(cx).selection());
     // The server log, long enough to be behind from its top.
     chat.update(cx, |chat, cx| {
         for n in 0..200 {
             chat.state
+                .as_mut(cx)
                 .append_server_message(NetworkId(1), format!("notice {n}"));
         }
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectServer(NetworkId(1)));
         cx.notify();
     });
@@ -256,6 +261,7 @@ fn a_button_drawn_before_a_switch_leaves_both_logs_alone(cx: &mut TestAppContext
     assert!(!behind(&chat, cx));
     chat.update(cx, |chat, cx| {
         chat.state
+            .as_mut(cx)
             .append_server_message(NetworkId(1), "newest".into());
         cx.notify();
     });

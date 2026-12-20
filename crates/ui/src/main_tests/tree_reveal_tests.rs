@@ -41,7 +41,7 @@ fn settle(cx: &mut VisualTestContext) {
 /// Whether the selected row lies fully inside the tree's viewport.
 fn selection_visible(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> bool {
     chat.read_with(cx, |chat, cx| {
-        let selection = chat.state.selection();
+        let selection = chat.state.read(cx).selection();
         let tree = chat.panes.as_ref().unwrap().channel_tree.read(cx);
         let at = tree
             .data
@@ -62,7 +62,7 @@ fn selection_visible(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> b
 
 fn select(chat: &Entity<ChatWindow>, command: Command, cx: &mut VisualTestContext) {
     chat.update(cx, |chat, cx| {
-        chat.state.dispatch(command);
+        chat.state.as_mut(cx).dispatch(command);
         cx.notify();
     });
     settle(cx);
@@ -164,7 +164,7 @@ fn new_group_field_is_revealed_in_a_scrolled_tree(cx: &mut TestAppContext) {
     chat.update_in(cx, |chat, window, cx| {
         let network = cayenchat_model::NetworkId(1);
         let name = format!("#c{:03}", CHANNELS - 1);
-        let conversation = chat.state.channel_id(network, &name).unwrap();
+        let conversation = chat.state.read(cx).channel_id(network, &name).unwrap();
         chat.channel_menu = Some(crate::ChannelMenu {
             position: gpui::point(px(0.), px(0.)),
             network,

@@ -38,8 +38,11 @@ fn typed(
 }
 
 fn selected_name(chat: &gpui::Entity<ChatWindow>, cx: &mut VisualTestContext) -> Option<String> {
-    chat.update(cx, |chat, _| {
-        chat.state.selected_channel().map(|c| c.name.clone())
+    chat.update(cx, |chat, cx| {
+        chat.state
+            .read(cx)
+            .selected_channel()
+            .map(|c| c.name.clone())
     })
 }
 
@@ -53,9 +56,10 @@ fn setup<'a>(
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
     events(&chat, cx, NetworkId(1), vec![joined("#a")]);
-    chat.update(cx, |chat, _| {
-        let a = chat.state.channel_id(NetworkId(1), "#a").unwrap();
+    chat.update(cx, |chat, cx| {
+        let a = chat.state.read(cx).channel_id(NetworkId(1), "#a").unwrap();
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(a));
     });
     (chat, cx)
@@ -119,7 +123,9 @@ fn a_join_of_a_channel_already_joined_selects_it_at_once(cx: &mut TestAppContext
     assert_eq!(selected_name(&chat, cx).as_deref(), Some("#a"));
     typed(&chat, cx, NetworkId(1), "/join #B");
     assert_eq!(selected_name(&chat, cx).as_deref(), Some("#b"));
-    assert!(chat.update(cx, |chat, _| chat.state.join_switch(NetworkId(1)).is_none()));
+    assert!(chat.update(cx, |chat, cx| {
+        chat.state.read(cx).join_switch(NetworkId(1)).is_none()
+    }));
 }
 
 #[gpui::test]
@@ -149,16 +155,19 @@ fn several_channels_end_on_the_last_one_joined(cx: &mut TestAppContext) {
         )],
     );
     assert_eq!(selected_name(&chat, cx).as_deref(), Some("#y"));
-    assert!(chat.update(cx, |chat, _| chat.state.join_switch(NetworkId(1)).is_none()));
+    assert!(chat.update(cx, |chat, cx| {
+        chat.state.read(cx).join_switch(NetworkId(1)).is_none()
+    }));
 }
 
 #[gpui::test]
 fn a_view_the_user_chose_meanwhile_is_kept(cx: &mut TestAppContext) {
     let (chat, cx) = setup(cx, "#a,#b");
     typed(&chat, cx, NetworkId(1), "/join #new");
-    chat.update(cx, |chat, _| {
-        let b = chat.state.channel_id(NetworkId(1), "#b").unwrap();
+    chat.update(cx, |chat, cx| {
+        let b = chat.state.read(cx).channel_id(NetworkId(1), "#b").unwrap();
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(b));
     });
     events(&chat, cx, NetworkId(1), vec![joined("#new")]);
@@ -193,14 +202,17 @@ fn the_same_channel_name_on_another_network_is_not_confused(cx: &mut TestAppCont
     });
     events(&chat, cx, NetworkId(1), vec![joined("#a")]);
     events(&chat, cx, NetworkId(2), vec![joined("#a")]);
-    let before = chat.update(cx, |chat, _| chat.state.selection());
+    let before = chat.update(cx, |chat, cx| chat.state.read(cx).selection());
     typed(&chat, cx, NetworkId(1), "/join #shared");
     // The other network joining a channel of that name is not our request.
     events(&chat, cx, NetworkId(2), vec![joined("#shared")]);
-    assert_eq!(chat.update(cx, |chat, _| chat.state.selection()), before);
+    assert_eq!(
+        chat.update(cx, |chat, cx| chat.state.read(cx).selection()),
+        before
+    );
     events(&chat, cx, NetworkId(1), vec![joined("#shared")]);
-    let (network, name) = chat.update(cx, |chat, _| {
-        let channel = chat.state.selected_channel().unwrap();
+    let (network, name) = chat.update(cx, |chat, cx| {
+        let channel = chat.state.read(cx).selected_channel().unwrap();
         (channel.network, channel.name.clone())
     });
     assert_eq!((network, name.as_str()), (NetworkId(1), "#shared"));
@@ -262,9 +274,10 @@ fn a_replayed_join_on_another_network_does_not_disturb_a_real_one(cx: &mut TestA
     });
     events(&chat, cx, NetworkId(1), vec![joined("#a")]);
     events(&chat, cx, NetworkId(2), vec![joined("#a")]);
-    chat.update(cx, |chat, _| {
-        let a = chat.state.channel_id(NetworkId(1), "#a").unwrap();
+    chat.update(cx, |chat, cx| {
+        let a = chat.state.read(cx).channel_id(NetworkId(1), "#a").unwrap();
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(a));
     });
     typed(&chat, cx, NetworkId(1), "/join #x");

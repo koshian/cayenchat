@@ -198,12 +198,12 @@ fn a_wake_checks_only_live_connections_and_reconnects_the_silent_one(cx: &mut Te
     assert_eq!(disconnected, [NetworkId(1)]);
     let generation = chat.update(cx, |chat, cx| {
         assert!(matches!(
-            chat.state.status(NetworkId(1)),
+            chat.state.read(cx).status(NetworkId(1)),
             Some(ConnectionStatus::Disconnected(_))
         ));
         assert!(chat.sessions[&NetworkId(1)].lifecycle.retry_pending());
         assert_eq!(
-            chat.state.status(NetworkId(2)),
+            chat.state.read(cx).status(NetworkId(2)),
             Some(&ConnectionStatus::Online)
         );
         assert!(!chat.sessions[&NetworkId(2)].lifecycle.retry_pending());
@@ -376,7 +376,7 @@ fn sleep_quits_the_live_servers_and_the_wake_reconnects_only_those(cx: &mut Test
         closed.extend(chat.update(cx, |chat, cx| pump(chat, cx)).1);
         thread::sleep(Duration::from_millis(20));
     }
-    chat.update(cx, |chat, _| {
+    chat.update(cx, |chat, cx| {
         // Asleep is neither the user's doing nor a reason to retry.
         for network in [NetworkId(1), NetworkId(2)] {
             let session = &chat.sessions[&network];
@@ -391,6 +391,7 @@ fn sleep_quits_the_live_servers_and_the_wake_reconnects_only_those(cx: &mut Test
         // the connection generation, for the next sleep that goes wrong.
         let notes = |network| -> Vec<String> {
             chat.state
+                .read(cx)
                 .server_messages(network)
                 .iter()
                 .map(|line| line.text.clone())

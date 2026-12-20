@@ -93,8 +93,9 @@ fn buttons_follow_the_connection_and_the_selection(cx: &mut TestAppContext) {
             ],
             cx,
         );
-        let channel = chat.state.conversations()[0].id;
+        let channel = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
         let state = chat.toolbar_state(cx);
         assert!(
@@ -180,13 +181,15 @@ fn buttons_follow_the_connection_and_the_selection(cx: &mut TestAppContext) {
 
         // Back on the server, the channel buttons have nothing to act on,
         // but the nickname is the server's.
-        let server = chat.state.networks()[0].id;
+        let server = chat.state.read(cx).networks()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectServer(server));
         let state = chat.toolbar_state(cx);
         assert!(!state.can_join_or_part && !state.can_topic && !state.can_mode && state.can_nick);
         // Selecting the channel again shows its state.
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
         assert!(chat.toolbar_state(cx).joined);
     });
@@ -222,10 +225,13 @@ fn topic_mode_and_nick_open_the_shared_prompt_from_the_toolbar(cx: &mut TestAppC
             Worker::Running,
             cx,
         );
-        let channel = chat.state.conversations()[0].id;
+        let channel = chat.state.read(cx).conversations()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
-        chat.state.set_topic(NetworkId(1), "#a", "old topic");
+        chat.state
+            .as_mut(cx)
+            .set_topic(NetworkId(1), "#a", "old topic");
     });
     chat.update_in(cx, |chat, window, cx| {
         // Topic: the current topic, all selected, for the selected channel.
@@ -277,8 +283,9 @@ fn topic_mode_and_nick_open_the_shared_prompt_from_the_toolbar(cx: &mut TestAppC
 
         // With a server selected the channel buttons have nothing to act on;
         // their handlers do nothing instead of guessing a channel.
-        let server = chat.state.networks()[0].id;
+        let server = chat.state.read(cx).networks()[0].id;
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectServer(server));
         chat.toolbar_topic(window, cx);
         chat.toolbar_mode(window, cx);
@@ -297,9 +304,10 @@ fn a_toolbar_click_opens_the_prompt_and_an_unavailable_one_ignores_it(cx: &mut T
     cx.run_until_parked();
     // Unregistered on a channel: the topic button is drawn but dimmed, and
     // its click does nothing.
-    let channel = chat.read_with(cx, |chat, _| chat.state.conversations()[0].id);
-    chat.update(cx, |chat, _| {
+    let channel = chat.read_with(cx, |chat, cx| chat.state.read(cx).conversations()[0].id);
+    chat.update(cx, |chat, cx| {
         chat.state
+            .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(channel))
     });
     cx.run_until_parked();
@@ -331,7 +339,9 @@ fn a_toolbar_click_opens_the_prompt_and_an_unavailable_one_ignores_it(cx: &mut T
             Worker::Running,
             cx,
         );
-        chat.state.set_topic(NetworkId(1), "#a", "old topic");
+        chat.state
+            .as_mut(cx)
+            .set_topic(NetworkId(1), "#a", "old topic");
     });
     cx.run_until_parked();
     let topic = cx

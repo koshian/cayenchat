@@ -205,7 +205,7 @@ impl ChatWindow {
         let profile = session.profile_id.clone();
         let generation = session.lifecycle.generation();
         let revision = session.channel_key_revision;
-        self.registered_connection(network)?;
+        self.registered_connection(network, cx)?;
         // The store is read only for channels noted as keyed (#643); a JOIN
         // of any other channel that a key refuses asks for it (475).
         let channels: Vec<(String, bool)> = channels
@@ -274,11 +274,13 @@ impl ChatWindow {
             return;
         }
         for (channel, saved) in keyed {
-            let sent = self.registered_connection(network).and_then(|connection| {
-                connection.join_channel(&channel, saved.as_ref().map(Secret::expose))
-            });
+            let sent = self
+                .registered_connection(network, cx)
+                .and_then(|connection| {
+                    connection.join_channel(&channel, saved.as_ref().map(Secret::expose))
+                });
             match sent {
-                Ok(()) => self.note_join(network, &channel, saved.is_some()),
+                Ok(()) => self.note_join(network, &channel, saved.is_some(), cx),
                 Err(error) => {
                     self.raise_error(Some(network), error, crate::notices::Origin::User, cx);
                     break;
@@ -291,11 +293,18 @@ impl ChatWindow {
     /// Remembers a JOIN just sent: a refusal of a channel with no conversation
     /// yet can be shown, and a 475 for it asks for the key. `stale` says a
     /// saved key was sent.
-    pub(crate) fn note_join(&mut self, network: NetworkId, channel: &str, stale: bool) {
+    pub(crate) fn note_join(
+        &mut self,
+        network: NetworkId,
+        channel: &str,
+        stale: bool,
+        cx: &mut App,
+    ) {
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
-        self.state.expect_join(network, channel);
+        self.state
+            .update(cx, |state, _| state.expect_join(network, channel));
         track(session, KeyJoin::untyped(channel, stale));
     }
 
@@ -334,8 +343,8 @@ impl ChatWindow {
     }
 
     /// Takes the tracked JOIN of `channel`, if there is one.
-    fn take_key_join(&mut self, network: NetworkId, channel: &str) -> Option<KeyJoin> {
-        let casemapping = self.state.name_rule(network);
+    fn take_key_join(&mut self, network: NetworkId, channel: &str, cx: &App) -> Option<KeyJoin> {
+        let casemapping = self.state.read(cx).name_rule(network);
         let folded = casemapping.fold(channel);
         let session = self.sessions.get_mut(&network)?;
         let index = session
@@ -345,8 +354,8 @@ impl ChatWindow {
         Some(session.key_joins.remove(index))
     }
 
-    fn key_prompt_index(&self, network: NetworkId, channel: &str) -> Option<usize> {
-        let casemapping = self.state.name_rule(network);
+    fn key_prompt_index(&self, network: NetworkId, channel: &str, cx: &App) -> Option<usize> {
+        let casemapping = self.state.read(cx).name_rule(network);
         self.key_prompts.iter().position(|prompt| {
             prompt.network == network && same_channel(casemapping, &prompt.channel, channel)
         })
@@ -364,14 +373,14 @@ impl ChatWindow {
         bad_key: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(join) = self.take_key_join(network, channel) else {
+        let Some(join) = self.take_key_join(network, channel, cx) else {
             return false;
         };
         if !bad_key {
             return false;
         }
         let rejected = join.typed.is_some();
-        if let Some(index) = self.key_prompt_index(network, channel) {
+        if let Some(index) = self.key_prompt_index(network, channel, cx) {
             let prompt = &mut self.key_prompts[index];
             prompt.stale |= join.stale;
             prompt.rejected = rejected;
@@ -415,7 +424,7 @@ impl ChatWindow {
         else {
             return;
         };
-        let Some(join) = self.take_key_join(network, channel) else {
+        let Some(join) = self.take_key_join(network, channel, cx) else {
             return;
         };
         let change = match (join.typed, join.remember) {
@@ -562,7 +571,7 @@ impl ChatWindow {
                         .get(&network)
                         .is_some_and(|session| session.profile_id == write.profile)
                 {
-                    self.sync_config_key(network, &write.channel, write.key);
+                    self.sync_config_key(network, &write.channel, write.key, cx);
                 }
             }
             Err((message, error)) => {
@@ -576,7 +585,9 @@ impl ChatWindow {
                         ("error", &secrets::error_text(&self.i18n, &error)),
                     ],
                 );
-                self.state.append_server_message(network, text.clone());
+                self.state.update(cx, |state, _| {
+                    state.append_server_message(network, text.clone())
+                });
                 self.raise_error(Some(network), text, crate::notices::Origin::User, cx);
             }
         }
@@ -839,8 +850,14 @@ impl ChatWindow {
     }
 
     /// Keeps the configuration reconnects reuse in step with the store.
-    fn sync_config_key(&mut self, network: NetworkId, channel: &str, key: Option<String>) {
-        let casemapping = self.state.name_rule(network);
+    fn sync_config_key(
+        &mut self,
+        network: NetworkId,
+        channel: &str,
+        key: Option<String>,
+        cx: &App,
+    ) {
+        let casemapping = self.state.read(cx).name_rule(network);
         let Some(config) = self
             .sessions
             .get_mut(&network)
@@ -881,7 +898,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(index) = self.key_prompt_index(network, channel) else {
+        let Some(index) = self.key_prompt_index(network, channel, cx) else {
             return;
         };
         let prompt = &self.key_prompts[index];
@@ -896,13 +913,14 @@ impl ChatWindow {
         } else if !valid_channel_key(key.expose()) {
             Err(self.i18n.text(Key::KeyPromptInvalid))
         } else {
-            self.registered_connection(network)
+            self.registered_connection(network, cx)
                 .and_then(|connection| connection.join_channel(&channel, Some(key.expose())))
         };
         match sent {
             Ok(()) => {
                 if let Some(session) = self.sessions.get_mut(&network) {
-                    self.state.expect_join(network, &channel);
+                    self.state
+                        .update(cx, |state, _| state.expect_join(network, &channel));
                     track(
                         session,
                         KeyJoin {
@@ -928,7 +946,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(index) = self.key_prompt_index(network, channel) {
+        if let Some(index) = self.key_prompt_index(network, channel, cx) {
             self.close_key_prompt(index, window, cx);
         }
         cx.notify();
@@ -939,7 +957,9 @@ impl ChatWindow {
         match self.key_prompts.first() {
             Some(next) => window.focus(&next.input.focus_handle(cx), cx),
             None => window.focus(
-                &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+                &self
+                    .draft_for(self.state.read(cx).selection(), cx)
+                    .focus_handle(cx),
                 cx,
             ),
         }
@@ -974,7 +994,7 @@ impl ChatWindow {
         for (index, prompt) in self.key_prompts.iter().enumerate() {
             let network = prompt.network;
             let channel = prompt.channel.clone();
-            let server = self.prompt_server_label(network);
+            let server = self.prompt_server_label(network, cx);
             let title = self
                 .i18n
                 .key_prompt_title(&cayenchat_model::display::neutralize_bidi(&prompt.channel));

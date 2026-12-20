@@ -118,15 +118,16 @@ mod whois;
 mod window_layout;
 
 use cayenchat_app::{
-    AppState, Command, ConnectionStatus, GroupId, HeadingMarks, Kind, LineKey, LineKind,
-    MessageMeta, MoveTo, NetworkConfig, Parent, Selection,
+    AppState, Command, ConnectionStatus, GroupId, HeadingMarks, LineKey, LineKind, MessageMeta,
+    MoveTo, NetworkConfig, Parent, Selection,
     attachments::AttachmentFlow,
     commands::{Effect as CommandEffect, Refusal},
     lifecycle::{self, Sleep, Stop, Wake},
     notifications::{self, BurstLimiter, IncomingMessage, NotificationRules, Trigger},
     own_avatar::OwnAvatar,
-    timeline::TimelineLine,
 };
+#[cfg(test)]
+use cayenchat_app::{Kind, timeline::TimelineLine};
 use cayenchat_irc_core::{
     CaseMapping, ChannelActivityKind, Connection, ConnectionConfig, Event, HistoryMessage,
     MemberCommand, MessageReference, OpRegainStatus, RealNameFailure, WhoisInfo, WireDirection,
@@ -600,55 +601,6 @@ fn copied_log_line(time: Option<TimeOfDay>, prefix: &str, body: &str) -> String 
     }
 }
 
-/// The kind of a received PRIVMSG or NOTICE and the text it shows: a
-/// PRIVMSG that is a CTCP ACTION (`/me`) is told apart here, once, and shown
-/// by its action text. A NOTICE is never an action.
-fn received_kind(text: &str, notice: bool) -> (Kind, &str) {
-    cayenchat_runtime::events::received_kind(text, notice)
-}
-
-impl ChatWindow {
-    /// Requested history lines as timeline items: found and highlighted like
-    /// live lines, but never news (no notification, unread or highlighted
-    /// mark). `channel` is whether they belong to a channel.
-    fn history_lines(
-        &self,
-        network: NetworkId,
-        channel: bool,
-        messages: Vec<HistoryMessage>,
-    ) -> Vec<TimelineLine> {
-        messages
-            .into_iter()
-            .map(|message| {
-                let (kind, shown) = received_kind(&message.text, message.notice);
-                let found = if kind.is_notice() {
-                    Found::default()
-                } else {
-                    self.find_mentions(network, &message.sender, shown)
-                };
-                let attention = self
-                    .notification_rules
-                    .attention(IncomingMessage {
-                        channel,
-                        notice: kind.is_notice(),
-                        from_self: self.is_own_nickname(network, &message.sender),
-                        mentioned: found.mentioned,
-                        keyword: found.keyword,
-                        replayed: true,
-                    })
-                    .is_some();
-                let action = kind.is_action().then(|| shown.to_owned());
-                cayenchat_runtime::events::history_timeline_line(
-                    message,
-                    action,
-                    found.ranges,
-                    attention,
-                )
-            })
-            .collect()
-    }
-}
-
 /// What a row of the combined log shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CombinedRow {
@@ -803,7 +755,7 @@ fn i18n_error(language: Language, key: Key) -> String {
 }
 
 struct ChatWindow {
-    state: AppState,
+    state: Entity<AppState>,
     /// Stable IDs assigned at the IRC adapter boundary and shared by every
     /// consumer of this host's event stream.
     conversation_ids: irc_events::ConversationIds,
@@ -1283,8 +1235,9 @@ impl ChatWindow {
     }
 
     /// The server heading of a prompt: `network_label` by ID.
-    pub(crate) fn prompt_server_label(&self, network: NetworkId) -> String {
+    pub(crate) fn prompt_server_label(&self, network: NetworkId, cx: &App) -> String {
         self.state
+            .read(cx)
             .networks()
             .iter()
             .find(|server| server.id == network)
@@ -1292,25 +1245,26 @@ impl ChatWindow {
             .unwrap_or_default()
     }
 
-    fn window_title(&self) -> String {
+    fn window_title(&self, cx: &App) -> String {
+        let state = self.state.read(cx);
         let app = if cfg!(feature = "test-build") {
             "CayenChat [test build]"
         } else {
             "CayenChat"
         };
-        let Some(network) = self.state.selected_network() else {
+        let Some(network) = state.selected_network() else {
             return app.into();
         };
         // Without a connection the server and channel names would suggest
         // something that can be switched to, so show the state instead.
         if matches!(
-            self.state.status(network.id),
+            state.status(network.id),
             None | Some(ConnectionStatus::Disconnected(_))
         ) {
             return format!("{} — {app}", self.i18n.text(Key::TitleNotConnected));
         }
         let network_name = self.network_label(network);
-        match self.state.selected_channel() {
+        match state.selected_channel() {
             Some(channel) => {
                 // A channel shows how many members it has, once the roster is known.
                 let name = if channel.is_private() || channel.members.is_empty() {
@@ -1339,9 +1293,9 @@ impl ChatWindow {
     /// The selected server; `None` only while no server is configured.
     /// The selected channel's log look: its own settings over `theme`. A
     /// server's log and the other panes have none.
-    fn channel_log_look(&self, theme: Theme) -> channel_look::ResolvedLook {
+    fn channel_log_look(&self, theme: Theme, cx: &App) -> channel_look::ResolvedLook {
         channel_look::resolve(
-            self.selected_channel_look(),
+            self.selected_channel_look(cx),
             &self.appearance.wallpapers(theme.dark).channel_log,
             theme,
         )
@@ -1349,8 +1303,8 @@ impl ChatWindow {
 
     /// The channel log's style for one draw of it: [`Self::channel_log_look`]
     /// and the wallpaper on show, which its rows paint.
-    fn channel_log_style(&self, theme: Theme) -> LogStyle {
-        let look = self.channel_log_look(theme);
+    fn channel_log_style(&self, theme: Theme, cx: &App) -> LogStyle {
+        let look = self.channel_log_look(theme, cx);
         LogStyle {
             slice: self.wallpapers.channel_log.slice(look.background),
             ..LogStyle::new(&self.appearance, look.theme)
@@ -1358,21 +1312,24 @@ impl ChatWindow {
     }
 
     /// The selected channel's own look settings, if it has any.
-    fn selected_channel_look(&self) -> Option<&ChannelLook> {
-        let channel = self.state.selected_channel()?;
+    fn selected_channel_look(&self, cx: &App) -> Option<&ChannelLook> {
+        let channel = self.state.read(cx).selected_channel()?;
         let profile = &self.sessions.get(&channel.network)?.profile_id;
         // The same entry the settings window of this conversation writes.
-        let (name, mapping) = self.channel_settings_target(channel.network, channel.id)?;
+        let (name, mapping) = self.channel_settings_target(channel.network, channel.id, cx)?;
         self.appearance
             .channel_look(profile, &name, |a, b| mapping.same(a, b))
     }
 
-    fn selected_network_id(&self) -> Option<NetworkId> {
-        self.state.selected_network().map(|network| network.id)
+    fn selected_network_id(&self, cx: &App) -> Option<NetworkId> {
+        self.state
+            .read(cx)
+            .selected_network()
+            .map(|network| network.id)
     }
 
-    fn update_title(&self, window: &mut Window) {
-        window.os_set_title(&self.window_title());
+    fn update_title(&self, window: &mut Window, cx: &App) {
+        window.os_set_title(&self.window_title(cx));
     }
 
     pub(crate) fn apply_webui_settings(
@@ -1446,13 +1403,15 @@ impl ChatWindow {
         );
         let mut webui = webui::WebuiService::default();
         webui.apply(&saved.experimental, cx);
+        let state = cx.new(|_| state);
         let mut this = Self {
-            state,
+            state: state.clone(),
             conversation_ids,
             webui,
             channel_log: cx.insert_entity(log, |_| {
                 ChannelLog::new(
                     &chat,
+                    state,
                     log_focus.clone(),
                     previews.rows.clone(),
                     avatars.rows.clone(),
@@ -1590,8 +1549,8 @@ impl ChatWindow {
             window,
             |this, _, event, window, cx| match event {
                 ChannelLogEvent::OlderHistory(id) => {
-                    if this.state.selection() == Selection::Channel(*id) {
-                        this.load_older_history(*id);
+                    if this.state.read(cx).selection() == Selection::Channel(*id) {
+                        this.load_older_history(*id, cx);
                     }
                 }
                 ChannelLogEvent::Menu {
@@ -1601,7 +1560,7 @@ impl ChatWindow {
                     url,
                     translate,
                 } => {
-                    if this.state.selection() == *source {
+                    if this.state.read(cx).selection() == *source {
                         this.open_log_menu_on(
                             *position,
                             sender.as_deref(),
@@ -1613,7 +1572,7 @@ impl ChatWindow {
                     }
                 }
                 ChannelLogEvent::ScrollToLatest(source) => {
-                    if this.state.selection() == *source {
+                    if this.state.read(cx).selection() == *source {
                         this.scroll_channel_log_to_latest(cx);
                     }
                 }
@@ -1648,7 +1607,7 @@ impl ChatWindow {
                     let notice = *notice;
                     cx.spawn(async move |_, cx| {
                         let _ = chat_window.update(cx, |this, window, cx| {
-                            if this.state.selection() == selection {
+                            if this.state.read(cx).selection() == selection {
                                 this.handle_draft_command(
                                     Command::SendText {
                                         text: &text,
@@ -1666,14 +1625,14 @@ impl ChatWindow {
             cx.notify();
         })
         .detach();
-        this.update_title(window);
+        this.update_title(window, cx);
         this.note_earlier_translation_setup(cx);
         this.apply_translation_settings(&this.saved.experimental.clone(), cx);
         cx.spawn(async move |this, cx| {
             let mut woken = log_woken;
             while woken.next().await.is_some() {
                 let alive = this.update(cx, |this, cx| {
-                    this.announce_conversation_log();
+                    this.announce_conversation_log(cx);
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -1726,7 +1685,7 @@ impl ChatWindow {
         });
         cx.on_app_quit(|this, cx| {
             this.save_layout_now();
-            this.quit_connections();
+            this.quit_connections(cx);
             // A secret written or deleted just now is still queued for the
             // store thread; the process must not end before it is done.
             secrets::flush(cx, Duration::from_secs(2));
@@ -1771,17 +1730,17 @@ impl ChatWindow {
     /// Sends QUIT on every connection and waits briefly for it to be
     /// written, since the process ends right after the window closes. The
     /// wait is bounded and only happens on the way out.
-    fn quit_connections(&mut self) {
+    fn quit_connections(&mut self, cx: &App) {
         let networks: Vec<_> = self.sessions.keys().copied().collect();
         let mut closing = Vec::new();
         for network in networks {
             let Some(quitting) = self.sessions.get_mut(&network).and_then(|session| {
-                cayenchat_runtime::host::close_for_quit(session, &self.state, network)
+                cayenchat_runtime::host::close_for_quit(session, self.state.read(cx), network)
             }) else {
                 continue;
             };
             if let Some(reason) = &quitting.logged_reason {
-                self.log_own_quit(network, reason);
+                self.log_own_quit(network, reason, cx);
             }
             closing.push(quitting.connection);
         }
@@ -1890,29 +1849,18 @@ impl ChatWindow {
     /// Whoever left (or renamed) is no longer chosen, so a later user of that
     /// nickname is not.
     fn retain_chosen_members(&mut self, network: NetworkId, id: ConversationId, cx: &mut App) {
-        if let Some(conversation) = self.state.conversation(id) {
-            self.member_list.update(cx, |list, _| {
-                if list.selection.retain_present(
-                    self.state.name_rule(network),
+        self.member_list.update(cx, |list, cx| {
+            let state = self.state.read(cx);
+            if let Some(conversation) = state.conversation(id)
+                && list.selection.retain_present(
+                    state.name_rule(network),
                     id,
                     &conversation.members,
-                ) {
-                    list.selection_revision = list.selection_revision.wrapping_add(1);
-                }
-            });
-        }
-    }
-
-    /// Whether `name` is a channel on `network`, by its server's
-    /// `CHANTYPES`.
-    fn is_channel(&self, network: NetworkId, name: &str) -> bool {
-        self.sessions
-            .get(&network)
-            .and_then(|session| session.irc.as_ref())
-            .map_or_else(
-                || valid_channel(name),
-                |connection| connection.is_channel(name),
-            )
+                )
+            {
+                list.selection_revision = list.selection_revision.wrapping_add(1);
+            }
+        });
     }
 
     /// The settings spelling of channel `id` and the rule its saved entries
@@ -1925,8 +1873,10 @@ impl ChatWindow {
         &self,
         network: NetworkId,
         id: ConversationId,
+        cx: &App,
     ) -> Option<(String, cayenchat_model::names::NameRule)> {
-        let registered = self.state.conversation(id)?.name.clone();
+        let state = self.state.read(cx);
+        let registered = &state.conversation(id)?.name;
         // The names this conversation holds: registered, joined now, last
         // joined (a channel we left still has its own settings).
         let joined = self.conversation_ids.joined_name(network, id);
@@ -1934,16 +1884,12 @@ impl ChatWindow {
         let name = std::iter::once(registered.as_str())
             .chain(joined)
             .chain(last)
-            .find(|name| {
-                self.conversation_ids
-                    .configured_match(&self.state, network, name)
-                    == Some(id)
-            })?
+            .find(|name| self.conversation_ids.configured_match(state, network, name) == Some(id))?
             .to_owned();
         let contested = self
             .conversation_ids
-            .held_by_another(&self.state, network, id, &name);
-        let rule = self.state.name_rule(network);
+            .held_by_another(state, network, id, &name);
+        let rule = state.name_rule(network);
         let rule = if contested {
             cayenchat_model::names::NameRule::EXACT
         } else {
@@ -1964,15 +1910,6 @@ impl ChatWindow {
             .to_owned()
     }
 
-    /// Our current nickname on `network`.
-    fn own_nickname(&self, network: NetworkId) -> Option<&str> {
-        self.state.own_nickname(network)
-    }
-
-    fn is_own_nickname(&self, network: NetworkId, nickname: &str) -> bool {
-        self.state.is_own_nickname(network, nickname)
-    }
-
     /// A right click on `nickname` in a private conversation: nothing is
     /// offered on ourselves, and a menu left open for the peer is closed so it
     /// does not act on a row that is no longer the chosen one. Returns whether
@@ -1984,7 +1921,7 @@ impl ChatWindow {
         nickname: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        let own = private && self.is_own_nickname(network, nickname);
+        let own = private && self.state.read(cx).is_own_nickname(network, nickname);
         if own {
             self.dismiss_menus(cx);
         }
@@ -2005,8 +1942,13 @@ impl ChatWindow {
     /// and offline. `None` is some other nickname, `Some(None)` is us
     /// without an icon (the placeholder). Read at draw time, so every row
     /// follows a change at once.
-    fn own_avatar_for(&self, network: NetworkId, nickname: &str) -> Option<Option<Arc<str>>> {
-        if !self.is_own_nickname(network, nickname) {
+    fn own_avatar_for(
+        &self,
+        network: NetworkId,
+        nickname: &str,
+        state: &AppState,
+    ) -> Option<Option<Arc<str>>> {
+        if !state.is_own_nickname(network, nickname) {
             return None;
         }
         let session = self.sessions.get(&network)?;
@@ -2016,56 +1958,6 @@ impl ChatWindow {
             .map(|profile| profile.avatar_url.trim())
             .filter(|url| !url.is_empty());
         Some(url.map(Into::into))
-    }
-
-    /// Mentions of our nickname and keywords in an incoming message, looked
-    /// for in its text (the action's own text for a `/me`) without formatting
-    /// codes. Our own lines have none; where a line came from does not matter.
-    fn find_mentions(&self, network: NetworkId, sender: &str, body: &str) -> Found {
-        use cayenchat_irc_core::text::{mention_ranges, plain_ranges};
-
-        let mapping = self.state.name_rule(network);
-        if self.is_own_nickname(network, sender) {
-            return Found::default();
-        }
-        let own = self.own_nickname(network);
-        let keywords = &self.notification_rules.keywords;
-        let (mut mentioned, mut keyword) = (false, false);
-        let ranges = plain_ranges(body, |plain| {
-            let mut ranges = own
-                .map(|own| mention_ranges(mapping, plain, own))
-                .unwrap_or_default();
-            // A nickname inside a link is part of the address, not a mention.
-            if !ranges.is_empty() {
-                let links = cayenchat_app::links::find(plain);
-                // Both lists ascend, so one forward sweep suffices.
-                let mut next = 0;
-                ranges.retain(|range| {
-                    while next < links.len() && links[next].0.end <= range.start {
-                        next += 1;
-                    }
-                    links
-                        .get(next)
-                        .is_none_or(|(link, _)| range.end <= link.start)
-                });
-            }
-            // The excluded text is searched once for both kinds of match.
-            let excluded = &self.notification_rules.exclude_keywords;
-            let cuts = notifications::keyword_ranges(plain, excluded);
-            let ranges = notifications::ranges_outside(ranges, &cuts);
-            mentioned = !ranges.is_empty();
-            let matches = notifications::keyword_ranges_outside(plain, keywords, &cuts);
-            keyword = !matches.is_empty();
-            let mut ranges = ranges;
-            ranges.extend(matches);
-            ranges.sort_by_key(|range| range.start);
-            ranges
-        });
-        Found {
-            mentioned,
-            keyword,
-            ranges,
-        }
     }
 
     /// Shows a desktop notification of an incoming message the application
@@ -2173,10 +2065,12 @@ impl ChatWindow {
                 lifecycle::Effect::StartTimer { timer, after } => {
                     if matches!(timer, lifecycle::Timer::Retry { .. }) {
                         let seconds = after.as_secs().to_string();
-                        self.state.append_server_message(
-                            network,
-                            self.i18n.event_retry_scheduled(&seconds),
-                        );
+                        self.state.update(cx, |state, _| {
+                            state.append_server_message(
+                                network,
+                                self.i18n.event_retry_scheduled(&seconds),
+                            )
+                        });
                         cx.notify();
                     }
                     self.start_lifecycle_timer(network, timer, None, after, cx);
@@ -2198,6 +2092,7 @@ impl ChatWindow {
                         "UI is still waiting for the transport worker; \
                          inspect the latest diagnostic stage."
                             .into(),
+                        cx,
                     );
                     cx.notify();
                 }
@@ -2242,7 +2137,11 @@ impl ChatWindow {
     /// The live channel-name rules and UTF8ONLY state for a settings profile.
     /// With no live connection, use ASCII: it does not merge names whose
     /// equivalence cannot be known until the server advertises CASEMAPPING.
-    pub(crate) fn channel_settings_context(&self, profile_id: &str) -> (names::NameRule, bool) {
+    pub(crate) fn channel_settings_context(
+        &self,
+        profile_id: &str,
+        cx: &App,
+    ) -> (names::NameRule, bool) {
         let Some((network, session)) = self
             .sessions
             .iter()
@@ -2253,19 +2152,22 @@ impl ChatWindow {
         let Some(connection) = session.irc.as_ref() else {
             return (CaseMapping::Ascii.rule(), false);
         };
-        (self.state.name_rule(*network), connection.utf8_only())
+        (
+            self.state.read(cx).name_rule(*network),
+            connection.utf8_only(),
+        )
     }
 
     /// Gives every network its saved channel order (D041).
-    fn restore_channel_orders(&mut self) {
-        let orders: Vec<_> = self
-            .sessions
-            .iter()
-            .map(|(id, session)| (*id, self.channel_orders.order(&session.profile_id).to_vec()))
-            .collect();
-        for (network, order) in orders {
-            self.state.set_channel_order(network, order);
-        }
+    fn restore_channel_orders(&mut self, cx: &mut App) {
+        self.state.update(cx, |state, _| {
+            for (id, session) in &self.sessions {
+                state.set_channel_order(
+                    *id,
+                    self.channel_orders.order(&session.profile_id).to_vec(),
+                );
+            }
+        });
     }
 
     /// Moves a channel or private conversation within its server's tree
@@ -2318,7 +2220,8 @@ impl ChatWindow {
     fn ensure_inputs(&mut self, cx: &mut Context<Self>) {
         let placeholder = draft_placeholder(&self.i18n, self.send_key);
         self.draft_input.update(cx, |draft, cx| {
-            draft.ensure_inputs(draft_selections(&self.state), &placeholder, cx);
+            let missing = draft.missing_inputs(draft_selections(self.state.read(cx)));
+            draft.ensure_inputs(missing, &placeholder, cx);
         });
     }
 
@@ -2352,6 +2255,7 @@ impl ChatWindow {
     fn apply_servers(&mut self, mut settings: Settings, cx: &mut Context<Self>) {
         let member_avatar_settings_changed = self
             .state
+            .read(cx)
             .selected_channel()
             .and_then(|channel| {
                 self.sessions
@@ -2464,7 +2368,8 @@ impl ChatWindow {
             self.refresh_stored_keys(id, &profile, cx);
         }
         for (id, error) in realname_errors {
-            self.state.append_server_message(id, error);
+            self.state
+                .update(cx, |state, _| state.append_server_message(id, error));
         }
         let stale: Vec<NetworkId> = self
             .sessions
@@ -2533,12 +2438,18 @@ impl ChatWindow {
         let mut configured_ids = Vec::new();
         let mut ambiguous = Vec::new();
         for network in &networks {
-            if !self.state.networks().iter().any(|n| n.id == network.id) {
+            if !self
+                .state
+                .read(cx)
+                .networks()
+                .iter()
+                .any(|n| n.id == network.id)
+            {
                 configured_ids.extend(self.conversation_ids.initial_channels(network));
                 continue;
             }
             for (name, id) in self.conversation_ids.configured_channels(
-                &self.state,
+                self.state.read(cx),
                 network.id,
                 network.channels.clone(),
             ) {
@@ -2548,19 +2459,19 @@ impl ChatWindow {
                 }
             }
         }
-        let removed = self
-            .state
-            .sync_networks_with_ids(&networks, &configured_ids);
-        self.log_ambiguous_channel_settings(&ambiguous);
+        let removed = self.state.update(cx, |state, _| {
+            state.sync_networks_with_ids(&networks, &configured_ids)
+        });
+        self.log_ambiguous_channel_settings(&ambiguous, cx);
         // A configured name the state made no row for is held by nothing: it
         // must not match a later JOIN, nor pile up over repeated edits.
         let unused: Vec<_> = configured_ids
             .iter()
             .map(|(_, _, id)| *id)
-            .filter(|id| self.state.conversation(*id).is_none())
+            .filter(|id| self.state.read(cx).conversation(*id).is_none())
             .collect();
         self.conversation_ids.forget(&unused);
-        self.restore_channel_orders();
+        self.restore_channel_orders(cx);
         self.forget_conversations(&removed, cx);
         self.ensure_inputs(cx);
         // The shared cache and fetcher live while any server shows avatars;
@@ -2614,6 +2525,7 @@ impl ChatWindow {
         let outcome = self.connect_fresh(network, config, missing, window, cx);
         let target = self
             .state
+            .read(cx)
             .conversations()
             .iter()
             .find(|channel| channel.network == network)
@@ -2661,9 +2573,10 @@ impl ChatWindow {
         session.connection_starting(&config);
         session.pending_whois.clear();
         session.connection_started = Some(Instant::now());
-        self.state.connection_starting(network);
-        self.state
-            .set_own_nickname(network, config.nickname.clone());
+        self.state.update(cx, |state, _| {
+            state.connection_starting(network);
+            state.set_own_nickname(network, config.nickname.clone())
+        });
         if self.menus_for(network, cx) {
             self.close_member_menu(cx);
             self.channel_menu = None;
@@ -2718,7 +2631,7 @@ impl ChatWindow {
         self.credential_prompts
             .retain(|prompt| prompt.network != network);
         let channels = self.conversation_ids.configured_channels(
-            &self.state,
+            self.state.read(cx),
             network,
             config.channels.clone(),
         );
@@ -2730,6 +2643,7 @@ impl ChatWindow {
         let configured_ids: Vec<_> = channels.iter().filter_map(|(_, id)| *id).collect();
         let existing: Vec<_> = self
             .state
+            .read(cx)
             .conversations()
             .iter()
             .filter(|conversation| conversation.network == network && !conversation.is_private())
@@ -2745,9 +2659,11 @@ impl ChatWindow {
                 .filter(|(_, id)| !configured_ids.contains(id)),
         );
         let kept: Vec<_> = reset_channels.iter().map(|(_, id)| *id).collect();
-        let removed = self.state.reset_network_with_ids(network, reset_channels);
+        let removed = self.state.update(cx, |state, _| {
+            state.reset_network_with_ids(network, reset_channels)
+        });
         self.conversation_ids.forget_except(&removed, &kept);
-        self.log_ambiguous_channel_settings(&ambiguous);
+        self.log_ambiguous_channel_settings(&ambiguous, cx);
         // A kept conversation starts with an empty log too.
         let emptied: Vec<_> = removed.iter().chain(&kept).copied().collect();
         self.forget_conversation_views(&emptied, cx);
@@ -2764,7 +2680,9 @@ impl ChatWindow {
                 self.prompt_feedback = None;
                 self.spawn_event_pump(network, cx);
                 window.focus(
-                    &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+                    &self
+                        .draft_for(self.state.read(cx).selection(), cx)
+                        .focus_handle(cx),
                     cx,
                 );
                 Ok(())
@@ -2779,7 +2697,7 @@ impl ChatWindow {
                 Err(error)
             }
         };
-        self.update_title(window);
+        self.update_title(window, cx);
         cx.notify();
         window.refresh();
         outcome
@@ -2810,8 +2728,8 @@ impl ChatWindow {
             .is_some_and(|session| session.irc.is_some() || session.lifecycle.retry_pending())
     }
 
-    fn can_disconnect_selected(&self) -> bool {
-        self.selected_network_id()
+    fn can_disconnect_selected(&self, cx: &App) -> bool {
+        self.selected_network_id(cx)
             .is_some_and(|network| self.can_disconnect(network))
     }
 
@@ -2832,7 +2750,8 @@ impl ChatWindow {
             }
             Stop::RetryCancelled => {
                 let message = self.i18n.text(Key::EventRetryCancelled);
-                self.state.append_server_message(network, message);
+                self.state
+                    .update(cx, |state, _| state.append_server_message(network, message));
             }
             Stop::Nothing => {}
         }
@@ -2841,7 +2760,7 @@ impl ChatWindow {
     }
 
     fn disconnect_action(&mut self, _: &Disconnect, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(network) = self.selected_network_id() {
+        if let Some(network) = self.selected_network_id(cx) {
             self.disconnect(network, cx);
         }
     }
@@ -2887,8 +2806,8 @@ impl ChatWindow {
 
     /// Whether Connect applies: the selected server has not been connected in
     /// this run, or there is no server yet (it then opens settings).
-    fn can_connect_selected(&self) -> bool {
-        match self.selected_network_id() {
+    fn can_connect_selected(&self, cx: &App) -> bool {
+        match self.selected_network_id(cx) {
             Some(network) => self
                 .sessions
                 .get(&network)
@@ -2901,8 +2820,8 @@ impl ChatWindow {
     /// this run and has no live connection (a scheduled retry may be skipped
     /// ahead). Reconnecting a live one would drop it and register again before
     /// the server noticed, which collides with our own nickname.
-    fn can_reconnect_selected(&self) -> bool {
-        self.selected_network_id().is_some_and(|network| {
+    fn can_reconnect_selected(&self, cx: &App) -> bool {
+        self.selected_network_id(cx).is_some_and(|network| {
             self.sessions
                 .get(&network)
                 .is_some_and(|session| session.used() && session.irc.is_none())
@@ -2910,14 +2829,14 @@ impl ChatWindow {
     }
 
     fn connect_action(&mut self, _: &Connect, window: &mut Window, cx: &mut Context<Self>) {
-        match self.selected_network_id() {
+        match self.selected_network_id(cx) {
             Some(network) => self.reconnect(network, window, cx),
             None => self.open_settings_for(None, window, cx),
         }
     }
 
     fn reconnect_action(&mut self, _: &Reconnect, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(network) = self.selected_network_id() {
+        if let Some(network) = self.selected_network_id(cx) {
             self.reconnect(network, window, cx);
         }
     }
@@ -3055,10 +2974,10 @@ impl ChatWindow {
         // The status line and the tree show the start even when a channel is
         // selected and the server log is not.
         for network in &self.startup_connections {
-            self.state
-                .append_server_message(*network, self.i18n.text(Key::EventConnecting));
-            self.state
-                .set_status(*network, ConnectionStatus::Connecting);
+            self.state.update(cx, |state, _| {
+                state.append_server_message(*network, self.i18n.text(Key::EventConnecting));
+                state.set_status(*network, ConnectionStatus::Connecting)
+            });
             if let Some(session) = self.sessions.get_mut(network) {
                 session.starting = true;
             }
@@ -3137,8 +3056,9 @@ impl ChatWindow {
                 Ok(failed) => failed,
                 Err(error) => {
                     let message = self.i18n.startup_invalid(&error);
-                    self.state
-                        .set_status(network, ConnectionStatus::Disconnected(error));
+                    self.state.update(cx, |state, _| {
+                        state.set_status(network, ConnectionStatus::Disconnected(error))
+                    });
                     self.raise_error(Some(network), message, notices::Origin::User, cx);
                     cx.notify();
                     true
@@ -3161,7 +3081,7 @@ impl ChatWindow {
     /// Connects `network` again. The passwords come from the credential
     /// store; the ones it lacks are asked for (see `connect_auth`).
     fn start_reconnect(&mut self, network: NetworkId, announce: bool, cx: &mut Context<Self>) {
-        let Some(config) = self.reconnect_config(network) else {
+        let Some(config) = self.reconnect_config(network, cx) else {
             return;
         };
         self.reconnect_with_stored_secrets(network, config, None, announce, cx);
@@ -3188,13 +3108,15 @@ impl ChatWindow {
         session.own_avatar.connection_ended();
         session.connection_starting(&config);
         session.connection_started = Some(Instant::now());
-        self.state.connection_starting(network);
+        self.state
+            .update(cx, |state, _| state.connection_starting(network));
         // A dialog from an earlier attempt would act on this connection.
         self.credential_prompts
             .retain(|prompt| prompt.network != network);
-        self.state.set_status(network, ConnectionStatus::Connecting);
-        self.state
-            .append_server_message(network, self.i18n.text(Key::EventReconnecting));
+        self.state.update(cx, |state, _| {
+            state.set_status(network, ConnectionStatus::Connecting);
+            state.append_server_message(network, self.i18n.text(Key::EventReconnecting))
+        });
         self.prompt_feedback = None;
         match cayenchat_runtime::connection::connect(config) {
             Ok(connection) => {
@@ -3222,13 +3144,13 @@ impl ChatWindow {
     /// again with the same server and settings. Channels the last connection
     /// was cut off in recover what they missed, if the server offers
     /// history.
-    fn reconnect_config(&self, network: NetworkId) -> Option<ConnectionConfig> {
+    fn reconnect_config(&self, network: NetworkId, cx: &App) -> Option<ConnectionConfig> {
         let session = self.sessions.get(&network)?;
         let mut config = session.active_config.clone()?;
         cayenchat_runtime::host::resume_history(
             &mut config,
             session,
-            &self.state,
+            self.state.read(cx),
             &self.conversation_ids,
             network,
         );
@@ -3303,11 +3225,13 @@ impl ChatWindow {
                     }
                 }
             };
-            session.push_diagnostic(
-                &mut self.state,
-                network,
-                format!("Sleep notice (connection #{generation}): {note}"),
-            );
+            self.state.update(cx, |state, _| {
+                session.push_diagnostic(
+                    state,
+                    network,
+                    format!("Sleep notice (connection #{generation}): {note}"),
+                )
+            });
         }
         let deadline = Instant::now() + SLEEP_WAIT;
         for network in &closing {
@@ -3319,18 +3243,20 @@ impl ChatWindow {
             };
             let closed = connection.wait_closed(deadline.saturating_duration_since(Instant::now()));
             let generation = session.lifecycle.generation();
-            session.push_diagnostic(
-                &mut self.state,
-                *network,
-                format!(
-                    "Sleep QUIT (connection #{generation}): {}",
-                    if closed {
-                        "worker ended"
-                    } else {
-                        "worker still open when the wait ran out"
-                    }
-                ),
-            );
+            self.state.update(cx, |state, _| {
+                session.push_diagnostic(
+                    state,
+                    *network,
+                    format!(
+                        "Sleep QUIT (connection #{generation}): {}",
+                        if closed {
+                            "worker ended"
+                        } else {
+                            "worker still open when the wait ran out"
+                        }
+                    ),
+                )
+            });
         }
         cx.notify();
     }
@@ -3348,15 +3274,15 @@ impl ChatWindow {
             match session.lifecycle.wake() {
                 Wake::LeftAlone => continue,
                 Wake::Reconnect => {
-                    session.push_diagnostic(&mut self.state, network, format!(
+                    self.state.update(cx, |state, _| session.push_diagnostic(state, network, format!(
                         "Wake-up (connection #{generation}, {source:?}): reconnecting after the sleep QUIT"
-                    ));
+                    )));
                     self.start_reconnect(network, false, cx);
                     continue;
                 }
                 Wake::Check => {}
             }
-            match self.registered_connection(network) {
+            match self.registered_connection(network, cx) {
                 Ok(connection) => {
                     let checked = connection.check_alive();
                     let note = match checked {
@@ -3365,24 +3291,27 @@ impl ChatWindow {
                         ),
                         Err(error) => error,
                     };
-                    self.push_diagnostic(network, note);
+                    self.push_diagnostic(network, note, cx);
                 }
                 Err(_) => self.push_diagnostic(
                     network,
                     format!("Wake-up (connection #{generation}): not registered, nothing to check"),
+                    cx,
                 ),
             }
         }
         cx.notify();
     }
 
-    fn registered_connection(&self, network: NetworkId) -> Result<&Connection, String> {
+    fn registered_connection(&self, network: NetworkId, cx: &App) -> Result<&Connection, String> {
         match self
             .sessions
             .get(&network)
             .and_then(|session| session.irc.as_ref())
         {
-            Some(connection) if self.state.status(network) == Some(&ConnectionStatus::Online) => {
+            Some(connection)
+                if self.state.read(cx).status(network) == Some(&ConnectionStatus::Online) =>
+            {
                 Ok(connection)
             }
             _ => Err(self.i18n.text(Key::NotConnected)),
@@ -3395,9 +3324,9 @@ impl ChatWindow {
         nickname: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        self.registered_connection(network)?
+        self.registered_connection(network, cx)?
             .send_member_command(nickname, MemberCommand::Whois)?;
-        let key = self.state.name_rule(network).fold(nickname);
+        let key = self.state.read(cx).name_rule(network).fold(nickname);
         if let Some(session) = self.sessions.get_mut(&network) {
             session.pending_whois.insert(key);
         }
@@ -3416,7 +3345,7 @@ impl ChatWindow {
         if !self.peer_avatars_on(network) {
             return Err(self.i18n.text(Key::WhoisAvatarOff));
         }
-        self.registered_connection(network)?
+        self.registered_connection(network, cx)?
             .request_peer_avatar(nickname)?;
         cx.notify();
         Ok(())
@@ -3449,7 +3378,7 @@ impl ChatWindow {
                     .unwrap_or_else(|_| (key.clone(), whois::avatar_pixels(1.)));
                 let network = *network;
                 let shown = self
-                    .whois_avatar(network, &nickname)
+                    .whois_avatar(network, &nickname, cx)
                     .0
                     .filter(|_| self.avatars_shown(network))
                     .map(|avatar| {
@@ -3457,7 +3386,7 @@ impl ChatWindow {
                             None,
                             &avatar,
                             pixels,
-                            self.avatar_request(network, &nickname, &avatar),
+                            self.avatar_request(network, &nickname, &avatar, self.state.read(cx)),
                         )
                     })
                     .unwrap_or(avatars::Shown::None);
@@ -3476,7 +3405,7 @@ impl ChatWindow {
             self.pump_avatars(cx);
         }
         for (handle, network, nickname, pixels, image, default) in shown {
-            let diagnosis = self.diagnose_avatar(network, &nickname, pixels);
+            let diagnosis = self.diagnose_avatar(network, &nickname, pixels, cx);
             let can_request = self.peer_avatars_on(network);
             let _ = handle.update(cx, |view, _, cx| {
                 view.set_avatar(image, default, can_request, diagnosis, cx)
@@ -3484,18 +3413,18 @@ impl ChatWindow {
         }
     }
 
-    fn joined_channels(&self, network: NetworkId) -> JoinedChannels {
-        let mapping = self.state.name_rule(network);
+    fn joined_channels(&self, network: NetworkId, cx: &App) -> JoinedChannels {
+        let state = self.state.read(cx);
+        let mapping = state.name_rule(network);
         JoinedChannels {
             mapping,
-            names: self
-                .state
+            names: state
                 .conversations()
                 .iter()
                 .filter(|conversation| {
                     conversation.network == network
                         && !conversation.is_private()
-                        && self.state.is_active_channel(conversation.id)
+                        && state.is_active_channel(conversation.id)
                 })
                 .map(|conversation| mapping.fold(&conversation.name))
                 .collect(),
@@ -3540,20 +3469,21 @@ impl ChatWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let (source, network, private) = match self.state.selected_channel() {
+        let state = self.state.read(cx);
+        let (source, network, private) = match state.selected_channel() {
             Some(conversation) => (
                 Selection::Channel(conversation.id),
                 conversation.network,
                 conversation.is_private(),
             ),
-            None => match self.state.selection() {
+            None => match state.selection() {
                 Selection::Server(network) => (Selection::Server(network), network, false),
                 _ => return,
             },
         };
         let sender = sender
             .filter(|sender| cayenchat_irc_core::valid_nickname(sender))
-            .filter(|sender| !self.is_own_nickname(network, sender))
+            .filter(|sender| !state.is_own_nickname(network, sender))
             .map(str::to_owned);
         let viewport = window.viewport_size();
         self.server_menu = None;
@@ -3621,7 +3551,7 @@ impl ChatWindow {
     fn can_paste_into_input(&self, cx: &App) -> bool {
         self.draft_input
             .read(cx)
-            .input(self.state.selection())
+            .input(self.state.read(cx).selection())
             .as_ref()
             .is_some_and(|input| !input.read(cx).is_composing())
     }
@@ -3636,7 +3566,7 @@ impl ChatWindow {
             return;
         };
         // A menu left over from another conversation does nothing.
-        if self.state.selection() != menu.source {
+        if self.state.read(cx).selection() != menu.source {
             cx.notify();
             return;
         }
@@ -3654,7 +3584,11 @@ impl ChatWindow {
             LogMenuChoice::Copy => self.copy_selected_log(cx),
             LogMenuChoice::Paste if !self.can_paste_into_input(cx) => cx.notify(),
             LogMenuChoice::Paste => {
-                if let Some(input) = self.draft_input.read(cx).input(self.state.selection()) {
+                if let Some(input) = self
+                    .draft_input
+                    .read(cx)
+                    .input(self.state.read(cx).selection())
+                {
                     window.focus(&input.focus_handle(cx), cx);
                     // The shortcut's path, so an image-only clipboard reaches
                     // the attachment flow too.
@@ -3665,6 +3599,7 @@ impl ChatWindow {
                 let topic = matches!(choice, LogMenuChoice::Topic);
                 let initial = if topic {
                     self.state
+                        .read(cx)
                         .selected_channel()
                         .map(|channel| channel.topic.clone())
                         .unwrap_or_default()
@@ -3703,6 +3638,8 @@ impl ChatWindow {
             }
             LogMenuChoice::Nick => {
                 let nickname = self
+                    .state
+                    .read(cx)
                     .own_nickname(menu.network)
                     .unwrap_or_default()
                     .to_owned();
@@ -3718,10 +3655,9 @@ impl ChatWindow {
             LogMenuChoice::Private => {
                 // Opens the conversation without sending anything.
                 if let Some(sender) = menu.sender {
-                    if let Some(id) =
-                        self.conversation_ids
-                            .peer(&mut self.state, menu.network, &sender)
-                    {
+                    if let Some(id) = self.state.update(cx, |state, _| {
+                        self.conversation_ids.peer(state, menu.network, &sender)
+                    }) {
                         self.ensure_inputs(cx);
                         self.dispatch(Command::SelectChannel(id), window, cx);
                     } else {
@@ -3743,18 +3679,23 @@ impl ChatWindow {
             self.report_sent(menu.network, result, cx);
             cx.notify();
         } else {
-            let result = self.part_channel_id(menu.network, menu.conversation);
+            let result = self.part_channel_id(menu.network, menu.conversation, cx);
             self.report_sent(menu.network, result, cx);
             cx.notify();
         }
     }
 
-    fn part_channel_id(&self, network: NetworkId, id: ConversationId) -> Result<(), String> {
+    fn part_channel_id(
+        &self,
+        network: NetworkId,
+        id: ConversationId,
+        cx: &App,
+    ) -> Result<(), String> {
         let name = self
             .conversation_ids
             .send_channel_name(network, id)
             .ok_or_else(|| self.i18n.text(Key::WaitJoin))?;
-        let connection = self.registered_connection(network)?;
+        let connection = self.registered_connection(network, cx)?;
         connection.send_command(&format!("/part {name}"), None)
     }
 
@@ -3775,52 +3716,56 @@ impl ChatWindow {
     /// What the toolbar's buttons can do now. Computed when the chat state
     /// changes (see `toolbar`), never while drawing.
     fn toolbar_state(&self, cx: &App) -> toolbar::State {
-        let channel = self.state.selected_channel().filter(|c| !c.is_private());
+        let state = self.state.read(cx);
+        let channel = state.selected_channel().filter(|c| !c.is_private());
         let registered = self
-            .selected_network_id()
-            .is_some_and(|network| self.state.is_online(network));
+            .selected_network_id(cx)
+            .is_some_and(|network| state.is_online(network));
         toolbar::State {
-            connected: self.can_disconnect_selected(),
-            can_connect: self.can_connect_selected() || self.can_reconnect_selected(),
-            can_reconnect: self.can_reconnect_selected(),
+            connected: self.can_disconnect_selected(cx),
+            can_connect: self.can_connect_selected(cx) || self.can_reconnect_selected(cx),
+            can_reconnect: self.can_reconnect_selected(cx),
             always_on_top: self.toolbar_always_on_top_state(),
-            joined: channel.is_some_and(|c| self.state.is_active_channel(c.id)),
+            joined: channel.is_some_and(|c| state.is_active_channel(c.id)),
             can_join_or_part: registered && channel.is_some(),
             can_topic: registered && channel.is_some(),
             can_mode: registered && channel.is_some(),
             can_nick: registered,
-            can_next_unread: self
-                .state
+            can_next_unread: state
                 .conversations()
                 .iter()
-                .any(|conversation| self.state.is_unread(conversation.id)),
+                .any(|conversation| state.is_unread(conversation.id)),
             can_whois: registered && self.can_whois_selected(cx),
-            can_upload: self
-                .draft_input
-                .read(cx)
-                .input(self.state.selection())
-                .is_some(),
+            can_upload: self.draft_input.read(cx).input(state.selection()).is_some(),
         }
     }
 
     fn toolbar_join_or_part(&mut self, cx: &mut Context<Self>) {
-        let Some(channel) = self.state.selected_channel().filter(|c| !c.is_private()) else {
+        let Some(channel) = self
+            .state
+            .read(cx)
+            .selected_channel()
+            .filter(|c| !c.is_private())
+        else {
             return;
         };
-        let (network, join) = (channel.network, !self.state.is_active_channel(channel.id));
+        let (network, join) = (
+            channel.network,
+            !self.state.read(cx).is_active_channel(channel.id),
+        );
         if join {
             let result = self.join_channel_id(network, channel.id, cx);
             self.report_sent(network, result, cx);
             cx.notify();
         } else {
-            let result = self.part_channel_id(network, channel.id);
+            let result = self.part_channel_id(network, channel.id, cx);
             self.report_sent(network, result, cx);
             cx.notify();
         }
     }
 
     fn toolbar_whois(&mut self, cx: &mut Context<Self>) {
-        let (Some(network), Some(nickname)) = (self.selected_network_id(), self.whois_target(cx))
+        let (Some(network), Some(nickname)) = (self.selected_network_id(cx), self.whois_target(cx))
         else {
             return;
         };
@@ -3848,7 +3793,12 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(channel) = self.state.selected_channel().filter(|c| !c.is_private()) else {
+        let Some(channel) = self
+            .state
+            .read(cx)
+            .selected_channel()
+            .filter(|c| !c.is_private())
+        else {
             return;
         };
         let channel_id = channel.id;
@@ -3898,11 +3848,13 @@ impl ChatWindow {
     /// (#370): the same prompt the server menu opens, in the middle of the
     /// window.
     fn toolbar_nick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(network) = self.selected_network_id() else {
+        let Some(network) = self.selected_network_id(cx) else {
             return;
         };
         // The nickname in use, else the one the profile would connect with.
         let nickname = self
+            .state
+            .read(cx)
             .own_nickname(network)
             .map(str::to_owned)
             .or_else(|| {
@@ -3935,7 +3887,8 @@ impl ChatWindow {
             return;
         };
         // A name that does not resolve to this conversation opens nothing.
-        let Some((name, mapping)) = self.channel_settings_target(menu.network, menu.conversation)
+        let Some((name, mapping)) =
+            self.channel_settings_target(menu.network, menu.conversation, cx)
         else {
             cx.notify();
             return;
@@ -3964,16 +3917,18 @@ impl ChatWindow {
 
     /// Runs `/help`: the command list as lines of the selected server's log,
     /// whatever the connection state. The selection does not change.
-    fn run_help(&mut self, request: help_command::Request) -> Result<(), String> {
+    fn run_help(&mut self, request: help_command::Request, cx: &mut App) -> Result<(), String> {
         let network = self
-            .selected_network_id()
+            .selected_network_id(cx)
             .ok_or_else(|| self.i18n.text(Key::NotConnected))?;
         let text = match request {
             help_command::Request::List => self.i18n.text(Key::HelpText),
             help_command::Request::Usage => self.i18n.text(Key::HelpUsage),
         };
         for line in text.lines() {
-            self.state.append_server_message(network, line.to_owned());
+            self.state.update(cx, |state, _| {
+                state.append_server_message(network, line.to_owned())
+            });
         }
         Ok(())
     }
@@ -3990,15 +3945,16 @@ impl ChatWindow {
         let not_channel = || self.i18n.text(Key::CharsetNotChannel);
         let channel = self
             .state
+            .read(cx)
             .selected_channel()
             .filter(|channel| !channel.is_private())
             .ok_or_else(not_channel)?;
         let conversation = channel.id;
-        let network = self.selected_network_id().ok_or_else(not_channel)?;
+        let network = self.selected_network_id(cx).ok_or_else(not_channel)?;
         // The saved entry is the one this conversation's ID resolves to; the
         // live connection is told the spelling joined now.
         let (name, mapping) = self
-            .channel_settings_target(network, conversation)
+            .channel_settings_target(network, conversation, cx)
             .ok_or_else(not_channel)?;
         let live_name = self
             .conversation_ids
@@ -4152,8 +4108,9 @@ impl ChatWindow {
                 }
             }
         };
-        self.state
-            .append_conversation_activity(conversation, report);
+        self.state.update(cx, |state, _| {
+            state.append_conversation_activity(conversation, report)
+        });
         cx.notify();
         Ok(())
     }
@@ -4174,9 +4131,9 @@ impl ChatWindow {
 
     /// Remembers the channels of a `/join` command just sent, so a refusal of
     /// one that has no conversation yet can still be shown. Bounded.
-    fn note_join_request(&mut self, network: NetworkId, command: &str) {
+    fn note_join_request(&mut self, network: NetworkId, command: &str, cx: &mut App) {
         for channel in join_command_channels(command) {
-            self.note_join(network, channel, false);
+            self.note_join(network, channel, false, cx);
         }
     }
 
@@ -4197,13 +4154,15 @@ impl ChatWindow {
                 (
                     name,
                     self.conversation_ids
-                        .joined_channel(&self.state, network, name),
+                        .joined_channel(self.state.read(cx), network, name),
                 )
             })
             .collect();
-        for effect in self.state.dispatch(Command::ExpectJoins {
-            network,
-            channels: &channels,
+        for effect in self.state.update(cx, |state, _| {
+            state.dispatch(Command::ExpectJoins {
+                network,
+                channels: &channels,
+            })
         }) {
             if let CommandEffect::Select(id) = effect {
                 self.dispatch(Command::SelectChannel(id), window, cx);
@@ -4229,7 +4188,10 @@ impl ChatWindow {
         requested: bool,
         cx: &mut Context<Self>,
     ) {
-        let key = (network, self.state.name_rule(network).fold(&info.nickname));
+        let key = (
+            network,
+            self.state.read(cx).name_rule(network).fold(&info.nickname),
+        );
         if let Some(handle) = self.whois_windows.get(&key).copied() {
             let shown = handle.update(cx, |view, window, cx| {
                 view.set_info(info.clone(), window, cx);
@@ -4247,7 +4209,7 @@ impl ChatWindow {
         let Some(owner) = self.window_handle else {
             return;
         };
-        let joined = self.joined_channels(network);
+        let joined = self.joined_channels(network, cx);
         match WhoisWindow::open(owner, network, info, joined, self.i18n.clone(), cx) {
             Ok(handle) => {
                 #[cfg(target_os = "windows")]
@@ -4323,6 +4285,8 @@ impl ChatWindow {
         };
         // The nickname in use, else the one the profile would connect with.
         let nickname = self
+            .state
+            .read(cx)
             .own_nickname(menu.network)
             .map(str::to_owned)
             .or_else(|| {
@@ -4335,12 +4299,13 @@ impl ChatWindow {
 
     /// Says in the server log that an auto-join entry matched several open
     /// channels and was left unapplied: no conversation changed, none made.
-    fn log_ambiguous_channel_settings(&mut self, ambiguous: &[(NetworkId, String)]) {
+    fn log_ambiguous_channel_settings(&mut self, ambiguous: &[(NetworkId, String)], cx: &mut App) {
         for (network, name) in ambiguous {
             let line = self
                 .i18n
                 .event_config_channel_ambiguous(&display::neutralize_bidi(name));
-            self.state.append_server_message(*network, line);
+            self.state
+                .update(cx, |state, _| state.append_server_message(*network, line));
         }
     }
 
@@ -4441,19 +4406,20 @@ impl ChatWindow {
         if let Some(connection) = &session.irc {
             connection.change_nickname(&nickname)?;
         }
-        self.state.set_own_nickname(network, nickname.clone());
         let closed = session.irc.is_none();
         if closed {
             // The server closed the link while the prompt was open.
             session.lifecycle.reconnect_requested();
         }
-        self.state
-            .append_server_message(network, self.i18n.event_nick_retry(&nickname));
+        self.state.update(cx, |state, _| {
+            state.set_own_nickname(network, nickname.clone());
+            state.append_server_message(network, self.i18n.event_nick_retry(&nickname))
+        });
         if closed {
             // The user submitted this nickname, so a failure is announced.
             // Only this attempt registers with the chosen nickname; the kept
             // configuration still holds the wanted one for later reconnects.
-            if let Some(mut config) = self.reconnect_config(network) {
+            if let Some(mut config) = self.reconnect_config(network, cx) {
                 with_typed_nickname(&mut config, nickname);
                 self.reconnect_with_stored_secrets(network, config, None, true, cx);
             }
@@ -4523,7 +4489,9 @@ impl ChatWindow {
         match self.nick_prompts.first() {
             Some(next) => window.focus(&next.input.focus_handle(cx), cx),
             None => window.focus(
-                &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+                &self
+                    .draft_for(self.state.read(cx).selection(), cx)
+                    .focus_handle(cx),
                 cx,
             ),
         }
@@ -4541,7 +4509,9 @@ impl ChatWindow {
         self.member_prompt = None;
         self.prompt_feedback = None;
         window.focus(
-            &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+            &self
+                .draft_for(self.state.read(cx).selection(), cx)
+                .focus_handle(cx),
             cx,
         );
         cx.notify();
@@ -4582,7 +4552,7 @@ impl ChatWindow {
         let result = if let Some(channels) = &plain_join {
             self.join_channels(network, channels, cx)
         } else {
-            match self.registered_connection(network) {
+            match self.registered_connection(network, cx) {
                 Ok(connection) => match kind {
                     MemberPromptKind::PrivateMessage if value.trim().is_empty() => {
                         Err(self.i18n.text(Key::MemberMessageRequired))
@@ -4630,11 +4600,13 @@ impl ChatWindow {
                     .filter(|prompt| matches!(prompt.kind, MemberPromptKind::Join))
                     && plain_join.is_none()
                 {
-                    self.note_join_request(prompt.network, &format!("/join {}", value.trim()));
+                    self.note_join_request(prompt.network, &format!("/join {}", value.trim()), cx);
                 }
                 self.prompt_feedback = None;
                 window.focus(
-                    &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+                    &self
+                        .draft_for(self.state.read(cx).selection(), cx)
+                        .focus_handle(cx),
                     cx,
                 );
             }
@@ -4645,7 +4617,7 @@ impl ChatWindow {
     }
 
     fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
-        let profile = self.selected_profile_id();
+        let profile = self.selected_profile_id(cx);
         self.open_settings_for(profile, window, cx);
     }
 
@@ -4663,9 +4635,9 @@ impl ChatWindow {
     }
 
     /// Profile of the selected server, which the settings window edits first.
-    fn selected_profile_id(&self) -> Option<String> {
+    fn selected_profile_id(&self, cx: &App) -> Option<String> {
         self.sessions
-            .get(&self.selected_network_id()?)
+            .get(&self.selected_network_id(cx)?)
             .map(|session| session.profile_id.clone())
     }
 
@@ -4897,8 +4869,8 @@ impl ChatWindow {
 
     /// Asks the conversation's connection for one older page, if one may
     /// be asked for now.
-    fn load_older_history(&mut self, id: ConversationId) {
-        let Some(conversation) = self.state.conversation(id) else {
+    fn load_older_history(&mut self, id: ConversationId, cx: &mut App) {
+        let Some(conversation) = self.state.read(cx).conversation(id) else {
             return;
         };
         let network = conversation.network;
@@ -4912,7 +4884,10 @@ impl ChatWindow {
         let Some(connection) = self.sessions.get(&network).and_then(|s| s.irc.as_ref()) else {
             return;
         };
-        let Some(page) = self.state.request_older_history(id) else {
+        let Some(page) = self
+            .state
+            .update(cx, |state, _| state.request_older_history(id))
+        else {
             return;
         };
         let reference = MessageReference {
@@ -4922,16 +4897,18 @@ impl ChatWindow {
         if let Err(error) =
             connection.request_older_history(&channel, page.request, reference, page.limit)
         {
-            self.state.older_history_failed(id, page.request);
-            self.push_diagnostic(network, format!("Older history for {channel}: {error}"));
+            self.state
+                .update(cx, |state, _| state.older_history_failed(id, page.request));
+            self.push_diagnostic(network, format!("Older history for {channel}: {error}"), cx);
         }
     }
 
     fn copy_selected_log(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
         let Some(selection) = self.channel_log.read(cx).selection else {
             return;
         };
-        if selection.source != self.state.selection() {
+        if selection.source != state.selection() {
             return;
         }
         let (start, end) = selection.bounds();
@@ -4940,14 +4917,14 @@ impl ChatWindow {
         }
         let in_range = |row: LineKey| selection.covers(row);
         let mut pieces: Vec<String> = Vec::new();
-        let Some(channel) = self.state.selected_channel() else {
+        let Some(channel) = state.selected_channel() else {
             // A server's log shows its lines as they are.
             let Selection::Server(network) = selection.source else {
                 return;
             };
             let several = start.row != end.row;
             pieces.extend(
-                self.state
+                state
                     .server_messages(network)
                     .iter()
                     .filter(|message| in_range((LineKind::Message, message.sequence)))
@@ -4970,7 +4947,7 @@ impl ChatWindow {
         };
         let decode = self.appearance.decode_char_refs;
         let reiwa = self.appearance.reiwa_mode;
-        let mapping = self.state.name_rule(channel.network);
+        let mapping = state.name_rule(channel.network);
         let several = start.row != end.row;
         pieces.extend(
             channel
@@ -5095,7 +5072,7 @@ impl ChatWindow {
             return;
         }
         self.sync_log_lists(cx);
-        let selection = self.state.selection();
+        let selection = self.state.read(cx).selection();
         self.channel_log
             .update(cx, |log, cx| log.scroll_to_latest(selection, cx));
     }
@@ -5153,9 +5130,10 @@ impl ChatWindow {
         }
     }
 
-    fn push_diagnostic(&mut self, network: NetworkId, line: String) {
+    fn push_diagnostic(&mut self, network: NetworkId, line: String, cx: &mut App) {
         if let Some(session) = self.sessions.get(&network) {
-            session.push_diagnostic(&mut self.state, network, line);
+            self.state
+                .update(cx, |state, _| session.push_diagnostic(state, network, line));
         }
     }
 
@@ -5165,7 +5143,9 @@ impl ChatWindow {
         }
         self.dispatch_keeping_focus(command, window, cx);
         window.focus(
-            &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+            &self
+                .draft_for(self.state.read(cx).selection(), cx)
+                .focus_handle(cx),
             cx,
         );
     }
@@ -5187,13 +5167,13 @@ impl ChatWindow {
         self.close_member_menu(cx);
         self.channel_menu = None;
         self.log_menu = None;
-        let effects = self.state.dispatch(command);
+        let effects = self.state.update(cx, |state, _| state.dispatch(command));
         self.channel_log.update(cx, |log, _| log.selection = None);
         self.prompt_feedback = None;
         for effect in effects {
             self.carry_out(effect, cx);
         }
-        self.update_title(window);
+        self.update_title(window, cx);
         cx.notify();
         // Redraw the pane contents together with the native title change.
         window.refresh();
@@ -5202,7 +5182,7 @@ impl ChatWindow {
     /// Runs a command that leaves the window as it is (no focus or title to
     /// follow). Whether it changed anything the host has to act on.
     fn run_command(&mut self, command: Command<'_>, cx: &mut Context<Self>) -> bool {
-        let effects = self.state.dispatch(command);
+        let effects = self.state.update(cx, |state, _| state.dispatch(command));
         let acted = !effects.is_empty();
         for effect in effects {
             self.carry_out(effect, cx);
@@ -5253,6 +5233,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let state = self.state.read(cx);
         if self.wizard_nickname_focused(window, cx) {
             self.wizard_move_focus(false, window, cx);
             return;
@@ -5267,7 +5248,7 @@ impl ChatWindow {
         {
             return;
         }
-        let input = self.draft_for(self.state.selection(), cx);
+        let input = self.draft_for(state.selection(), cx);
         if input.read(cx).is_composing() {
             return;
         }
@@ -5277,7 +5258,7 @@ impl ChatWindow {
             });
             return;
         }
-        let Some(channel) = self.state.selected_channel() else {
+        let Some(channel) = state.selected_channel() else {
             return;
         };
         let members = channel.members.clone();
@@ -5314,7 +5295,7 @@ impl ChatWindow {
     ) -> bool {
         let worker_closed = worker == Worker::Closed;
         let changed = !batch.is_empty();
-        self.announce_conversation_log();
+        self.announce_conversation_log(cx);
         let mut disconnected = false;
         let mut refused = false;
         let mut password_refusal = None;
@@ -5344,9 +5325,9 @@ impl ChatWindow {
                 // only who left in between still matters.
                 if let Some(id) =
                     self.conversation_ids
-                        .joined_channel(&self.state, network, channel)
+                        .joined_channel(self.state.read(cx), network, channel)
                 {
-                    let rule = self.state.name_rule(network);
+                    let rule = self.state.read(cx).name_rule(network);
                     self.member_list.update(cx, |list, _| {
                         if list.selection.retain_present(rule, id, users) {
                             list.selection_revision = list.selection_revision.wrapping_add(1);
@@ -5382,7 +5363,7 @@ impl ChatWindow {
             self.refresh_settings(cx);
         }
         if changed {
-            let joined = self.joined_channels(network);
+            let joined = self.joined_channels(network, cx);
             self.whois_windows.retain(|(owner, _), handle| {
                 *owner != network
                     || handle
@@ -5399,7 +5380,7 @@ impl ChatWindow {
             // The window is being updated now; catch up once it is free.
             cx.spawn(async move |_, cx| {
                 let _ = handle.update(cx, |this, window, cx| {
-                    if this.state.selection() == Selection::Channel(id) {
+                    if this.state.read(cx).selection() == Selection::Channel(id) {
                         this.dispatch(Command::SelectChannel(id), window, cx);
                     }
                 });
@@ -5410,6 +5391,7 @@ impl ChatWindow {
             self.push_diagnostic(
                 network,
                 "IRC worker ended without a disconnect event.".into(),
+                cx,
             );
             self.handle_event(
                 network,
@@ -5421,7 +5403,8 @@ impl ChatWindow {
             cx.notify();
         }
         if disconnected || worker_closed {
-            self.state.set_join_switch(network, None);
+            self.state
+                .update(cx, |state, _| state.set_join_switch(network, None));
             let after = self
                 .sessions
                 .get_mut(&network)
@@ -5432,8 +5415,9 @@ impl ChatWindow {
                     self.password_refused(network, refusal, cx);
                 }
                 Some(AfterEnd::Refused) => {
-                    self.state
-                        .append_server_message(network, self.i18n.text(Key::EventRetryRefused));
+                    self.state.update(cx, |state, _| {
+                        state.append_server_message(network, self.i18n.text(Key::EventRetryRefused))
+                    });
                 }
                 Some(AfterEnd::Retry(retry)) => self.run_lifecycle(network, retry, cx),
                 None => {}
@@ -5444,7 +5428,7 @@ impl ChatWindow {
     }
 
     fn send_draft(&mut self, notice: bool, _window: &mut Window, cx: &mut Context<Self>) {
-        let selection = self.state.selection();
+        let selection = self.state.read(cx).selection();
         self.draft_input
             .update(cx, |draft, cx| draft.select(selection, cx));
         self.draft_input
@@ -5460,13 +5444,13 @@ impl ChatWindow {
         let Command::SendText { text, notice } = command else {
             return;
         };
-        let selection = self.state.selection();
+        let selection = self.state.read(cx).selection();
         let input = self.draft_for(selection, cx);
         match self.send_text(text, notice, window, cx) {
             Ok(()) => input.update(cx, |input, cx| input.clear_after_send(cx)),
             // The draft stays as typed; the dialog says why it was not sent.
             Err(error) => {
-                let network = self.selected_network_id();
+                let network = self.selected_network_id(cx);
                 self.raise_error(network, error, notices::Origin::User, cx);
             }
         }
@@ -5484,7 +5468,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let selected = self.state.selected_channel();
+        let selected = self.state.read(cx).selected_channel();
         let private_peer = selected
             .filter(|channel| channel.is_private())
             .and_then(|channel| {
@@ -5492,7 +5476,7 @@ impl ChatWindow {
                     .peer_name(channel.network, channel.id)
                     .map(str::to_owned)
             });
-        let network = self.selected_network_id();
+        let network = self.selected_network_id(cx);
         let connection = network
             .and_then(|network| self.sessions.get(&network))
             .and_then(|session| session.irc.as_ref());
@@ -5502,7 +5486,7 @@ impl ChatWindow {
         let help = help_command::parse(text);
         let local_command = charset.is_some() || help.is_some();
         let result = if let Some(request) = help {
-            self.run_help(request)
+            self.run_help(request, cx)
         } else if let Some(parsed) = charset {
             match parsed {
                 Ok(request) => self.run_charset(request, cx),
@@ -5511,14 +5495,14 @@ impl ChatWindow {
         } else if let Some((network, channels)) = network
             .filter(|network| {
                 connection.is_some()
-                    && self.state.status(*network) == Some(&ConnectionStatus::Online)
+                    && self.state.read(cx).status(*network) == Some(&ConnectionStatus::Online)
             })
             .zip(channel_keys::plain_join_channels(text))
         {
             // Joins with the saved keys; `/join #c key` is sent as typed.
             self.join_channels(network, &channels, cx)
         } else if let Some(connection) = connection {
-            if network.and_then(|network| self.state.status(network))
+            if network.and_then(|network| self.state.read(cx).status(network))
                 != Some(&ConnectionStatus::Online)
             {
                 Err(self.i18n.text(Key::WaitRegistration))
@@ -5540,7 +5524,9 @@ impl ChatWindow {
             } else {
                 match self
                     .state
-                    .dispatch(Command::SendText { text, notice })
+                    .update(cx, |state, _| {
+                        state.dispatch(Command::SendText { text, notice })
+                    })
                     .pop()
                 {
                     Some(CommandEffect::SendMessage {
@@ -5577,7 +5563,7 @@ impl ChatWindow {
             // A plain `/join` was noted when it was sent, with its keys.
             if let Some(network) = network {
                 if channel_keys::plain_join_channels(text).is_none() {
-                    self.note_join_request(network, text);
+                    self.note_join_request(network, text, cx);
                 }
                 self.note_join_switch(network, text, window, cx);
                 // The one place a send is remembered for a 417 or 400:
@@ -5677,7 +5663,7 @@ impl ChatWindow {
                 self.send_draft(false, window, cx);
             }
             (SendKey::DoubleEnter, false) => {
-                let selection = self.state.selection();
+                let selection = self.state.read(cx).selection();
                 let input = self.draft_for(selection, cx);
                 let input = input.read(cx);
                 if input.is_composing() || input.text().trim().is_empty() {
@@ -5713,7 +5699,7 @@ impl ChatWindow {
 
     /// Starts "Enter twice" over when the draft is not the one that waited.
     fn check_double_enter(&mut self, window: &Window, cx: &App) {
-        let selection = self.state.selection();
+        let selection = self.state.read(cx).selection();
         let focused = self
             .draft_input
             .read(cx)
@@ -6105,7 +6091,7 @@ impl Render for ChatWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.avatars.rows.release_unreferenced(window);
         // The topic can change with any server event, not only on selection.
-        let title = self.window_title();
+        let title = self.window_title(cx);
         if title != self.shown_title {
             window.os_set_title(&title);
             self.shown_title = title.clone();
@@ -6226,7 +6212,7 @@ impl ChatWindow {
         self.search_refresh_if_stale(window, cx);
         self.search_reveal_step(window, cx);
         let search_bar = self.render_search_bar(cx);
-        let selection = self.state.selection();
+        let selection = self.state.read(cx).selection();
         self.draft_input
             .update(cx, |draft, cx| draft.select(selection, cx));
         let mut origin = decorations::content_origin(window);
@@ -6240,7 +6226,7 @@ impl ChatWindow {
             Selection::None => u32::MAX,
         };
         let border = theme.border;
-        let look = self.channel_log_look(theme);
+        let look = self.channel_log_look(theme, cx);
         let standard = self.appearance.wallpapers(theme.dark).clone();
         // Every picture the settings may show in any area: the channels' and
         // the standard in the log, and the standard of the others. Switching
@@ -6677,7 +6663,7 @@ impl ChatWindow {
                 let session = self.sessions.get(&network);
                 let connected = session.is_some_and(|session| session.irc.is_some());
                 let can_disconnect = self.can_disconnect(network);
-                let registered = self.registered_connection(network).is_ok();
+                let registered = self.registered_connection(network, cx).is_ok();
                 // A server not connected in this run offers Connect, not Reconnect.
                 let connect_key = if session.is_some_and(ServerSession::used) {
                     Key::Reconnect
@@ -6765,10 +6751,11 @@ impl ChatWindow {
                         |(up, key)| {
                             let position = self
                                 .state
+                                .read(cx)
                                 .networks()
                                 .iter()
                                 .position(|server| server.id == network);
-                            let last = self.state.networks().len().saturating_sub(1);
+                            let last = self.state.read(cx).networks().len().saturating_sub(1);
                             let enabled =
                                 position.is_some_and(|at| if up { at > 0 } else { at < last });
                             div()
@@ -6789,7 +6776,7 @@ impl ChatWindow {
             });
         let channel_menu =
             self.channel_menu.as_ref().map(|menu| {
-                let registered = self.registered_connection(menu.network).is_ok();
+                let registered = self.registered_connection(menu.network, cx).is_ok();
                 let mut popup = div()
                     .id("channel-context-menu")
                     .occlude()
@@ -6921,7 +6908,7 @@ impl ChatWindow {
             });
         let group_menu = self.render_group_menu(cx);
         let log_menu = self.log_menu.as_ref().map(|menu| {
-            let registered = self.registered_connection(menu.network).is_ok();
+            let registered = self.registered_connection(menu.network, cx).is_ok();
             let mut groups = Vec::new();
             if menu.translate.is_some() && self.translation.ready() {
                 groups.push(vec![(
@@ -7098,7 +7085,7 @@ impl ChatWindow {
             && self
                 .draft_input
                 .read(cx)
-                .input(self.state.selection())
+                .input(self.state.read(cx).selection())
                 .is_some_and(|selected| selected == input)
         {
             self.paste_image(&item, window, cx);
@@ -7172,13 +7159,13 @@ impl ChatWindow {
             .on_action(cx.listener(Self::export_settings))
             .on_action(cx.listener(Self::import_settings))
             .on_action(cx.listener(Self::open_search))
-            .when(self.can_disconnect_selected(), |d| {
+            .when(self.can_disconnect_selected(cx), |d| {
                 d.on_action(cx.listener(Self::disconnect_action))
             })
-            .when(self.can_connect_selected(), |d| {
+            .when(self.can_connect_selected(cx), |d| {
                 d.on_action(cx.listener(Self::connect_action))
             })
-            .when(self.can_reconnect_selected(), |d| {
+            .when(self.can_reconnect_selected(cx), |d| {
                 d.on_action(cx.listener(Self::reconnect_action))
             })
             .on_action(cx.listener(Self::toggle_debug))
@@ -7267,7 +7254,7 @@ impl ChatWindow {
         let mut dialog = dialog::prompt_list("nick-prompts", origin, window, &theme);
         for (index, prompt) in self.nick_prompts.iter().enumerate() {
             let network = prompt.network;
-            let server = self.prompt_server_label(network);
+            let server = self.prompt_server_label(network, cx);
             let title = self
                 .i18n
                 .format_nickname(Key::NickPromptTitle, &prompt.rejected);
@@ -7520,10 +7507,10 @@ impl ChatWindow {
     /// Updates the virtualized log lists to match application state before
     /// they lay out their visible rows.
     fn sync_log_lists(&mut self, cx: &mut Context<Self>) {
-        self.channel_log.update(cx, |log, _| {
-            log.sync(&self.state, self.appearance.reiwa_mode)
-        });
-        self.combined_log.update(cx, |log, _| log.sync(&self.state));
+        self.channel_log
+            .update(cx, |log, cx| log.sync(self.appearance.reiwa_mode, cx));
+        self.combined_log
+            .update(cx, |log, cx| log.sync(self.state.read(cx)));
     }
 
     /// Redraws the window and the channel log: for a change of what its rows
@@ -7544,11 +7531,12 @@ impl ChatWindow {
     /// A window notification can come from input, a menu, or state changes.
     /// Route it only to cached panes whose rendered inputs changed.
     fn notify_changed_panes(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
         let Some(panes) = self.panes.clone() else {
             return;
         };
-        let channel = log_view::ChannelData::of(self);
-        let combined = log_view::CombinedData::of(self);
+        let channel = log_view::ChannelData::of(self, state);
+        let combined = log_view::CombinedData::of(self, state);
         self.channel_log
             .update(cx, |log, cx| log.notify_if_changed(&channel, cx));
         self.combined_log
@@ -8376,8 +8364,8 @@ fn main() {
                     chat.layout_file = cayenchat_storage::layout::layout_path().ok();
                     chat.order_file = cayenchat_storage::order::order_path().ok();
                     chat.channel_orders = cayenchat_storage::order::load_orders();
-                    chat.restore_channel_orders();
-                    chat.restore_channel_groups();
+                    chat.restore_channel_orders(cx);
+                    chat.restore_channel_groups(cx);
                     chat.apply_layout(&layout);
                     cx.set_menus(app_menus(
                         chat.debug_enabled,

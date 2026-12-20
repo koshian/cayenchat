@@ -32,7 +32,7 @@ pub(crate) enum GroupEditTarget {
 
 impl ChatWindow {
     /// Gives the groups saved for the configured servers back to the tree.
-    pub(crate) fn restore_channel_groups(&mut self) {
+    pub(crate) fn restore_channel_groups(&mut self, cx: &mut App) {
         let profiles: Vec<(NetworkId, String)> = self
             .sessions
             .iter()
@@ -58,7 +58,7 @@ impl ChatWindow {
                     .collect(),
             })
             .collect();
-        self.state.set_groups(specs);
+        self.state.update(cx, |state, _| state.set_groups(specs));
     }
 
     /// Saves the channel order of `network` (when it changed) and the groups.
@@ -71,10 +71,11 @@ impl ChatWindow {
             && let Some(profile_id) = self.sessions.get(&network).map(|s| s.profile_id.clone())
         {
             self.channel_orders
-                .set(&profile_id, self.state.channel_order(network));
+                .set(&profile_id, self.state.read(cx).channel_order(network));
         }
         self.channel_orders.groups = self
             .state
+            .read(cx)
             .groups()
             .iter()
             .map(|group| StoredGroup {
@@ -103,7 +104,11 @@ impl ChatWindow {
     }
 
     pub(crate) fn toggle_group(&mut self, id: GroupId, cx: &mut Context<Self>) {
-        let collapsed = self.state.group(id).is_some_and(|group| group.collapsed);
+        let collapsed = self
+            .state
+            .read(cx)
+            .group(id)
+            .is_some_and(|group| group.collapsed);
         self.run_command(
             Command::SetGroupCollapsed {
                 id,
@@ -134,10 +139,11 @@ impl ChatWindow {
     }
 
     /// The heading the selection sits under: its group, else its server.
-    pub(crate) fn selected_heading(&self) -> Option<Parent> {
-        match self.state.selection() {
+    pub(crate) fn selected_heading(&self, cx: &App) -> Option<Parent> {
+        let state = self.state.read(cx);
+        match state.selection() {
             cayenchat_app::Selection::Server(network) => Some(Parent::Server(network)),
-            cayenchat_app::Selection::Channel(id) => self.state.display_parent(id),
+            cayenchat_app::Selection::Channel(id) => state.display_parent(id),
             cayenchat_app::Selection::None => None,
         }
     }
@@ -145,7 +151,7 @@ impl ChatWindow {
     /// Folds or opens the heading of the selection (#943). The selection and
     /// the shown pane stay, as when the heading is clicked.
     pub(crate) fn toggle_selected_heading(&mut self, cx: &mut Context<Self>) {
-        match self.selected_heading() {
+        match self.selected_heading(cx) {
             Some(Parent::Group(id)) => self.toggle_group(id, cx),
             Some(Parent::Server(network)) => self.toggle_server(network, cx),
             None => {}
@@ -155,12 +161,14 @@ impl ChatWindow {
     /// Folds (or opens) every server and group heading, saving once (#943).
     pub(crate) fn set_all_headings_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
         let mut changed = false;
-        let groups: Vec<GroupId> = self.state.groups().iter().map(|g| g.id).collect();
+        let groups: Vec<GroupId> = self.state.read(cx).groups().iter().map(|g| g.id).collect();
         for id in groups {
             // The layout is saved once below, not for each effect.
             changed |= !self
                 .state
-                .dispatch(Command::SetGroupCollapsed { id, collapsed })
+                .update(cx, |state, _| {
+                    state.dispatch(Command::SetGroupCollapsed { id, collapsed })
+                })
                 .is_empty();
         }
         let profiles: Vec<String> = self
@@ -247,6 +255,7 @@ impl ChatWindow {
         };
         let name = self
             .state
+            .read(cx)
             .group(menu.group)
             .map(|group| group.name.clone())
             .unwrap_or_default();
@@ -325,7 +334,9 @@ impl ChatWindow {
 
     fn focus_draft(&self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(
-            &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+            &self
+                .draft_for(self.state.read(cx).selection(), cx)
+                .focus_handle(cx),
             cx,
         );
     }
@@ -362,6 +373,7 @@ impl ChatWindow {
         let group = menu.group;
         let holds_channels = self
             .state
+            .read(cx)
             .group(group)
             .is_some_and(|group| !group.members.is_empty());
         if holds_channels && !menu.confirming {
@@ -376,7 +388,7 @@ impl ChatWindow {
     /// The group menu: Rename and Delete, or the question before a delete.
     pub(crate) fn render_group_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.group_menu.as_ref()?;
-        let group = self.state.group(menu.group)?;
+        let group = self.state.read(cx).group(menu.group)?;
         let theme = theme::current(cx);
         let popup = div()
             .id("group-context-menu")
@@ -466,9 +478,9 @@ impl ChatWindow {
         let current = self
             .channel_menu
             .as_ref()
-            .and_then(|menu| self.state.display_parent(menu.conversation));
+            .and_then(|menu| self.state.read(cx).display_parent(menu.conversation));
         let mut popup = popup;
-        for group in self.state.groups() {
+        for group in self.state.read(cx).groups() {
             let id = group.id;
             let here = current == Some(Parent::Group(id));
             popup = popup.child(

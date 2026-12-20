@@ -194,7 +194,7 @@ impl ChatWindow {
         origin: Origin,
         cx: &mut Context<Self>,
     ) {
-        let detail = match network.map(|network| self.prompt_server_label(network)) {
+        let detail = match network.map(|network| self.prompt_server_label(network, cx)) {
             Some(server) if !server.is_empty() => format!("{server}\n{detail}"),
             _ => detail,
         };
@@ -270,7 +270,10 @@ impl ChatWindow {
         // Whatever the user was working in keeps the focus; only a window
         // left with none returns to the draft of the selected conversation.
         if window.focused(cx).is_none()
-            && let Some(input) = self.draft_input.read(cx).input(self.state.selection())
+            && let Some(input) = self
+                .draft_input
+                .read(cx)
+                .input(self.state.read(cx).selection())
         {
             window.focus(&input.focus_handle(cx), cx);
         }
@@ -313,9 +316,11 @@ impl ChatWindow {
             Some(command) => format!("{code} {}", command_text(&command)),
             None => code.to_string(),
         };
-        let detail =
-            self.i18n
-                .server_rejected_detail(&self.prompt_server_label(network), &reply, &reason);
+        let detail = self.i18n.server_rejected_detail(
+            &self.prompt_server_label(network, cx),
+            &reply,
+            &reason,
+        );
         let title = self.i18n.text(Key::ServerRejectedTitle);
         self.post_notice(Notice { title, detail }, Origin::User, cx);
     }

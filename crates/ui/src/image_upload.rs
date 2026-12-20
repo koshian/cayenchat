@@ -563,7 +563,7 @@ impl ChatWindow {
         target: Selection,
         cx: &App,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<ConfiguredUploader, String>>>> {
-        match self.target_filehost(target, true) {
+        match self.target_filehost(target, true, cx) {
             Some((profile, filehost)) => Box::pin(std::future::ready(Ok(configured_filehost(
                 profile, filehost,
             )))),
@@ -577,11 +577,13 @@ impl ChatWindow {
         &self,
         target: Selection,
         image: bool,
+        cx: &App,
     ) -> Option<(&ServerProfile, FileHostUpload)> {
         let network = match target {
             Selection::Server(network) => Some(network),
             Selection::Channel(channel) => self
                 .state
+                .read(cx)
                 .conversation(channel)
                 .map(|conversation| conversation.network),
             Selection::None => None,
@@ -625,12 +627,12 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = self.state.selection();
+        let target = self.state.read(cx).selection();
         if let Some(attachment) = clipboard_attachment(item) {
             self.accept_attachment(attachment.map(Outgoing::Image), target, window, cx);
         } else if let Some(files) = crate::paste_hooks::clipboard_image_file(item).or_else(|| {
             crate::paste_hooks::clipboard_file(item)
-                .filter(|_| self.target_filehost(target, false).is_some())
+                .filter(|_| self.target_filehost(target, false, cx).is_some())
         }) {
             self.read_paths(
                 files.paths(),
@@ -667,7 +669,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = self.state.selection();
+        let target = self.state.read(cx).selection();
         self.read_paths_for(paths, keep, source, target, window, cx);
     }
 
@@ -707,7 +709,7 @@ impl ChatWindow {
         let image = match attachment {
             Ok(Outgoing::Image(image)) => Ok(image),
             Ok(Outgoing::File(file)) => {
-                let Some((profile, filehost)) = self.target_filehost(target, false) else {
+                let Some((profile, filehost)) = self.target_filehost(target, false, cx) else {
                     let detail = self.i18n.text(Key::UploadNotImage);
                     self.show_upload_notice(Key::UploadProblemTitle, &detail, window, cx);
                     return;
@@ -782,8 +784,8 @@ impl ChatWindow {
     /// Where the draft's connection has a FILEHOST, any file is asked for at
     /// once: an image then goes the way of images, another file to FILEHOST.
     pub(crate) fn toolbar_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.state.selection();
-        if self.target_filehost(target, false).is_some() {
+        let target = self.state.read(cx).selection();
+        if self.target_filehost(target, false, cx).is_some() {
             return self.choose_upload_file(None, target, window, cx);
         }
         let configured = self.uploader_for(target, cx);
@@ -1318,8 +1320,9 @@ mod tests {
             if let Some(uploader) = uploader {
                 chat.uploader_override = Some(uploader);
             }
-            let channel = chat.state.conversations()[0].id;
+            let channel = chat.state.read(cx).conversations()[0].id;
             chat.state
+                .as_mut(cx)
                 .dispatch(cayenchat_app::Command::SelectChannel(channel));
             chat.draft_for(Selection::Channel(channel), cx)
         });
@@ -1341,7 +1344,7 @@ mod tests {
 
     /// The title and text of the upload confirmation, when it is open.
     fn asked(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> Option<[String; 2]> {
-        chat.read_with(cx, |chat, _| chat.upload_dialog_question())
+        chat.read_with(cx, |chat, cx| chat.upload_dialog_question(cx))
     }
 
     /// Why the confirmation can send nothing.
@@ -1516,7 +1519,9 @@ mod tests {
         assert_eq!(fake.calls(), 1);
         assert_eq!(draft(&input, cx), format!("look: {URL}"));
         // The draft is only edited; it is not sent or cleared.
-        let messages = chat.read_with(cx, |chat, _| chat.state.conversations()[0].messages.len());
+        let messages = chat.read_with(cx, |chat, cx| {
+            chat.state.read(cx).conversations()[0].messages.len()
+        });
         assert_eq!(messages, 0);
         assert!(!cx.has_pending_prompt());
     }
@@ -1846,13 +1851,14 @@ mod tests {
         assert!(ready, "a file is sent as it is, with nothing to convert");
 
         // Confirm, then switch to the other channel before the upload ends.
-        let (a, b) = chat.read_with(cx, |chat, _| {
-            let conversations = chat.state.conversations();
+        let (a, b) = chat.read_with(cx, |chat, cx| {
+            let conversations = chat.state.read(cx).conversations();
             (conversations[0].id, conversations[1].id)
         });
         chat.update_in(cx, |chat, window, cx| {
             chat.confirm_upload_dialog(window, cx);
             chat.state
+                .as_mut(cx)
                 .dispatch(cayenchat_app::Command::SelectChannel(b));
         });
         cx.run_until_parked();
@@ -1875,7 +1881,7 @@ mod tests {
                 .read(cx)
                 .text()
                 .to_owned();
-            let messages = chat.state.conversation(a).unwrap().messages.len();
+            let messages = chat.state.read(cx).conversation(a).unwrap().messages.len();
             (other, messages)
         });
         assert_eq!(other, "", "the draft selected meanwhile stays empty");
@@ -1950,7 +1956,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         chat.update_in(cx, |chat, window, cx| {
-            let target = chat.state.selection();
+            let target = chat.state.read(cx).selection();
             let readiness = cayenchat_app::attachments::UploaderReadiness::Ready {
                 provider: "FILEHOST".into(),
             };
@@ -2029,9 +2035,10 @@ mod tests {
         manual_filehost(&chat, files, cx);
         let directory = tempfile::tempdir().unwrap();
         let (path, _, _) = write_file(&directory);
-        let target = chat.read_with(cx, |chat, _| chat.state.selection());
+        let target = chat.read_with(cx, |chat, cx| chat.state.read(cx).selection());
         chat.update_in(cx, |chat, window, cx| {
             chat.state
+                .as_mut(cx)
                 .dispatch(cayenchat_app::Command::SelectChannelAt(1));
             chat.upload_paths_chosen(Some(vec![path]), target, window, cx);
         });
@@ -2056,9 +2063,10 @@ mod tests {
         manual_filehost(&chat, files, cx);
         let directory = tempfile::tempdir().unwrap();
         let (path, _, _) = write_file(&directory);
-        let target = chat.read_with(cx, |chat, _| chat.state.selection());
+        let target = chat.read_with(cx, |chat, cx| chat.state.read(cx).selection());
         chat.update_in(cx, |chat, window, cx| {
             chat.state
+                .as_mut(cx)
                 .dispatch(cayenchat_app::Command::SelectServerAt(0));
             chat.upload_paths_chosen(Some(vec![path]), target, window, cx);
         });
@@ -2392,7 +2400,7 @@ mod tests {
         let start = |converted: Arc<AtomicBool>, cx: &mut VisualTestContext| {
             let uploader = fake.clone();
             chat.update_in(cx, |chat, window, cx| {
-                let target = chat.state.selection();
+                let target = chat.state.read(cx).selection();
                 let readiness = cayenchat_app::attachments::UploaderReadiness::Ready {
                     provider: "Fake Host".into(),
                 };
@@ -2544,12 +2552,12 @@ mod tests {
         cx.write_to_clipboard(image_clipboard());
         cx.dispatch_action(crate::input::Paste);
         cx.run_until_parked();
-        let selected = chat.read_with(cx, |chat, _| chat.state.selection());
+        let selected = chat.read_with(cx, |chat, cx| chat.state.read(cx).selection());
         chat.update_in(cx, |chat, window, cx| {
             chat.dispatch_keeping_focus(cayenchat_app::Command::SelectServerAt(0), window, cx);
         });
         assert_eq!(
-            chat.read_with(cx, |chat, _| chat.state.selection()),
+            chat.read_with(cx, |chat, cx| chat.state.read(cx).selection()),
             selected,
             "commands do not change the conversation behind the dialog"
         );
@@ -2581,7 +2589,7 @@ mod tests {
     fn upload_confirmation_consumes_search_and_channel_shortcuts(cx: &mut TestAppContext) {
         let fake = Arc::new(FakeUploader::succeeding(URL));
         let (chat, _, _, cx) = open_chat_with_channels(cx, Some(fake.clone()), None, "#a #b");
-        let original = chat.read_with(cx, |chat, _| chat.state.selection());
+        let original = chat.read_with(cx, |chat, cx| chat.state.read(cx).selection());
 
         cx.write_to_clipboard(image_clipboard());
         cx.dispatch_action(crate::input::Paste);
@@ -2590,7 +2598,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(asked(&chat, cx), None, "Escape closes the upload dialog");
         assert_eq!(
-            chat.read_with(cx, |chat, _| chat.state.selection()),
+            chat.read_with(cx, |chat, cx| chat.state.read(cx).selection()),
             original
         );
 
@@ -2599,7 +2607,7 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_keystrokes("ctrl-2");
         assert_eq!(
-            chat.read_with(cx, |chat, _| chat.state.selection()),
+            chat.read_with(cx, |chat, cx| chat.state.read(cx).selection()),
             original
         );
         cx.simulate_keystrokes("escape");
@@ -2686,6 +2694,7 @@ mod tests {
             chat.drop_paths(std::slice::from_ref(&image), None, window, cx);
             // The read has not finished; the user moves to the server.
             chat.state
+                .as_mut(cx)
                 .dispatch(cayenchat_app::Command::SelectServerAt(0));
         });
         cx.run_until_parked();

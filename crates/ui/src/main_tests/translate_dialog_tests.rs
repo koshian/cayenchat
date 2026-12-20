@@ -75,7 +75,9 @@ fn open_chat_recording(
 }
 
 fn type_draft(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext, text: &str) {
-    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
+    let input = chat.read_with(cx, |chat, cx| {
+        chat.draft_for(chat.state.read(cx).selection(), cx)
+    });
     input.update(cx, |input, cx| input.set_text(text, cx));
     let handle = input.read_with(cx, |input, cx| input.focus_handle(cx));
     cx.update(|window, cx| window.focus(&handle, cx));
@@ -146,7 +148,9 @@ fn dialog_inputs(
 }
 
 fn draft(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> String {
-    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
+    let input = chat.read_with(cx, |chat, cx| {
+        chat.draft_for(chat.state.read(cx).selection(), cx)
+    });
     text_of(&input, cx)
 }
 
@@ -677,13 +681,13 @@ fn receive(
     text: &str,
     cx: &mut VisualTestContext,
 ) -> (super::ConversationId, u64) {
-    chat.update(cx, |chat, _| {
-        let cayenchat_app::Selection::Channel(id) = chat.state.selection() else {
+    chat.update(cx, |chat, cx| {
+        let cayenchat_app::Selection::Channel(id) = chat.state.read(cx).selection() else {
             panic!("a channel is selected");
         };
-        let channel = chat.state.conversation(id).unwrap();
+        let channel = chat.state.read(cx).conversation(id).unwrap();
         let (network, name) = (channel.network, channel.name.clone());
-        chat.state.append_channel_message(
+        chat.state.as_mut(cx).append_channel_message(
             network,
             &name,
             "bob",
@@ -691,7 +695,7 @@ fn receive(
             cayenchat_app::Kind::Message,
             cayenchat_model::Provenance::Live,
         );
-        (id, chat.state.latest_sequence())
+        (id, chat.state.read(cx).latest_sequence())
     })
 }
 

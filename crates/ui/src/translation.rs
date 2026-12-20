@@ -682,6 +682,7 @@ impl ChatWindow {
         }
         let Some(text) = self
             .state
+            .read(cx)
             .conversation(id)
             .and_then(|conversation| {
                 conversation

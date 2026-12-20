@@ -59,6 +59,7 @@ impl ChatWindow {
         };
         let Some(conversation) = self
             .state
+            .read(cx)
             .conversation(menu.conversation)
             .filter(|c| !c.is_private())
         else {
@@ -75,6 +76,7 @@ impl ChatWindow {
         };
         let server = self
             .state
+            .read(cx)
             .networks()
             .iter()
             .find(|candidate| candidate.id == network)
@@ -93,7 +95,7 @@ impl ChatWindow {
         let listed = settings.profile(&profile_id).is_some_and(|profile| {
             auto_join_listed(profile, |name| {
                 self.conversation_ids
-                    .configured_match(&self.state, network, name)
+                    .configured_match(self.state.read(cx), network, name)
                     == Some(id)
             })
         });
@@ -152,23 +154,24 @@ impl ChatWindow {
         // The server may have been removed or started a new session meanwhile.
         if !self
             .state
+            .read(cx)
             .conversation(id)
             .is_some_and(|c| c.network == network && !c.is_private())
         {
             self.close_remove_channel_prompt(window, cx);
             return;
         }
-        let mapping = self.state.name_rule(network);
+        let mapping = self.state.read(cx).name_rule(network);
         let parting = self.sessions.get_mut(&network).is_some_and(|session| {
             part_dialog::expire_pending(&mut session.pending_parts);
             session.pending_parts.contains_key(&mapping.fold(&shown))
         });
         let mut result = Ok(());
-        if self.state.is_active_channel(id)
+        if self.state.read(cx).is_active_channel(id)
             && !parting
-            && self.registered_connection(network).is_ok()
+            && self.registered_connection(network, cx).is_ok()
         {
-            result = self.send_part_for(network, id, None);
+            result = self.send_part_for(network, id, None, cx);
         }
         if result.is_ok() && drop_auto_join {
             result = self.remove_auto_join_channel(&profile_id, network, id, window, cx);

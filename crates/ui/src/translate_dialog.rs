@@ -120,7 +120,7 @@ impl ChatWindow {
         if !self.translation.usable(self.translation.named_send_model()) || self.dialog_open() {
             return;
         }
-        let selection = self.state.selection();
+        let selection = self.state.read(cx).selection();
         let Selection::Channel(id) = selection else {
             return;
         };
@@ -135,7 +135,7 @@ impl ChatWindow {
         if text.trim().is_empty() || text.starts_with('/') {
             return;
         }
-        let Some(network) = self.state.conversation(id).map(|c| c.network) else {
+        let Some(network) = self.state.read(cx).conversation(id).map(|c| c.network) else {
             return;
         };
         let (from, into) = self.translation.send_languages();
@@ -246,7 +246,7 @@ impl ChatWindow {
             return;
         }
         let selection = dialog.selection;
-        if selection != self.state.selection() {
+        if selection != self.state.read(cx).selection() {
             self.close_translate_dialog(window, cx);
             return;
         }

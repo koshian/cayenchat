@@ -63,17 +63,17 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(conversation) = self.state.conversation(id) else {
+        let Some(conversation) = self.state.read(cx).conversation(id) else {
             return;
         };
         if conversation.is_private() || self.part_prompt.is_some() {
             return;
         }
         let (network, name) = (conversation.network, conversation.name.clone());
-        if self.registered_connection(network).is_err() {
+        if self.registered_connection(network, cx).is_err() {
             return;
         }
-        let folded = self.state.name_rule(network).fold(&name);
+        let folded = self.state.read(cx).name_rule(network).fold(&name);
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
@@ -81,13 +81,13 @@ impl ChatWindow {
         if session.pending_parts.contains_key(&folded) {
             return;
         }
-        if self.state.is_active_channel(id) {
+        if self.state.read(cx).is_active_channel(id) {
             if self.confirm_channel_dblclick_part {
                 self.open_part_prompt(id, window, cx);
-            } else if let Err(error) = self.send_part_for(network, id, None) {
+            } else if let Err(error) = self.send_part_for(network, id, None, cx) {
                 self.raise_error(Some(network), error, notices::Origin::User, cx);
             }
-        } else if !self.state.join_expected(network, &name) {
+        } else if !self.state.read(cx).join_expected(network, &name) {
             let result = self.join_channel_id(network, id, cx);
             if let Err(error) = result {
                 self.raise_error(Some(network), error, notices::Origin::User, cx);
@@ -108,7 +108,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(conversation) = self.state.conversation(id) else {
+        let Some(conversation) = self.state.read(cx).conversation(id) else {
             return;
         };
         let network = conversation.network;
@@ -119,6 +119,7 @@ impl ChatWindow {
             .to_owned();
         let server = self
             .state
+            .read(cx)
             .networks()
             .iter()
             .find(|candidate| candidate.id == network)
@@ -180,12 +181,17 @@ impl ChatWindow {
         let (network, id) = (prompt.network, prompt.conversation);
         let reason = prompt.input.read(cx).text().trim().to_owned();
         // The channel may have been left or the server lost while it was open.
-        if !self.state.is_active_channel(id) {
+        if !self.state.read(cx).is_active_channel(id) {
             self.close_part_prompt(window, cx);
             return;
         }
         let dont_ask = prompt.dont_ask;
-        match self.send_part_for(network, id, (!reason.is_empty()).then_some(reason.as_str())) {
+        match self.send_part_for(
+            network,
+            id,
+            (!reason.is_empty()).then_some(reason.as_str()),
+            cx,
+        ) {
             Ok(()) => {
                 self.prompt_feedback = None;
                 self.close_part_prompt(window, cx);
@@ -213,10 +219,11 @@ impl ChatWindow {
         network: NetworkId,
         channel: &str,
         reason: Option<&str>,
+        cx: &App,
     ) -> Result<(), String> {
-        self.registered_connection(network)
+        self.registered_connection(network, cx)
             .and_then(|connection| connection.part_channel(channel, reason))?;
-        let folded = self.state.name_rule(network).fold(channel);
+        let folded = self.state.read(cx).name_rule(network).fold(channel);
         if let Some(session) = self.sessions.get_mut(&network) {
             expire_pending(&mut session.pending_parts);
             if session.pending_parts.len() >= PENDING_PARTS_LIMIT {
@@ -232,13 +239,14 @@ impl ChatWindow {
         network: NetworkId,
         id: ConversationId,
         reason: Option<&str>,
+        cx: &App,
     ) -> Result<(), String> {
         let channel = self
             .conversation_ids
             .send_channel_name(network, id)
             .ok_or_else(|| self.i18n.text(Key::WaitJoin))?
             .to_owned();
-        self.send_part(network, &channel, reason)
+        self.send_part(network, &channel, reason, cx)
     }
 
     pub(crate) fn toggle_part_dont_ask(&mut self, cx: &mut Context<Self>) {
