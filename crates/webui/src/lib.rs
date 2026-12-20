@@ -729,6 +729,36 @@ mod tests {
     }
 
     #[test]
+    fn a_body_without_a_required_key_or_with_half_the_details_changes_nothing() {
+        let lines: Vec<_> = (1..=20).map(|n| line(n, "same")).collect();
+        let good = body("a", &channel(ALPHA, &lines));
+        let mut chat = BrowserChat::from_json(&good);
+        chat.log.scroll_to(ListOffset {
+            item_ix: 5,
+            offset_in_item: px(3.),
+        });
+        let members = r#"[{"nickname":"alice","symbol":"@","operator":true}]"#;
+        let messages = format!("[{}]", lines.join(","));
+        for (from, to) in [
+            (format!(r#""members":{members},"#), ""),
+            (format!(r#""messages":{messages},"#), ""),
+            (r#""omitted_before":null,"#.to_owned(), ""),
+            (r#""symbol":"@","#.to_owned(), ""),
+            (members.to_owned(), "null"),
+            (messages.clone(), "null"),
+        ] {
+            let broken = good.replace(&from, to);
+            assert_ne!(broken, good, "{from}");
+            assert!(!chat.update_from_json(&broken), "{broken}");
+        }
+        assert_eq!(chat.selected_conversation, Some(ALPHA));
+        assert_eq!(chat.chat.members(ALPHA).unwrap().len(), 1);
+        assert_eq!(lines_of(&chat.chat, ALPHA).len(), 20);
+        let top = chat.log.logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (5, px(3.)));
+    }
+
+    #[test]
     fn the_reading_position_follows_the_sequence_of_the_line() {
         let at = |item_ix| ListOffset {
             item_ix,

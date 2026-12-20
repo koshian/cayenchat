@@ -71,13 +71,19 @@ pub(crate) fn decode(json: &str) -> Option<Snapshot> {
             topic: conversation.topic,
             mode_label: None,
         }));
-        if let Some(members) = conversation.members {
+        // The host sends the details of a conversation together or not at all.
+        let (members, messages) = match (conversation.members, conversation.messages) {
+            (Some(members), Some(messages)) => (Some(members), Some(messages)),
+            (None, None) => (None, None),
+            _ => return None,
+        };
+        if let Some(members) = members {
             values.push(Value::Members {
                 conversation: id,
                 members: members.into_iter().map(Member::from).collect(),
             });
         }
-        if let Some(messages) = conversation.messages {
+        if let Some(messages) = messages {
             let lines = messages
                 .into_iter()
                 .map(MessageBody::into_message)
@@ -153,8 +159,13 @@ struct ConversationBody {
     name: String,
     joined: bool,
     topic: String,
+    // The host writes these keys even when the value is `null`; `serde` would
+    // otherwise read a missing one as `null`.
+    #[serde(deserialize_with = "Option::deserialize")]
     members: Option<Vec<MemberBody>>,
+    #[serde(deserialize_with = "Option::deserialize")]
     messages: Option<Vec<MessageBody>>,
+    #[serde(deserialize_with = "Option::deserialize")]
     omitted_before: Option<Decimal>,
     history_gap: bool,
 }
@@ -162,6 +173,7 @@ struct ConversationBody {
 #[derive(Deserialize)]
 struct MemberBody {
     nickname: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     symbol: Option<char>,
     operator: bool,
 }
