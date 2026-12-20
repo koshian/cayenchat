@@ -21,6 +21,7 @@ mod about;
 mod account_settings;
 mod application_settings;
 mod autostart;
+mod avatar_diagnostics;
 mod avatar_editor;
 mod avatar_quick_setup;
 mod avatars;
@@ -1012,6 +1013,8 @@ struct ChatWindow {
     previews: previews::Previews,
     /// User avatar images for the channel log and member list (application-wide).
     avatars: avatars::Avatars,
+    /// How asking for users' avatars went, for their WHOIS windows.
+    avatar_lookups: avatar_diagnostics::UserLog,
     /// Whether the chat window has keyboard focus; messages in the selected
     /// conversation of a focused window are already visible.
     window_active: bool,
@@ -1507,6 +1510,7 @@ impl ChatWindow {
             translucent_seen: false,
             window_compositing: true,
             whois_windows: HashMap::new(),
+            avatar_lookups: avatar_diagnostics::UserLog::default(),
             whois_replies: Vec::new(),
             debug_enabled: saved.connection_diagnostics,
             conversation_logs: conversation_log::ConversationLogs::new(
@@ -2406,6 +2410,7 @@ impl ChatWindow {
             self.channel_log
                 .update(cx, |log, _| log.forget(Selection::Server(id)));
             self.whois_windows.retain(|(network, _), _| *network != id);
+            self.avatar_lookups.clear(id);
             self.nick_prompts.retain(|prompt| prompt.network != id);
             self.key_prompts.retain(|prompt| prompt.network != id);
             self.credential_prompts
@@ -2561,6 +2566,8 @@ impl ChatWindow {
         };
         session.close();
         session.lifecycle.connect_anew();
+        // What the last connection asked says nothing about this one.
+        self.avatar_lookups.clear(network);
         // CTCP AVATAR pictures remembered by mask outlive connections of
         // the same network (D058).
         if let Some(previous) = &session.active_config {
@@ -3368,22 +3375,9 @@ impl ChatWindow {
                         )
                     })
                     .unwrap_or_else(|_| (key.clone(), whois::avatar_pixels(1.)));
-                // Ourselves first, as in the log: the confirmed or shared
-                // avatar, never a CTCP query to ourselves.
-                let avatar = self.own_avatar_for(*network, &nickname).unwrap_or_else(|| {
-                    self.state
-                        .avatars()
-                        .for_message(
-                            *network,
-                            &cayenchat_irc_core::text::nickname_key(
-                                self.state.name_rule(*network),
-                                key,
-                            ),
-                            u64::MAX,
-                        )
-                        .cloned()
-                });
-                let shown = avatar
+                let shown = self
+                    .whois_avatar(*network, &nickname)
+                    .0
                     .filter(|_| self.avatars_shown(*network))
                     .map(|avatar| self.avatars.lookup(&avatar, pixels))
                     .unwrap_or(avatars::Shown::None);
@@ -3393,16 +3387,19 @@ impl ChatWindow {
                 let (image, default, loading) =
                     whois::slot_contents(shown, || self.avatars.default_sized(&nickname, pixels));
                 pending |= loading;
-                (*handle, image, default, self.peer_avatars_on(*network))
+                (*handle, *network, nickname, image, default)
             })
             .collect();
-        for (handle, image, default, can_request) in shown {
-            let _ = handle.update(cx, |view, _, cx| {
-                view.set_avatar(image, default, can_request, cx)
-            });
-        }
+        // Loads start before they are reported, so they show as under way.
         if pending {
             self.pump_avatars(cx);
+        }
+        for (handle, network, nickname, image, default) in shown {
+            let diagnosis = self.diagnose_avatar(network, &nickname);
+            let can_request = self.peer_avatars_on(network);
+            let _ = handle.update(cx, |view, _, cx| {
+                view.set_avatar(image, default, can_request, diagnosis, cx)
+            });
         }
     }
 

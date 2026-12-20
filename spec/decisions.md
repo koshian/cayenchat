@@ -1375,6 +1375,21 @@ other; fetches in flight are limited to 3 for avatars and previews
 together, and decoding stays one at a time in the process. Avatars do not
 use `upload`/`ExternalUploader` or GPUI's URL image loader.
 
+**Diagnosis in WHOIS (#1740).** Chat rows and the member list show the
+default avatar whatever went wrong; the reason is in that user's WHOIS
+window only (one line, folded details, "Copy details", "Fetch again"), not
+in the server's connection diagnostics. IRC core reports how asking goes
+(`MetadataEvent::AvatarLookup`, both routes), the UI keeps it per network
+and name (dropped when the user leaves or renames, and on a new
+connection), and records image loads per URL apart from the image cache, so
+opening the window, which looks the image up and may retry it, never loses
+the last failure. Both are memory only and bounded (2048 names per network,
+256 URLs). Silence is "no reply", never "no avatar", and neither URLs nor
+server or library messages are shown or copied. "Fetch again" drops the
+URL's cached image and loads it under the same policy and limits, and also
+sends the CTCP AVATAR query where it could before; there is no manual
+metadata `GET`.
+
 ## D024 — Opt-in server password without TLS
 
 **Status:** Accepted

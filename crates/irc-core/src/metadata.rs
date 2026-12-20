@@ -58,7 +58,7 @@ use irc_proto::{Command as IrcCommand, Message as IrcMessage};
 use tokio::time::Instant;
 
 use crate::{
-    Event,
+    AvatarLookupStep, AvatarRoute, Event,
     isupport::ChanTypes,
     presence::PresenceIndex,
     text::{nickname_key, same_nickname},
@@ -191,6 +191,8 @@ pub(crate) struct MetadataState {
     lookups_skipped: usize,
     /// How this server compares channel names (`CASEMAPPING`).
     casemapping: CaseMapping,
+    /// How asking is going, waiting for the worker to report it.
+    steps: Vec<Event>,
 }
 
 impl MetadataState {
@@ -206,7 +208,18 @@ impl MetadataState {
             lookups: Vec::new(),
             next_lookup: None,
             lookups_skipped: 0,
+            steps: Vec::new(),
         }
+    }
+
+    fn step(&mut self, nickname: &str, step: AvatarLookupStep) {
+        self.steps
+            .push(crate::avatar_step(nickname, AvatarRoute::Metadata, step));
+    }
+
+    /// The progress reported since the last call, oldest first.
+    pub(crate) fn take_steps(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.steps)
     }
 
     /// The server's name comparison changed (RPL_ISUPPORT). The nickname keys
@@ -330,8 +343,10 @@ impl MetadataState {
                     .push("Server did not answer the query for our own avatar.".into()),
             }
         }
+        let mut timed_out = Vec::new();
         self.lookups.retain_mut(|lookup| match lookup.state {
             LookupState::Sent if lookup.due <= now => {
+                timed_out.push(lookup.nickname.clone());
                 lookup.state = LookupState::Abandoned;
                 lookup.due = now + LOOKUP_TIMEOUT;
                 true
@@ -339,6 +354,10 @@ impl MetadataState {
             LookupState::Abandoned => lookup.due > now,
             _ => true,
         });
+        for nickname in timed_out {
+            self.step(&nickname, AvatarLookupStep::TimedOut);
+        }
+        let mut sent = None;
         if self.next_lookup.is_none_or(|next| next <= now)
             && self.in_flight() < MAX_LOOKUPS_IN_FLIGHT
             && let Some(lookup) = self
@@ -353,7 +372,11 @@ impl MetadataState {
             handled
                 .send
                 .push(metadata_command(&[&lookup.nickname, "GET", AVATAR_KEY]));
+            sent = Some(lookup.nickname.clone());
             self.next_lookup = Some(now + LOOKUP_INTERVAL);
+        }
+        if let Some(nickname) = sent {
+            self.step(&nickname, AvatarLookupStep::Sent);
         }
         if self.lookups.is_empty() {
             self.lookups_skipped = 0;
@@ -489,7 +512,16 @@ impl MetadataState {
         if !valid_channel(target) && valid_nickname(target) {
             let key = nickname_key(self.casemapping, target);
             if let Some(index) = self.lookups.iter().position(|lookup| lookup.key == key) {
-                match self.lookups[index].state {
+                let state = self.lookups[index].state;
+                // The answer to our lookup, or news that made it needless.
+                if value
+                    .and_then(|value| avatar_value(value, self.utf8))
+                    .is_none()
+                    && (state == LookupState::Waiting || (state == LookupState::Sent && reply))
+                {
+                    self.step(target, AvatarLookupStep::NoAvatar);
+                }
+                match state {
                     // Announced without asking: nothing to look up.
                     LookupState::Waiting => {
                         self.lookups.remove(index);
@@ -624,8 +656,10 @@ impl MetadataState {
                         self.next_lookup
                             .map_or(now + delay, |next| next.max(now + delay)),
                     );
+                    self.step(target, AvatarLookupStep::Queued);
                 } else {
                     self.lookups.remove(index);
+                    self.step(target, AvatarLookupStep::Refused);
                 }
             }
         }
@@ -723,6 +757,7 @@ impl MetadataState {
             if lookup.state == LookupState::Abandoned {
                 lookup.state = LookupState::Sent;
                 lookup.due = now + LOOKUP_TIMEOUT;
+                self.step(nickname, AvatarLookupStep::Sent);
             }
             return None;
         }
@@ -739,6 +774,7 @@ impl MetadataState {
             due: now + LOOKUP_DELAY,
             attempts: 0,
         });
+        self.step(nickname, AvatarLookupStep::Queued);
         None
     }
 
@@ -782,6 +818,7 @@ impl MetadataState {
                 due: if waiting { due } else { now },
                 attempts: 0,
             });
+            self.step(to, AvatarLookupStep::Queued);
         }
     }
 
@@ -1864,5 +1901,33 @@ mod tests {
             sent(&mut state, now + LOOKUP_DELAY + LOOKUP_INTERVAL),
             ["METADATA rob GET avatar"]
         );
+    }
+
+    fn steps(state: &mut MetadataState) -> Vec<AvatarLookupStep> {
+        state
+            .take_steps()
+            .into_iter()
+            .map(|event| match event {
+                Event::Metadata(crate::MetadataEvent::AvatarLookup { step, .. }) => step,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_lookup_reports_how_it_goes() {
+        use AvatarLookupStep::{NoAvatar, Queued, Sent, TimedOut};
+        let now = Instant::now();
+        let mut state = ready(now);
+        join(&mut state, "bob", now);
+        sent(&mut state, now + LOOKUP_DELAY);
+        assert_eq!(steps(&mut state), [Queued, Sent]);
+        observe(&mut state, ":srv 766 me bob avatar :not set", now);
+        assert_eq!(steps(&mut state), [NoAvatar]);
+        join(&mut state, "carol2", now);
+        let later = now + LOOKUP_DELAY + LOOKUP_INTERVAL;
+        sent(&mut state, later);
+        sent(&mut state, later + LOOKUP_TIMEOUT);
+        assert_eq!(steps(&mut state), [Queued, Sent, TimedOut]);
     }
 }

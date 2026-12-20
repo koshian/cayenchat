@@ -22,7 +22,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
 use cayenchat_media::{
@@ -32,7 +32,11 @@ use cayenchat_media::{
 };
 use gpui::{App, Context, ImageId, RenderImage, Window};
 
-use crate::{ChatWindow, default_avatar};
+use crate::{
+    ChatWindow,
+    avatar_diagnostics::{ImageLog, ImageReport},
+    default_avatar,
+};
 
 /// Slot size in logical pixels, below the 20 px log and member line height.
 pub const SLOT: f32 = 16.;
@@ -192,6 +196,8 @@ struct Released {
 pub struct Avatars {
     cache: RefCell<PreviewCache<Arc<RenderImage>, (), Key>>,
     originals: RefCell<Originals>,
+    /// How each URL's loads went, for the WHOIS window's diagnosis.
+    images: RefCell<ImageLog>,
     channel_log_sources: RefCell<HashSet<Key>>,
     member_list_sources: RefCell<HashSet<Key>>,
     channel_log_nicknames: RefCell<HashSet<String>>,
@@ -226,6 +232,7 @@ impl Avatars {
         let mut avatars = Self {
             cache: RefCell::new(PreviewCache::new(cache_limits())),
             originals: RefCell::default(),
+            images: RefCell::default(),
             channel_log_sources: RefCell::default(),
             member_list_sources: RefCell::default(),
             channel_log_nicknames: RefCell::default(),
@@ -385,6 +392,14 @@ impl Avatars {
         };
         self.cache.get_mut().forget(|key| key.source == source);
         self.originals.get_mut().forget(&source);
+    }
+
+    /// How the image of `avatar` is doing; `shown` says whether this server
+    /// shows avatars at all. Looks nothing up and starts nothing.
+    pub fn image_report(&self, avatar: Option<&str>, shown: bool) -> ImageReport {
+        self.images
+            .borrow()
+            .report(avatar, shown, cache_limits().retry_after)
     }
 
     pub fn in_flight(&self) -> usize {
@@ -666,6 +681,12 @@ impl ChatWindow {
             };
             let (key, cancel, fetcher) = (job.source.clone(), job.cancel.clone(), fetcher.clone());
             let original = self.avatars.originals.borrow_mut().slot(&key.source);
+            // Bytes already held mean no download.
+            let cached = !original.is_empty();
+            self.avatars
+                .images
+                .borrow_mut()
+                .started(&key.source, SystemTime::now());
             let limits = Limits {
                 thumbnail_width: key.pixels,
                 thumbnail_height: key.pixels,
@@ -683,7 +704,7 @@ impl ChatWindow {
             });
             cx.spawn(async move |this, cx| {
                 let result = work.await;
-                this.update(cx, |chat, cx| chat.avatar_finished(job, result, cx))
+                this.update(cx, |chat, cx| chat.avatar_finished(job, cached, result, cx))
                     .ok();
             })
             .detach();
@@ -693,6 +714,7 @@ impl ChatWindow {
     fn avatar_finished(
         &mut self,
         job: Job<Key>,
+        cached: bool,
         result: Result<(Arc<RenderImage>, usize), LoadError>,
         cx: &mut Context<Self>,
     ) {
@@ -700,11 +722,22 @@ impl ChatWindow {
         let member_avatar = self.avatars.pane_shows_key(Pane::MemberList, &key);
         let log_avatar = self.avatars.pane_shows_key(Pane::ChannelLog, &key);
         self.avatars.originals.get_mut().settle(&key.source);
+        let outcome = match &result {
+            Ok(_) => Ok(cached),
+            Err(error) => Err(error.clone()),
+        };
         let finished = self
             .avatars
             .cache
             .get_mut()
             .finish(job, result, Instant::now());
+        // A load that was dropped says nothing about the URL.
+        self.avatars.images.get_mut().finished(
+            &key.source,
+            Some(outcome)
+                .filter(|outcome| finished.applied && *outcome != Err(LoadError::Cancelled)),
+            SystemTime::now(),
+        );
         self.avatars.queue_released(
             self.channel_log.entity_id(),
             self.member_list.entity_id(),
@@ -2227,5 +2260,65 @@ mod tests {
             chat.apply_servers(settings, cx);
             assert!(chat.state.avatars().is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn whois_diagnosis_keeps_the_failure_and_fetches_again(cx: &mut TestAppContext) {
+        use crate::avatar_diagnostics::{Asking, Image};
+        use cayenchat_irc_core::{AvatarLookupStep, AvatarRoute, MetadataEvent};
+
+        let fetcher = Arc::new(FakeFetcher::default());
+        fetcher
+            .down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (chat, cx) = open(cx, true, false, &fetcher);
+        let step = |step| {
+            Event::Metadata(MetadataEvent::AvatarLookup {
+                nickname: "bob".into(),
+                route: AvatarRoute::Ctcp,
+                step,
+            })
+        };
+        let diagnose = |chat: &Entity<ChatWindow>, cx: &mut VisualTestContext| {
+            chat.read_with(cx, |chat, _| chat.diagnose_avatar(NetworkId(1), "Bob"))
+        };
+        events(&chat, cx, vec![step(AvatarLookupStep::Sent)]);
+        assert_eq!(diagnose(&chat, cx).asking, Some(Asking::Waiting));
+        events(
+            &chat,
+            cx,
+            vec![Event::Metadata(MetadataEvent::PeerAvatar {
+                nickname: "bob".into(),
+                url: Some("https://avatars.example.com/flaky".into()),
+            })],
+        );
+        let info = cayenchat_irc_core::WhoisInfo {
+            nickname: "bob".into(),
+            username: Some("u".into()),
+            ..Default::default()
+        };
+        chat.update(cx, |chat, cx| chat.show_whois(NetworkId(1), info, true, cx));
+        cx.run_until_parked();
+        let failed = diagnose(&chat, cx);
+        assert_eq!(failed.asking, Some(Asking::Url));
+        assert_eq!(failed.image.state, Image::Failed(LoadError::Network));
+        assert!(failed.image.failure.is_some() && failed.image.next_retry.is_some());
+        // The same name elsewhere is someone else.
+        chat.read_with(cx, |chat, _| {
+            let other = chat.diagnose_avatar(NetworkId(2), "bob");
+            assert_eq!((other.asking, other.has_url), (None, false));
+        });
+        fetcher
+            .down
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        chat.update(cx, |chat, cx| {
+            chat.refetch_avatar(NetworkId(1), "bob", false, cx).unwrap();
+        });
+        cx.run_until_parked();
+        let done = diagnose(&chat, cx);
+        assert_eq!(done.image.state, Image::Ready { cached: false });
+        assert_eq!(done.image.failure.unwrap().0, LoadError::Network);
+        events(&chat, cx, vec![step(AvatarLookupStep::Gone)]);
+        assert_eq!(diagnose(&chat, cx).asking, None);
     }
 }

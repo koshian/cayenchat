@@ -1213,6 +1213,48 @@ pub enum MetadataEvent {
         request: u64,
         failure: AvatarRequestFailure,
     },
+    /// How finding out a user's avatar is going, for diagnosis only. An
+    /// answer with a URL arrives as `UserAvatar` or `PeerAvatar`.
+    AvatarLookup {
+        nickname: String,
+        route: AvatarRoute,
+        step: AvatarLookupStep,
+    },
+}
+
+/// How a user's avatar is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AvatarRoute {
+    /// IRCv3 `draft/metadata-2`.
+    Metadata,
+    /// CTCP AVATAR, with the `WHO` that looks for its mark.
+    Ctcp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AvatarLookupStep {
+    /// Waiting to be sent.
+    Queued,
+    /// Sent; no answer yet.
+    Sent,
+    /// No answer in time.
+    TimedOut,
+    /// Answered without a usable avatar URL.
+    NoAvatar,
+    /// Their real name has no CTCP AVATAR mark, so they were not asked.
+    NoMark,
+    /// The server refused, or said the user is not there.
+    Refused,
+    /// The user left or gave up the name: forget what was said about it.
+    Gone,
+}
+
+pub(crate) fn avatar_step(nickname: &str, route: AvatarRoute, step: AvatarLookupStep) -> Event {
+    Event::Metadata(MetadataEvent::AvatarLookup {
+        nickname: nickname.to_owned(),
+        route,
+        step,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3367,6 +3409,9 @@ async fn run_cancellable(
                 break;
             }
         }
+        if worker.emit_avatar_steps().await.is_break() {
+            break;
+        }
         // The server answered: write what was held back meanwhile.
         if worker.alive_check.is_none()
             && !worker.held.is_empty()
@@ -3472,6 +3517,43 @@ impl Worker {
             self.emit(event).await?;
         }
         ControlFlow::Continue(())
+    }
+
+    /// Reports how asking for avatars went since the last call.
+    async fn emit_avatar_steps(&mut self) -> Flow {
+        let mut steps = self.metadata.take_steps();
+        if let Some(peers) = self.peers.as_mut() {
+            steps.extend(peers.take_steps());
+        }
+        self.emit_all(steps).await
+    }
+
+    /// Names whose user is no longer the one asked about: they left our
+    /// channels or changed nickname. Judged before the roster applies
+    /// `message`.
+    fn gone_users(&self, message: &IrcMessage, live: bool) -> Vec<Event> {
+        if !live || (self.peers.is_none() && !self.metadata_enabled) {
+            return Vec::new();
+        }
+        let Some(actor) = message.source_nickname() else {
+            return Vec::new();
+        };
+        let same = |a: &str, b: &str| self.isupport.casemapping.same(a, b);
+        let gone = match &message.command {
+            IrcCommand::NICK(new) if !same(actor, new) => vec![actor.to_owned()],
+            _ => self
+                .roster
+                .presence
+                .departed(message, actor, |nick| same(nick, &self.current_nick)),
+        };
+        let route = if self.peers.is_some() {
+            AvatarRoute::Ctcp
+        } else {
+            AvatarRoute::Metadata
+        };
+        gone.iter()
+            .map(|nickname| avatar_step(nickname, route, AvatarLookupStep::Gone))
+            .collect()
     }
 
     /// Sends `events` after merging them with the peer avatars.
@@ -4717,6 +4799,7 @@ impl Worker {
         } else {
             Vec::new()
         };
+        lifecycle.extend(self.gone_users(&message, live));
         lifecycle.extend(merged(&mut self.peers, metadata_events));
         let whois_reply = self.whois.observe(&message, &self.isupport);
         self.track_own_membership(&message, in_history_batch)

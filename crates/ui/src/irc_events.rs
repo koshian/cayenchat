@@ -272,7 +272,7 @@ impl ChatWindow {
             Event::Roster(event) => Some(cayenchat_runtime::events::translate_roster_event(event)),
             Event::Message(event) => self.message_event(network, event),
             Event::History(event) => self.history_event(network, event),
-            Event::Metadata(event) => self.metadata_event(network, event),
+            Event::Metadata(event) => self.metadata_event(network, event, cx),
             Event::Diagnostic(event) => self.diagnostic_event(network, event, cx),
             Event::Whois(cayenchat_irc_core::WhoisEvent::Whois(info)) => {
                 self.whois_event(network, info, cx);
@@ -437,19 +437,38 @@ impl ChatWindow {
         &mut self,
         network: NetworkId,
         event: cayenchat_irc_core::MetadataEvent,
+        cx: &mut Context<Self>,
     ) -> Option<app::Event> {
         use cayenchat_irc_core::MetadataEvent as E;
 
         Some(match event {
-            E::UserAvatar { nickname, url } => app::Event::Avatar { nickname, url },
-            E::PeerAvatar { nickname, url } => app::Event::PeerAvatar { nickname, url },
+            E::UserAvatar { nickname, url } => {
+                let route = cayenchat_irc_core::AvatarRoute::Metadata;
+                self.note_avatar_answer(network, &nickname, route, url.is_some());
+                app::Event::Avatar { nickname, url }
+            }
+            E::PeerAvatar { nickname, url } => {
+                let route = cayenchat_irc_core::AvatarRoute::Ctcp;
+                self.note_avatar_answer(network, &nickname, route, url.is_some());
+                app::Event::PeerAvatar { nickname, url }
+            }
+            E::AvatarLookup {
+                nickname,
+                route,
+                step,
+            } => {
+                self.note_avatar_step(network, &nickname, route, step, cx);
+                return None;
+            }
             E::AvatarMoved { from, to } => app::Event::AvatarMoved { from, to },
             E::AvatarsReset => {
+                self.avatar_lookups.set_metadata(network, false);
                 self.update_own_avatar(network, OwnAvatar::capability_lost);
                 app::Event::AvatarsReset
             }
             // Our own avatar: shown on the IRCv3 settings tab only.
             E::MetadataReady => {
+                self.avatar_lookups.set_metadata(network, true);
                 self.update_own_avatar(network, OwnAvatar::set_ready);
                 return None;
             }
