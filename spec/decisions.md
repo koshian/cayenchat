@@ -5339,7 +5339,10 @@ the app (D098); the command and any helper only hand text over.
   that holds a translation edited by hand is raised and asks before anything
   is replaced (#1734): "Overwrite and translate" loads the text and translates
   it once, Cancel (the focused button, and Escape) keeps both fields and drops
-  the text, and a later text takes the place of the one asked about. A window
+  the text, and a later text takes the place of the one asked about. While the
+  focused field holds text still being composed, the question waits for the
+  composition to end (taking the focus would end it); showing it closes the
+  fields' right-click menus. A window
   with nothing edited but text still being composed is not reused: a new
   window opens for the text and the old one stays.
 - **Panel rate limit (maintainer's decision, #1227).** The door cannot tell the
@@ -5583,8 +5586,8 @@ the user's own.
   no setting. A text that comes from outside (the double copy, the key,
   `cayenslate --panel`) that names no model keeps the model selected in the
   window it goes into, until that window closes (#1235); a new window (none
-  open, or the open one holds a hand edit or text being composed) starts from
-  the window's setting. One that names a model gets it, and it becomes the
+  open, or the open one has nothing edited by hand and text being composed)
+  starts from the window's setting. One that names a model gets it, and it becomes the
   window's selection. The check for a downloaded model is on the model so
   chosen, not on the setting.
 - **Socket and command.** The header of D102 is now

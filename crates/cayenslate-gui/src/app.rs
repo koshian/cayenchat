@@ -489,7 +489,7 @@ fn raise(handle: WindowHandle<Panel<Cayenslate>>, text: &Option<Request>, cx: &m
             cx.activate(true);
             window.activate_window();
             if let Some(request) = text {
-                panel.receive(request, window, cx);
+                panel.receive(request, cx);
             }
             true
         })

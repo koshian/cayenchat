@@ -410,6 +410,18 @@ impl TextInput {
         self.marked_range.is_some()
     }
 
+    pub fn has_menu(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    /// Closes the right-click menu, which is drawn above everything else in
+    /// the window: for a host that puts a question over the field.
+    pub fn close_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// Pastes the clipboard at the caret, replacing the selection, exactly as
     /// the Paste shortcut does. Nothing is sent.
     pub fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
