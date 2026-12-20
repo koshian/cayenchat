@@ -24,6 +24,12 @@ pub struct LogList<K = u64> {
     scroll_handler: bool,
 }
 
+impl<K: Ord + Copy> Default for LogList<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<K: Ord + Copy> LogList<K> {
     /// Scrolls so that row `at` is fully visible, moving as little as
     /// possible. The list only knows the height of rows it has laid out, and

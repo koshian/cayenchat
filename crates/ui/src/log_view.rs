@@ -444,7 +444,7 @@ impl ChannelLog {
         };
         self.lists
             .entry(state.selection())
-            .or_insert_with(LogList::new)
+            .or_default()
             .sync_shaped(usize::from(status), &sequences, &shapes);
     }
 
