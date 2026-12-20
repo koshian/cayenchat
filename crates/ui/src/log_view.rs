@@ -5,7 +5,7 @@
 //! text selection, the hover and the jump emphasis. A change of that state
 //! redraws that log alone. The log reads [`ChatWindow`] to prepare the inputs
 //! of each visible row. Its row renderers share the preview and
-//! avatar caches with the host and emits events for loads and user actions.
+//! avatar caches with the host and emit events for loads and user actions.
 //!
 //! The window is notified for much that no log shows (menus, member selection,
 //! GPUI's own notifications for hovering over the window's elements), so a
@@ -21,7 +21,106 @@
 //! may read or update it through [`ChatWindow`]; listeners that do run later.
 
 use super::*;
+use cayenchat_app::ChatState;
 use cayenchat_model::Message;
+
+/// Keys of the list whose virtual rows are being laid out. A delayed
+/// callback must never interpret an old index in a different conversation.
+#[derive(Clone, Copy, PartialEq)]
+struct ChannelRows {
+    selection: Selection,
+    revision: u64,
+    status: bool,
+}
+
+struct VisibleMessage<'a> {
+    id: ConversationId,
+    network: NetworkId,
+    index: usize,
+    message: &'a Message,
+    above: Option<&'a Message>,
+}
+
+enum LogRow<'a> {
+    Status,
+    Server(NetworkId, usize, &'a Message),
+    Message(VisibleMessage<'a>),
+}
+
+impl ChannelRows {
+    fn of(state: &AppState) -> Self {
+        let selection = state.selection();
+        let (revision, status) = match state.selected_channel() {
+            Some(c) => (c.revision, Self::show_status(state.chat(), c.network)),
+            None => (Self::server_revision(server_lines(state)), true),
+        };
+        Self {
+            selection,
+            revision,
+            status,
+        }
+    }
+
+    // Server logs only grow at the tail, dropping old entries at the limit.
+    fn server_revision(lines: &[Message]) -> u64 {
+        lines.last().map_or(0, |m| m.sequence)
+    }
+
+    fn show_status(chat: &ChatState, network: NetworkId) -> bool {
+        chat.status(network) != Some(&ConnectionStatus::Online)
+    }
+
+    fn resolve<'a>(
+        self,
+        chat: &'a ChatState,
+        current: Selection,
+        server: &'a [Message],
+        row: usize,
+    ) -> Option<LogRow<'a>> {
+        if self.selection != current {
+            return None;
+        }
+        let index = row.checked_sub(usize::from(self.status));
+        let Selection::Channel(id) = current else {
+            if self.revision != Self::server_revision(server) {
+                return None;
+            }
+            return match (current, index) {
+                (_, None) => Some(LogRow::Status),
+                (Selection::Server(network), Some(i)) => {
+                    Some(LogRow::Server(network, i, server.get(i)?))
+                }
+                _ => None,
+            };
+        };
+        let channel = chat.conversation(id)?;
+        if channel.revision != self.revision
+            || self.status != Self::show_status(chat, channel.network)
+        {
+            return None;
+        }
+        let Some(index) = index else {
+            return Some(LogRow::Status);
+        };
+        let message = channel.messages.get(index)?;
+        let above = channel.messages[..index].last();
+        Some(LogRow::Message(VisibleMessage {
+            id,
+            network: channel.network,
+            index,
+            message,
+            above,
+        }))
+    }
+}
+
+// Server diagnostics belong only to the local host.
+fn server_lines(state: &AppState) -> &[Message] {
+    match state.selection() {
+        Selection::Server(id) => state.server_messages(id),
+        _ => &[],
+    }
+}
 
 /// Inputs borrowed or prepared for a single visible line. The log keeps
 /// neither the message nor the host that supplied it.
@@ -60,10 +159,7 @@ struct ReiwaShapeKey {
 /// changed (see the module documentation).
 #[derive(PartialEq)]
 pub(crate) struct ChannelData {
-    selection: Selection,
-    /// The lines on show: the selected conversation's revision, or the newest
-    /// line of the selected server's log, which only grows at its end.
-    lines: u64,
+    rows: ChannelRows,
     own_nickname: Option<String>,
     status: Option<ConnectionStatus>,
     name_rule: Option<names::NameRule>,
@@ -76,15 +172,8 @@ pub(crate) struct ChannelData {
 impl ChannelData {
     pub(crate) fn of(chat: &ChatWindow) -> Self {
         let network = chat.selected_network_id();
-        let lines = match chat.state.selected_channel() {
-            Some(channel) => channel.revision,
-            None => network
-                .and_then(|network| chat.state.server_messages(network).last())
-                .map_or(0, |message| message.sequence),
-        };
         Self {
-            selection: chat.state.selection(),
-            lines,
+            rows: ChannelRows::of(&chat.state),
             own_nickname: network
                 .and_then(|network| chat.state.own_nickname(network))
                 .map(str::to_owned),
@@ -259,10 +348,12 @@ impl ChannelLog {
     }
 
     /// Updates the selected log's list to match application state before it
-    /// lays out its visible rows. `status` is whether the status row leads it.
-    pub(crate) fn sync(&mut self, state: &AppState, status: bool, reiwa_mode: bool) {
+    /// lays out its visible rows.
+    pub(crate) fn sync(&mut self, state: &AppState, reiwa_mode: bool) {
         let mut shapes: Vec<u8> = Vec::new();
-        let sequences: Vec<u64> = match state.selected_channel() {
+        let channel = state.selected_channel();
+        let status = channel.is_none_or(|c| ChannelRows::show_status(state.chat(), c.network));
+        let sequences: Vec<u64> = match channel {
             Some(channel) => {
                 // A Reiwa mode line's height follows the line above it. The
                 // leads are derived again only when the lines, the case
@@ -287,16 +378,7 @@ impl ChannelLog {
                 }
                 channel.messages.iter().map(|m| m.sequence).collect()
             }
-            None => state
-                .selected_network()
-                .map(|network| {
-                    state
-                        .server_messages(network.id)
-                        .iter()
-                        .map(|m| m.sequence)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            None => server_lines(state).iter().map(|m| m.sequence).collect(),
         };
         self.lists
             .entry(state.selection())
@@ -438,7 +520,7 @@ impl ChannelLog {
                     if this
                         .drawn
                         .as_ref()
-                        .is_some_and(|data| data.selection == Selection::Channel(id))
+                        .is_some_and(|data| data.rows.selection == Selection::Channel(id))
                     {
                         cx.notify();
                     }
@@ -455,7 +537,13 @@ impl ChannelLog {
         .detach();
     }
 
-    fn row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn row(
+        &mut self,
+        rows: ChannelRows,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(chat) = self.chat.upgrade() else {
             return div().into_any_element();
         };
@@ -465,7 +553,13 @@ impl ChannelLog {
         let log = cx.weak_entity();
         let queued = self.previews.queued();
         let avatars_queued = self.avatars.queued();
-        let element = self.build_row(chat.read(cx), &log, row, window.scale_factor(), cx);
+        let chat = chat.read(cx);
+        let state = &chat.state;
+        let Some(line) = rows.resolve(state.chat(), state.selection(), server_lines(state), row)
+        else {
+            return div().into_any_element();
+        };
+        let element = self.build_row(chat, &log, line, window.scale_factor(), cx);
         self.avatars.finish_rows(avatars_queued, window, cx);
         // Wake the host once when the queue becomes nonempty. Completions
         // keep draining it when all shared media slots are busy.
@@ -479,7 +573,7 @@ impl ChannelLog {
         &mut self,
         chat: &ChatWindow,
         log: &WeakEntity<Self>,
-        row: usize,
+        row: LogRow<'_>,
         scale_factor: f32,
         cx: &App,
     ) -> AnyElement {
@@ -487,8 +581,8 @@ impl ChannelLog {
         let look = chat.channel_log_look(theme);
         let mut style = LogStyle::new(&chat.appearance, look.theme);
         style.slice = chat.wallpapers.channel_log.slice(look.background);
-        match chat.channel_log_layout().row(row) {
-            ChannelLogRow::Status => {
+        match row {
+            LogRow::Status => {
                 let text = match chat.selected_network_id() {
                     Some(network) => chat.status_text(chat.state.status(network)),
                     None => format!(
@@ -505,23 +599,14 @@ impl ChannelLog {
                     .child(text)
                     .into_any_element()
             }
-            ChannelLogRow::Message(index) => {
-                if let Some(channel) = chat.state.selected_channel() {
-                    let Some(line) = self.message_input(chat, channel, index, style.reiwa_mode)
-                    else {
-                        return div().into_any_element();
-                    };
-                    self.message_row(log, index, &style, scale_factor, line)
-                } else {
-                    let Some(network) = chat.selected_network_id() else {
-                        return div().into_any_element();
-                    };
-                    let Some(message) = chat.state.server_messages(network).get(index) else {
-                        return div().into_any_element();
-                    };
-                    let search = chat.line_search(&message.text, message.sequence);
-                    self.server_row(log, index, &style, network, message, search)
-                }
+            LogRow::Message(line) => {
+                let index = line.index;
+                let input = self.message_input(chat, line, style.reiwa_mode);
+                self.message_row(log, index, &style, scale_factor, input)
+            }
+            LogRow::Server(network, index, message) => {
+                let search = chat.line_search(&message.text, message.sequence);
+                self.server_row(log, index, &style, network, message, search)
             }
         }
     }
@@ -529,20 +614,18 @@ impl ChannelLog {
     fn message_input<'a>(
         &self,
         chat: &'a ChatWindow,
-        channel: &'a cayenchat_model::Conversation,
-        index: usize,
+        line: VisibleMessage<'a>,
         reiwa_mode: bool,
-    ) -> Option<MessageRow<'a>> {
-        let message = channel.messages.get(index)?;
-        let network = channel.network;
+    ) -> MessageRow<'a> {
+        let VisibleMessage {
+            id,
+            network,
+            message,
+            above,
+            ..
+        } = line;
         let mapping = chat.state.name_rule(network);
-        let reiwa = reiwa_mode && !message.activity;
-        // The same speaker right below their own line continues it; decided
-        // from the line above as it is now, never stored.
-        let lead = if reiwa {
-            let above = index
-                .checked_sub(1)
-                .and_then(|above| channel.messages.get(above));
+        let lead = if reiwa_mode && !message.activity {
             reiwa_group::lead(above, message, mapping)
         } else {
             reiwa_group::Lead::Header
@@ -573,19 +656,19 @@ impl ChannelLog {
                 }
             });
 
-        Some(MessageRow {
-            channel: channel.id,
+        MessageRow {
+            channel: id,
             message,
             lead,
             avatars_on,
             avatar,
             search: chat.line_search(&message.text, message.sequence),
-            translation: chat.translation.view((channel.id, message.sequence)),
+            translation: chat.translation.view((id, message.sequence)),
             translatable: chat.translation.ready() && !message.activity,
             auto_phrase: chat.auto_phrase,
             menu_open: chat.log_menu.is_some(),
             i18n: &chat.i18n,
-        })
+        }
     }
 
     fn server_row(
@@ -1204,16 +1287,17 @@ impl Render for ChannelLog {
             .begin_draw(avatars::Pane::ChannelLog, window, cx);
         #[cfg(test)]
         chat.update(cx, |chat, _| chat.pane_renders += 1);
-        let (data, selection, background, slice) = {
+        let (data, background, slice) = {
             let chat = chat.read(cx);
             let look = chat.channel_log_look(theme);
             (
                 ChannelData::of(chat),
-                chat.state.selection(),
                 look.theme.panes.channel_log,
                 chat.wallpapers.channel_log.slice(look.background),
             )
         };
+        let rows = data.rows;
+        let selection = rows.selection;
         self.drawn = Some(data);
         let this = cx.weak_entity();
         let main = self
@@ -1268,7 +1352,13 @@ impl Render for ChannelLog {
         div()
             .relative()
             .size_full()
-            .child(list(state, cx.processor(Self::row)).size_full())
+            .child(
+                list(
+                    state,
+                    cx.processor(move |log, row, window, cx| log.row(rows, row, window, cx)),
+                )
+                .size_full(),
+            )
             .children(filler)
             .child(bar)
             .children(latest_button)
@@ -1628,4 +1718,107 @@ fn log_tail_filler<T: 'static, K: Ord + Copy + 'static>(
             .bottom(rows_height);
         channel_look::alternate_row(filler, bg, slice)
     })
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::{
+        AppState, ChannelRows, ConnectionStatus, Kind, LogRow, MessageMeta, NetworkConfig,
+        NetworkId, Selection, TimelineLine, names, server_lines,
+    };
+
+    #[test]
+    fn delayed_rows_cannot_switch_logs_or_follow_shifted_indices() {
+        let network = NetworkId(1);
+        let mut state = AppState::with_networks(vec![NetworkConfig {
+            id: network,
+            name: "test".into(),
+            channels: vec!["#a".into(), "#b".into()],
+            name_rule: names::NameRule::ascii_caseless(&[]),
+        }]);
+        let id = state.channel_id(network, "#a").unwrap();
+        let other = state.channel_id(network, "#b").unwrap();
+        state.joined_channel(network, "#a");
+        state.set_status(network, ConnectionStatus::Online);
+        state.set_history_paging(network, true);
+        let meta = |seconds| MessageMeta {
+            server_time: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)),
+            ..MessageMeta::live()
+        };
+        state.append_channel_message_at(network, "#a", "alex", "live", Kind::Message, meta(10));
+        let first = ChannelRows::of(&state);
+        let selected = Selection::Channel(id);
+        let Some(LogRow::Message(line)) = first.resolve(state.chat(), selected, &[], 0) else {
+            panic!("missing first message")
+        };
+        assert!(line.above.is_none());
+        assert!(std::ptr::eq(
+            line.message,
+            &state.chat().lines(id).unwrap()[0]
+        ));
+        assert!(
+            first
+                .resolve(state.chat(), Selection::Channel(other), &[], 0)
+                .is_none()
+        );
+
+        let request = state.request_older_history(id).unwrap();
+        let older = TimelineLine {
+            sender: "alex".into(),
+            text: "older".into(),
+            notice: false,
+            action: false,
+            attention: false,
+            meta: meta(5),
+        };
+        assert_eq!(
+            state.insert_older_history(id, request.request, vec![older], false),
+            1
+        );
+        assert!(first.resolve(state.chat(), selected, &[], 0).is_none());
+        let second = ChannelRows::of(&state);
+        let Some(LogRow::Message(line)) = second.resolve(state.chat(), selected, &[], 1) else {
+            panic!("missing shifted message")
+        };
+        assert_eq!(line.message.text, "live");
+        assert_eq!(line.above.unwrap().text, "older");
+        assert!(
+            second
+                .resolve(state.chat(), selected, &[], usize::MAX)
+                .is_none()
+        );
+
+        state.set_status(network, ConnectionStatus::Connecting);
+        assert!(second.resolve(state.chat(), selected, &[], 1).is_none());
+        let current = ChannelRows::of(&state);
+        assert!(matches!(
+            current.resolve(state.chat(), selected, &[], 0),
+            Some(LogRow::Status)
+        ));
+        state.remove_channel(id).unwrap();
+        assert!(current.resolve(state.chat(), selected, &[], 1).is_none());
+    }
+
+    #[test]
+    fn server_rows_require_the_same_log_tail() {
+        let id = NetworkId(1);
+        let mut state = AppState::with_networks(vec![NetworkConfig {
+            id,
+            name: "test".into(),
+            channels: vec![],
+            name_rule: names::NameRule::ascii_caseless(&[]),
+        }]);
+        state.append_server_message(id, "one".into());
+        let rows = ChannelRows::of(&state);
+        let selected = Selection::Server(id);
+        let resolve = |state: &AppState, row| {
+            rows.resolve(state.chat(), selected, server_lines(state), row)
+                .is_some()
+        };
+        assert!(resolve(&state, 0));
+        assert!(resolve(&state, 1));
+        assert!(!resolve(&state, 2));
+        state.append_server_message(id, "two".into());
+        assert!(!resolve(&state, 1));
+    }
 }

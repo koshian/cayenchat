@@ -7507,48 +7507,12 @@ impl LogStyle {
 /// Width of the time column of a log line.
 const TIME_WIDTH: f32 = 42.;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChannelLogRow {
-    Status,
-    Message(usize),
-}
-
-/// Fixed rows shown above the selected log's messages.
-struct ChannelLogLayout {
-    status: bool,
-}
-
-impl ChannelLogLayout {
-    fn row(&self, index: usize) -> ChannelLogRow {
-        if self.status {
-            if index == 0 {
-                return ChannelLogRow::Status;
-            }
-            return ChannelLogRow::Message(index - 1);
-        }
-        ChannelLogRow::Message(index)
-    }
-}
-
 impl ChatWindow {
-    fn channel_log_layout(&self) -> ChannelLogLayout {
-        let registration_incomplete = self
-            .selected_network_id()
-            .and_then(|network| self.state.status(network))
-            != Some(&ConnectionStatus::Online);
-        ChannelLogLayout {
-            // A server's log always shows the connection status; a channel's
-            // only while its connection is not up.
-            status: self.state.selected_channel().is_none() || registration_incomplete,
-        }
-    }
-
     /// Updates the virtualized log lists to match application state before
     /// they lay out their visible rows.
     fn sync_log_lists(&mut self, cx: &mut Context<Self>) {
-        let status = self.channel_log_layout().status;
         self.channel_log.update(cx, |log, _| {
-            log.sync(&self.state, status, self.appearance.reiwa_mode)
+            log.sync(&self.state, self.appearance.reiwa_mode)
         });
         self.combined_log.update(cx, |log, _| log.sync(&self.state));
     }
