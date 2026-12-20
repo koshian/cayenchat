@@ -65,6 +65,8 @@ A newer file installed the same way upgrades it, and `pkg delete cayenchat` remo
 
 Cayenslate is the translator of CayenChat as a program of its own, with its own releases: the tags are `cayenslate-v<version>` (CayenChat's are `v<version>`) and the files `cayenslate-<version>-linux-x86_64.deb`, `-windows-x86_64.zip`, `-windows-arm64.zip` and `-macos-arm64.zip` (`Cayenslate.app`). Find them in the [Cayenslate releases](https://github.com/koshian/cayenchat/releases?q=cayenslate). It has its own version and settings, can be installed, updated and removed beside CayenChat, and shares with it only the translation daemon's socket and the downloaded models. It has no About window or in-app version display yet; third-party license notices are included in the packages. Linux and Windows use the CPU; macOS uses Metal, with no separate GPU module shipped. There is no FreeBSD package. Its releases are never marked "latest", which stays CayenChat's. See [packaging and releasing Cayenslate](spec/development.md).
 
+On macOS and Windows, turning on "Translate from other apps" and then "Keep it on while Cayenslate is not running" (Settings, "Other apps"; off by default) keeps only a small helper watching after you close Cayenslate and from login on. Turn the same switch off to remove it, before you delete or move Cayenslate (on Windows, before you update it too). On macOS, move a downloaded Cayenslate to Applications before turning it on. If you deleted it first, delete `~/Library/LaunchAgents/com.cayenchat.cayenslate.copy-helper.plist` on macOS, or remove the `Cayenslate` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows.
+
 ## File choosers on Linux and FreeBSD
 
 The system's chooser for files, folders and save destinations needs all of:

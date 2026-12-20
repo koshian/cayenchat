@@ -65,6 +65,8 @@ pkg install ./cayenchat-<version>-freebsd14-x86_64.pkg
 
 Cayenslate は CayenChat の翻訳機能を単独のプログラムにしたもので、リリースも別です。タグは `cayenslate-v<version>`（CayenChat は `v<version>`）、ファイルは `cayenslate-<version>-linux-x86_64.deb`、`-windows-x86_64.zip`、`-windows-arm64.zip`、`-macos-arm64.zip`（`Cayenslate.app`）です。[Cayenslate のリリース一覧](https://github.com/koshian/cayenchat/releases?q=cayenslate)から取得できます。バージョンと設定は独立していて、CayenChat と並べてインストール・更新・削除でき、共有するのは翻訳デーモンのソケットとダウンロードしたモデルだけです。独自アイコン、About 画面、アプリ内のバージョン表示はまだありません。サードパーティのライセンス通知はパッケージに含まれます。Linux と Windows は CPU、macOS は Metal を使い、独立した GPU モジュールは配布しません。FreeBSD 向けのパッケージはありません。Cayenslate のリリースは「Latest」にならず、Latest は CayenChat のままです。詳しくは[Cayenslate のパッケージとリリース](spec/development.md)を参照してください。
 
+macOS と Windows では、設定の「他のアプリ」で「ほかのアプリから翻訳」に続けて「Cayenslate を起動していないときも有効にする」をオンにすると、Cayenslate を閉じた後とログイン時も小さなヘルパーだけが監視を続けます（初期状態はオフ）。解除するには同じスイッチをオフにします。Cayenslate の削除・移動の前（Windows では更新の前も）にオフにしてください。macOS では、ダウンロードした Cayenslate をアプリケーションフォルダーなどへ移動してからオンにしてください。削除した後で気づいた場合、macOS では `~/Library/LaunchAgents/com.cayenchat.cayenslate.copy-helper.plist` を削除し、Windows ではレジストリの `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` にある `Cayenslate` を削除します。
+
 ## Linux・FreeBSD のファイル選択画面
 
 ファイルやフォルダー、保存先を選ぶときに OS のファイル選択画面を使うには、次の3つが必要です。

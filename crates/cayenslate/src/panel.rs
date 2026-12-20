@@ -75,11 +75,13 @@ pub fn start_window() -> Result<(), String> {
             crate::GUI_PROGRAM
         ));
     }
-    std::process::Command::new(&program)
+    let mut window = std::process::Command::new(&program)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map(drop)
-        .map_err(|error| format!("could not start the Cayenslate window: {error}"))
+        .map_err(|error| format!("could not start the Cayenslate window: {error}"))?;
+    // The background helper outlives its windows: an ended one is collected.
+    std::thread::spawn(move || window.wait());
+    Ok(())
 }

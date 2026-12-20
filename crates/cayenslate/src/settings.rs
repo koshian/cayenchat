@@ -49,6 +49,9 @@ pub struct Settings {
     /// cannot register is read as the double copy where the helper starts
     /// (`copy_helper::effective_key`).
     pub copy_helper_key: Option<String>,
+    /// Whether the helper also watches while Cayenslate is not running, and
+    /// from login (#1695). Means nothing while `copy_helper` is off.
+    pub copy_helper_background: bool,
 }
 
 impl Default for Settings {
@@ -67,6 +70,7 @@ impl Default for Settings {
             credential_backend: CredentialBackendKind::default(),
             copy_helper: false,
             copy_helper_key: None,
+            copy_helper_background: false,
         }
     }
 }
