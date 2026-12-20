@@ -768,7 +768,10 @@ mod tests {
         let json = body(state);
         assert_eq!(json["networks"][0]["name"], LABEL);
         assert_eq!(json["conversations"][0]["name"], "#test");
-        assert_eq!(json["conversations"][0]["members"][0], "visible");
+        assert_eq!(
+            json["conversations"][0]["members"][0]["nickname"],
+            "visible"
+        );
         assert_eq!(json["conversations"][0]["messages"][0]["text"], "hello");
         assert_eq!(json["omitted"]["conversations"], 0);
         let text = json.to_string();
