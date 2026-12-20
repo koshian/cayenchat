@@ -221,8 +221,7 @@ impl ChatWindow {
             let member_list_changed = if avatar_event {
                 member_avatar_changed
             } else {
-                self.member_list
-                    .read_with(cx, |list, _| list.needs_redraw(self))
+                self.member_list_needs_redraw(cx)
             };
             if member_list_changed {
                 App::notify(cx, self.member_list.entity_id());
