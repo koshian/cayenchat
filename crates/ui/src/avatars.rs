@@ -45,6 +45,50 @@ use crate::{
     default_avatar,
 };
 
+/// Inputs shared by the member list and channel log for one draw. Fetches
+/// and lookups still run lazily for the rows GPUI asks for.
+pub(crate) struct AvatarDraw {
+    pub(crate) lookups: gpui::Entity<crate::avatar_diagnostics::UserLog>,
+    own: Option<Arc<str>>,
+}
+
+impl AvatarDraw {
+    pub(crate) fn selected(chat: &ChatWindow, state: &crate::AppState) -> Option<Self> {
+        let network = state.selected_channel()?.network;
+        if !chat.avatars_shown(network) {
+            return None;
+        }
+        let own = state
+            .own_nickname(network)
+            .and_then(|nickname| chat.own_avatar_for(network, nickname, state))
+            .flatten();
+        Some(Self {
+            lookups: chat.avatar_lookups.clone(),
+            own,
+        })
+    }
+
+    /// Members show the current avatar. A message may belong to an earlier
+    /// occupant of the same nickname.
+    pub(crate) fn url(
+        &self,
+        state: &crate::AppState,
+        network: cayenchat_model::NetworkId,
+        nickname: &str,
+        sequence: Option<u64>,
+    ) -> Option<Arc<str>> {
+        if state.is_own_nickname(network, nickname) {
+            return self.own.clone();
+        }
+        let key = cayenchat_irc_core::text::nickname_key(state.name_rule(network), nickname);
+        match sequence {
+            Some(sequence) => state.avatars().for_message(network, &key, sequence),
+            None => state.avatars().current(network, &key),
+        }
+        .cloned()
+    }
+}
+
 /// Slot size in logical pixels, below the 20 px log and member line height.
 pub const SLOT: f32 = 16.;
 /// Pixels a side of the thumbnail for a slot of `slot` logical pixels on a

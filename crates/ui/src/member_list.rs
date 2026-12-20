@@ -52,6 +52,7 @@ enum MemberMenuChoice {
 
 /// The list of the selected conversation's participants.
 pub(crate) struct MemberList {
+    state: Entity<AppState>,
     avatars: Rc<avatars::AvatarRows>,
     chat: WeakEntity<ChatWindow>,
     pub(crate) scroll: UniformListScrollHandle,
@@ -66,6 +67,7 @@ pub(crate) struct MemberList {
 }
 
 struct DrawnMembers {
+    avatars: Option<avatars::AvatarDraw>,
     data: MemberData<'static>,
     selection_revision: u64,
     avatar_revision: u64,
@@ -130,10 +132,12 @@ impl EventEmitter<avatars::Queued> for MemberList {}
 impl MemberList {
     pub(crate) fn new(
         chat: &Entity<ChatWindow>,
+        state: Entity<AppState>,
         avatars: Rc<avatars::AvatarRows>,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
+            state,
             chat: chat.downgrade(),
             avatars,
             scroll: UniformListScrollHandle::new(),
@@ -224,133 +228,106 @@ impl MemberList {
         let track_avatar_inputs = !(range.start == 0
             && range.end == 1
             && self.scroll.0.borrow().base_handle.logical_scroll_top().0 > 0);
-        let Some(chat) = self.chat.upgrade() else {
+        let Some(drawn) = &self.drawn else {
             return Vec::new();
         };
-        let host = chat.read(cx);
         let theme = theme::current(cx);
-        let state = host.state.read(cx);
+        let state = self.state.read(cx);
         let Some(channel) = state.selected_channel() else {
             return Vec::new();
         };
+        if drawn.data.conversation != Some(channel.id) {
+            return Vec::new();
+        }
         let participants = selected_participants(state);
         let end = range.end.min(participants.len());
         let start = range.start.min(end);
         let network = channel.network;
         let conversation = channel.id;
         let mapping = state.name_rule(network);
-        let avatars_shown = host.avatars_shown(network);
-        let log = host.avatar_lookups.read(cx);
 
         let queued = self.avatars.queued();
-        let rows =
-            (start..end)
-                .map(|index| {
-                    let member = participants.get(index).cloned().unwrap_or_default();
-                    if track_avatar_inputs {
-                        self.avatars.record_nickname(
-                            avatars::Pane::MemberList,
-                            mapping,
-                            &member.nickname,
-                        );
-                    }
-                    let selected = selection.contains(mapping, conversation, &member);
-                    let nickname: SharedString = member.nickname.clone().into();
-                    let label: SharedString = display::neutralize_bidi(&member.label())
-                        .into_owned()
-                        .into();
-                    let avatar = avatars_shown.then(|| {
-                        host.own_avatar_for(network, &nickname, state)
-                            .unwrap_or_else(|| {
-                                state
-                                    .avatars()
-                                    .current(
-                                        network,
-                                        &cayenchat_irc_core::text::nickname_key(mapping, &nickname),
-                                    )
-                                    .cloned()
-                            })
-                    });
-                    let has_avatar = avatar.is_some();
-                    let (click_chat, menu_chat) = (self.chat.clone(), self.chat.clone());
-                    let clicked = nickname.clone();
-                    exclusive_row(div().id(("member", index)))
-                        .debug_selector(move || format!("member-row-{index}"))
-                        .px_2()
-                        .py(px(1.))
-                        .when(selected, |d| d.bg(theme.selected))
-                        .when(!selected, |d| d.hover(|d| d.bg(theme.hover)))
-                        .when_some(avatar, |row, avatar| {
-                            row.flex().items_center().gap_1().child(
-                                self.avatars.slot(
-                                    avatar.as_deref().filter(|_| track_avatar_inputs).and_then(
-                                        |url| log.avatar_request(network, &nickname, url, state),
-                                    ),
-                                    avatar.as_deref(),
-                                    &nickname,
-                                    avatars::Pane::MemberList,
-                                    avatars::SLOT,
-                                    window.scale_factor(),
-                                    track_avatar_inputs,
-                                ),
-                            )
-                        })
-                        // The list gives every row the height of the first, so a
-                        // nickname that wrapped would overlap the next row.
-                        // Beside an avatar the row is a flex row and the name
-                        // takes what is left of it; without one the row is a
-                        // block and the name is as wide as the row.
-                        .child(
-                            div()
-                                .when(has_avatar, |name| name.flex_1())
-                                .min_w_0()
-                                .truncate()
-                                .child(label.clone()),
-                        )
-                        // A shortened name is read in full on hover.
-                        .when(!member_menu_open, |row| {
-                            row.tooltip({
-                                move |_, cx| {
-                                    let full = label.clone();
-                                    cx.new(|_| tooltip::TextTooltip(full)).into()
-                                }
-                            })
-                        })
-                        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                            let click = if event.modifiers.secondary(cx) {
-                                Click::Toggle
-                            } else if event.modifiers.shift {
-                                Click::Range
-                            } else {
-                                Click::Only
-                            };
-                            let _ = click_chat.update(cx, |chat, cx| {
-                                // The row blocks the pane's own handler below it.
-                                window.focus(&chat.members_focus, cx);
-                                if chat.member_row_is_current(conversation, index, &clicked, cx) {
-                                    chat.click_member(index, click, cx);
-                                }
-                                cx.notify();
-                            });
-                        })
-                        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                            cx.stop_propagation();
-                            let _ = menu_chat.update(cx, |chat, cx| {
-                                if !chat.member_row_is_current(conversation, index, &nickname, cx) {
-                                    return;
-                                }
-                                chat.open_member_menu(
-                                    index,
-                                    nickname.to_string(),
-                                    event.position,
-                                    window,
-                                    cx,
-                                );
-                            });
-                        })
-                        .into_any_element()
+        let rows = (start..end)
+            .map(|index| {
+                let member = participants.get(index).cloned().unwrap_or_default();
+                if track_avatar_inputs {
+                    self.avatars.record_nickname(
+                        avatars::Pane::MemberList,
+                        mapping,
+                        &member.nickname,
+                    );
+                }
+                let selected = selection.contains(mapping, conversation, &member);
+                let nickname: SharedString = member.nickname.clone().into();
+                let avatar = drawn.avatars.as_ref().map(|draw| {
+                    let url = draw.url(state, network, &nickname, None);
+                    self.avatars.slot(
+                        url.as_deref()
+                            .filter(|_| track_avatar_inputs)
+                            .and_then(|url| {
+                                draw.lookups
+                                    .read(cx)
+                                    .avatar_request(network, &nickname, url, state)
+                            }),
+                        url.as_deref(),
+                        &nickname,
+                        avatars::Pane::MemberList,
+                        avatars::SLOT,
+                        window.scale_factor(),
+                        track_avatar_inputs,
+                    )
+                });
+                let (click_chat, menu_chat) = (self.chat.clone(), self.chat.clone());
+                let clicked = nickname.clone();
+                exclusive_row(cayenchat_panes::members::member_row(
+                    index, &member, None, avatar,
+                ))
+                .when(selected, |d| d.bg(theme.selected))
+                .when(!selected, |d| d.hover(|d| d.bg(theme.hover)))
+                // A shortened name is read in full on hover.
+                .when(!member_menu_open, |row| {
+                    row.tooltip({
+                        move |_, cx| {
+                            let full = display::shown_line(&member.label(), None).into();
+                            cx.new(|_| tooltip::TextTooltip(full)).into()
+                        }
+                    })
                 })
-                .collect();
+                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    let click = if event.modifiers.secondary(cx) {
+                        Click::Toggle
+                    } else if event.modifiers.shift {
+                        Click::Range
+                    } else {
+                        Click::Only
+                    };
+                    let _ = click_chat.update(cx, |chat, cx| {
+                        // The row blocks the pane's own handler below it.
+                        window.focus(&chat.members_focus, cx);
+                        if chat.member_row_is_current(conversation, index, &clicked, cx) {
+                            chat.click_member(index, click, cx);
+                        }
+                        cx.notify();
+                    });
+                })
+                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    cx.stop_propagation();
+                    let _ = menu_chat.update(cx, |chat, cx| {
+                        if !chat.member_row_is_current(conversation, index, &nickname, cx) {
+                            return;
+                        }
+                        chat.open_member_menu(
+                            index,
+                            nickname.to_string(),
+                            event.position,
+                            window,
+                            cx,
+                        );
+                    });
+                })
+                .into_any_element()
+            })
+            .collect();
         self.avatars.finish_rows(queued, window, cx);
         rows
     }
@@ -365,6 +342,7 @@ impl Render for MemberList {
         chat.update(cx, |chat, _| chat.pane_renders += 1);
         self.avatar_visible_start = self.scroll.0.borrow().base_handle.logical_scroll_top().0;
         self.drawn = Some(DrawnMembers {
+            avatars: avatars::AvatarDraw::selected(chat.read(cx), self.state.read(cx)),
             data: chat.read(cx).member_data(cx).into_owned(),
             selection_revision: self.selection_revision,
             avatar_revision: self.avatar_revision,
@@ -372,7 +350,7 @@ impl Render for MemberList {
         });
         self.avatars
             .begin_draw(avatars::Pane::MemberList, window, cx);
-        let member_count = selected_participants(chat.read(cx).state.read(cx)).len();
+        let member_count = selected_participants(self.state.read(cx)).len();
         let theme = theme::current(cx);
         div()
             .relative()
@@ -935,5 +913,41 @@ impl ChatWindow {
                 );
         }
         Some((menu.position, popup.into_any_element()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Member, NetworkId};
+    #[gpui::test]
+    fn member_rows_can_draw_while_the_window_is_borrowed(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = crate::support::window(&crate::settings_with_channels("#a,#b"), cx);
+        let network = NetworkId(1);
+        chat.update(cx, |chat, cx| {
+            chat.state.update(cx, |state, _| {
+                for name in ["#a", "#b"] {
+                    state.joined_channel(network, name);
+                    let id = state.channel_id(network, name).unwrap();
+                    state.set_members_for(network, id, vec![Member::plain("alice")]);
+                }
+                let id = state.channel_id(network, "#a").unwrap();
+                state.dispatch(cayenchat_app::Command::SelectChannel(id));
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        chat.update_in(cx, |chat, window, cx| {
+            chat.member_list.update(cx, |list, cx| {
+                assert_eq!(list.rows(0..2, window, cx).len(), 1);
+            });
+            // A late callback for #a must not draw #b with the old inputs.
+            chat.state.update(cx, |state, _| {
+                let id = state.channel_id(network, "#b").unwrap();
+                state.dispatch(cayenchat_app::Command::SelectChannel(id));
+            });
+            chat.member_list.update(cx, |list, cx| {
+                assert!(list.rows(0..1, window, cx).is_empty());
+            });
+        });
     }
 }

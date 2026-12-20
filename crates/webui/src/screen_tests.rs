@@ -140,6 +140,24 @@ fn the_snapshot_fills_four_panes_and_selection_stays_in_the_browser(cx: &mut Tes
 }
 
 #[gpui::test]
+fn long_member_names_use_one_row_and_the_roster_stays_virtual(cx: &mut TestAppContext) {
+    let mut host = host_state();
+    let members = (0..500)
+        .map(|index| Member::plain(format!("member-{index}-{}", "long ".repeat(80))))
+        .collect();
+    host.set_members_for(NetworkId(7), ALPHA, members);
+    let body = get_snapshot(&mut host);
+    let (_chat, cx) = show(cx, &body);
+    let pane = bounds(cx, "pane-members");
+    let first = bounds(cx, "member-row-0");
+    let second = bounds(cx, "member-row-1");
+    assert!(first.right() <= pane.right());
+    assert!(first.bottom() <= second.top());
+    assert!(second.bottom() <= pane.bottom());
+    assert!(cx.debug_bounds("member-row-499").is_none());
+}
+
+#[gpui::test]
 fn small_windows_keep_all_four_panes(cx: &mut TestAppContext) {
     let body = get_snapshot(&mut host_state());
     let (_, cx) = cx.add_window_view(|_, _| BrowserChat::from_json(&body));
