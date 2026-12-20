@@ -741,7 +741,7 @@ impl ChannelLog {
             &search.ranges,
             search.current,
             selected,
-            &style.theme,
+            &style.colors,
         );
         let layout = styled.layout().clone();
         let probe = search.probe_canvas(&layout, 0);
@@ -813,7 +813,7 @@ impl ChannelLog {
                 });
                 cx.stop_propagation();
             })
-            .child(style.time(message.time))
+            .child(style.time.draw(message.time))
             .child(text)
             .children(probe)
             .into_any_element()
@@ -890,7 +890,7 @@ impl ChannelLog {
         let prefix = if message.activity || (reiwa && !message.action) {
             String::new()
         } else {
-            sender_prefix(message)
+            sender_prefix(&message.sender, message.action)
         };
         let prefix_len = prefix.len();
         for range in &mut search.ranges {
@@ -905,7 +905,7 @@ impl ChannelLog {
             &search.ranges,
             search.current,
             selected_range,
-            &style.theme,
+            &style.colors,
         );
         // Links, link chips and nick highlights keep their normal wrapping,
         // as do activity lines; the prefix is never analysed.
@@ -1027,12 +1027,7 @@ impl ChannelLog {
         // Experimental translation: the button at the right end of the row
         // while the pointer is on it, and the translation under the text.
         let key = (selected_channel, sequence);
-        let row = div()
-            .w_full()
-            .flex()
-            .items_start()
-            .gap_1()
-            .py(px(1.))
+        let row = message_row()
             .when(translatable, |d| d.group(translation::ROW_GROUP))
             .map(|d| {
                 let slice = style.slice.as_ref().filter(|_| flash.is_none());
@@ -1087,9 +1082,9 @@ impl ChannelLog {
         // another minute, or blank. It is as wide as a time (`StyleCtx::time`)
         // at least, which the avatar alone is not.
         let lead_width = if avatars_on {
-            (avatars::SLOT * 2.).max(style.time_width())
+            (avatars::SLOT * 2.).max(style.time.width())
         } else {
-            style.time_width()
+            style.time.width()
         };
         let row = if reiwa {
             let column = |width: f32| div().w(px(width)).flex_shrink_0();
@@ -1100,31 +1095,22 @@ impl ChannelLog {
                     column(lead_width)
                         .mt(px(2.))
                         .text_xs()
-                        .font_family(style.time_font.clone())
-                        .when_some(style.time_size, |d, size| d.text_size(size))
+                        .when_some(style.time.font.clone(), |d, font| d.font_family(font))
+                        .when_some(style.time.size, |d, size| d.text_size(size))
                         .text_color(theme.time)
                         .child(message.time.to_string()),
                 ),
             }
         } else {
-            row.child(style.time(message.time)).children(avatar)
+            row.child(style.time.draw(message.time)).children(avatar)
         };
         let body = {
-            let text = div()
-                .id(("message-text", index))
-                .debug_selector(move || format!("message-text-{index}"))
-                .when(preview.is_none(), |d| d.flex_1())
-                .min_w_0()
-                .when(message.activity, |d| d.text_color(style.event_color))
-                .when(message.alert, |d| d.text_color(theme.warning))
-                .when(message.notice, |d| d.text_color(style.notice_color))
-                .when(message.delivery_failed, |d| d.text_color(theme.warning))
+            let text = message_text(index, message, styled, &style.colors, preview.is_some())
                 .cursor(if over_url {
                     CursorStyle::PointingHand
                 } else {
                     CursorStyle::IBeam
                 })
-                .child(styled)
                 .children(icons)
                 .children(probe)
                 .on_mouse_down(MouseButton::Left, move |event, window, cx| {
@@ -1261,8 +1247,10 @@ impl ChannelLog {
                                 div()
                                     .flex_shrink_0()
                                     .text_xs()
-                                    .font_family(style.time_font.clone())
-                                    .when_some(style.time_size, |d, size| d.text_size(size))
+                                    .when_some(style.time.font.clone(), |d, font| {
+                                        d.font_family(font)
+                                    })
+                                    .when_some(style.time.size, |d, size| d.text_size(size))
                                     .text_color(theme.time)
                                     .child(message.time.to_string()),
                             ),
@@ -1588,7 +1576,7 @@ fn combined_message_row(
         format!(
             "{} [{network}] {}",
             display::neutralize_bidi(&conversation.name),
-            sender_prefix(message)
+            sender_prefix(&message.sender, message.action)
         )
     };
     // Long URLs and character references are drawn as in the channel
@@ -1618,7 +1606,7 @@ fn combined_message_row(
         &[],
         false,
         None,
-        &style.theme,
+        &style.colors,
     );
     let icons = (!chips.is_empty()).then(|| {
         link_icons(
@@ -1637,15 +1625,15 @@ fn combined_message_row(
         .map(|d| style.combined_row(d, row))
         .cursor_pointer()
         .hover(|d| d.bg(theme.hover))
-        .child(style.time(message.time))
+        .child(style.time.draw(message.time))
         .child(
             div()
                 .debug_selector(move || format!("sub-text-{row}"))
                 .flex_1()
                 .min_w_0()
-                .when(message.activity, |d| d.text_color(style.event_color))
+                .when(message.activity, |d| d.text_color(style.colors.event))
                 .when(message.alert, |d| d.text_color(theme.warning))
-                .when(message.notice, |d| d.text_color(style.notice_color))
+                .when(message.notice, |d| d.text_color(style.colors.notice))
                 .child(styled)
                 .children(icons),
         )
@@ -1711,7 +1699,7 @@ fn combined_system_row(
         &[],
         false,
         None,
-        &style.theme,
+        &style.colors,
     );
     div()
         .id(("sub-message", row))
@@ -1723,13 +1711,13 @@ fn combined_system_row(
         .map(|d| style.combined_row(d, row))
         .cursor_pointer()
         .hover(|d| d.bg(theme.hover))
-        .child(style.time(message.time))
+        .child(style.time.draw(message.time))
         .child(
             div()
                 .debug_selector(move || format!("sub-text-{row}"))
                 .flex_1()
                 .min_w_0()
-                .text_color(style.event_color)
+                .text_color(style.colors.event)
                 .child(styled),
         )
         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {

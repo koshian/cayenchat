@@ -33,8 +33,11 @@ fn link_colors_apply_to_log_urls_only_and_default_to_the_old_look() {
     let default = light(&Appearance::default());
     assert_eq!(default.panes.log_link, rgb(0x0645ad));
     assert_eq!(default.panes.log_link, default.link);
-    assert_eq!(super::link_background(&default, true, false), None);
-    let tint = super::link_background(&default, true, true).unwrap();
+    assert_eq!(
+        cayenchat_panes::log::link_background(&default.log_colors(), true, false),
+        None
+    );
+    let tint = cayenchat_panes::log::link_background(&default.log_colors(), true, true).unwrap();
     assert_eq!(
         (tint.a, tint.r, tint.g, tint.b),
         (
@@ -44,7 +47,10 @@ fn link_colors_apply_to_log_urls_only_and_default_to_the_old_look() {
             0xad as f32 / 255.
         )
     );
-    assert_eq!(super::link_background(&default, false, false), None);
+    assert_eq!(
+        cayenchat_panes::log::link_background(&default.log_colors(), false, false),
+        None
+    );
 
     let dark = Theme::new(
         ThemeMode::Dark,
@@ -67,14 +73,17 @@ fn link_colors_apply_to_log_urls_only_and_default_to_the_old_look() {
     // The rest of the UI keeps its link color.
     assert_eq!(theme.link, default.link);
     assert_eq!(
-        super::link_background(&theme, true, false),
+        cayenchat_panes::log::link_background(&theme.log_colors(), true, false),
         Some(rgb(0xffff00))
     );
     assert_eq!(
-        super::link_background(&theme, true, true),
+        cayenchat_panes::log::link_background(&theme.log_colors(), true, true),
         Some(rgb(0xffff00))
     );
-    assert_eq!(super::link_background(&theme, false, false), None);
+    assert_eq!(
+        cayenchat_panes::log::link_background(&theme.log_colors(), false, false),
+        None
+    );
     // The dark theme reads its own values and stays automatic.
     let theme = Theme::new(ThemeMode::Dark, WindowAppearance::Dark, &custom);
     assert_eq!(theme.panes.log_link, rgb(0x00ff00));

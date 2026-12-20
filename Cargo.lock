@@ -996,6 +996,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cayenchat-panes"
+version = "1.3.0"
+dependencies = [
+ "cayenchat-model",
+ "gpui-pre",
+]
+
+[[package]]
 name = "cayenchat-runtime"
 version = "1.3.0"
 dependencies = [
@@ -1094,6 +1102,7 @@ dependencies = [
  "cayenchat-irc-core",
  "cayenchat-media",
  "cayenchat-model",
+ "cayenchat-panes",
  "cayenchat-runtime",
  "cayenchat-storage",
  "cayenchat-translate",
@@ -1174,6 +1183,7 @@ version = "1.3.0"
 dependencies = [
  "cayenchat-app",
  "cayenchat-model",
+ "cayenchat-panes",
  "cayenchat-ui-common",
  "cayenchat-webui-server",
  "gpui-base",

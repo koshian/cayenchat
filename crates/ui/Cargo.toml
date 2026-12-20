@@ -67,6 +67,7 @@ cayenchat-media.workspace = true
 cayenchat-translate.workspace = true
 cayenchat-translate-cli.workspace = true
 cayenchat-ui-common.workspace = true
+cayenchat-panes.workspace = true
 cayenchat-webui-server = { path = "../webui-server" }
 cayenchat-translate-ui.workspace = true
 cayenchat-model.workspace = true

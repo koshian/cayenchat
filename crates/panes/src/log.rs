@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Message rows shared by desktop and browser. Hosts supply the displayed
+//! text and its spans, plus any interactions, media and overlays.
+
+use cayenchat_model::{Message, TimeOfDay, display};
+use gpui::{
+    Div, FontWeight, HighlightStyle, Pixels, Rgba, SharedString, Stateful, StyledText,
+    UnderlineStyle, div, prelude::*, px,
+};
+
+#[derive(Clone, Copy)]
+pub struct LogColors {
+    pub nickname: Rgba,
+    pub log_link: Rgba,
+    pub log_link_background: Option<Rgba>,
+    pub highlight: Rgba,
+    pub selected: Rgba,
+    pub event: Rgba,
+    pub warning: Rgba,
+    pub notice: Rgba,
+}
+
+pub struct TimeColumn {
+    pub font: Option<SharedString>,
+    pub size: Option<Pixels>,
+    pub color: Rgba,
+}
+
+impl TimeColumn {
+    pub fn width(&self) -> f32 {
+        const WIDTH: f32 = 42.;
+        self.size
+            .map_or(WIDTH, |size| WIDTH * (f32::from(size) / 13.).max(1.))
+    }
+
+    pub fn draw(&self, time: TimeOfDay) -> Div {
+        div()
+            .w(px(self.width()))
+            .flex_shrink_0()
+            .when_some(self.font.clone(), |d, font| d.font_family(font))
+            .when_some(self.size, |d, size| d.text_size(size))
+            .text_color(self.color)
+            .child(time.to_string())
+    }
+}
+
+/// The host can place a wallpaper behind the children or an avatar between them.
+pub fn message_row() -> Div {
+    div().w_full().flex().items_start().gap_1().py(px(1.))
+}
+
+pub fn message_text(
+    index: usize,
+    message: &Message,
+    styled: impl IntoElement,
+    colors: &LogColors,
+    has_preview: bool,
+) -> Stateful<Div> {
+    div()
+        .id(("message-text", index))
+        .debug_selector(move || format!("message-text-{index}"))
+        .when(!has_preview, |d| d.flex_1())
+        .min_w_0()
+        .when(message.activity, |d| d.text_color(colors.event))
+        .when(message.alert, |d| d.text_color(colors.warning))
+        .when(message.notice, |d| d.text_color(colors.notice))
+        .when(message.delivery_failed, |d| d.text_color(colors.warning))
+        .child(styled)
+}
+
+/// The sender is supplied separately so the browser can apply its display limit.
+pub fn sender_prefix(sender: &str, action: bool) -> String {
+    let sender = display::neutralize_bidi(sender);
+    if action {
+        format!("* {sender} ")
+    } else {
+        format!("{sender}: ")
+    }
+}
+
+/// One log row's text with its styling: links underlined in the link color,
+/// shortened links on a tinted background, mentions and keywords bold in the
+/// highlight color, search matches on a yellow background and the selection
+/// shaded.
+///
+/// `prefix` (the sender and colon in the flowing layout) is drawn in the
+/// nickname color before `text`; every other range, and `selected`, is a
+/// byte offset into `text`. `found` are the search matches, `found_current`
+/// says this row is the one the search stands on.
+#[allow(clippy::too_many_arguments)] // Each is one independent set of ranges.
+pub fn styled_log_text(
+    prefix: &str,
+    text: &str,
+    urls: &[(std::ops::Range<usize>, String)],
+    chips: &[std::ops::Range<usize>],
+    highlights: &[std::ops::Range<usize>],
+    found: &[std::ops::Range<usize>],
+    found_current: bool,
+    selected: Option<std::ops::Range<usize>>,
+    theme: &LogColors,
+) -> StyledText {
+    let shift = prefix.len();
+    let moved = |range: &std::ops::Range<usize>| range.start + shift..range.end + shift;
+    let found: Vec<_> = found.iter().map(moved).collect();
+    let urls: Vec<_> = urls.iter().map(|(range, _)| moved(range)).collect();
+    let chips: Vec<_> = chips.iter().map(moved).collect();
+    let highlights: Vec<_> = highlights.iter().map(moved).collect();
+    let selected = selected.as_ref().map(moved);
+    let mut boundaries = vec![0, shift, shift + text.len()];
+    for range in urls.iter().chain(&highlights).chain(&chips).chain(&found) {
+        boundaries.extend([range.start, range.end]);
+    }
+    if let Some(range) = &selected {
+        boundaries.extend([range.start, range.end]);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let mut next_found = 0;
+    let highlights = boundaries.windows(2).filter_map(|pair| {
+        let range = pair[0]..pair[1];
+        let is_prefix = range.end <= shift;
+        let is_url = urls
+            .iter()
+            .any(|url| url.start <= range.start && range.end <= url.end);
+        let is_chip = chips
+            .iter()
+            .any(|chip| chip.start <= range.start && range.end <= chip.end);
+        let is_selected = selected
+            .as_ref()
+            .is_some_and(|selection| selection.start <= range.start && range.end <= selection.end);
+        let is_highlight = highlights
+            .iter()
+            .any(|word| word.start <= range.start && range.end <= word.end);
+        // Matches ascend and do not overlap, as do the segments: step past
+        // the ones already behind instead of testing them all each time.
+        while found
+            .get(next_found)
+            .is_some_and(|span| span.end <= range.start)
+        {
+            next_found += 1;
+        }
+        let is_found = found
+            .get(next_found)
+            .is_some_and(|span| span.start <= range.start && range.end <= span.end);
+        (is_prefix || is_url || is_chip || is_selected || is_highlight || is_found).then_some((
+            range,
+            HighlightStyle {
+                color: if is_prefix {
+                    Some(theme.nickname.into())
+                } else if is_url {
+                    Some(theme.log_link.into())
+                } else {
+                    is_highlight.then_some(theme.highlight.into())
+                },
+                font_weight: is_highlight.then_some(FontWeight::BOLD),
+                underline: is_url.then_some(UnderlineStyle {
+                    color: Some(theme.log_link.into()),
+                    thickness: px(1.),
+                    wavy: false,
+                }),
+                background_color: if is_selected {
+                    Some(theme.selected.into())
+                } else if is_found {
+                    Some(search_match_color(found_current).into())
+                } else {
+                    link_background(theme, is_url, is_chip).map(Into::into)
+                },
+                ..Default::default()
+            },
+        ))
+    });
+    StyledText::new(format!("{prefix}{text}")).with_highlights(highlights)
+}
+
+/// The background of a search match: yellow, orange on the line the search
+/// stands on. Translucent, so the text stays readable in light and dark.
+fn search_match_color(current: bool) -> Rgba {
+    if current {
+        Rgba {
+            r: 1.,
+            g: 0.55,
+            b: 0.,
+            a: 0.6,
+        }
+    } else {
+        Rgba {
+            r: 1.,
+            g: 0.85,
+            b: 0.,
+            a: 0.4,
+        }
+    }
+}
+
+/// The background behind a URL in a log: the configured color for any URL,
+/// otherwise none, or a faint tint of the link color for a shortened one.
+pub fn link_background(theme: &LogColors, is_url: bool, is_chip: bool) -> Option<Rgba> {
+    let tint = || Rgba {
+        a: 0.14,
+        ..theme.log_link
+    };
+    match theme.log_link_background {
+        Some(background) if is_url || is_chip => Some(background),
+        _ => is_chip.then(tint),
+    }
+}
