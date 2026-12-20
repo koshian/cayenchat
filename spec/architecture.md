@@ -167,6 +167,29 @@ the settings page. Header reads are limited to five seconds and every
 connection ends within thirty seconds, freeing its bounded connection slot even
 when a peer stalls.
 
+The body and each live `snapshot` event are written by the one
+`snapshot::encode`, which copies the public fields one by one (#1746):
+
+- network `id`, `name` and `status`; conversation `id`, `network`, `kind`,
+  `name`, `joined` and `topic`;
+- `members`: `nickname`, `symbol` and `operator`, so a nickname is never read
+  as a rank;
+- `messages`: `sequence` (the line's identity, which a correction keeps),
+  `time` (`HH:MM` to show), `ordered_at` (milliseconds since the Unix epoch),
+  `sender`, `text` and, left out when false or empty, `activity`, `alert`,
+  `notice`, `action`, `delivery_failed`, `highlights` and `links`;
+- `omitted_before` (older lines the sync did not include) apart from
+  `history_gap` (lines lost across a resumed sync, which no web connection
+  asks for yet), and the whole view's `omitted` counts.
+
+`members` and `messages` are `null` outside the detail scope and empty when
+there are none. 64-bit values (`sequence`, `ordered_at`, `omitted_before`)
+are decimal strings, never JSON numbers. Strings are cut at 1,024 bytes;
+`highlights` and `links` are byte ranges of the sent `text`, so a highlight is
+shortened with it, and a link that was cut, or whose URL is over that limit, is
+left out. Host names, accounts, private peer keys, message IDs of the source,
+credentials and diagnostics have no field.
+
 The desktop and browser work in #1597 and #1598 established the shared
 presentation types. The [chat stream contract](chat-stream.md) (D128)
 defines the next step for #1239. Both frontends consume the same current

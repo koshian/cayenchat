@@ -233,9 +233,12 @@ mod tests {
     };
 
     use cayenchat_app::{
-        AppState, ConnectionStatus, Kind, NetworkConfig, stream::MAX_QUEUED_CHANGES,
+        AppState, ConnectionStatus, Kind, MessageMeta, NetworkConfig, Unread,
+        stream::MAX_QUEUED_CHANGES,
     };
-    use cayenchat_model::{NetworkId, Provenance};
+    use cayenchat_model::{
+        ConversationId, NativeMessageId, NetworkId, Provenance, ServicesAccount,
+    };
 
     use super::*;
     use crate::{Server, poll, snapshot_channel, subscribe};
@@ -472,10 +475,88 @@ mod tests {
         while last["conversations"][0]["topic"] != "new topic" {
             last = stream.next().unwrap();
         }
-        while last["conversations"][0]["members"][0] != "bob" {
+        while last["conversations"][0]["members"][0]["nickname"] != "bob" {
             last = stream.next().unwrap();
         }
         assert_eq!(texts(&last), ["hello", "one", "two", "three"]);
+    }
+
+    #[test]
+    fn a_stream_event_and_the_snapshot_body_publish_the_same_public_fields() {
+        let secrets = || {
+            let mut state = state();
+            let room = ConversationId(900);
+            state.private_conversation_with_id(NETWORK, "peer-secret", "carol", room);
+            let meta = MessageMeta {
+                native_id: NativeMessageId::new("native-secret"),
+                account: ServicesAccount::new("account-secret"),
+                ..MessageMeta::live()
+            };
+            state.append_conversation_message(
+                room,
+                "carol",
+                "hi",
+                Kind::Message,
+                meta,
+                Unread::Leave,
+            );
+            state
+        };
+        let body = crate::capture(&mut secrets(), |_| LABEL.to_owned())
+            .unwrap()
+            .encode()
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let (_host, server) = server(secrets());
+        let event = Stream::connect(&server).next().unwrap();
+        // Each host numbers its lines and times them itself.
+        let public = |mut json: serde_json::Value| {
+            for conversation in json["conversations"].as_array_mut().unwrap() {
+                for message in conversation["messages"].as_array_mut().unwrap() {
+                    let message = message.as_object_mut().unwrap();
+                    for own in ["sequence", "time", "ordered_at"] {
+                        assert!(message.remove(own).is_some(), "{own}");
+                    }
+                }
+            }
+            json.to_string()
+        };
+        let event = public(event);
+        assert_eq!(event, public(body));
+        assert!(event.contains("carol"));
+        for secret in ["secret", "private.server.invalid", "peer_key", "account"] {
+            assert!(!event.contains(secret), "{secret}");
+        }
+    }
+
+    #[test]
+    fn a_stream_over_the_size_cap_ends_without_an_event() {
+        let mut state = state();
+        // Control characters take six bytes each in JSON, in both of the
+        // sync's detail conversations.
+        let line = "\u{1}".repeat(1_024);
+        for _ in 0..500 {
+            say(&mut state, &line);
+        }
+        state.joined_channel(NETWORK, "#more");
+        for _ in 0..500 {
+            state.append_channel_message(
+                NETWORK,
+                "#more",
+                &line,
+                &line,
+                Kind::Message,
+                Provenance::Live,
+            );
+        }
+        assert!(
+            crate::capture(&mut state, |_| LABEL.to_owned())
+                .unwrap()
+                .encode()
+                .is_err()
+        );
+        let (_host, server) = server(state);
+        assert!(Stream::connect(&server).next().is_none());
     }
 
     #[test]
@@ -642,7 +723,7 @@ mod tests {
             .find(|conversation| conversation["name"] == "#late")
             .unwrap();
         assert_eq!(late["name"], "#late");
-        assert_eq!(late["members"][0], "bob");
+        assert_eq!(late["members"][0]["nickname"], "bob");
         assert_eq!(late["messages"].as_array().unwrap().len(), 1);
         host.run(|state| {
             state.append_channel_message(
