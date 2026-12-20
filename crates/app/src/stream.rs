@@ -28,7 +28,10 @@
 //! lines) are single functions in [`crate`]; the state and every replica
 //! call them, so the copies cannot drift.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::RandomState},
+    hash::{BuildHasher, Hasher},
+};
 
 use cayenchat_model::{
     Conversation, ConversationId, ConversationKind, Member, MemberChange, Message, NetworkId,
@@ -55,6 +58,28 @@ pub const MAX_SYNC_BYTES: usize = 8 << 20;
 /// subscription cannot be taken for the current one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SubscriptionId(pub(crate) u64);
+
+/// Names the scope of the IDs one [`AppState`](crate::AppState) assigns
+/// (networks, conversations, line sequences): every sync of that state says
+/// the same value, and another state, such as after a host restart, says
+/// another. A receiver holding IDs compares it before trusting them. It is
+/// random, names nothing else and grants nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdSpace(u64);
+
+impl IdSpace {
+    pub(crate) fn new() -> Self {
+        // The standard library's randomly keyed hasher, which also works in
+        // the browser build, where `app` runs too.
+        Self(RandomState::new().build_hasher().finish())
+    }
+}
+
+impl std::fmt::Display for IdSpace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}", self.0)
+    }
+}
 
 /// What a subscription follows beyond the networks and conversations, which
 /// it always gets in full (up to [`MAX_SYNC_CONVERSATIONS`]).
@@ -164,7 +189,7 @@ pub enum Item {
     /// The current values follow, up to [`Item::SyncEnd`].
     SyncBegin(SubscriptionId),
     Value(Value),
-    SyncEnd(Omitted),
+    SyncEnd(Omitted, IdSpace),
     Change(Change),
 }
 
@@ -351,7 +376,7 @@ impl Hub {
     ) {
         let incomplete = sync
             .iter()
-            .any(|item| matches!(item, Item::SyncEnd(omitted) if omitted.conversations > 0));
+            .any(|item| matches!(item, Item::SyncEnd(omitted, _) if omitted.conversations > 0));
         self.subscribers.insert(
             SubscriptionId(self.next),
             Subscriber {
@@ -618,8 +643,8 @@ impl SyncBuilder {
         true
     }
 
-    pub(crate) fn finish(mut self) -> Vec<Item> {
-        self.items.push(Item::SyncEnd(self.omitted));
+    pub(crate) fn finish(mut self, id_space: IdSpace) -> Vec<Item> {
+        self.items.push(Item::SyncEnd(self.omitted, id_space));
         self.items
     }
 }
@@ -632,6 +657,7 @@ pub struct ChatStateSync {
     latest_subscription: Option<SubscriptionId>,
     staging: Option<Box<ChatState>>,
     omitted: Omitted,
+    id_space: IdSpace,
     lagged: bool,
 }
 
@@ -657,10 +683,11 @@ impl ChatStateSync {
                 Some(staging) => staging.set(value),
                 None => chat.set(value),
             },
-            Item::SyncEnd(omitted) => {
+            Item::SyncEnd(omitted, id_space) => {
                 if let Some(staging) = self.staging.take() {
                     *chat = *staging;
                     self.omitted = omitted;
+                    self.id_space = id_space;
                 }
             }
             Item::Change(change) => {
@@ -720,6 +747,11 @@ impl ChatStateSync {
     /// whose sync omitted something is not complete.
     pub fn omitted(&self) -> Omitted {
         self.omitted
+    }
+
+    /// The scope of the IDs in the values of the last finished sync.
+    pub fn id_space(&self) -> IdSpace {
+        self.id_space
     }
 }
 
@@ -788,7 +820,7 @@ impl crate::AppState {
                 detail.insert(conversation);
             }
         }
-        let items = sync.finish();
+        let items = sync.finish(self.id_space);
         self.stream
             .open(included_networks, included_conversations, detail, items);
         Some(id)
@@ -1843,8 +1875,29 @@ mod tests {
                 status: ConnectionStatus::Online,
             })),
         );
-        replica.feed(current, Item::SyncEnd(Omitted::default()));
+        replica.feed(
+            current,
+            Item::SyncEnd(Omitted::default(), IdSpace::default()),
+        );
         assert!(replica.chat.networks().is_empty());
+    }
+
+    #[test]
+    fn every_sync_of_a_state_names_one_id_space_and_another_state_a_new_one() {
+        fn sync(state: &mut crate::AppState) -> IdSpace {
+            let id = state.subscribe(&Scope::default()).unwrap();
+            let mut replica = Receiver::default();
+            drain(state, id, &mut replica);
+            state.unsubscribe(id);
+            replica.sync.id_space()
+        }
+
+        let mut first = state();
+        let id_space = sync(&mut first);
+        first.set_status(NETWORK, ConnectionStatus::Online);
+        assert_eq!(sync(&mut first), id_space);
+        // The same configuration, and so the same IDs, for other things.
+        assert_ne!(sync(&mut state()), id_space);
     }
 
     #[test]
@@ -2009,7 +2062,7 @@ mod tests {
         for round in 0..64 {
             state.append_conversation_activity(CHANNEL, format!("line {round}"));
             for item in state.poll_subscription(id, 1).unwrap() {
-                ended |= matches!(item, Item::SyncEnd(_));
+                ended |= matches!(item, Item::SyncEnd(..));
                 // No change comes before the sync end.
                 assert!(ended || !matches!(item, Item::Change(_)));
                 replica.feed(id, item);
@@ -2038,7 +2091,7 @@ mod tests {
         );
         assert!(replica.sync.needs_resync());
         assert!(!replica.sync.is_syncing());
-        replica.feed(old, Item::SyncEnd(Omitted::default()));
+        replica.feed(old, Item::SyncEnd(Omitted::default(), IdSpace::default()));
         assert!(replica.chat.networks().is_empty());
 
         let current = SubscriptionId(1);
@@ -2052,7 +2105,10 @@ mod tests {
                 status: ConnectionStatus::Connecting,
             })),
         );
-        replica.feed(current, Item::SyncEnd(Omitted::default()));
+        replica.feed(
+            current,
+            Item::SyncEnd(Omitted::default(), IdSpace::default()),
+        );
         assert!(!replica.sync.needs_resync());
         assert_eq!(replica.chat.networks()[0].name, "network");
     }
@@ -2317,7 +2373,7 @@ mod tests {
         };
         let subscription = state.subscribe(&scope).unwrap();
         let items = state.poll_subscription(subscription, usize::MAX).unwrap();
-        let Some(Item::SyncEnd(omitted)) = items.last() else {
+        let Some(Item::SyncEnd(omitted, _)) = items.last() else {
             panic!("subscription sync must end");
         };
         assert_eq!(omitted.detail, 1);
