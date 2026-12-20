@@ -118,15 +118,16 @@ mod whois;
 mod window_layout;
 
 use cayenchat_app::{
-    AppState, Command, ConnectionStatus, GroupId, HeadingMarks, Kind, LineKey, LineKind,
-    MessageMeta, MoveTo, NetworkConfig, Parent, Selection,
+    AppState, Command, ConnectionStatus, GroupId, HeadingMarks, LineKey, LineKind, MessageMeta,
+    MoveTo, NetworkConfig, Parent, Selection,
     attachments::AttachmentFlow,
     commands::{Effect as CommandEffect, Refusal},
     lifecycle::{self, Sleep, Stop, Wake},
     notifications::{self, BurstLimiter, IncomingMessage, NotificationRules, Trigger},
     own_avatar::OwnAvatar,
-    timeline::TimelineLine,
 };
+#[cfg(test)]
+use cayenchat_app::{Kind, timeline::TimelineLine};
 use cayenchat_irc_core::{
     CaseMapping, ChannelActivityKind, Connection, ConnectionConfig, Event, HistoryMessage,
     MemberCommand, MessageReference, OpRegainStatus, RealNameFailure, WhoisInfo, WireDirection,
@@ -597,55 +598,6 @@ fn copied_log_line(time: Option<TimeOfDay>, prefix: &str, body: &str) -> String 
     match time {
         Some(time) => format!("{time} {prefix}{body}"),
         None => format!("{prefix}{body}"),
-    }
-}
-
-/// The kind of a received PRIVMSG or NOTICE and the text it shows: a
-/// PRIVMSG that is a CTCP ACTION (`/me`) is told apart here, once, and shown
-/// by its action text. A NOTICE is never an action.
-fn received_kind(text: &str, notice: bool) -> (Kind, &str) {
-    cayenchat_runtime::events::received_kind(text, notice)
-}
-
-impl ChatWindow {
-    /// Requested history lines as timeline items: found and highlighted like
-    /// live lines, but never news (no notification, unread or highlighted
-    /// mark). `channel` is whether they belong to a channel.
-    fn history_lines(
-        &self,
-        network: NetworkId,
-        channel: bool,
-        messages: Vec<HistoryMessage>,
-    ) -> Vec<TimelineLine> {
-        messages
-            .into_iter()
-            .map(|message| {
-                let (kind, shown) = received_kind(&message.text, message.notice);
-                let found = if kind.is_notice() {
-                    Found::default()
-                } else {
-                    self.find_mentions(network, &message.sender, shown)
-                };
-                let attention = self
-                    .notification_rules
-                    .attention(IncomingMessage {
-                        channel,
-                        notice: kind.is_notice(),
-                        from_self: self.is_own_nickname(network, &message.sender),
-                        mentioned: found.mentioned,
-                        keyword: found.keyword,
-                        replayed: true,
-                    })
-                    .is_some();
-                let action = kind.is_action().then(|| shown.to_owned());
-                cayenchat_runtime::events::history_timeline_line(
-                    message,
-                    action,
-                    found.ranges,
-                    attention,
-                )
-            })
-            .collect()
     }
 }
 
@@ -1903,18 +1855,6 @@ impl ChatWindow {
         }
     }
 
-    /// Whether `name` is a channel on `network`, by its server's
-    /// `CHANTYPES`.
-    fn is_channel(&self, network: NetworkId, name: &str) -> bool {
-        self.sessions
-            .get(&network)
-            .and_then(|session| session.irc.as_ref())
-            .map_or_else(
-                || valid_channel(name),
-                |connection| connection.is_channel(name),
-            )
-    }
-
     /// The settings spelling of channel `id` and the rule its saved entries
     /// are matched with. The spelling is the registered name or the joined
     /// one, whichever the Adapter's configured-name match resolves to `id`
@@ -2016,56 +1956,6 @@ impl ChatWindow {
             .map(|profile| profile.avatar_url.trim())
             .filter(|url| !url.is_empty());
         Some(url.map(Into::into))
-    }
-
-    /// Mentions of our nickname and keywords in an incoming message, looked
-    /// for in its text (the action's own text for a `/me`) without formatting
-    /// codes. Our own lines have none; where a line came from does not matter.
-    fn find_mentions(&self, network: NetworkId, sender: &str, body: &str) -> Found {
-        use cayenchat_irc_core::text::{mention_ranges, plain_ranges};
-
-        let mapping = self.state.name_rule(network);
-        if self.is_own_nickname(network, sender) {
-            return Found::default();
-        }
-        let own = self.own_nickname(network);
-        let keywords = &self.notification_rules.keywords;
-        let (mut mentioned, mut keyword) = (false, false);
-        let ranges = plain_ranges(body, |plain| {
-            let mut ranges = own
-                .map(|own| mention_ranges(mapping, plain, own))
-                .unwrap_or_default();
-            // A nickname inside a link is part of the address, not a mention.
-            if !ranges.is_empty() {
-                let links = cayenchat_app::links::find(plain);
-                // Both lists ascend, so one forward sweep suffices.
-                let mut next = 0;
-                ranges.retain(|range| {
-                    while next < links.len() && links[next].0.end <= range.start {
-                        next += 1;
-                    }
-                    links
-                        .get(next)
-                        .is_none_or(|(link, _)| range.end <= link.start)
-                });
-            }
-            // The excluded text is searched once for both kinds of match.
-            let excluded = &self.notification_rules.exclude_keywords;
-            let cuts = notifications::keyword_ranges(plain, excluded);
-            let ranges = notifications::ranges_outside(ranges, &cuts);
-            mentioned = !ranges.is_empty();
-            let matches = notifications::keyword_ranges_outside(plain, keywords, &cuts);
-            keyword = !matches.is_empty();
-            let mut ranges = ranges;
-            ranges.extend(matches);
-            ranges.sort_by_key(|range| range.start);
-            ranges
-        });
-        Found {
-            mentioned,
-            keyword,
-            ranges,
-        }
     }
 
     /// Shows a desktop notification of an incoming message the application

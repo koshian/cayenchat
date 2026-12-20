@@ -3755,7 +3755,9 @@ fn a_nickname_inside_a_link_is_not_a_mention(cx: &mut TestAppContext) {
             cx,
         );
         let found = |text: &str| {
-            let found = chat.find_mentions(NetworkId(1), "bob", text);
+            let found = chat
+                .incoming_context()
+                .find_mentions(NetworkId(1), "bob", text);
             let shown: Vec<_> = found
                 .ranges
                 .iter()
@@ -3813,7 +3815,9 @@ fn excluded_text_cancels_overlapping_mentions_and_keywords(cx: &mut TestAppConte
             cx,
         );
         let found = |text: &str| {
-            let found = chat.find_mentions(NetworkId(1), "bob", text);
+            let found = chat
+                .incoming_context()
+                .find_mentions(NetworkId(1), "bob", text);
             let shown: Vec<_> = found
                 .ranges
                 .iter()
@@ -5408,7 +5412,13 @@ fn nicknames_are_compared_under_the_networks_casemapping(cx: &mut TestAppContext
         let net = NetworkId(1);
         // RFC 1459 until the server says otherwise: `me{m}` is us.
         assert!(chat.is_own_nickname(net, "ME{M}"));
-        assert!(!chat.find_mentions(net, "bob", "hi me{m}").ranges.is_empty());
+        assert!(
+            !chat
+                .incoming_context()
+                .find_mentions(net, "bob", "hi me{m}")
+                .ranges
+                .is_empty()
+        );
         chat.handle_events(
             net,
             vec![Event::Connection(
@@ -5421,9 +5431,15 @@ fn nicknames_are_compared_under_the_networks_casemapping(cx: &mut TestAppContext
         // avatar key is not ours.
         assert!(chat.is_own_nickname(net, "ME[M]"));
         assert!(!chat.is_own_nickname(net, "me{m}"));
-        assert!(chat.find_mentions(net, "bob", "hi me{m}").ranges.is_empty());
+        assert!(
+            chat.incoming_context()
+                .find_mentions(net, "bob", "hi me{m}")
+                .ranges
+                .is_empty()
+        );
         assert!(
             !chat
+                .incoming_context()
                 .find_mentions(net, "me{m}", "hi me[m]")
                 .ranges
                 .is_empty()
