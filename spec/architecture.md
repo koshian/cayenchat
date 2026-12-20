@@ -1058,7 +1058,10 @@ jump emphasis and the row caches, `CombinedLog` its list and rows. A change of
 that state (a selection drag, a hover, the emphasis fading, a finished preview,
 a scroll) notifies only that view, so the other panes stay cached. The window
 still supplies the messages, settings, translation state and preview cache.
-The channel log prepares inputs for one visible row at a time. Its message
+The channel log prepares inputs for one visible row at a time. A list callback
+checks its selection, log revision and leading status row before borrowing a
+message and its predecessor from `ChatState`. Server logs stay local and use
+the last sequence as their revision. A stale callback draws no row. Its message
 and server row renderers borrow the message without receiving the window.
 Only the row being revealed reports a painted position to the search bar.
 The channel log maps search ranges through URL shortening and character
