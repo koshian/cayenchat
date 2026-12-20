@@ -2224,6 +2224,22 @@ impl AppState {
                         *sequence = to;
                     }
                 }
+                // The conversation keeps its places in the list and fills
+                // them oldest first again; other conversations do not move.
+                let mut sequences: Vec<u64> = state
+                    .attention
+                    .iter()
+                    .filter(|(conversation, _)| *conversation == id)
+                    .map(|&(_, sequence)| sequence)
+                    .collect();
+                sequences.sort_unstable();
+                let places = state
+                    .attention
+                    .iter_mut()
+                    .filter(|(conversation, _)| *conversation == id);
+                for ((_, place), sequence) in places.zip(sequences) {
+                    *place = sequence;
+                }
             }
             self.chat.changed_conversation(position);
         }

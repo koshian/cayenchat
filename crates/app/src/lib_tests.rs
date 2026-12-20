@@ -3312,6 +3312,41 @@ fn notified_history_lines_follow_their_line_when_the_block_is_ordered() {
 }
 
 #[test]
+fn several_notified_lines_of_a_page_are_visited_in_the_order_shown() {
+    let visit = |state: &mut AppState| {
+        let (id, sequence) = jump(state).expect("a notified line");
+        let messages = &state.conversation(id).unwrap().messages;
+        let line = messages.iter().find(|m| m.sequence == sequence);
+        line.expect("the line is held").text.clone()
+    };
+    // Nothing visited before the page ends, or one line of it.
+    for early in [0, 1] {
+        let (mut state, _network, id) = paging_channel();
+        notified(&mut state, "#b", "b1");
+        let request = state.request_older_history(id).expect("a page").request;
+        for millis in [300, 100, 200] {
+            let msgid = format!("m{millis}");
+            let mut older = line(&millis.to_string(), Some(millis), Some(&msgid));
+            older.attention = true;
+            assert!(state.push_older_history_line(id, request, older));
+        }
+        notified(&mut state, "#b", "b2");
+        let mut visited: Vec<String> = (0..early * 2).map(|_| visit(&mut state)).collect();
+        state.finish_older_history(id, request, false);
+        while state.has_attention() {
+            visited.push(visit(&mut state));
+        }
+        let expected = if early == 0 {
+            ["b1", "100", "200", "300", "b2"]
+        } else {
+            // "300" was visited as it arrived, and is not visited again.
+            ["b1", "300", "100", "200", "b2"]
+        };
+        assert_eq!(visited, expected);
+    }
+}
+
+#[test]
 fn lines_are_ordered_by_source_time_but_never_after_their_receipt() {
     let mut state = live_state("irc.example".into(), vec!["#a".into()]);
     let network = NetworkId(1);
