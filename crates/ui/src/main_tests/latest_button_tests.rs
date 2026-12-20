@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{ChatWindow, Worker, themed_bindings};
-use cayenchat_app::Kind;
+use crate::log_view::ChannelLogEvent;
+use cayenchat_app::{Kind, Selection};
 use cayenchat_irc_core::Event;
 use cayenchat_model::{NetworkId, Provenance};
 use cayenchat_storage::ChannelNumberModifier;
@@ -206,6 +207,61 @@ fn a_dialog_keeps_the_shortcut_from_moving_the_log(cx: &mut TestAppContext) {
     draw(cx);
     assert!(behind(&chat, cx), "the log stayed where it was");
     assert!(button_shown(&chat, cx));
+
+    // What the button sends is turned away too.
+    press_button(
+        &chat,
+        chat.read_with(cx, |chat, _| chat.state.selection()),
+        cx,
+    );
+    assert!(behind(&chat, cx));
+}
+
+/// Sends what the button drawn for `source` sends when clicked.
+fn press_button(chat: &Entity<ChatWindow>, source: Selection, cx: &mut VisualTestContext) {
+    let log = chat.read_with(cx, |chat, _| chat.channel_log.clone());
+    log.update(cx, |_, cx| cx.emit(ChannelLogEvent::ScrollToLatest(source)));
+    draw(cx);
+}
+
+#[gpui::test]
+fn a_button_drawn_before_a_switch_leaves_both_logs_alone(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx, 200);
+    scroll_to_top(&chat, cx);
+    let old = chat.read_with(cx, |chat, _| chat.state.selection());
+    // The server log, long enough to be behind from its top.
+    chat.update(cx, |chat, cx| {
+        for n in 0..200 {
+            chat.state
+                .append_server_message(NetworkId(1), format!("notice {n}"));
+        }
+        chat.state
+            .dispatch(cayenchat_app::Command::SelectServer(NetworkId(1)));
+        cx.notify();
+    });
+    draw(cx);
+    scroll_to_top(&chat, cx);
+    assert!(behind(&chat, cx));
+
+    press_button(&chat, old, cx);
+    assert!(behind(&chat, cx), "the log now shown stayed");
+    chat.read_with(cx, |chat, cx| {
+        assert!(chat.channel_log.read(cx).lists[&old].is_behind_latest());
+    });
+
+    // The server log's own button works, and it follows new lines again.
+    let center = cx.debug_bounds("scroll-to-latest").unwrap().center();
+    cx.simulate_click(center, gpui::Modifiers::default());
+    draw(cx);
+    assert!(!behind(&chat, cx));
+    chat.update(cx, |chat, cx| {
+        chat.state
+            .append_server_message(NetworkId(1), "newest".into());
+        cx.notify();
+    });
+    draw(cx);
+    assert!(!behind(&chat, cx));
+    assert!(!button_shown(&chat, cx));
 }
 
 #[gpui::test]
