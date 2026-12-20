@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Translating a received message on request (#1162, experimental).
 //!
-//! [`Translations`] is the window's whole state for it and knows nothing of
-//! GPUI: which message has a translation, whether it is running, shown or
-//! failed. A translation belongs to its message (the conversation and the
-//! message's sequence, which is never reused) and lives only while the window
-//! does; it is never written to the log, sent, or searched.
+//! [`Translations`] holds the settings and translator. The channel log owns
+//! the bounded [`ReceivedTranslations`] shown in its rows. A translation is
+//! keyed by conversation and message sequence and lasts only for the session.
+//! It is never written to the log, sent, or searched.
 //!
 //! What starts, stops and replaces a request is decided here, by the message
 //! it belongs to. A request that comes back is applied only to the entry that
@@ -179,7 +178,6 @@ pub(crate) struct Translations {
     /// whether it exists yet or not, so every use follows it.
     device: TranslationDevice,
     translator: Option<Arc<Translator>>,
-    received: ReceivedTranslations,
     /// What the main window knows of the daemon's default model and device
     /// (D131), which it reads when it is brought to the front.
     service: Shared,
@@ -198,7 +196,6 @@ impl Translations {
             server: None,
             device: TranslationDevice::default(),
             translator: None,
-            received: ReceivedTranslations::new(),
             service: Shared::default(),
         }
     }
@@ -327,7 +324,11 @@ impl Translations {
     /// Applies the switch. Turning it off cancels everything, forgets the
     /// translations and releases the model. Returns the messages whose rows
     /// changed.
-    pub(crate) fn set_enabled(&mut self, enabled: bool) -> Vec<Key> {
+    pub(crate) fn set_enabled(
+        &mut self,
+        enabled: bool,
+        received: &mut ReceivedTranslations,
+    ) -> Vec<Key> {
         if self.enabled == enabled {
             return Vec::new();
         }
@@ -335,7 +336,8 @@ impl Translations {
         if enabled {
             return Vec::new();
         }
-        self.clear()
+        self.translator = None;
+        received.clear()
     }
 
     /// Notes which model files are there. Losing a model ends the requests
@@ -374,13 +376,6 @@ impl Translations {
         }
     }
 
-    fn clear(&mut self) -> Vec<Key> {
-        // Dropping the translator tells what still waits in it and ends the
-        // thread, which frees the model once the running request stops.
-        self.translator = None;
-        self.received.clear()
-    }
-
     /// The translator, made on first use by `make` for the backend of the
     /// settings (`None` is the local model). The one translator serves every
     /// use in CayenChat (received messages and translate and send), so a model
@@ -399,47 +394,6 @@ impl Translations {
             self.translator = Some(Arc::new(translator));
         }
         self.translator.clone()
-    }
-
-    /// What the row of `key` shows, if anything.
-    pub(crate) fn view(&self, key: Key) -> Option<View<'_>> {
-        self.received.view(key)
-    }
-
-    /// The button or menu item of the message `key`. The messages whose rows
-    /// changed (the entry, and the oldest one when the bound was reached) are
-    /// added to `changed`.
-    pub(crate) fn press(&mut self, key: Key, changed: &mut Vec<Key>) -> Pressed {
-        self.received.press(key, changed)
-    }
-
-    /// Removes the translation of `key` (the × of the row), cancelling it if
-    /// it runs. Returns whether there was one.
-    pub(crate) fn remove(&mut self, key: Key) -> bool {
-        self.received.remove(key)
-    }
-
-    /// Applies the result of the request made with `token`. Only the entry
-    /// that still waits for that request takes it; anything else (cancelled,
-    /// pressed again, removed) is dropped. Returns whether the row changed.
-    pub(crate) fn finish(
-        &mut self,
-        key: Key,
-        token: &CancelToken,
-        result: Result<String, Error>,
-    ) -> bool {
-        self.received.finish(key, token, result)
-    }
-
-    /// Ends the translations of conversations that are gone. Returns nothing
-    /// to redraw: their rows are gone with them.
-    pub(crate) fn forget_conversations(&mut self, removed: &[ConversationId]) {
-        self.received.forget_conversations(removed);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.received.len()
     }
 }
 
@@ -540,7 +494,10 @@ impl ChatWindow {
         settings: &Experimental,
         cx: &mut Context<Self>,
     ) {
-        let changed = self.translation.set_enabled(settings.translation);
+        let changed = self.channel_log.update(cx, |log, _| {
+            self.translation
+                .set_enabled(settings.translation, &mut log.translations)
+        });
         let language = |target| match target {
             TranslationTarget::Japanese => Language::Japanese,
             TranslationTarget::English => Language::English,
@@ -697,7 +654,10 @@ impl ChatWindow {
         };
         let key = (id, sequence);
         let mut changed = Vec::new();
-        if let Pressed::Start(token) = self.translation.press(key, &mut changed) {
+        let pressed = self
+            .channel_log
+            .update(cx, |log, _| log.translations.press(key, &mut changed));
+        if let Pressed::Start(token) = pressed {
             self.start_translation(key, text, token, cx);
         }
         self.redraw_translations(&changed, cx);
@@ -752,14 +712,20 @@ impl ChatWindow {
         if let Err(Error::Engine(detail)) = &result {
             log::warn!("translation failed: {detail}");
         }
-        if self.translation.finish(key, token, result) {
+        if self
+            .channel_log
+            .update(cx, |log, _| log.translations.finish(key, token, result))
+        {
             self.redraw_translations(&[key], cx);
         }
     }
 
     /// The cross of a translated row.
     pub(crate) fn remove_translation(&mut self, key: Key, cx: &mut Context<Self>) {
-        if self.translation.remove(key) {
+        if self
+            .channel_log
+            .update(cx, |log, _| log.translations.remove(key))
+        {
             self.redraw_translations(&[key], cx);
         }
     }
@@ -868,7 +834,7 @@ impl ChannelLog {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: it would bring GPUI's `test` attribute in.
-    use super::{Failure, Key, MAX_ENTRIES, Pressed, Translations, View};
+    use super::{Failure, Key, MAX_ENTRIES, Pressed, ReceivedTranslations, Translations, View};
     use cayenchat_model::ConversationId;
     use cayenchat_translate::{CancelToken, Error};
 
@@ -876,7 +842,7 @@ mod tests {
         (ConversationId(1), sequence)
     }
 
-    fn started(translations: &mut Translations, key: Key) -> CancelToken {
+    fn started(translations: &mut ReceivedTranslations, key: Key) -> CancelToken {
         match translations.press(key, &mut Vec::new()) {
             Pressed::Start(token) => token,
             other => panic!("expected a start, got {other:?}"),
@@ -885,7 +851,7 @@ mod tests {
 
     #[test]
     fn a_result_is_shown_and_pressing_again_toggles_it() {
-        let mut t = Translations::new();
+        let mut t = ReceivedTranslations::new();
         let token = started(&mut t, key(1));
         assert!(matches!(t.view(key(1)), Some(View::Pending)));
         assert!(t.finish(key(1), &token, Ok("出ました".into())));
@@ -898,7 +864,7 @@ mod tests {
 
     #[test]
     fn pressing_a_running_translation_cancels_it_and_a_late_result_is_dropped() {
-        let mut t = Translations::new();
+        let mut t = ReceivedTranslations::new();
         let token = started(&mut t, key(1));
         assert!(matches!(
             t.press(key(1), &mut Vec::new()),
@@ -916,7 +882,7 @@ mod tests {
 
     #[test]
     fn the_cross_removes_and_cancels() {
-        let mut t = Translations::new();
+        let mut t = ReceivedTranslations::new();
         let token = started(&mut t, key(1));
         assert!(t.remove(key(1)));
         assert!(token.is_cancelled());
@@ -926,7 +892,7 @@ mod tests {
 
     #[test]
     fn a_failure_is_shown_and_pressing_retries() {
-        let mut t = Translations::new();
+        let mut t = ReceivedTranslations::new();
         let token = started(&mut t, key(1));
         assert!(t.finish(key(1), &token, Err(Error::Busy)));
         assert!(matches!(t.view(key(1)), Some(View::Failed(Failure::Busy))));
@@ -938,7 +904,7 @@ mod tests {
 
     #[test]
     fn closed_conversations_cancel_their_translations() {
-        let mut t = Translations::new();
+        let mut t = ReceivedTranslations::new();
         let a = started(&mut t, (ConversationId(1), 1));
         let b = started(&mut t, (ConversationId(2), 2));
         t.forget_conversations(&[ConversationId(1)]);
@@ -949,7 +915,7 @@ mod tests {
 
     #[test]
     fn the_bound_drops_the_oldest_and_reports_its_row() {
-        let mut t = Translations::new();
+        let mut t = ReceivedTranslations::new();
         for sequence in 0..MAX_ENTRIES as u64 {
             started(&mut t, key(sequence));
         }
@@ -963,10 +929,11 @@ mod tests {
 
     #[test]
     fn turning_it_off_cancels_everything() {
-        let mut t = Translations::new();
-        t.set_enabled(true);
+        let mut t = ReceivedTranslations::new();
+        let mut settings = Translations::new();
+        settings.set_enabled(true, &mut t);
         let token = started(&mut t, key(1));
-        let changed = t.set_enabled(false);
+        let changed = settings.set_enabled(false, &mut t);
         assert!(token.is_cancelled());
         assert_eq!(changed, vec![key(1)]);
         assert_eq!(t.len(), 0);

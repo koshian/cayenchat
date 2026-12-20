@@ -716,10 +716,12 @@ fn wait_for_translation(
 ) -> Result<String, crate::translation::Failure> {
     for _ in 0..1000 {
         cx.run_until_parked();
-        let row = chat.read_with(cx, |chat, _| match chat.translation.view(key) {
-            Some(crate::translation::View::Text(text)) => Some(Ok(text.to_owned())),
-            Some(crate::translation::View::Failed(failure)) => Some(Err(failure)),
-            _ => None,
+        let row = chat.read_with(cx, |chat, cx| {
+            match chat.channel_log.read(cx).translations.view(key) {
+                Some(crate::translation::View::Text(text)) => Some(Ok(text.to_owned())),
+                Some(crate::translation::View::Failed(failure)) => Some(Err(failure)),
+                _ => None,
+            }
         });
         if let Some(row) = row {
             return row;
@@ -749,13 +751,21 @@ fn log_translation_clicks_target_the_drawn_message(cx: &mut TestAppContext) {
         .expect("translation button");
     cx.simulate_click(button.center(), gpui::Modifiers::none());
     wait_for_translation(&chat, second, cx).unwrap();
-    assert!(chat.read_with(cx, |chat, _| chat.translation.view(first).is_none()));
+    assert!(chat.read_with(cx, |chat, cx| {
+        chat.channel_log.read(cx).translations.view(first).is_none()
+    }));
     let close = cx
         .debug_bounds("translation-close-1")
         .expect("close button");
     cx.simulate_click(close.center(), gpui::Modifiers::none());
     cx.run_until_parked();
-    assert!(chat.read_with(cx, |chat, _| chat.translation.view(second).is_none()));
+    assert!(chat.read_with(cx, |chat, cx| {
+        chat.channel_log
+            .read(cx)
+            .translations
+            .view(second)
+            .is_none()
+    }));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 

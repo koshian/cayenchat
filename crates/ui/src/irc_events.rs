@@ -446,13 +446,15 @@ impl ChatWindow {
             }
             E::AvatarMoved { from, to } => app::Event::AvatarMoved { from, to },
             E::AvatarsReset => {
-                self.avatar_lookups.set_metadata(network, false);
+                self.avatar_lookups
+                    .update(cx, |lookups, _| lookups.set_metadata(network, false));
                 self.update_own_avatar(network, OwnAvatar::capability_lost);
                 app::Event::AvatarsReset
             }
             // Our own avatar: shown on the IRCv3 settings tab only.
             E::MetadataReady => {
-                self.avatar_lookups.set_metadata(network, true);
+                self.avatar_lookups
+                    .update(cx, |lookups, _| lookups.set_metadata(network, true));
                 self.update_own_avatar(network, OwnAvatar::set_ready);
                 return None;
             }
