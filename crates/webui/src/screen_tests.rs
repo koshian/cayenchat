@@ -158,6 +158,45 @@ fn long_member_names_use_one_row_and_the_roster_stays_virtual(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn the_virtual_tree_follows_a_channel_only_in_its_id_scope(cx: &mut TestAppContext) {
+    let body = |scope: &str, first: u32| {
+        let channels: Vec<_> = (first..=500)
+            .map(|id| super::tests::channel(ConversationId(id), &[]))
+            .collect();
+        super::tests::body(scope, &channels.join(","))
+    };
+    let (chat, cx) = show(cx, &body("one", 1));
+    bounds(cx, "conversation-1");
+    assert!(cx.debug_bounds("conversation-500").is_none());
+    chat.update(cx, |chat, cx| {
+        assert_eq!(chat.tree.state.item_count(), 501);
+        // A server and a conversation can have the same number.
+        assert!(matches!(chat.tree.key_at(0), Some(TreeKey::Server(7))));
+        assert!(matches!(chat.tree.key_at(7), Some(TreeKey::Channel(7))));
+        chat.tree.state.scroll_to(ListOffset {
+            item_ix: 200,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let first = bounds(cx, "conversation-200");
+    let pane = bounds(cx, "pane-tree");
+    assert_eq!(first.top(), pane.top());
+    update(&chat, cx, &body("one", 10));
+    let kept = bounds(cx, "conversation-200");
+    assert_eq!(kept.top(), first.top());
+    cx.simulate_click(kept.center(), Modifiers::none());
+    cx.run_until_parked();
+    chat.read_with(cx, |chat, _| {
+        assert_eq!(chat.selected_conversation, Some(ConversationId(200)));
+    });
+    update(&chat, cx, &body("two", 1));
+    bounds(cx, "conversation-1");
+    assert!(cx.debug_bounds("conversation-200").is_none());
+}
+
+#[gpui::test]
 fn small_windows_keep_all_four_panes(cx: &mut TestAppContext) {
     let body = get_snapshot(&mut host_state());
     let (_, cx) = cx.add_window_view(|_, _| BrowserChat::from_json(&body));
