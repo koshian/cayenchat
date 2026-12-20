@@ -1128,10 +1128,12 @@ chat window.
 The member list is its own `MemberList` entity (#1509, `ui` `member_list.rs`):
 it owns the virtual list's scroll position, the chosen members and the member
 context menu (the popup itself is drawn by the chat window, above the panes).
-The roster, names, rank marks and avatars stay app and window state: rows are
-built in the chat window's context. Its `MemberData` compares the selected
-conversation and its member revision, a member-list avatar revision, a private
-peer's display name, own nickname, name rule, avatar setting and appearance.
+The list builds its own rows. The window supplies `MemberData` with the
+selection, conversation and member revision, private peer's display name,
+own nickname, name rule, avatar setting and appearance. The list borrows
+these inputs for comparison and keeps an owned copy only when it draws.
+It also checks its own selection and avatar revisions and whether its menu
+is open.
 `AppState` advances a conversation's member revision only when its roster
 changes. The avatar revision advances only for avatar metadata or reset/move
 events affecting a member in the selected roster; ordinary events do not scan
