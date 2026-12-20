@@ -213,6 +213,22 @@ impl UserLog {
         lookup
     }
 
+    pub(crate) fn avatar_request(
+        &self,
+        network: NetworkId,
+        nickname: &str,
+        avatar: &str,
+        state: &cayenchat_app::AppState,
+    ) -> Option<ImageRequest> {
+        let key = cayenchat_irc_core::text::nickname_key(state.name_rule(network), nickname);
+        let own = state.is_own_nickname(network, nickname);
+        let log = self.image_log(network, &key, avatar, own)?;
+        Some(ImageRequest {
+            log,
+            requested: SystemTime::now(),
+        })
+    }
+
     fn image_log(
         &self,
         network: NetworkId,
@@ -567,10 +583,9 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         let key = self.avatar_key(network, nickname, cx);
-        if self
-            .avatar_lookups
-            .step(network, &key, route, step, SystemTime::now())
-        {
+        if self.avatar_lookups.update(cx, |lookups, _| {
+            lookups.step(network, &key, route, step, SystemTime::now())
+        }) {
             self.refresh_diagnosis(network, nickname, cx);
         }
     }
@@ -581,10 +596,11 @@ impl ChatWindow {
         nickname: &str,
         route: Route,
         url: Option<&str>,
-        cx: &App,
+        cx: &mut App,
     ) {
         let key = self.avatar_key(network, nickname, cx);
-        self.avatar_lookups.answered(network, &key, route, url);
+        self.avatar_lookups
+            .update(cx, |lookups, _| lookups.answered(network, &key, route, url));
     }
 
     pub(crate) fn note_avatar_rename(
@@ -598,26 +614,13 @@ impl ChatWindow {
             self.avatar_key(network, from, cx),
             self.avatar_key(network, to, cx),
         );
-        if self.avatar_lookups.renamed(network, &old, &new) {
+        if self
+            .avatar_lookups
+            .update(cx, |lookups, _| lookups.renamed(network, &old, &new))
+        {
             self.refresh_diagnosis(network, from, cx);
             self.refresh_diagnosis(network, to, cx);
         }
-    }
-
-    pub(crate) fn avatar_request(
-        &self,
-        network: NetworkId,
-        nickname: &str,
-        avatar: &str,
-        state: &cayenchat_app::AppState,
-    ) -> Option<ImageRequest> {
-        let key = cayenchat_irc_core::text::nickname_key(state.name_rule(network), nickname);
-        let own = state.is_own_nickname(network, nickname);
-        let log = self.avatar_lookups.image_log(network, &key, avatar, own)?;
-        Some(ImageRequest {
-            log,
-            requested: SystemTime::now(),
-        })
     }
 
     /// The avatar reference a WHOIS window of `nickname` draws, and whether
@@ -651,7 +654,8 @@ impl ChatWindow {
     ) -> Diagnosis {
         let (avatar, own) = self.whois_avatar(network, nickname, cx);
         let key = self.avatar_key(network, nickname, cx);
-        let record = self.avatar_lookups.get(network, &key).filter(|_| !own);
+        let lookups = self.avatar_lookups.read(cx);
+        let record = lookups.get(network, &key).filter(|_| !own);
         let route = record
             .zip(avatar.as_deref())
             .and_then(|(record, avatar)| record.gave(avatar));
@@ -661,7 +665,7 @@ impl ChatWindow {
                 self.avatars
                     .image_report(avatar.as_deref(), self.avatars_shown(network), pixels);
             if let Some(avatar) = avatar.as_deref()
-                && let Some(log) = self.avatar_lookups.image_log(network, &key, avatar, own)
+                && let Some(log) = lookups.image_log(network, &key, avatar, own)
                 && let Some(image) = log.borrow().as_ref()
                 && policy::avatar_url(avatar, avatars::ORIGINAL_PIXELS).as_ref()
                     == Some(&image.source)
@@ -682,7 +686,7 @@ impl ChatWindow {
         };
         Diagnosis {
             own,
-            enabled: self.avatar_lookups.metadata(network) || self.peer_avatars_on(network),
+            enabled: lookups.metadata(network) || self.peer_avatars_on(network),
             has_url,
             route,
             lookups: record.map(UserRecord::lookups).unwrap_or_default(),

@@ -1071,9 +1071,14 @@ jump emphasis and the row caches, `CombinedLog` its list and rows. A change of
 that state (a selection drag, a hover, the emphasis fading, a finished preview,
 a scroll) notifies only that view, so the other panes stay cached. The channel
 log reads the selection and messages directly from the shared entity both
-when synchronizing the list and when resolving a visible row. The window
-still supplies search hits, settings, translation state and shared media
-services. The combined log still gets its messages through the window.
+when synchronizing the list and when resolving a visible row. At the start
+of a draw, `ChannelDraw` takes the display settings, status label, localizer,
+search highlights and avatar preferences from the window. The search bar
+shares its compiled query and reveal target. Each virtual row computes only
+its own matches. The channel log owns the bounded `ReceivedTranslations`
+and reads results by conversation and sequence. The window coordinates
+translation settings, requests and cancellation. The combined log still
+gets its messages through the window.
 The window resolves the channel log's appearance (the channel's own colors
 over the theme, fonts, row options) and its wallpaper once per draw of the log
 (`channel_log_style`); the rows, the background and the filler below a short
@@ -1088,9 +1093,11 @@ Only the row being revealed reports a painted position to the search bar.
 The channel log maps search ranges through URL shortening and character
 reference decoding before adding the sender prefix for that measurement.
 
-The channel log and member list read the window while building rows. They
-share one `avatars::AvatarRows` with it for thumbnail lookup, default icons
-and texture release. Each pane reports its redraw directly to that cache.
+The channel log builds virtual rows without reading `ChatWindow`. The member
+list still reads the window. Both panes and the host use the same
+`Entity<avatar_diagnostics::UserLog>` for tracking avatar requests and
+`avatars::AvatarRows` for thumbnail lookup, default icons and texture
+release. Each pane reports its redraw directly to that cache.
 When a row makes the queue nonempty the pane emits `avatars::Queued` after
 the read ends. The window starts loads under the shared media limit and
 owns the original downloads, WHOIS diagnostics and retry timer.

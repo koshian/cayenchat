@@ -240,6 +240,7 @@ impl MemberList {
         let conversation = channel.id;
         let mapping = state.name_rule(network);
         let avatars_shown = host.avatars_shown(network);
+        let log = host.avatar_lookups.read(cx);
 
         let queued = self.avatars.queued();
         let rows =
@@ -283,7 +284,7 @@ impl MemberList {
                             row.flex().items_center().gap_1().child(
                                 self.avatars.slot(
                                     avatar.as_deref().filter(|_| track_avatar_inputs).and_then(
-                                        |url| host.avatar_request(network, &nickname, url, state),
+                                        |url| log.avatar_request(network, &nickname, url, state),
                                     ),
                                     avatar.as_deref(),
                                     &nickname,

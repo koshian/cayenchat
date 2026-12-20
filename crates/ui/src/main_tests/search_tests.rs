@@ -188,7 +188,7 @@ fn a_changed_or_empty_term_updates_the_hits_and_clears_them(cx: &mut TestAppCont
     settle(cx);
     assert_eq!(search_state(&chat, cx), (0, None, String::new()));
     chat.read_with(cx, |chat, _| {
-        assert!(chat.line_search("needle", 0).ranges.is_empty());
+        assert!(chat.log_highlights().line("needle", 0).ranges.is_empty());
     });
 }
 
@@ -219,7 +219,7 @@ fn all_scope_moves_to_hits_in_other_conversations(cx: &mut TestAppContext) {
     // The matches are drawn in whichever log is shown.
     chat.read_with(cx, |chat, _| {
         let sequence = chat.search.as_ref().unwrap().current().unwrap().sequence;
-        let line = chat.line_search("a Needle Needle", sequence);
+        let line = chat.log_highlights().line("a Needle Needle", sequence);
         assert_eq!(line.ranges, vec![2..8, 9..15]);
         assert!(line.current);
     });
@@ -243,7 +243,7 @@ fn escape_closes_the_bar_and_returns_focus_to_the_draft(cx: &mut TestAppContext)
                 "the keyword never reached the draft"
             );
             // A closed search draws no highlights.
-            assert!(chat.line_search("needle", 0).ranges.is_empty());
+            assert!(chat.log_highlights().line("needle", 0).ranges.is_empty());
         });
     });
 }

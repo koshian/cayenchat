@@ -962,7 +962,7 @@ struct ChatWindow {
     /// User avatar images for the channel log and member list (application-wide).
     avatars: avatars::Avatars,
     /// How asking for users' avatars went, for their WHOIS windows.
-    avatar_lookups: avatar_diagnostics::UserLog,
+    avatar_lookups: Entity<avatar_diagnostics::UserLog>,
     /// Whether the chat window has keyboard focus; messages in the selected
     /// conversation of a focused window are already visible.
     window_active: bool,
@@ -1492,7 +1492,7 @@ impl ChatWindow {
             translucent_seen: false,
             window_compositing: true,
             whois_windows: HashMap::new(),
-            avatar_lookups: avatar_diagnostics::UserLog::default(),
+            avatar_lookups: cx.new(|_| avatar_diagnostics::UserLog::default()),
             whois_replies: Vec::new(),
             debug_enabled: saved.connection_diagnostics,
             conversation_logs: conversation_log::ConversationLogs::new(
@@ -2389,7 +2389,8 @@ impl ChatWindow {
             self.channel_log
                 .update(cx, |log, _| log.forget(Selection::Server(id)));
             self.whois_windows.retain(|(network, _), _| *network != id);
-            self.avatar_lookups.clear(id);
+            self.avatar_lookups
+                .update(cx, |lookups, _| lookups.clear(id));
             self.nick_prompts.retain(|prompt| prompt.network != id);
             self.key_prompts.retain(|prompt| prompt.network != id);
             self.credential_prompts
@@ -2553,7 +2554,8 @@ impl ChatWindow {
         session.close();
         session.lifecycle.connect_anew();
         // What the last connection asked says nothing about this one.
-        self.avatar_lookups.clear(network);
+        self.avatar_lookups
+            .update(cx, |lookups, _| lookups.clear(network));
         // CTCP AVATAR pictures remembered by mask outlive connections of
         // the same network (D058).
         if let Some(previous) = &session.active_config {
@@ -3388,7 +3390,12 @@ impl ChatWindow {
                             None,
                             &avatar,
                             pixels,
-                            self.avatar_request(network, &nickname, &avatar, self.state.read(cx)),
+                            self.avatar_lookups.read(cx).avatar_request(
+                                network,
+                                &nickname,
+                                &avatar,
+                                self.state.read(cx),
+                            ),
                         )
                     })
                     .unwrap_or(avatars::Shown::None);

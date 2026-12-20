@@ -4,8 +4,8 @@
 //! Each owns what only its log needs: the scroll positions, the rows, the
 //! text selection, the hover and the jump emphasis. A change of that state
 //! redraws that log alone. [`ChannelLog`] borrows messages directly from the
-//! shared [`AppState`]. It reads [`ChatWindow`] for row decorations such as
-//! search hits and translations. Its row renderers share the preview and
+//! shared [`AppState`]. It reads [`ChatWindow`] once per draw for settings
+//! and search highlights. Its row renderers share the preview and
 //! avatar caches with the host and emit events for loads and user actions.
 //! The host resolves the channel log's appearance and wallpaper once per draw
 //! ([`LogStyle`]); its rows do not read them from the window.
@@ -184,6 +184,59 @@ impl ChannelData {
             auto_phrase: chat.auto_phrase,
             menu_open: chat.log_menu.is_some(),
             wallpaper: chat.wallpapers.channel_log.image_id(),
+        }
+    }
+}
+
+/// Host inputs shared by the virtual rows of one draw. Content, translation
+/// results and avatar diagnostics are read live when a row is requested.
+struct ChannelDraw {
+    rows: ChannelRows,
+    style: LogStyle,
+    i18n: Localizer,
+    status: SharedString,
+    highlights: log_search::Highlights,
+    translation_ready: bool,
+    auto_phrase: bool,
+    menu_open: bool,
+    avatars: Option<Entity<avatar_diagnostics::UserLog>>,
+    own_avatar: Option<Arc<str>>,
+}
+
+impl ChannelDraw {
+    fn new(chat: &ChatWindow, data: &ChannelData, theme: Theme, cx: &App) -> Self {
+        let state = chat.state.read(cx);
+        let status = if !data.rows.status {
+            SharedString::default()
+        } else if state.selected_network().is_some() {
+            chat.status_text(data.status.as_ref()).into()
+        } else {
+            format!(
+                "{} — {}",
+                chat.i18n.text(Key::NoServers),
+                chat.i18n.text(Key::NoServersHint)
+            )
+            .into()
+        };
+        let network = state
+            .selected_channel()
+            .map(|channel| channel.network)
+            .filter(|&network| chat.avatars_shown(network));
+        let own_avatar = network.and_then(|network| {
+            let nickname = data.own_nickname.as_deref()?;
+            chat.own_avatar_for(network, nickname, state).flatten()
+        });
+        Self {
+            rows: data.rows,
+            style: chat.channel_log_style(theme, cx),
+            i18n: chat.i18n.clone(),
+            status,
+            highlights: chat.log_highlights(),
+            translation_ready: chat.translation.ready(),
+            auto_phrase: data.auto_phrase,
+            menu_open: data.menu_open,
+            avatars: network.map(|_| chat.avatar_lookups.clone()),
+            own_avatar,
         }
     }
 }
@@ -556,8 +609,7 @@ impl ChannelLog {
 
     fn row(
         &mut self,
-        rows: ChannelRows,
-        style: &LogStyle,
+        draw: &ChannelDraw,
         row: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -569,21 +621,31 @@ impl ChannelLog {
         let queued = self.previews.queued();
         let avatars_queued = self.avatars.queued();
         let state = self.state.read(cx);
-        let Some(line) = rows.resolve(state.chat(), state.selection(), server_lines(state), row)
+        let Some(line) =
+            draw.rows
+                .resolve(state.chat(), state.selection(), server_lines(state), row)
         else {
             return div().into_any_element();
         };
-        let Some(chat) = self.chat.upgrade() else {
-            return div().into_any_element();
+        let style = &draw.style;
+        let element = match line {
+            LogRow::Status => div()
+                .w_full()
+                .when(state.selected_channel().is_some(), |d| {
+                    d.text_color(style.theme.warning)
+                })
+                .child(draw.status.clone())
+                .into_any_element(),
+            LogRow::Message(line) => {
+                let index = line.index;
+                let input = self.message_input(draw, state, line, cx);
+                self.message_row(&log, index, style, window.scale_factor(), input)
+            }
+            LogRow::Server(network, index, message) => {
+                let search = draw.highlights.line(&message.text, message.sequence);
+                self.server_row(&log, index, style, network, message, search)
+            }
         };
-        let element = self.build_row(
-            chat.read(cx),
-            state,
-            &log,
-            style,
-            line,
-            window.scale_factor(),
-        );
         self.avatars.finish_rows(avatars_queued, window, cx);
         // Wake the host once when the queue becomes nonempty. Completions
         // keep draining it when all shared media slots are busy.
@@ -593,51 +655,12 @@ impl ChannelLog {
         element
     }
 
-    fn build_row(
-        &mut self,
-        chat: &ChatWindow,
-        state: &AppState,
-        log: &WeakEntity<Self>,
-        style: &LogStyle,
-        row: LogRow<'_>,
-        scale_factor: f32,
-    ) -> AnyElement {
-        match row {
-            LogRow::Status => {
-                let text = match state.selected_network().map(|n| n.id) {
-                    Some(network) => chat.status_text(state.status(network)),
-                    None => format!(
-                        "{} — {}",
-                        chat.i18n.text(Key::NoServers),
-                        chat.i18n.text(Key::NoServersHint)
-                    ),
-                };
-                div()
-                    .w_full()
-                    .when(state.selected_channel().is_some(), |d| {
-                        d.text_color(style.theme.warning)
-                    })
-                    .child(text)
-                    .into_any_element()
-            }
-            LogRow::Message(line) => {
-                let index = line.index;
-                let input = self.message_input(chat, state, line, style.reiwa_mode);
-                self.message_row(log, index, style, scale_factor, input)
-            }
-            LogRow::Server(network, index, message) => {
-                let search = chat.line_search(&message.text, message.sequence);
-                self.server_row(log, index, style, network, message, search)
-            }
-        }
-    }
-
     fn message_input<'a>(
         &self,
-        chat: &'a ChatWindow,
+        draw: &'a ChannelDraw,
         state: &AppState,
         line: VisibleMessage<'a>,
-        reiwa_mode: bool,
+        cx: &App,
     ) -> MessageRow<'a> {
         let VisibleMessage {
             id,
@@ -647,48 +670,49 @@ impl ChannelLog {
             ..
         } = line;
         let mapping = state.name_rule(network);
-        let lead = if reiwa_mode && !message.activity {
+        let lead = if draw.style.reiwa_mode && !message.activity {
             reiwa_group::lead(above, message, mapping)
         } else {
             reiwa_group::Lead::Header
         };
-        let avatars_on = chat.avatars_shown(network);
         self.avatars
             .record_nickname(avatars::Pane::ChannelLog, mapping, &message.sender);
-        let avatar =
-            (!message.activity && avatars_on && lead == reiwa_group::Lead::Header).then(|| {
-                let avatar = chat
-                    .own_avatar_for(network, &message.sender, state)
-                    .unwrap_or_else(|| {
-                        state
-                            .avatars()
-                            .for_message(
-                                network,
-                                &cayenchat_irc_core::text::nickname_key(mapping, &message.sender),
-                                message.sequence,
-                            )
-                            .cloned()
-                    });
-                let request = avatar
-                    .as_deref()
-                    .and_then(|url| chat.avatar_request(network, &message.sender, url, state));
-                RowAvatar {
-                    url: avatar,
-                    request,
-                }
+        let avatar = draw
+            .avatars
+            .as_ref()
+            .filter(|_| !message.activity && lead == reiwa_group::Lead::Header)
+            .map(|lookups| {
+                let url = if state.is_own_nickname(network, &message.sender) {
+                    draw.own_avatar.clone()
+                } else {
+                    state
+                        .avatars()
+                        .for_message(
+                            network,
+                            &cayenchat_irc_core::text::nickname_key(mapping, &message.sender),
+                            message.sequence,
+                        )
+                        .cloned()
+                };
+                let request = url.as_deref().and_then(|url| {
+                    lookups
+                        .read(cx)
+                        .avatar_request(network, &message.sender, url, state)
+                });
+                RowAvatar { url, request }
             });
 
         MessageRow {
             channel: id,
             message,
             lead,
-            avatars_on,
+            avatars_on: draw.avatars.is_some(),
             avatar,
-            search: chat.line_search(&message.text, message.sequence),
-            translatable: chat.translation.ready() && !message.activity,
-            auto_phrase: chat.auto_phrase,
-            menu_open: chat.log_menu.is_some(),
-            i18n: &chat.i18n,
+            search: draw.highlights.line(&message.text, message.sequence),
+            translatable: draw.translation_ready && !message.activity,
+            auto_phrase: draw.auto_phrase,
+            menu_open: draw.menu_open,
+            i18n: &draw.i18n,
         }
     }
 
@@ -1317,17 +1341,11 @@ impl Render for ChannelLog {
             .begin_draw(avatars::Pane::ChannelLog, window, cx);
         #[cfg(test)]
         chat.update(cx, |chat, _| chat.pane_renders += 1);
-        // The rows, the background and the filler of this draw share `style`.
-        let (data, style, latest_name) = {
-            let chat = chat.read(cx);
-            (
-                ChannelData::of(chat, self.state.read(cx)),
-                chat.channel_log_style(theme, cx),
-                SharedString::from(chat.i18n.text(Key::ShortcutScrollToLatest)),
-            )
-        };
-        let rows = data.rows;
-        let selection = rows.selection;
+        let chat = chat.read(cx);
+        let data = ChannelData::of(chat, self.state.read(cx));
+        let draw = ChannelDraw::new(chat, &data, theme, cx);
+        let latest_name = SharedString::from(draw.i18n.text(Key::ShortcutScrollToLatest));
+        let selection = draw.rows.selection;
         self.drawn = Some(data);
         let this = cx.weak_entity();
         let main = self
@@ -1375,8 +1393,8 @@ impl Render for ChannelLog {
         // wallpaper's picture when there is one.
         let filler = log_tail_filler(
             unfilled,
-            style.channel_bg,
-            style.slice.as_ref(),
+            draw.style.channel_bg,
+            draw.style.slice.as_ref(),
             move |log: &Self| log.lists.get(&selection),
             cx,
         );
@@ -1386,9 +1404,7 @@ impl Render for ChannelLog {
             .child(
                 list(
                     state,
-                    cx.processor(move |log, row, window, cx| {
-                        log.row(rows, &style, row, window, cx)
-                    }),
+                    cx.processor(move |log, row, window, cx| log.row(&draw, row, window, cx)),
                 )
                 .size_full(),
             )
@@ -1772,11 +1788,11 @@ mod row_tests {
     };
 
     #[gpui::test]
-    fn channel_log_sync_reads_the_live_state_while_the_window_is_borrowed(
+    fn channel_log_sync_and_rows_read_live_state_while_the_window_is_borrowed(
         cx: &mut gpui::TestAppContext,
     ) {
         let (chat, cx) = crate::support::window(&crate::settings_with_channels("#a"), cx);
-        chat.update(cx, |chat, cx| {
+        chat.update_in(cx, |chat, window, cx| {
             let network = NetworkId(1);
             let id = chat.state.read(cx).channel_id(network, "#a").unwrap();
             chat.state.update(cx, |state, _| {
@@ -1795,9 +1811,22 @@ mod row_tests {
                         MessageMeta::live(),
                     );
                 });
+                let state = chat.state.read(cx);
+                let data = super::ChannelData::of(chat, state);
+                let draw = super::ChannelDraw::new(chat, &data, crate::theme::current(cx), cx);
+                let mapping = state.name_rule(network);
                 chat.channel_log.update(cx, |log, cx| {
                     log.sync(false, cx);
                     assert_eq!(log.lists[&Selection::Channel(id)].state.item_count(), count);
+                    // The real virtual-list callback must be able to build a row
+                    // without borrowing the parent again. A blank row would
+                    // skip recording the sender.
+                    let _ = log.row(&draw, count - 1, window, cx);
+                    assert!(log.avatars.pane_shows_nickname(
+                        crate::avatars::Pane::ChannelLog,
+                        mapping,
+                        "alex"
+                    ));
                 });
             }
         });

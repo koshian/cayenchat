@@ -45,7 +45,7 @@ pub struct LogSearch {
     /// The committed term (what is in the field, once any composition is
     /// finished) and its matcher; `None` for an empty field.
     term: String,
-    query: Option<Query>,
+    query: Option<Rc<Query>>,
     /// The search shown: its hits are what the count and the arrows use, from
     /// the moment it is done until a newer one replaces it.
     scan: Option<Scan>,
@@ -127,15 +127,29 @@ impl LineSearch {
 /// Frames a reveal may take before it gives up (each scrolls closer).
 const REVEAL_TRIES: u8 = 8;
 
-impl LogSearch {
-    /// The matcher to draw highlights with and the line to emphasize.
-    pub fn highlight(&self) -> Option<(&Query, Option<u64>)> {
-        if !self.open {
-            return None;
+/// The active matcher and reveal target for one draw. The scan and the
+/// search field stay with the search bar.
+#[derive(Default)]
+pub(crate) struct Highlights {
+    query: Option<Rc<Query>>,
+    current: Option<u64>,
+    reveal: Option<(u64, ProbeTarget)>,
+}
+
+impl Highlights {
+    pub(crate) fn line(&self, text: &str, sequence: u64) -> LineSearch {
+        let Some(query) = &self.query else {
+            return LineSearch::default();
+        };
+        LineSearch {
+            ranges: query.ranges(text),
+            current: self.current == Some(sequence),
+            probe: self
+                .reveal
+                .as_ref()
+                .filter(|(id, _)| *id == sequence)
+                .cloned(),
         }
-        self.query
-            .as_ref()
-            .map(|query| (query, self.current.map(|hit| hit.sequence)))
     }
 }
 
@@ -263,20 +277,16 @@ impl ChatWindow {
         self.redraw_channel_log(cx);
     }
 
-    pub(crate) fn line_search(&self, text: &str, sequence: u64) -> LineSearch {
-        let Some(search) = &self.search else {
-            return LineSearch::default();
+    pub(crate) fn log_highlights(&self) -> Highlights {
+        let Some(search) = self.search.as_ref().filter(|search| search.open) else {
+            return Highlights::default();
         };
-        let Some((query, current)) = search.highlight() else {
-            return LineSearch::default();
-        };
-        LineSearch {
-            ranges: query.ranges(text),
-            current: current == Some(sequence),
-            probe: search
+        Highlights {
+            query: search.query.clone(),
+            current: search.current.map(|hit| hit.sequence),
+            reveal: search
                 .reveal
-                .is_some_and(|reveal| reveal.sequence == sequence)
-                .then(|| (sequence, search.probe.clone())),
+                .map(|target| (target.sequence, search.probe.clone())),
         }
     }
 
@@ -293,7 +303,7 @@ impl ChatWindow {
         if composing || term == search.term {
             return;
         }
-        search.query = Query::new(&term);
+        search.query = Query::new(&term).map(Rc::new);
         search.term = term;
         if search.open {
             self.search_begin(true, window, cx);
@@ -318,7 +328,7 @@ impl ChatWindow {
         search.task = None;
         search.running = false;
         search.pending = None;
-        let Some(query) = search.query.clone() else {
+        let Some(query) = search.query.as_deref().cloned() else {
             search.scan = None;
             search.revision = None;
             search.current = None;
@@ -430,7 +440,7 @@ impl ChatWindow {
         let Some(search) = self.search.as_mut() else {
             return false;
         };
-        let Some(query) = search.query.clone() else {
+        let Some(query) = search.query.as_deref().cloned() else {
             search.running = false;
             return false;
         };
