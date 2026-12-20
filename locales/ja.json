@@ -379,6 +379,7 @@
   "avatar_irc_no_mark": "本名欄にアイコンの目印がないため未問い合わせ",
   "avatar_irc_refused": "拒否された、または相手が見つからない",
   "avatar_irc_url": "URL 取得済み",
+  "avatar_irc_dropped": "改名されたため打ち切り",
   "avatar_image_no_url": "未試行（URL なし）",
   "avatar_image_off": "未試行（アイコン表示がオフ）",
   "avatar_image_not_tried": "未試行",

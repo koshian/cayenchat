@@ -1384,11 +1384,16 @@ lookup is asked again), and the UI keeps it per network, name and route
 (dropped when the user leaves or on a new connection, moved on a rename).
 The image is diagnosed only if the user holding the name gave its URL: a
 CTCP picture kept from before (D058) is shown but its loads are not
-reported, and past attempts older than their answer are left out. The
-current image state is the image cache's for the size the window draws;
-only the last attempt and failure are recorded apart, per URL, so opening
-the window, which may retry the image, never loses the last failure. All
-is memory only and bounded (2048 names per network, 256 URLs). Silence is
+reported. The current image state is the image cache's for the size the
+window draws. The cache is shared by URL, but the last attempt and failure
+are kept in the record of each network and name whose rows or WHOIS window
+were being shown the picture (or that opens WHOIS while the cache holds a
+failure), so another user's or network's loads are not theirs, and opening
+the window, which may retry the image, never loses the last failure. A
+CTCP query out across a rename is still waited for under the new name; a
+`WHO` out then is given up and said so.
+All is memory only and bounded (2048 names per network, one picture's
+history each). Silence is
 "no reply", never "no avatar", and neither URLs nor server or library
 messages are shown or copied. "Fetch again" drops the
 URL's cached image and loads it under the same policy and limits, and also

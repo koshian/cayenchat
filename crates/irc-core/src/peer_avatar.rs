@@ -1063,17 +1063,29 @@ impl PeerAvatars {
                 probe.key = to_key.clone();
             }
         }
-        // A query's answer comes from the new name and is taken as an
-        // announcement; a lookup's reply describes the old name's holder.
-        self.in_flight
-            .retain(|probe| probe.kind == ProbeKind::Who || probe.key != from_key);
+        // A query's answer comes from the new name, so it is waited for
+        // there; a lookup's reply describes the old name's holder.
+        let mut dropped = false;
         for probe in &mut self.in_flight {
-            if probe.key == from_key {
-                probe.stale = true;
-                if self.stages.get(&to_key) == Some(&Stage::Seen) {
-                    self.stages.remove(&to_key);
+            if probe.key != from_key {
+                continue;
+            }
+            match probe.kind {
+                ProbeKind::Query => {
+                    probe.nickname = to.to_owned();
+                    probe.key = to_key.clone();
+                }
+                ProbeKind::Who => {
+                    probe.stale = true;
+                    dropped |= !probe.answered;
+                    if self.stages.get(&to_key) == Some(&Stage::Seen) {
+                        self.stages.remove(&to_key);
+                    }
                 }
             }
+        }
+        if dropped {
+            self.step(to, AvatarLookupStep::Dropped);
         }
         if let Some(mut sources) = self.avatars.remove(&from_key) {
             sources.nickname = to.to_owned();
@@ -2532,5 +2544,29 @@ mod tests {
         peers.tick(now + PROBE_TIMEOUT * 2, ME, &rosters());
         observe(&mut peers, ":srv 401 alice bob :No such nick", now);
         assert_eq!(steps(&mut peers), [Queued, Sent, Refused]);
+
+        // A query out across a rename times out under the new name.
+        peers.request("bob", ME, &rosters());
+        peers.tick(now + PROBE_TIMEOUT * 3, ME, &rosters());
+        assert_eq!(steps(&mut peers), [Queued, Sent]);
+        peers.rename("bob", "rob", None);
+        peers.tick(now + PROBE_TIMEOUT * 4, ME, &rosters());
+        assert!(matches!(
+            &peers.take_steps()[..],
+            [Event::Metadata(crate::MetadataEvent::AvatarLookup {
+                nickname,
+                step: TimedOut,
+                ..
+            })] if nickname == "rob"
+        ));
+
+        // A WHO out across a rename is given up.
+        peers.enqueue(ProbeKind::Who, "bob", "bob".into());
+        peers.tick(now + PROBE_TIMEOUT * 5, ME, &rosters());
+        assert_eq!(steps(&mut peers), [Queued, Sent]);
+        peers.rename("bob", "rob", None);
+        assert_eq!(steps(&mut peers), [AvatarLookupStep::Dropped]);
+        peers.tick(now + PROBE_TIMEOUT * 6, ME, &rosters());
+        assert_eq!(steps(&mut peers), []);
     }
 }

@@ -663,6 +663,7 @@ impl ChatWindow {
                 if track_avatar_inputs {
                     self.avatars.record_nickname(
                         avatars::Pane::MemberList,
+                        network,
                         self.state.name_rule(network),
                         &member.nickname,
                     );

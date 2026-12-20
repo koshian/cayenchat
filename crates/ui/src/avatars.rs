@@ -19,7 +19,7 @@
 //! connections is dropped.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     sync::{
         Arc,
@@ -33,11 +33,12 @@ use cayenchat_media::{
     cache::{CacheLimits, Job, Lookup, PreviewCache},
     policy,
 };
+use cayenchat_model::NetworkId;
 use gpui::{App, Context, ImageId, RenderImage, Window};
 
 use crate::{
     ChatWindow,
-    avatar_diagnostics::{Image, ImageLog, ImageReport, system_time},
+    avatar_diagnostics::{Image, ImageReport, system_time},
     default_avatar,
 };
 
@@ -66,6 +67,15 @@ const MAX_ORIGINAL_BYTES: usize = 8 * 1024 * 1024;
 pub struct Key {
     source: MediaRef,
     pixels: u32,
+}
+
+impl Key {
+    fn sized(source: MediaRef, pixels: u32) -> Self {
+        Self {
+            source,
+            pixels: pixels.clamp(1, MAX_DEFAULT_PIXELS),
+        }
+    }
 }
 
 /// The fetched bytes of avatar URLs, bounded in count and total size, least
@@ -217,8 +227,10 @@ struct Released {
 pub struct Avatars {
     cache: RefCell<PreviewCache<Arc<RenderImage>, (), Key>>,
     originals: RefCell<Originals>,
-    /// How each URL's loads went, for the WHOIS window's diagnosis.
-    images: RefCell<ImageLog>,
+    /// Thumbnails whose last load needed no download.
+    reused: HashSet<Key>,
+    /// The server whose rows each pane last drew: channel log, member list.
+    pane_networks: [Cell<Option<NetworkId>>; 2],
     channel_log_sources: RefCell<HashSet<Key>>,
     member_list_sources: RefCell<HashSet<Key>>,
     channel_log_nicknames: RefCell<HashSet<String>>,
@@ -253,7 +265,8 @@ impl Avatars {
         let mut avatars = Self {
             cache: RefCell::new(PreviewCache::new(cache_limits())),
             originals: RefCell::default(),
-            images: RefCell::default(),
+            reused: HashSet::new(),
+            pane_networks: Default::default(),
             channel_log_sources: RefCell::default(),
             member_list_sources: RefCell::default(),
             channel_log_nicknames: RefCell::default(),
@@ -338,6 +351,7 @@ impl Avatars {
             self.retry_wake = None;
             self.defaults.get_mut().clear();
             self.originals.get_mut().clear();
+            self.reused.clear();
         } else if self.fetcher.is_none() {
             #[cfg(test)]
             if let Some(fetcher) = &self.fetcher_override {
@@ -413,43 +427,30 @@ impl Avatars {
         };
         self.cache.get_mut().forget(|key| key.source == source);
         self.originals.get_mut().forget(&source);
+        self.reused.retain(|key| key.source != source);
     }
 
     /// How the image of `avatar` at `pixels` is doing; `shown` says whether
-    /// this server shows avatars at all, and `since` is where its history
-    /// starts for the user asked about. Looks nothing up and starts nothing.
-    pub fn image_report(
-        &self,
-        avatar: Option<&str>,
-        shown: bool,
-        pixels: u32,
-        since: Option<SystemTime>,
-    ) -> ImageReport {
+    /// this server shows avatars at all. Looks nothing up and starts nothing.
+    pub fn image_report(&self, avatar: Option<&str>, shown: bool, pixels: u32) -> ImageReport {
+        let mut report = ImageReport::default();
         let Some(avatar) = avatar else {
-            return ImageReport::default();
-        };
-        let source = policy::avatar_url(avatar, ORIGINAL_PIXELS);
-        let images = self.images.borrow();
-        let mut report = source
-            .as_ref()
-            .map(|source| images.history(source, since))
-            .unwrap_or_default();
-        let Some(source) = source else {
-            report.state = if shown { Image::Rejected } else { Image::Off };
             return report;
         };
+        let source = policy::avatar_url(avatar, ORIGINAL_PIXELS);
         if !shown {
             report.state = Image::Off;
             return report;
         }
-        let key = Key {
-            source,
-            pixels: pixels.clamp(1, MAX_DEFAULT_PIXELS),
+        let Some(source) = source else {
+            report.state = Image::Rejected;
+            return report;
         };
+        let key = Key::sized(source, pixels);
         let cache = self.cache.borrow();
         report.state = match cache.peek(&key) {
             Lookup::Ready(_) => Image::Ready {
-                cached: images.reused(&key.source, key.pixels),
+                cached: self.reused.contains(&key),
             },
             Lookup::Pending { .. } | Lookup::Waiting { .. } => Image::Loading,
             Lookup::Failed(error) => {
@@ -459,6 +460,35 @@ impl Avatars {
             Lookup::None => Image::NotTried,
         };
         report
+    }
+
+    /// When and why `source` at `pixels` failed, while it stands failed.
+    pub fn failed_at(&self, source: &MediaRef, pixels: u32) -> Option<(Instant, LoadError)> {
+        let key = Key::sized(source.clone(), pixels);
+        self.cache.borrow().failed_at(&key)
+    }
+
+    /// The users each pane last drew, where it asked for `source` at `pixels`.
+    pub fn shown_in_panes(&self, source: &MediaRef, pixels: u32) -> Vec<(NetworkId, String)> {
+        let key = Key::sized(source.clone(), pixels);
+        let panes = [
+            (Pane::ChannelLog, &self.channel_log_nicknames),
+            (Pane::MemberList, &self.member_list_nicknames),
+        ];
+        let mut shown = Vec::new();
+        for (pane, nicknames) in panes {
+            if let Some(network) = self.pane_networks[pane as usize].get()
+                && self.pane_shows_key(pane, &key)
+            {
+                shown.extend(
+                    nicknames
+                        .borrow()
+                        .iter()
+                        .map(|nick| (network, nick.clone())),
+                );
+            }
+        }
+        shown
     }
 
     pub fn in_flight(&self) -> usize {
@@ -487,9 +517,11 @@ impl Avatars {
     pub fn record_nickname(
         &self,
         pane: Pane,
+        network: NetworkId,
         mapping: cayenchat_model::names::NameRule,
         nick: &str,
     ) {
+        self.pane_networks[pane as usize].set(Some(network));
         let key = cayenchat_irc_core::text::nickname_key(mapping, nick);
         match pane {
             Pane::ChannelLog => self.channel_log_nicknames.borrow_mut().insert(key),
@@ -740,10 +772,7 @@ impl ChatWindow {
             };
             let (key, cancel, fetcher) = (job.source.clone(), job.cancel.clone(), fetcher.clone());
             let original = self.avatars.originals.borrow_mut().slot(&key.source);
-            self.avatars
-                .images
-                .borrow_mut()
-                .started(&key.source, SystemTime::now());
+            let started = SystemTime::now();
             let limits = Limits {
                 thumbnail_width: key.pixels,
                 thumbnail_height: key.pixels,
@@ -768,8 +797,10 @@ impl ChatWindow {
             });
             cx.spawn(async move |this, cx| {
                 let (result, cached) = work.await;
-                this.update(cx, |chat, cx| chat.avatar_finished(job, cached, result, cx))
-                    .ok();
+                this.update(cx, |chat, cx| {
+                    chat.avatar_finished(job, started, cached, result, cx)
+                })
+                .ok();
             })
             .detach();
         }
@@ -778,6 +809,7 @@ impl ChatWindow {
     fn avatar_finished(
         &mut self,
         job: Job<Key>,
+        started: SystemTime,
         cached: bool,
         result: Result<(Arc<RenderImage>, usize), LoadError>,
         cx: &mut Context<Self>,
@@ -786,23 +818,23 @@ impl ChatWindow {
         let member_avatar = self.avatars.pane_shows_key(Pane::MemberList, &key);
         let log_avatar = self.avatars.pane_shows_key(Pane::ChannelLog, &key);
         self.avatars.originals.get_mut().settle(&key.source);
-        let outcome = match &result {
-            Ok(_) => Ok(cached),
-            Err(error) => Err(error.clone()),
-        };
+        let error = result.as_ref().err().cloned();
         let finished = self
             .avatars
             .cache
             .get_mut()
             .finish(job, result, Instant::now());
+        for evicted in &finished.evicted {
+            self.avatars.reused.remove(evicted);
+        }
         // A load that was dropped says nothing about the URL.
-        if finished.applied && outcome != Err(LoadError::Cancelled) {
-            self.avatars.images.get_mut().finished(
-                &key.source,
-                key.pixels,
-                outcome,
-                SystemTime::now(),
-            );
+        if finished.applied && error != Some(LoadError::Cancelled) {
+            if cached && error.is_none() {
+                self.avatars.reused.insert(key.clone());
+            } else {
+                self.avatars.reused.remove(&key);
+            }
+            self.note_avatar_load(&key.source, key.pixels, started, error, cx);
         }
         self.avatars.queue_released(
             self.channel_log.entity_id(),
@@ -2367,6 +2399,15 @@ mod tests {
         events(&chat, cx, vec![step(AvatarLookupStep::Sent)]);
         assert_eq!(state(&diagnose(&chat, cx)), Some(Asking::Waiting));
         events(&chat, cx, vec![peer("bob", Some(FLAKY))]);
+        // The same name elsewhere is someone else, and gives the same URL.
+        chat.update(cx, |chat, _| {
+            chat.state.set_peer_avatar(NetworkId(2), "bob", Some(FLAKY));
+            chat.note_avatar_answer(NetworkId(2), "bob", AvatarRoute::Ctcp, Some(FLAKY));
+        });
+        // A row on screen asks for the picture: the failure is theirs before
+        // any WHOIS window.
+        events(&chat, cx, vec![say("bob", "hi")]);
+        assert!(diagnose(&chat, cx).image.failure.is_some());
         let info = cayenchat_irc_core::WhoisInfo {
             nickname: "bob".into(),
             username: Some("u".into()),
@@ -2378,16 +2419,11 @@ mod tests {
         assert_eq!(state(&failed), Some(Asking::Url));
         assert_eq!(failed.image.state, Image::Failed(LoadError::Network));
         assert!(failed.image.failure.is_some() && failed.image.next_retry.is_some());
-        // The same name elsewhere is someone else, and someone there with
-        // the same URL does not inherit this failure.
-        chat.update(cx, |chat, _| {
-            let other = chat.diagnose_avatar(NetworkId(2), "bob", pixels);
-            assert_eq!((other.lookups.len(), other.has_url), (0, false));
-            chat.state.set_peer_avatar(NetworkId(2), "bob", Some(FLAKY));
-            chat.note_avatar_answer(NetworkId(2), "bob", AvatarRoute::Ctcp, Some(FLAKY));
+        // Nobody showed their picture over there, so it was never tried.
+        chat.read_with(cx, |chat, _| {
             let other = chat.diagnose_avatar(NetworkId(2), "bob", pixels);
             assert!(other.has_url);
-            assert_eq!(other.image.failure, None);
+            assert_eq!((other.image.attempted, other.image.failure), (None, None));
         });
         fetcher
             .down
@@ -2397,7 +2433,8 @@ mod tests {
         });
         cx.run_until_parked();
         let done = diagnose(&chat, cx);
-        assert_eq!(done.image.state, Image::Ready { cached: false });
+        // The row and the window load at once: either may fetch the bytes.
+        assert!(matches!(done.image.state, Image::Ready { .. }));
         assert_eq!(done.image.failure.unwrap().0, LoadError::Network);
 
         // A rename takes the record along.
@@ -2474,9 +2511,7 @@ mod tests {
         };
         let report = |pixels, cx: &mut VisualTestContext| {
             chat.read_with(cx, |chat, _| {
-                chat.avatars
-                    .image_report(Some(FLAKY), true, pixels, None)
-                    .state
+                chat.avatars.image_report(Some(FLAKY), true, pixels).state
             })
         };
         load(16, true, cx);

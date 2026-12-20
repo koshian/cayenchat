@@ -379,6 +379,7 @@
   "avatar_irc_no_mark": "Not asked: no avatar mark in the real name",
   "avatar_irc_refused": "Refused, or the user was not found",
   "avatar_irc_url": "URL received",
+  "avatar_irc_dropped": "Stopped: they changed nickname",
   "avatar_image_no_url": "Not tried (no URL)",
   "avatar_image_off": "Not tried (avatars are not shown)",
   "avatar_image_not_tried": "Not tried yet",

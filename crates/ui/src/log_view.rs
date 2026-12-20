@@ -784,6 +784,7 @@ impl ChannelLog {
         if track_avatar_inputs {
             chat.avatars.record_nickname(
                 avatars::Pane::ChannelLog,
+                network,
                 chat.state.name_rule(network),
                 &message.sender,
             );

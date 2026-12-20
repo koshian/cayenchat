@@ -1252,6 +1252,9 @@ pub enum AvatarLookupStep {
     RateLimited { retry_after: Option<Duration> },
     /// The user left: forget what was said about the name.
     Gone,
+    /// They changed name while the `WHO` was out, whose reply describes
+    /// the old name: we stopped looking.
+    Dropped,
 }
 
 pub(crate) fn avatar_step(nickname: &str, route: AvatarRoute, step: AvatarLookupStep) -> Event {

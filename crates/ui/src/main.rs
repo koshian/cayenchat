@@ -3371,7 +3371,7 @@ impl ChatWindow {
             return;
         }
         let mut pending = false;
-        let shown: Vec<_> = self
+        let windows: Vec<_> = self
             .whois_windows
             .iter()
             .map(|((network, key), handle)| {
@@ -3383,10 +3383,20 @@ impl ChatWindow {
                         )
                     })
                     .unwrap_or_else(|_| (key.clone(), whois::avatar_pixels(1.)));
+                (*handle, *network, nickname, pixels)
+            })
+            .collect();
+        // Before the lookups below, which may retry a failure away.
+        for (_, network, nickname, pixels) in &windows {
+            self.adopt_avatar_failure(*network, nickname, *pixels);
+        }
+        let shown: Vec<_> = windows
+            .into_iter()
+            .map(|(handle, network, nickname, pixels)| {
                 let shown = self
-                    .whois_avatar(*network, &nickname)
+                    .whois_avatar(network, &nickname)
                     .0
-                    .filter(|_| self.avatars_shown(*network))
+                    .filter(|_| self.avatars_shown(network))
                     .map(|avatar| self.avatars.lookup(&avatar, pixels))
                     .unwrap_or(avatars::Shown::None);
                 // Loading keeps the slot empty; no image falls back to the
@@ -3395,7 +3405,7 @@ impl ChatWindow {
                 let (image, default, loading) =
                     whois::slot_contents(shown, || self.avatars.default_sized(&nickname, pixels));
                 pending |= loading;
-                (*handle, *network, nickname, image, default)
+                (handle, network, nickname, image, default)
             })
             .collect();
         // Loads start before they are reported, so they show as under way.

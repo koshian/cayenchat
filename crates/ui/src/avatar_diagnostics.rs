@@ -7,15 +7,17 @@
 //! holds the name now. An image is theirs only if they gave its URL: a picture
 //! a name kept from before (D058) is shown, but its loads are not reported.
 //! The image's current state is read from the image cache for the size the
-//! window draws; only the last attempt and failure are kept apart, per URL,
-//! so opening the window never loses them. Everything is bounded and memory
+//! window draws. The cache is shared by URL; the last attempt and failure are
+//! kept in the record of each user who was being shown the picture, so
+//! opening the window never loses them and a load made for one user or
+//! network is not another's history. Everything is bounded and memory
 //! only. Neither a URL nor anything a server or library said is shown or
 //! copied: only the kinds below.
 
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use cayenchat_irc_core::{AvatarLookupStep as Step, AvatarRoute as Route};
@@ -30,10 +32,6 @@ use crate::{
 
 /// Users remembered per network; the least recently heard of go first.
 const MAX_USERS: usize = 2048;
-/// Image URLs remembered; the least recently tried go first.
-const MAX_IMAGES: usize = 256;
-/// Thumbnail sizes per URL remembered as made without a download.
-const MAX_SIZES: usize = 8;
 
 /// Where asking about a user's avatar stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +43,7 @@ pub enum Asking {
     NoMark,
     Refused,
     RateLimited,
+    Dropped,
     Url,
 }
 
@@ -58,6 +57,7 @@ impl Asking {
             Self::NoMark => Key::AvatarIrcNoMark,
             Self::Refused => Key::AvatarIrcRefused,
             Self::RateLimited => Key::AvatarIrcRateLimited,
+            Self::Dropped => Key::AvatarIrcDropped,
             Self::Url => Key::AvatarIrcUrl,
         }
     }
@@ -71,8 +71,8 @@ pub struct Lookup {
     pub failure: Option<(Asking, SystemTime)>,
     /// When it will be asked again.
     pub next: Option<SystemTime>,
-    /// The URL last given over this route, and since when.
-    url: Option<(Arc<str>, SystemTime)>,
+    /// The URL last given over this route.
+    url: Option<Arc<str>>,
     heard: u64,
 }
 
@@ -80,6 +80,15 @@ pub struct Lookup {
 pub struct UserRecord {
     metadata: Option<Lookup>,
     ctcp: Option<Lookup>,
+    image: Option<ImageHistory>,
+}
+
+/// The loads of one user's picture, as far as they were shown to them.
+#[derive(Clone, Debug)]
+struct ImageHistory {
+    source: MediaRef,
+    attempted: SystemTime,
+    failure: Option<(LoadError, SystemTime)>,
 }
 
 impl UserRecord {
@@ -100,14 +109,14 @@ impl UserRecord {
         lookups
     }
 
-    /// Which route gave `avatar` to this user, and since when. Metadata
-    /// comes first, as in the avatar directory.
-    fn gave(&self, avatar: &str) -> Option<(Route, SystemTime)> {
+    /// Which route gave `avatar` to this user. Metadata comes first, as in
+    /// the avatar directory.
+    fn gave(&self, avatar: &str) -> Option<Route> {
         [(Route::Metadata, &self.metadata), (Route::Ctcp, &self.ctcp)]
             .into_iter()
             .find_map(|(route, lookup)| {
-                let (url, since) = lookup.as_ref()?.url.as_ref()?;
-                (**url == *avatar).then_some((route, *since))
+                let url = lookup.as_ref()?.url.as_deref()?;
+                (url == avatar).then_some(route)
             })
     }
 
@@ -131,8 +140,7 @@ pub struct UserLog {
 }
 
 impl UserLog {
-    fn lookup(&mut self, network: NetworkId, key: &str, route: Route) -> &mut Lookup {
-        self.clock += 1;
+    fn record(&mut self, network: NetworkId, key: &str) -> &mut UserRecord {
         let users = self.users.entry(network).or_default();
         if users.len() >= MAX_USERS && !users.contains_key(key) {
             // A quarter at once, so a full table is not rescanned each time.
@@ -141,7 +149,13 @@ impl UserLog {
             let cutoff = heard[MAX_USERS / 4];
             users.retain(|_, record| record.heard() > cutoff);
         }
-        let record = users.entry(key.to_owned()).or_default();
+        users.entry(key.to_owned()).or_default()
+    }
+
+    fn lookup(&mut self, network: NetworkId, key: &str, route: Route) -> &mut Lookup {
+        self.clock += 1;
+        let clock = self.clock;
+        let record = self.record(network, key);
         let lookup = record.slot(route).get_or_insert(Lookup {
             state: Asking::Queued,
             asked: None,
@@ -150,8 +164,48 @@ impl UserLog {
             url: None,
             heard: 0,
         });
-        lookup.heard = self.clock;
+        lookup.heard = clock;
         lookup
+    }
+
+    /// A load of `source`, the picture of the user under `key`, ended or
+    /// stands failed as of `at`.
+    pub fn loaded(
+        &mut self,
+        network: NetworkId,
+        key: &str,
+        source: &MediaRef,
+        at: SystemTime,
+        error: Option<LoadError>,
+    ) {
+        let record = self.record(network, key);
+        let image = match &mut record.image {
+            Some(image) if image.source == *source => image,
+            other => other.insert(ImageHistory {
+                source: source.clone(),
+                attempted: at,
+                failure: None,
+            }),
+        };
+        image.attempted = image.attempted.max(at);
+        if let Some(error) = error
+            && image.failure.as_ref().is_none_or(|(_, time)| *time <= at)
+        {
+            image.failure = Some((error, at));
+        }
+    }
+
+    /// The last attempt and failure of `source` shown to the user.
+    fn history(&self, network: NetworkId, key: &str, source: &MediaRef) -> ImageReport {
+        let image = self
+            .get(network, key)
+            .and_then(|record| record.image.as_ref())
+            .filter(|image| image.source == *source);
+        ImageReport {
+            attempted: image.map(|image| image.attempted),
+            failure: image.and_then(|image| image.failure.clone()),
+            ..ImageReport::default()
+        }
     }
 
     /// Records one step; returns whether anything may show differently.
@@ -175,6 +229,7 @@ impl UserLog {
             Step::TimedOut => Asking::TimedOut,
             Step::NoAvatar => Asking::NoAvatar,
             Step::NoMark => Asking::NoMark,
+            Step::Dropped => Asking::Dropped,
             Step::Refused => Asking::Refused,
             // Waiting to ask again, or given up.
             Step::RateLimited {
@@ -207,14 +262,7 @@ impl UserLog {
     }
 
     /// The server or the user said what their avatar is.
-    pub fn answered(
-        &mut self,
-        network: NetworkId,
-        key: &str,
-        route: Route,
-        url: Option<&str>,
-        now: SystemTime,
-    ) {
+    pub fn answered(&mut self, network: NetworkId, key: &str, route: Route, url: Option<&str>) {
         let Some(url) = url else {
             // "None" is news only about a user we have a record of: a
             // departure is reported this way too, and must not make one.
@@ -235,8 +283,8 @@ impl UserLog {
         let lookup = self.lookup(network, key, route);
         lookup.state = Asking::Url;
         lookup.next = None;
-        if lookup.url.as_ref().is_none_or(|(known, _)| **known != *url) {
-            lookup.url = Some((url.into(), now));
+        if lookup.url.as_deref() != Some(url) {
+            lookup.url = Some(url.into());
         }
     }
 
@@ -282,81 +330,6 @@ impl UserLog {
     pub fn clear(&mut self, network: NetworkId) {
         self.users.remove(&network);
         self.metadata.remove(&network);
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-struct ImageRecord {
-    attempted: Option<SystemTime>,
-    failure: Option<(LoadError, SystemTime)>,
-    /// Thumbnail sizes whose last load needed no download.
-    reused: Vec<u32>,
-}
-
-/// When each avatar URL was last tried and last failed.
-#[derive(Default)]
-pub struct ImageLog {
-    entries: HashMap<MediaRef, ImageRecord>,
-}
-
-impl ImageLog {
-    pub fn started(&mut self, source: &MediaRef, now: SystemTime) {
-        if self.entries.len() >= MAX_IMAGES
-            && !self.entries.contains_key(source)
-            && let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, record)| record.attempted)
-                .map(|(source, _)| source.clone())
-        {
-            self.entries.remove(&oldest);
-        }
-        self.entries.entry(source.clone()).or_default().attempted = Some(now);
-    }
-
-    /// A load of `pixels` that counted: `Ok` holds whether no download was
-    /// needed.
-    pub fn finished(
-        &mut self,
-        source: &MediaRef,
-        pixels: u32,
-        result: Result<bool, LoadError>,
-        now: SystemTime,
-    ) {
-        let Some(record) = self.entries.get_mut(source) else {
-            return;
-        };
-        match result {
-            Ok(reused) => {
-                record.reused.retain(|size| *size != pixels);
-                if reused && record.reused.len() < MAX_SIZES {
-                    record.reused.push(pixels);
-                }
-            }
-            Err(error) => record.failure = Some((error, now)),
-        }
-    }
-
-    pub fn reused(&self, source: &MediaRef, pixels: u32) -> bool {
-        self.entries
-            .get(source)
-            .is_some_and(|record| record.reused.contains(&pixels))
-    }
-
-    /// The last attempt and failure of `source`, not from before `since`
-    /// (when the user being asked about gave the URL).
-    pub fn history(&self, source: &MediaRef, since: Option<SystemTime>) -> ImageReport {
-        let after = |time: SystemTime| since.is_none_or(|since| time >= since);
-        let record = self.entries.get(source);
-        ImageReport {
-            attempted: record
-                .and_then(|record| record.attempted)
-                .filter(|time| after(*time)),
-            failure: record
-                .and_then(|record| record.failure.clone())
-                .filter(|(_, time)| after(*time)),
-            ..ImageReport::default()
-        }
     }
 }
 
@@ -586,8 +559,7 @@ impl ChatWindow {
         url: Option<&str>,
     ) {
         let key = self.avatar_key(network, nickname);
-        self.avatar_lookups
-            .answered(network, &key, route, url, SystemTime::now());
+        self.avatar_lookups.answered(network, &key, route, url);
     }
 
     pub(crate) fn note_avatar_rename(
@@ -601,6 +573,68 @@ impl ChatWindow {
         if self.avatar_lookups.renamed(network, &old, &new) {
             self.refresh_diagnosis(network, from, cx);
             self.refresh_diagnosis(network, to, cx);
+        }
+    }
+
+    /// Whether `source` is the picture here of `nickname`, as given by the
+    /// user who holds the name now (or our own).
+    fn gave_picture(&self, network: NetworkId, nickname: &str, source: &MediaRef) -> bool {
+        let (Some(avatar), own) = self.whois_avatar(network, nickname) else {
+            return false;
+        };
+        self.avatars_shown(network)
+            && policy::avatar_url(&avatar, avatars::ORIGINAL_PIXELS).as_ref() == Some(source)
+            && (own
+                || self
+                    .avatar_lookups
+                    .get(network, &self.avatar_key(network, nickname))
+                    .is_some_and(|record| record.gave(&avatar).is_some()))
+    }
+
+    /// A load of `source` at `pixels`, started at `at`, ended: it goes in
+    /// the record of each user being shown that picture at that size.
+    pub(crate) fn note_avatar_load(
+        &mut self,
+        source: &MediaRef,
+        pixels: u32,
+        at: SystemTime,
+        error: Option<LoadError>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut shown = self.avatars.shown_in_panes(source, pixels);
+        for ((network, key), handle) in &self.whois_windows {
+            let drawn = handle.update(cx, |_, window, _| {
+                crate::whois::avatar_pixels(window.scale_factor())
+            });
+            if drawn.is_ok_and(|drawn| drawn == pixels) {
+                shown.push((*network, key.clone()));
+            }
+        }
+        for (network, nickname) in shown {
+            if self.gave_picture(network, &nickname, source) {
+                let key = self.avatar_key(network, &nickname);
+                self.avatar_lookups
+                    .loaded(network, &key, source, at, error.clone());
+            }
+        }
+    }
+
+    /// A WHOIS window of `nickname` is about to draw: a failure the cache
+    /// holds for their picture is theirs too, and the draw may retry it.
+    pub(crate) fn adopt_avatar_failure(&mut self, network: NetworkId, nickname: &str, pixels: u32) {
+        let Some(source) = self
+            .whois_avatar(network, nickname)
+            .0
+            .and_then(|avatar| policy::avatar_url(&avatar, avatars::ORIGINAL_PIXELS))
+        else {
+            return;
+        };
+        if let Some((at, error)) = self.avatars.failed_at(&source, pixels)
+            && self.gave_picture(network, nickname, &source)
+        {
+            let key = self.avatar_key(network, nickname);
+            self.avatar_lookups
+                .loaded(network, &key, &source, system_time(at), Some(error));
         }
     }
 
@@ -632,20 +666,19 @@ impl ChatWindow {
         pixels: u32,
     ) -> Diagnosis {
         let (avatar, own) = self.whois_avatar(network, nickname);
-        let record = self
-            .avatar_lookups
-            .get(network, &self.avatar_key(network, nickname))
-            .filter(|_| !own);
-        let gave = record.zip(avatar.as_deref());
-        let gave = gave.and_then(|(record, avatar)| record.gave(avatar));
-        let has_url = avatar.is_some() && (own || gave.is_some());
+        let key = self.avatar_key(network, nickname);
+        let record = self.avatar_lookups.get(network, &key).filter(|_| !own);
+        let route = record
+            .zip(avatar.as_deref())
+            .and_then(|(record, avatar)| record.gave(avatar));
+        let has_url = avatar.is_some() && (own || route.is_some());
         let image = if has_url {
-            self.avatars.image_report(
-                avatar.as_deref(),
-                self.avatars_shown(network),
-                pixels,
-                gave.map(|(_, since)| since),
-            )
+            self.avatars
+                .image_report(avatar.as_deref(), self.avatars_shown(network), pixels)
+                .with_history(avatar.as_deref().and_then(|avatar| {
+                    let source = policy::avatar_url(avatar, avatars::ORIGINAL_PIXELS)?;
+                    Some(self.avatar_lookups.history(network, &key, &source))
+                }))
         } else {
             ImageReport {
                 state: if avatar.is_some() {
@@ -660,7 +693,7 @@ impl ChatWindow {
             own,
             enabled: self.avatar_lookups.metadata(network) || self.peer_avatars_on(network),
             has_url,
-            route: gave.map(|(route, _)| route),
+            route,
             lookups: record.map(UserRecord::lookups).unwrap_or_default(),
             image,
         }
@@ -706,10 +739,31 @@ impl ChatWindow {
     }
 }
 
-/// The system time of a cache deadline.
-pub(crate) fn system_time(due: std::time::Instant) -> SystemTime {
-    // A deadline already past is due now.
-    SystemTime::now() + due.saturating_duration_since(std::time::Instant::now())
+impl ImageReport {
+    /// This current state with the user's past attempt and failure.
+    fn with_history(self, history: Option<ImageReport>) -> Self {
+        match history {
+            Some(history) => Self {
+                attempted: history.attempted,
+                failure: history.failure,
+                ..self
+            },
+            None => self,
+        }
+    }
+}
+
+/// The system time of a cache instant, past or to come.
+pub(crate) fn system_time(instant: Instant) -> SystemTime {
+    let (now, wall) = (Instant::now(), SystemTime::now());
+    let time = match instant.checked_duration_since(now) {
+        Some(ahead) => wall + ahead,
+        None => wall - now.duration_since(instant),
+    };
+    // Whole seconds, so the same instant reads the same at each redraw and
+    // does not by itself make the window draw again.
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    UNIX_EPOCH + Duration::from_secs((since + Duration::from_millis(500)).as_secs())
 }
 
 #[cfg(test)]
@@ -744,13 +798,13 @@ mod tests {
         assert_eq!(lookup.state, Asking::Waiting);
         assert_eq!(lookup.asked, Some(at(41)));
         assert_eq!(lookup.failure, Some((Asking::TimedOut, at(32))));
-        log.answered(A, "bob", Route::Ctcp, Some(URL), at(42));
+        log.answered(A, "bob", Route::Ctcp, Some(URL));
         let lookup = ctcp(&log, A, "bob");
         assert_eq!(lookup.state, Asking::Url);
         assert_eq!(lookup.failure, Some((Asking::TimedOut, at(32))));
         // A realname without the mark does not take the URL away.
         assert!(!step(&mut log, Step::NoMark, 50));
-        log.answered(A, "bob", Route::Ctcp, None, at(51));
+        log.answered(A, "bob", Route::Ctcp, None);
         assert_eq!(ctcp(&log, A, "bob").state, Asking::NoAvatar);
 
         let limited = Step::RateLimited {
@@ -770,79 +824,76 @@ mod tests {
     #[test]
     fn the_routes_are_recorded_apart() {
         let mut log = UserLog::default();
-        log.answered(A, "bob", Route::Metadata, Some(URL), at(1));
+        log.answered(A, "bob", Route::Metadata, Some(URL));
         log.step(A, "bob", Route::Ctcp, Step::Sent, at(2));
         for answer in [None, Some("https://example.com/other")] {
-            log.answered(A, "bob", Route::Ctcp, answer, at(3));
+            log.answered(A, "bob", Route::Ctcp, answer);
             let record = log.get(A, "bob").unwrap();
-            assert_eq!(record.gave(URL), Some((Route::Metadata, at(1))));
+            assert_eq!(record.gave(URL), Some(Route::Metadata));
             let metadata = record.metadata.as_ref().unwrap();
             assert_eq!(metadata.state, Asking::Url);
         }
         log.step(A, "bob", Route::Ctcp, Step::TimedOut, at(4));
         let record = log.get(A, "bob").unwrap();
-        assert_eq!(record.gave(URL), Some((Route::Metadata, at(1))));
+        assert_eq!(record.gave(URL), Some(Route::Metadata));
         assert_eq!(record.lookups().last().unwrap().0, Route::Ctcp);
     }
 
     #[test]
     fn records_follow_the_user_and_do_not_cross_networks() {
         let mut log = UserLog::default();
-        log.answered(A, "bob", Route::Ctcp, Some(URL), at(1));
+        log.answered(A, "bob", Route::Ctcp, Some(URL));
         assert!(log.get(B, "bob").is_none());
         assert!(log.step(A, "bob", Route::Ctcp, Step::Gone, at(2)));
         // The departure's "no avatar" does not bring the record back.
-        log.answered(A, "bob", Route::Ctcp, None, at(2));
+        log.answered(A, "bob", Route::Ctcp, None);
         assert!(log.get(A, "bob").is_none());
         assert!(!log.step(A, "bob", Route::Ctcp, Step::Gone, at(3)));
 
-        log.answered(A, "bob", Route::Ctcp, Some(URL), at(4));
-        log.answered(A, "rob", Route::Ctcp, Some("https://example.com/r"), at(4));
+        log.answered(A, "bob", Route::Ctcp, Some(URL));
+        log.answered(A, "rob", Route::Ctcp, Some("https://example.com/r"));
         assert!(log.renamed(A, "bob", "rob"));
         assert!(log.get(A, "bob").is_none());
-        assert_eq!(
-            log.get(A, "rob").unwrap().gave(URL),
-            Some((Route::Ctcp, at(4)))
-        );
+        assert_eq!(log.get(A, "rob").unwrap().gave(URL), Some(Route::Ctcp));
         // Someone unknown taking a name ends what was known of it.
         assert!(log.renamed(A, "new", "rob"));
         assert!(log.get(A, "rob").is_none());
 
         log.set_metadata(A, true);
-        log.answered(A, "m", Route::Metadata, Some(URL), at(5));
-        log.answered(A, "c", Route::Ctcp, Some(URL), at(5));
+        log.answered(A, "m", Route::Metadata, Some(URL));
+        log.answered(A, "c", Route::Ctcp, Some(URL));
         log.set_metadata(A, false);
         assert!(log.get(A, "m").is_none() && log.get(A, "c").is_some());
         log.clear(A);
         assert!(log.get(A, "c").is_none());
         for n in 0..MAX_USERS * 2 {
-            log.answered(A, &n.to_string(), Route::Ctcp, Some(URL), at(6));
+            log.answered(A, &n.to_string(), Route::Ctcp, Some(URL));
         }
         assert!(log.users[&A].len() <= MAX_USERS);
         assert!(log.get(A, &(MAX_USERS * 2 - 1).to_string()).is_some());
     }
 
     #[test]
-    fn image_history_is_bounded_and_starts_when_the_user_gave_the_url() {
-        let mut log = ImageLog::default();
+    fn image_history_is_kept_per_user_and_follows_them() {
+        let mut log = UserLog::default();
         let source = policy::avatar_url(URL, avatars::ORIGINAL_PIXELS).unwrap();
-        log.started(&source, at(1));
-        log.finished(&source, 16, Err(LoadError::Status(503)), at(2));
-        log.started(&source, at(3));
-        log.finished(&source, 48, Ok(true), at(4));
-        assert!(log.reused(&source, 48) && !log.reused(&source, 16));
-        let history = log.history(&source, None);
+        log.loaded(A, "bob", &source, at(2), Some(LoadError::Status(503)));
+        log.loaded(A, "bob", &source, at(3), None);
+        let history = log.history(A, "bob", &source);
         assert_eq!(history.attempted, Some(at(3)));
         assert_eq!(history.failure, Some((LoadError::Status(503), at(2))));
-        assert_eq!(log.history(&source, Some(at(10))), ImageReport::default());
-        for n in 0..MAX_IMAGES * 2 {
-            let url = format!("https://example.com/{n}");
-            log.started(
-                &policy::avatar_url(&url, avatars::ORIGINAL_PIXELS).unwrap(),
-                at(n as u64 + 10),
-            );
+        for (network, key) in [(B, "bob"), (A, "alice")] {
+            assert_eq!(log.history(network, key, &source), ImageReport::default());
         }
-        assert_eq!(log.entries.len(), MAX_IMAGES);
+        log.renamed(A, "bob", "rob");
+        assert_eq!(log.history(A, "rob", &source), history);
+        // Another URL starts its own history.
+        let other = policy::avatar_url("https://example.com/b", avatars::ORIGINAL_PIXELS).unwrap();
+        log.loaded(A, "rob", &other, at(4), None);
+        assert_eq!(log.history(A, "rob", &other).failure, None);
+        assert_eq!(log.history(A, "rob", &source), ImageReport::default());
+        log.step(A, "rob", Route::Ctcp, Step::Gone, at(5));
+        assert!(log.get(A, "rob").is_none());
     }
 
     #[test]
@@ -858,7 +909,7 @@ mod tests {
                     asked: None,
                     failure: Some((Asking::TimedOut, at(1))),
                     next: None,
-                    url: Some((URL.into(), at(1))),
+                    url: Some(URL.into()),
                     heard: 1,
                 },
             )],
