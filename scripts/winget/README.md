@@ -140,6 +140,20 @@ executable hash and retained the command. Uninstalling removed the package folde
 and the command. For these local installs, `winget list CayenChat` showed
 an ID starting with `ARP\User\…`, so use the package name for removal.
 
+[Launch and retention tests](https://github.com/koshian/cayenchat/actions/runs/50626475986)
+on both architectures started 1.1.0 and 1.2.0, which exited with code 0 when their
+window was closed, and got exit code 0 from `cayenchat translate --help` (1.2.0).
+A settings file, the window layout and a placeholder log file were unchanged after
+the upgrade and the removal, and the VC++ redistributable remained. A screenshot
+showed Japanese text on x64 only (the ARM64 runner's desktop was covered by a
+Windows setup screen).
+
+The first submission,
+[winget-pkgs#510035](https://github.com/microsoft/winget-pkgs/pull/510035), passed
+the validation pipeline but was labeled `Validation-Executable-Error`, which only
+a Windows Package Manager administrator can resolve. The package is not published
+yet.
+
 [Issue #1673](https://github.com/koshian/cayenchat/issues/1673) tracks clean-machine
-runtime tests, launch, Japanese display, translation, retention of settings, logs
-and the shared runtime, and confirmation of publication in the community source.
+runtime tests, Japanese display on ARM64, actual translation, and confirmation of
+publication in the community source.
