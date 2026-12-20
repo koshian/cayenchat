@@ -5462,9 +5462,9 @@ mod escape_tests {
         }
     }
 
-    /// A long path must not push its row's button off the window (#1767).
+    /// A long path wraps within the window instead of running off it (#1767).
     #[gpui::test]
-    fn a_long_debug_log_path_keeps_its_button_in_the_window(cx: &mut TestAppContext) {
+    fn a_long_debug_log_path_wraps_within_the_window(cx: &mut TestAppContext) {
         let mut settings = crate::settings_with_channels("#a");
         settings.experimental.stderr_file =
             Some(format!("/home/user/{}debug.log", "very-long-directory/".repeat(20)).into());
@@ -5474,7 +5474,10 @@ mod escape_tests {
             form.show_tab(super::SettingsTab::Experimental, cx)
         });
         cx.run_until_parked();
+        let path = cx.debug_bounds("debug-log-path").expect("drawn");
         let button = cx.debug_bounds("choose-stderr-file").expect("drawn");
+        assert!(path.right() <= gpui::px(760.), "{path:?}");
+        assert!(button.top() >= path.bottom(), "{path:?} {button:?}");
         assert!(button.right() <= gpui::px(760.), "{button:?}");
     }
 

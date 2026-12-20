@@ -112,6 +112,7 @@ impl SettingsWindow {
                     .child(
                         div()
                             .id("debug-log-path")
+                            .debug_selector(|| "debug-log-path".into())
                             .w_full()
                             .min_w_0()
                             .child(path.clone()),
