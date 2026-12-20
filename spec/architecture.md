@@ -3770,6 +3770,11 @@ light/dark columns and the picker, the theme library buttons, the wallpaper mini
 the rest of the list below. No tab is left outside the Kit: every tab is a
 `SettingPage` (the old `render_items`, `panel` and `tab_heading` are gone).
 
+A control holding a long sentence or a full path (the `cayenslate` link's
+state, the debug log file) goes in `wide_field_item`, under the name and
+description: beside them, `field_item` keeps it at its own width, which
+squeezes the description and runs off the window (#1767).
+
 CayenChat parts that stay inside Kit rows, and why (a part the Kit has is not
 on this list; add to it only with a reason):
 

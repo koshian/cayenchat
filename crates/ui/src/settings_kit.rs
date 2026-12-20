@@ -81,6 +81,20 @@ pub(crate) fn field_item(
         .english(&[&title, &description])
 }
 
+/// Like [`field_item`], with the control under the name and description: for
+/// a control with a long text or path, which would squeeze them beside it.
+pub(crate) fn wide_field_item(
+    this: &WeakEntity<SettingsWindow>,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    build: impl Fn(&mut SettingsWindow, &mut Window, &mut Context<SettingsWindow>) -> AnyElement
+    + 'static,
+) -> SettingItem {
+    let (title, description) = (title.into(), description.into());
+    cayenchat_translate_ui::kit::wide_field_item(this, title.clone(), description.clone(), build)
+        .english(&[&title, &description])
+}
+
 /// An item that is drawn whole by `build` (a Kit row without its own name).
 pub(crate) fn element_item(
     this: &WeakEntity<SettingsWindow>,

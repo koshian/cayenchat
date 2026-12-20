@@ -11,7 +11,9 @@ use crate::{
     SettingsTab, SettingsWindow, diagnostics, file_dialog,
     path_entry::Saving,
     settings_items,
-    settings_kit::{EnglishSearch as _, Group, element_item, field_item, footer_item, group, page},
+    settings_kit::{
+        EnglishSearch as _, Group, element_item, footer_item, group, page, wide_field_item,
+    },
     settings_theme::{self, switch_field},
 };
 
@@ -96,17 +98,25 @@ impl SettingsWindow {
             &i18n.text(Key::DebugLoggingHint),
         ])
         .description(i18n.text(Key::DebugLoggingHint));
-        let file = field_item(
+        let file = wide_field_item(
             this,
             i18n.text(Key::DebugLogFile),
             i18n.text(Key::DebugLogFileHint),
             move |this, _, cx| {
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
+                    .flex_col()
+                    .items_start()
                     .gap_2()
-                    .child(div().id("debug-log-path").child(path.clone()))
+                    // A full path wraps within the page, above the button.
+                    .child(
+                        div()
+                            .id("debug-log-path")
+                            .debug_selector(|| "debug-log-path".into())
+                            .w_full()
+                            .min_w_0()
+                            .child(path.clone()),
+                    )
                     .child(
                         settings_theme::button("choose-stderr-file", false, cx)
                             .debug_selector(|| "choose-stderr-file".into())

@@ -640,7 +640,8 @@ impl SettingsWindow {
 
     #[cfg(target_os = "macos")]
     fn command_item(&self, this: &WeakEntity<Self>) -> SettingItem {
-        field_item(
+        // The status names the link's full path: under the hint, not beside it.
+        crate::settings_kit::wide_field_item(
             this,
             self.i18n.text(Key::TranslationCommand),
             self.i18n.text(Key::TranslationCommandHint),
@@ -971,10 +972,10 @@ impl SettingsWindow {
         };
         div()
             .flex()
-            .flex_wrap()
-            .items_center()
+            .flex_col()
+            .items_start()
             .gap_2()
-            .child(div().text_color(color).child(text))
+            .child(div().w_full().min_w_0().text_color(color).child(text))
             .when(status == Status::Missing, |d| {
                 d.child(
                     settings_theme::button("translation-command-install", false, cx)

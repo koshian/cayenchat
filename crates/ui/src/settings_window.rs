@@ -5462,6 +5462,25 @@ mod escape_tests {
         }
     }
 
+    /// A long path wraps within the window instead of running off it (#1767).
+    #[gpui::test]
+    fn a_long_debug_log_path_wraps_within_the_window(cx: &mut TestAppContext) {
+        let mut settings = crate::settings_with_channels("#a");
+        settings.experimental.stderr_file =
+            Some(format!("/home/user/{}debug.log", "very-long-directory/".repeat(20)).into());
+        let (form, cx, _app) = open(cx, settings);
+        cx.simulate_resize(gpui::size(gpui::px(760.), gpui::px(3000.)));
+        form.update(cx, |form, cx| {
+            form.show_tab(super::SettingsTab::Experimental, cx)
+        });
+        cx.run_until_parked();
+        let path = cx.debug_bounds("debug-log-path").expect("drawn");
+        let button = cx.debug_bounds("choose-stderr-file").expect("drawn");
+        assert!(path.right() <= gpui::px(760.), "{path:?}");
+        assert!(button.top() >= path.bottom(), "{path:?} {button:?}");
+        assert!(button.right() <= gpui::px(760.), "{button:?}");
+    }
+
     /// A font dropdown already drawn follows a change of language: its
     /// default entry is relabelled while the held font name stays.
     #[gpui::test]
