@@ -428,3 +428,17 @@ fn a_restarted_host_inherits_nothing_by_number(cx: &mut TestAppContext) {
         assert_eq!(chat.selected_conversation, Some(ALPHA));
     });
 }
+
+#[gpui::test]
+fn short_lines_keep_the_time_on_one_line(cx: &mut TestAppContext) {
+    let mut host = host_state();
+    say(&mut host, "two");
+    say(&mut host, "three");
+    let body = get_snapshot(&mut host);
+    let (_chat, cx) = show(cx, &body);
+    // Rows are one text line plus 1px of padding on each side. A time that
+    // wraps makes its row, and so the distance between the texts, taller.
+    let first = bounds(cx, "message-text-0");
+    let second = bounds(cx, "message-text-1");
+    assert_eq!(second.top() - first.top(), first.size.height + px(2.));
+}

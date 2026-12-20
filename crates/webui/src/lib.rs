@@ -273,7 +273,7 @@ impl BrowserChat {
         let chat = self.chat.clone();
         let time = TimeColumn {
             font: None,
-            size: None,
+            size: Some(px(13.)),
             color: rgb(MUTED),
         };
         let colors = LogColors {

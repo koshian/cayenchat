@@ -37,6 +37,7 @@ impl TimeColumn {
         div()
             .w(px(self.width()))
             .flex_shrink_0()
+            .whitespace_nowrap()
             .when_some(self.font.clone(), |d, font| d.font_family(font))
             .when_some(self.size, |d, size| d.text_size(size))
             .text_color(self.color)
