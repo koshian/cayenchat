@@ -342,6 +342,44 @@ fn a_running_request_keeps_the_daemon() {
 }
 
 /// Somebody else's server at the path (in a shared place) gets nothing.
+/// A daemon that takes connections and answers nothing (#1736) is reported,
+/// also by a translation, which would otherwise wait [`CALL_DEADLINE`].
+#[cfg(unix)]
+#[test]
+fn a_daemon_that_answers_nothing_is_said_to_be_not_responding() {
+    let directory = tempdir();
+    let path = directory.path().join("s.sock");
+    // Never accepts: the backlog takes the connections and keeps them.
+    let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let mut client = Client::new(&path, "/nonexistent/cayenslated", "/nonexistent");
+    client.answer_within = Duration::from_millis(200);
+    assert_eq!(client.settings(), Err(Error::NotResponding));
+    assert_eq!(client.models(), Err(Error::NotResponding));
+    assert_eq!(ask(&client, "a"), Err(Error::NotResponding));
+    assert_eq!(
+        client.translate_server(&request("a"), "http://127.0.0.1:1", &CancelToken::new()),
+        Err(Error::NotResponding)
+    );
+}
+
+/// A translation that takes longer than the wait for the settings is not
+/// taken for a daemon that answers nothing.
+#[test]
+fn a_long_translation_is_waited_for() {
+    let open = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(Seen::default());
+    let daemon = run(gated(open.clone(), seen.clone()), KEPT);
+    let mut client = daemon.client();
+    client.answer_within = Duration::from_secs(2);
+    let opener = thread::spawn(move || {
+        until(|| seen.waiting.load(Ordering::SeqCst) == 1);
+        thread::sleep(Duration::from_secs(3));
+        open.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(ask(&client, "wait").unwrap().text, "WAIT");
+    opener.join().unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_server_of_another_user_gets_no_text() {

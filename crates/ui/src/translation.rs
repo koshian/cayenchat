@@ -1047,6 +1047,11 @@ mod default_device_tests {
                 let mut header = String::new();
                 stream.read_line(&mut header).unwrap();
                 let fields: Vec<String> = header.trim_end().split(' ').map(Into::into).collect();
+                // The client's look at whether the daemon answers (#1736).
+                if fields[1] == "settings" {
+                    stream.get_mut().write_all(b"ok 0\n").unwrap();
+                    continue;
+                }
                 let mut body = vec![0; fields[6].parse().unwrap()];
                 stream.read_exact(&mut body).unwrap();
                 stream.get_mut().write_all(b"ok 1 cpu\ny").unwrap();
