@@ -1437,6 +1437,55 @@ mod tests {
     }
 
     #[test]
+    fn a_followed_roster_tracks_roles_and_renames_until_removal() {
+        let mut state = state();
+        let sub = state.subscribe(&Scope::default()).unwrap();
+        let mut replica = Replica::default();
+        drain(&mut state, sub, &mut replica);
+        assert!(replica.conversation(CHANNEL).is_some());
+        assert!(replica.members(CHANNEL).is_none());
+        assert!(replica.lines(CHANNEL).is_none());
+        assert!(state.follow(sub, CHANNEL, MAX_SYNC_LINES));
+        drain(&mut state, sub, &mut replica);
+        assert!(replica.members(CHANNEL).unwrap().is_empty());
+        assert!(replica.lines(CHANNEL).unwrap().is_empty());
+
+        state.set_members_for(
+            NETWORK,
+            CHANNEL,
+            vec![Member::plain("alice"), Member::plain("bob")],
+        );
+        state.member_role_for(
+            NETWORK,
+            CHANNEL,
+            Member {
+                nickname: "bob".into(),
+                symbol: Some('@'),
+                operator: true,
+            },
+        );
+        drain(&mut state, sub, &mut replica);
+        assert_eq!(
+            replica.members(CHANNEL).unwrap(),
+            state.conversation(CHANNEL).unwrap().members
+        );
+        assert!(replica.members(CHANNEL).unwrap()[0].operator);
+        state.member_renamed_for(NETWORK, CHANNEL, "bob", "carol");
+        drain(&mut state, sub, &mut replica);
+        assert_eq!(
+            replica.members(CHANNEL).unwrap(),
+            state.conversation(CHANNEL).unwrap().members
+        );
+        assert_eq!(replica.members(CHANNEL).unwrap()[0].nickname, "carol");
+
+        assert_eq!(state.remove_channel(CHANNEL), Some(NETWORK));
+        drain(&mut state, sub, &mut replica);
+        assert!(replica.conversation(CHANNEL).is_none());
+        assert!(replica.members(CHANNEL).is_none());
+        assert!(replica.lines(CHANNEL).is_none());
+    }
+
+    #[test]
     fn a_replica_follows_renames_and_topics_with_the_states_rules() {
         let mut state = state();
         state.set_status(NETWORK, ConnectionStatus::Online);

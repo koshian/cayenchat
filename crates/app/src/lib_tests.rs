@@ -1937,6 +1937,68 @@ fn history_lines_flagged_for_attention_are_visited_at_their_own_place() {
 }
 
 #[test]
+fn subscribed_lines_track_history_and_corrections_without_exposing_accounts() {
+    let (mut state, _, id) = paging_channel();
+    let account = cayenchat_model::ServicesAccount::new("alice").unwrap();
+    let append = |state: &mut AppState| {
+        let mut meta = MessageMeta::live();
+        meta.account = Some(account.clone());
+        assert!(state.append_conversation_message(
+            id,
+            "alice",
+            "same",
+            Kind::Message,
+            meta,
+            Unread::Leave,
+        ));
+    };
+    append(&mut state);
+    let sub = state
+        .subscribe(&stream::Scope {
+            detail: vec![id],
+            lines: stream::MAX_SYNC_LINES,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut received = stream::Replica::default();
+    let mut check = |state: &mut AppState| {
+        for item in state.poll_subscription(sub, usize::MAX).unwrap() {
+            received.feed(sub, item);
+        }
+        let host = &state.conversation(id).unwrap().messages;
+        let lines = received.lines(id).unwrap();
+        assert_eq!(lines.len(), host.len());
+        for (line, original) in lines.iter().zip(host) {
+            assert_eq!(line.sequence, original.sequence);
+            assert_eq!(line.text, original.text);
+            assert_eq!(line.sender, original.sender);
+            assert_eq!(line.time, original.time);
+            assert_eq!(line.action, original.action);
+            assert_eq!(line.account, None);
+        }
+        assert_eq!(host.last().unwrap().account.as_ref(), Some(&account));
+    };
+    check(&mut state);
+    append(&mut state);
+    let last = state.last_message_sequence();
+    check(&mut state);
+    let request = state.request_older_history(id).unwrap();
+    assert_eq!(
+        state.insert_older_history(id, request.request, page(400..403), false),
+        3
+    );
+    check(&mut state);
+    assert!(state.confirm_message(
+        id,
+        last,
+        Some("corrected".into()),
+        Kind::Action,
+        MessageMeta::live()
+    ));
+    check(&mut state);
+}
+
+#[test]
 fn older_pages_refer_to_the_oldest_line_and_go_before_everything() {
     let (mut state, network, id) = paging_channel();
     let before: Vec<u64> = state.conversations()[0]
