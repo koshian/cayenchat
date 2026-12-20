@@ -135,6 +135,9 @@ use cayenchat_irc_core::{
 use cayenchat_model::{
     ConversationId, Member, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display, names,
 };
+use cayenchat_panes::log::{
+    LogColors, TimeColumn, message_row, message_text, sender_prefix, styled_log_text,
+};
 use cayenchat_runtime::connection::{
     channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options, nick_collision,
     sasl_mechanism, saved_connection_secrets,
@@ -577,17 +580,6 @@ fn irc_message_meta(
 /// The provenance of an event's `replayed` flag.
 fn event_provenance(replayed: bool) -> Provenance {
     cayenchat_runtime::events::event_provenance(replayed)
-}
-
-/// What leads a message's text in the log: `alice: ` before a message,
-/// `* alice ` before the text of a `/me` action.
-fn sender_prefix(message: &cayenchat_model::Message) -> String {
-    let sender = display::neutralize_bidi(&message.sender);
-    if message.action {
-        format!("* {sender} ")
-    } else {
-        format!("{sender}: ")
-    }
 }
 
 /// One line of a copy across several log lines: the time as drawn, then what
@@ -4985,7 +4977,7 @@ impl ChatWindow {
                         // An action copied whole keeps the `* alice` that makes
                         // it a `/me`; a part of it is copied as selected.
                         let lead = if message.action && whole {
-                            sender_prefix(message)
+                            sender_prefix(&message.sender, message.action)
                         } else {
                             String::new()
                         };
@@ -5005,7 +4997,7 @@ impl ChatWindow {
                     let prefix = if message.activity || lead != reiwa_group::Lead::Header {
                         String::new()
                     } else {
-                        sender_prefix(message)
+                        sender_prefix(&message.sender, message.action)
                     };
                     copied_log_line(time, &prefix, &body)
                 }),
@@ -5923,100 +5915,6 @@ fn default_time_font() -> &'static str {
     }
 }
 
-/// One log row's text with its styling: links underlined in the link color,
-/// shortened links on a tinted background, mentions and keywords bold in the
-/// highlight color, search matches on a yellow background and the selection
-/// shaded.
-///
-/// `prefix` (the sender and colon in the flowing layout) is drawn in the
-/// nickname color before `text`; every other range, and `selected`, is a
-/// byte offset into `text`. `found` are the search matches, `found_current`
-/// says this row is the one the search stands on.
-#[allow(clippy::too_many_arguments)] // Each is one independent set of ranges.
-fn styled_log_text(
-    prefix: &str,
-    text: &str,
-    urls: &[(std::ops::Range<usize>, String)],
-    chips: &[std::ops::Range<usize>],
-    highlights: &[std::ops::Range<usize>],
-    found: &[std::ops::Range<usize>],
-    found_current: bool,
-    selected: Option<std::ops::Range<usize>>,
-    theme: &Theme,
-) -> StyledText {
-    let shift = prefix.len();
-    let moved = |range: &std::ops::Range<usize>| range.start + shift..range.end + shift;
-    let found: Vec<_> = found.iter().map(moved).collect();
-    let urls: Vec<_> = urls.iter().map(|(range, _)| moved(range)).collect();
-    let chips: Vec<_> = chips.iter().map(moved).collect();
-    let highlights: Vec<_> = highlights.iter().map(moved).collect();
-    let selected = selected.as_ref().map(moved);
-    let mut boundaries = vec![0, shift, shift + text.len()];
-    for range in urls.iter().chain(&highlights).chain(&chips).chain(&found) {
-        boundaries.extend([range.start, range.end]);
-    }
-    if let Some(range) = &selected {
-        boundaries.extend([range.start, range.end]);
-    }
-    boundaries.sort_unstable();
-    boundaries.dedup();
-    let mut next_found = 0;
-    let highlights = boundaries.windows(2).filter_map(|pair| {
-        let range = pair[0]..pair[1];
-        let is_prefix = range.end <= shift;
-        let is_url = urls
-            .iter()
-            .any(|url| url.start <= range.start && range.end <= url.end);
-        let is_chip = chips
-            .iter()
-            .any(|chip| chip.start <= range.start && range.end <= chip.end);
-        let is_selected = selected
-            .as_ref()
-            .is_some_and(|selection| selection.start <= range.start && range.end <= selection.end);
-        let is_highlight = highlights
-            .iter()
-            .any(|word| word.start <= range.start && range.end <= word.end);
-        // Matches ascend and do not overlap, as do the segments: step past
-        // the ones already behind instead of testing them all each time.
-        while found
-            .get(next_found)
-            .is_some_and(|span| span.end <= range.start)
-        {
-            next_found += 1;
-        }
-        let is_found = found
-            .get(next_found)
-            .is_some_and(|span| span.start <= range.start && range.end <= span.end);
-        (is_prefix || is_url || is_chip || is_selected || is_highlight || is_found).then_some((
-            range,
-            HighlightStyle {
-                color: if is_prefix {
-                    Some(theme.nickname.into())
-                } else if is_url {
-                    Some(theme.panes.log_link.into())
-                } else {
-                    is_highlight.then_some(theme.panes.highlight.into())
-                },
-                font_weight: is_highlight.then_some(FontWeight::BOLD),
-                underline: is_url.then_some(UnderlineStyle {
-                    color: Some(theme.panes.log_link.into()),
-                    thickness: px(1.),
-                    wavy: false,
-                }),
-                background_color: if is_selected {
-                    Some(theme.selected.into())
-                } else if is_found {
-                    Some(search_match_color(found_current).into())
-                } else {
-                    link_background(theme, is_url, is_chip).map(Into::into)
-                },
-                ..Default::default()
-            },
-        ))
-    });
-    StyledText::new(format!("{prefix}{text}")).with_highlights(highlights)
-}
-
 /// Where the room kept at byte `start` is painted. At a wrap boundary the
 /// index belongs to the end of the previous row while the room itself starts
 /// the next one; the index just past the room is then on another row.
@@ -6060,39 +5958,6 @@ fn link_icons(layout: TextLayout, starts: Vec<usize>, color: Rgba) -> Canvas<()>
     )
     .absolute()
     .size_0()
-}
-
-/// The background of a search match: yellow, orange on the line the search
-/// stands on. Translucent, so the text stays readable in light and dark.
-fn search_match_color(current: bool) -> Rgba {
-    if current {
-        Rgba {
-            r: 1.,
-            g: 0.55,
-            b: 0.,
-            a: 0.6,
-        }
-    } else {
-        Rgba {
-            r: 1.,
-            g: 0.85,
-            b: 0.,
-            a: 0.4,
-        }
-    }
-}
-
-/// The background behind a URL in a log: the configured color for any URL,
-/// otherwise none, or a faint tint of the link color for a shortened one.
-fn link_background(theme: &Theme, is_url: bool, is_chip: bool) -> Option<Rgba> {
-    let tint = || Rgba {
-        a: 0.14,
-        ..theme.panes.log_link
-    };
-    match theme.panes.log_link_background {
-        Some(background) if is_url || is_chip => Some(background),
-        _ => is_chip.then(tint),
-    }
 }
 
 impl Render for ChatWindow {
@@ -7420,11 +7285,9 @@ struct LogStyle {
     channel_alt: Rgba,
     channel_bg: Rgba,
     combined_bg: Rgba,
-    event_color: Rgba,
-    notice_color: Rgba,
+    colors: LogColors,
     combined_alt: Rgba,
-    time_font: SharedString,
-    time_size: Option<Pixels>,
+    time: TimeColumn,
     alternate_rows: bool,
     /// The wallpaper of the log (the channel's, or the combined log's), which
     /// a row paints its background over.
@@ -7442,17 +7305,19 @@ impl LogStyle {
             channel_alt: theme.panes.channel_alternate,
             channel_bg: theme.panes.channel_log,
             combined_bg: theme.panes.combined_log,
-            event_color: theme.panes.channel_event,
-            notice_color: theme.panes.notice,
+            colors: theme.log_colors(),
             combined_alt: theme.panes.combined_alternate,
             // Built on each redraw (the combined log: for every visible
             // row); the default font name needs no allocation.
-            time_font: if fonts.time_font.is_empty() {
-                SharedString::new_static(default_time_font())
-            } else {
-                fonts.time_font.clone().into()
+            time: TimeColumn {
+                color: theme.time,
+                font: Some(if fonts.time_font.is_empty() {
+                    SharedString::new_static(default_time_font())
+                } else {
+                    fonts.time_font.clone().into()
+                }),
+                size: pane_text_size(fonts.time_font_size, None),
             },
-            time_size: pane_text_size(fonts.time_font_size, None),
             alternate_rows: appearance.alternate_rows,
             slice: None,
             compact_urls: appearance.compact_urls,
@@ -7489,27 +7354,7 @@ impl LogStyle {
             None => row,
         }
     }
-
-    /// Width of the time column: grows with a time size above the standard.
-    fn time_width(&self) -> f32 {
-        self.time_size.map_or(TIME_WIDTH, |size| {
-            TIME_WIDTH * (f32::from(size) / 13.).max(1.)
-        })
-    }
-
-    fn time(&self, time: TimeOfDay) -> Div {
-        div()
-            .w(px(self.time_width()))
-            .flex_shrink_0()
-            .font_family(self.time_font.clone())
-            .when_some(self.time_size, |d, size| d.text_size(size))
-            .text_color(self.theme.time)
-            .child(time.to_string())
-    }
 }
-
-/// Width of the time column of a log line.
-const TIME_WIDTH: f32 = 42.;
 
 impl ChatWindow {
     /// Updates the virtualized log lists to match application state before

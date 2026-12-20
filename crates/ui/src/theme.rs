@@ -63,6 +63,19 @@ impl DerefMut for Theme {
 }
 
 impl Theme {
+    pub(crate) fn log_colors(&self) -> cayenchat_panes::log::LogColors {
+        cayenchat_panes::log::LogColors {
+            nickname: self.nickname,
+            log_link: self.panes.log_link,
+            log_link_background: self.panes.log_link_background,
+            highlight: self.panes.highlight,
+            selected: self.selected,
+            event: self.panes.channel_event,
+            warning: self.warning,
+            notice: self.panes.notice,
+        }
+    }
+
     pub fn new(mode: ThemeMode, system: WindowAppearance, appearance: &Appearance) -> Self {
         let dark = match mode {
             ThemeMode::System => matches!(

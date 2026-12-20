@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 cayenchat-app.workspace = true
 cayenchat-model.workspace = true
 cayenchat-ui-common.workspace = true
+cayenchat-panes.workspace = true
 gpui.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -23,7 +23,7 @@ The exact crate boundaries may evolve as implementation experience accumulates.
 ### License boundary (D042)
 
 The GPUI-free crates (`model`, `irc-core`, `storage`, `media`, `upload`, `translate`,
-`translate-cli`, `cayenslate`, `cayenslated`, `app`, `runtime`, `webui-server`, `headless`) are MPL-2.0; `ui`, `ui-common`, `translate-ui`, `cayenslate-gui` and
+`translate-cli`, `cayenslate`, `cayenslated`, `app`, `runtime`, `webui-server`, `headless`) are MPL-2.0; `ui`, `ui-common`, `panes`, `translate-ui`, `cayenslate-gui` and
 `webui` are GPL-3.0-only. Each
 crate states its own
 `license` in `Cargo.toml` and core crates carry a `LICENSE` notice in their
@@ -36,7 +36,7 @@ MPL-2.0 as well.
 Every `.rs` file under `crates/` (including `tests/` and `benches/`) starts
 with an SPDX identifier on line 1, before any `//!` module doc:
 `// SPDX-License-Identifier: MPL-2.0` in the core crates and
-`GPL-3.0-only` in `ui`, `ui-common`, `translate-ui`, `cayenslate-gui` and `webui`.
+`GPL-3.0-only` in `ui`, `ui-common`, `panes`, `translate-ui`, `cayenslate-gui` and `webui`.
 `crates/ui-common/src/input/text_input.rs`,
 adapted from GPUI, keeps its Apache-2.0 provenance and license notice. `vendor/` keeps its upstream
 licenses and gets no identifier. `ui-common` contains reusable GPUI components
@@ -296,6 +296,15 @@ or lines without members, or a missing key that the host writes even as
 `null`) changes nothing. The loader fetches the snapshot before it opens the
 `EventSource`, so an older
 body cannot follow a newer one.
+
+The GPL-3.0-only `panes` crate contains chat-specific GPUI components.
+It depends only on `model` and GPUI. Desktop and WebUI use `panes::log`
+for the row layout, time column, sender prefix, body colors and styled text.
+Both draw a normal message as `alice: text`, an action as `* alice text`
+and activity without a sender. Desktop adds interactions, grouping, previews
+and translation controls. Browser links have no click handler. The browser
+uses the supplied byte ranges for links and highlights only if display
+sanitization left the text unchanged.
 
 Desktop and WebUI use `ui-common::log_list::LogList` to reconcile virtual
 rows by sequence and keep their measured heights. A new browser log starts
@@ -921,7 +930,7 @@ goes through its gate; a change that cannot should say why.
 | Accessible names of the auto-join list's checkboxes (typed or imported channel names) | `model::display::shown_line(name, Some(100))` where the name is built (#1237) | Done |
 | Dialogs, desktop notifications, window title | `model::display::os_title` / `os_body` (bidirectional and other controls, IRC formatting, length): every `Window::prompt` and `set_window_title` goes through `ui::os_text`, notifications through `Notifier::show`; Linux notification markup is also escaped there. Clippy enforces the gates: `clippy.toml` disallows `Window::prompt`, `Window::set_window_title` and `Notification::show`, and only `os_text.rs` and `notifier.rs` allow them | Done (#558) |
 | One line of untrusted text drawn in the app | `model::display::shown_line(text, limit)`: controls become spaces, bidirectional controls U+200B, optional cut ending in `…`. Used by the rows below and by `ctcp::plain` (after `strip_formatting`) for the server log | Done (#1038) |
-| WebUI snapshot log lines | `webui`'s `render_line` applies `strip_formatting` then `shown_line` as a visible row is drawn (the topic too); channel/member/sender labels use `shown_line` with a length bound | Done (#1571) |
+| WebUI snapshot log lines | `webui`'s `displayed_line` applies `strip_formatting` then `shown_line` as a visible row is drawn (the topic too); channel/member/sender labels use `shown_line` with a length bound | Done (#1571) |
 | Settings import and result dialogs | Imported server values and result lines (including refusal errors) are sanitized and bounded when drawn (`settings_transfer`, through `shown_line`) | Done (#552, #691) |
 | Avatar settings status and feedback lines (server `FAIL METADATA`, upload service errors) | `ircv3_settings::feedback_line` (`shown_line`) on the failure text in `outcome_text` and where `avatar_feedback` is drawn; `upload::http::display_message` is `shown_line` with a limit | Done (#714) |
 | Theme names (`.cayentheme` files, the theme library index) drawn on the Appearance tab | `storage::theme_file::clean_theme_name` on import and in `library_list` (an empty name drops the entry); `model::display::neutralize_bidi` where the name is drawn (#962) | Done |
