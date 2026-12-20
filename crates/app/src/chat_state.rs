@@ -110,6 +110,18 @@ impl ChatState {
         }
     }
 
+    /// The state that one complete set of values (a snapshot body, D133)
+    /// replaces this one with, applied as the sync of a subscription is.
+    /// Values come in sync order: a network before its conversations, a
+    /// conversation before its members and lines.
+    pub fn replaced_by(&self, values: impl IntoIterator<Item = Value>) -> Self {
+        let mut next = self.staging();
+        for value in values {
+            next.set(value);
+        }
+        next
+    }
+
     fn detail(&self, id: ConversationId) -> Option<&Detail> {
         self.received.as_ref()?.conversations.get(&id)
     }

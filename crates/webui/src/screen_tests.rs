@@ -3,10 +3,15 @@
 //! host answers for its own `AppState`.
 
 use super::*;
-use cayenchat_app::Selection;
-use cayenchat_webui_server::{Server, capture, event_channel, snapshot_channel};
+use cayenchat_app::{
+    AppState, Kind, MessageMeta, NetworkConfig, Selection, Unread, stream::SubscriptionId,
+};
+use cayenchat_model::Member;
+use cayenchat_webui_server::{
+    Batch, EventFeed, Server, capture, event_channel, poll, snapshot_channel, subscribe,
+};
 use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext};
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpStream;
 
 const ALPHA: ConversationId = ConversationId(1);
@@ -102,7 +107,7 @@ fn the_snapshot_fills_four_panes_and_selection_stays_in_the_browser(cx: &mut Tes
         assert_eq!(chat.selected_conversation, Some(ALPHA));
         assert_eq!(chat.network_name(NetworkId(7)), "Example");
         assert_eq!(chat.status_text(NetworkId(7)), "Connected");
-        assert!(chat.rendered_lines[&ALPHA][0].ends_with("<alice> alpha log"));
+        assert!(render_line(&lines_of(&chat.chat, ALPHA)[0]).ends_with("<alice> alpha log"));
     });
 
     let beta = bounds(cx, "conversation-2");
@@ -182,4 +187,202 @@ fn an_unreadable_snapshot_still_draws_the_panes(cx: &mut TestAppContext) {
     bounds(cx, "pane-log");
     bounds(cx, "pane-tree");
     chat.read_with(cx, |chat, _| assert!(chat.load_error));
+}
+
+/// One live connection to a real listener, with the host side run by hand:
+/// `next` hands over what the subscription has and reads the event.
+struct Live {
+    _server: Server,
+    stream: BufReader<TcpStream>,
+    feed: EventFeed,
+    subscription: SubscriptionId,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Live {
+    fn connect(state: &mut AppState) -> Self {
+        let (events, mut requests) = event_channel();
+        let server = Server::bind(0, snapshot_channel().0, events, Vec::new()).unwrap();
+        let address = server.address();
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            socket,
+            "GET /api/events HTTP/1.1\r\nHost: {address}\r\n\r\n"
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let request = runtime.block_on(requests.recv()).unwrap();
+        let subscription = subscribe(state).unwrap();
+        let items = poll(state, subscription, |_| "Example".into()).unwrap();
+        assert!(runtime.block_on(request.feed().send(Batch {
+            subscription,
+            items
+        })));
+        Self {
+            _server: server,
+            stream: BufReader::new(socket),
+            feed: request.respond(true),
+            subscription,
+            runtime,
+        }
+    }
+
+    fn event(&mut self) -> String {
+        loop {
+            let mut line = String::new();
+            assert_ne!(self.stream.read_line(&mut line).unwrap(), 0);
+            if let Some(json) = line.strip_prefix("data: ") {
+                return json.trim_end().to_owned();
+            }
+        }
+    }
+
+    /// The event for what changed on the host since the last one.
+    fn next(&mut self, state: &mut AppState) -> String {
+        let items = poll(state, self.subscription, |_| "Example".into()).unwrap();
+        let batch = Batch {
+            subscription: self.subscription,
+            items,
+        };
+        assert!(self.runtime.block_on(self.feed.send(batch)));
+        self.event()
+    }
+}
+
+fn say(state: &mut AppState, text: &str) {
+    state.append_conversation_message(
+        ALPHA,
+        "alice",
+        text,
+        Kind::Message,
+        MessageMeta::live(),
+        Unread::Leave,
+    );
+}
+
+fn show<'a>(
+    cx: &'a mut TestAppContext,
+    body: &str,
+) -> (gpui::Entity<BrowserChat>, &'a mut VisualTestContext) {
+    let (chat, cx) = cx.add_window_view(|_, _| BrowserChat::from_json(body));
+    cx.run_until_parked();
+    (chat, cx)
+}
+
+fn update(chat: &gpui::Entity<BrowserChat>, cx: &mut VisualTestContext, body: &str) {
+    chat.update(cx, |chat, cx| {
+        assert!(chat.update_from_json(body));
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// Scrolls so that row `item_ix` is at the top.
+fn read_at(chat: &gpui::Entity<BrowserChat>, cx: &mut VisualTestContext, item_ix: usize) {
+    chat.update(cx, |chat, cx| {
+        chat.log.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// The row at the top and the sequence of its line.
+fn top(chat: &gpui::Entity<BrowserChat>, cx: &mut VisualTestContext) -> (usize, u64) {
+    chat.read_with(cx, |chat, _| {
+        let row = chat.log.logical_scroll_top().item_ix;
+        (row, lines_of(&chat.chat, ALPHA)[row].sequence)
+    })
+}
+
+#[gpui::test]
+fn the_live_stream_and_the_snapshot_give_the_same_view(cx: &mut TestAppContext) {
+    let mut host = host_state();
+    let mut live = Live::connect(&mut host);
+    let first = live.event();
+    assert_eq!(first, get_snapshot(&mut host));
+    let (chat, cx) = show(cx, &first);
+    say(&mut host, "one more");
+    let event = live.next(&mut host);
+    assert_eq!(event, get_snapshot(&mut host));
+    update(&chat, cx, &event);
+    chat.read_with(cx, |chat, _| {
+        assert_eq!(lines_of(&chat.chat, ALPHA).len(), 2);
+    });
+}
+
+#[gpui::test]
+fn the_line_being_read_is_followed_by_its_sequence(cx: &mut TestAppContext) {
+    let mut host = host_state();
+    for _ in 1..500 {
+        say(&mut host, "same text");
+    }
+    let (chat, cx) = show(cx, &get_snapshot(&mut host));
+    read_at(&chat, cx, 100);
+    let (_, sequence) = top(&chat, cx);
+
+    // The window of the newest 500 lines moves on: three identical lines in,
+    // three out at the front.
+    for _ in 0..3 {
+        say(&mut host, "same text");
+    }
+    update(&chat, cx, &get_snapshot(&mut host));
+    assert_eq!(top(&chat, cx), (97, sequence));
+
+    // A correction of the line being read changes it in place.
+    host.fail_message(ALPHA, sequence);
+    update(&chat, cx, &get_snapshot(&mut host));
+    assert_eq!(top(&chat, cx), (97, sequence));
+    chat.read_with(cx, |chat, _| {
+        assert!(lines_of(&chat.chat, ALPHA)[97].delivery_failed);
+    });
+
+    // Everything that was held is past the window: a gap, so the log starts
+    // at its top again.
+    for _ in 0..600 {
+        say(&mut host, "same text");
+    }
+    update(&chat, cx, &get_snapshot(&mut host));
+    assert_eq!(top(&chat, cx).0, 0);
+}
+
+#[gpui::test]
+fn a_restarted_host_inherits_nothing_by_number(cx: &mut TestAppContext) {
+    let busy = || {
+        let mut host = host_state();
+        for _ in 0..100 {
+            say(&mut host, "same text");
+        }
+        host
+    };
+    let mut host = busy();
+    let (chat, cx) = show(cx, &get_snapshot(&mut host));
+    chat.update(cx, |chat, _| assert!(chat.select_conversation(BETA)));
+    // Reconnecting to the same host keeps the choice and the place.
+    let mut live = Live::connect(&mut host);
+    update(&chat, cx, &live.event());
+    chat.read_with(cx, |chat, _| {
+        assert_eq!(chat.selected_conversation, Some(BETA));
+    });
+    chat.update(cx, |chat, _| assert!(chat.select_conversation(ALPHA)));
+    read_at(&chat, cx, 40);
+    update(&chat, cx, &Live::connect(&mut host).event());
+    assert_eq!(top(&chat, cx).0, 40);
+
+    // The same IDs and sequences in another host are other things.
+    let mut restarted = busy();
+    update(&chat, cx, &get_snapshot(&mut restarted));
+    assert_eq!(top(&chat, cx).0, 0);
+    chat.update(cx, |chat, _| assert!(chat.select_conversation(BETA)));
+    update(&chat, cx, &get_snapshot(&mut busy()));
+    chat.read_with(cx, |chat, _| {
+        assert_eq!(chat.selected_conversation, Some(ALPHA));
+    });
 }
