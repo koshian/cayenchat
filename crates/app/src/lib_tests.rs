@@ -88,8 +88,8 @@ fn mock() -> AppState {
             Provenance::Live,
         );
     }
-    state.active_channels = state.conversations.iter().map(|c| c.id).collect();
-    state.active_servers = state.networks.iter().map(|n| n.id).collect();
+    state.chat.active_channels = state.conversations().iter().map(|c| c.id).collect();
+    state.active_servers = state.networks().iter().map(|n| n.id).collect();
     state.primary_mut().unread = HashSet::from([ConversationId(2), ConversationId(4)]);
     state
 }
@@ -241,7 +241,7 @@ fn unread_navigation_consumes_unread_and_skips_read_channels() {
 #[test]
 fn previous_selection_toggles_and_active_navigation_filters() {
     let mut state = mock();
-    state.active_channels.remove(&ConversationId(2));
+    state.chat.active_channels.remove(&ConversationId(2));
     state.dispatch(Command::NextActiveChannel);
     assert_eq!(state.selection(), Selection::Channel(ConversationId(3)));
     state.dispatch(Command::PreviousSelectedChannel);
@@ -319,7 +319,7 @@ fn live_events_update_channel_roster_unread_and_connection_state() {
         state.status(NetworkId(1)),
         Some(&ConnectionStatus::Disconnected("closed".into()))
     );
-    assert!(state.active_channels.is_empty());
+    assert!(state.chat.active_channels.is_empty());
     assert!(state.selected_channel().unwrap().members.is_empty());
 }
 
@@ -361,7 +361,7 @@ fn channel_messages_keep_arrival_order_across_channels() {
 #[test]
 fn highlights_mark_unselected_channels_until_selected() {
     let mut state = live_state("irc.example".into(), vec!["#a".into(), "#b".into()]);
-    let (a, b) = (state.conversations[0].id, state.conversations[1].id);
+    let (a, b) = (state.conversations()[0].id, state.conversations()[1].id);
     state.dispatch(Command::SelectChannel(a));
     state.mark_highlighted(NetworkId(1), "#a");
     state.mark_highlighted(NetworkId(1), "#b");
@@ -506,13 +506,13 @@ fn a_folded_part_clears_only_a_unique_joined_row() {
     state.set_name_rule(network, BRACKETS);
 
     assert_eq!(state.parted_channel(network, "#ROOM{"), None);
-    assert!(state.active_channels.contains(&square));
-    assert!(state.active_channels.contains(&curly));
+    assert!(state.is_active_channel(square));
+    assert!(state.is_active_channel(curly));
 
     // An identical spelling is the exact row.
     assert_eq!(state.parted_channel(network, "#room{"), Some(curly));
-    assert!(state.active_channels.contains(&square));
-    assert!(!state.active_channels.contains(&curly));
+    assert!(state.is_active_channel(square));
+    assert!(!state.is_active_channel(curly));
 
     // Only one is joined now, so the folded match is unique.
     assert_eq!(state.parted_channel(network, "#ROOM{"), Some(square));
@@ -1965,7 +1965,7 @@ fn subscribed_lines_track_history_and_corrections_without_exposing_accounts() {
         for item in state.poll_subscription(sub, usize::MAX).unwrap() {
             received.feed(sub, item);
         }
-        let host = &state.conversation(id).unwrap().messages;
+        let host = &state.chat().conversation(id).unwrap().messages;
         let lines = received.lines(id).unwrap();
         assert_eq!(lines.len(), host.len());
         for (line, original) in lines.iter().zip(host) {
@@ -3053,11 +3053,11 @@ fn server_cycle_enters_a_collapsed_group() {
 fn active_server_cycle_needs_an_active_channel_in_a_group() {
     let (mut state, _) = grouped_mock();
     state.dispatch(Command::SelectServer(NetworkId(2)));
-    state.active_channels = HashSet::from([ConversationId(2)]);
+    state.chat.active_channels = HashSet::from([ConversationId(2)]);
     state.dispatch(Command::NextActiveServer);
     assert_eq!(state.selection(), Selection::Channel(ConversationId(2)));
     // No active channel in the group: it is passed over.
-    state.active_channels.clear();
+    state.chat.active_channels.clear();
     state.dispatch(Command::SelectServer(NetworkId(2)));
     state.dispatch(Command::NextActiveServer);
     assert_eq!(state.selection(), Selection::Server(NetworkId(1)));

@@ -50,9 +50,11 @@ crates gets the identifier of its new crate.
 ### Shared presentation state and host boundary (D126)
 
 `model` owns the protocol-independent values that describe networks,
-conversations, members and retained messages. `app::AppState` coordinates the
-live state built from those values, including connection status, groups,
-history and bounded logs. Frontend interaction state (selection, unread and
+conversations, members and retained messages. `app::AppState` owns one `app::ChatState`
+with networks, connection status, conversations, membership and bounded
+logs. `AppState::chat` borrows those values without copying or subscribing.
+The host coordinates effects, groups and history requests.
+Frontend interaction state (selection, unread and
 highlight marks, notified lines to visit, the channel a typed join waits to
 select) is not a shared display value. `AppState` keeps it in one
 `app::views::ViewState` per `ViewId`; the desktop window is `ViewId::PRIMARY`,

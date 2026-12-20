@@ -64,6 +64,7 @@ impl AppState {
         let id = ViewId(self.next_view);
         self.next_view += 1;
         let selected = self
+            .chat
             .networks
             .first()
             .map_or(Selection::None, |network| Selection::Server(network.id));

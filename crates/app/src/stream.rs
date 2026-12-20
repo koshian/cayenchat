@@ -961,7 +961,7 @@ impl crate::AppState {
         }
         let id = self.stream.next_id();
         let mut sync = SyncBuilder::new(id);
-        let mut networks: Vec<NetworkInfo> = (0..self.networks.len())
+        let mut networks: Vec<NetworkInfo> = (0..self.networks().len())
             .map(|position| self.network_info(position))
             .collect();
         networks.sort_by_key(|network| network.position);
@@ -973,7 +973,7 @@ impl crate::AppState {
                 sync.omitted.networks += 1;
             }
         }
-        let mut ordered: Vec<_> = self.conversations.iter().collect();
+        let mut ordered: Vec<_> = self.conversations().iter().collect();
         let preferred: HashSet<_> = scope
             .detail
             .iter()
@@ -1066,7 +1066,7 @@ impl crate::AppState {
             return false;
         };
         let Some(position) = self
-            .networks
+            .networks()
             .iter()
             .position(|network| network.id == info.network)
         else {
@@ -1084,14 +1084,13 @@ impl crate::AppState {
     }
 
     fn network_info(&self, position: usize) -> NetworkInfo {
-        let network = &self.networks[position];
+        let network = &self.networks()[position];
         NetworkInfo {
             id: network.id,
             name: network.name.clone(),
             position,
             status: self
-                .statuses
-                .get(&network.id)
+                .status(network.id)
                 .cloned()
                 .unwrap_or(ConnectionStatus::Connecting),
         }
@@ -1103,7 +1102,7 @@ impl crate::AppState {
             network: conversation.network,
             kind: conversation.kind.clone(),
             name: conversation.name.clone(),
-            joined: self.active_channels.contains(&conversation.id),
+            joined: self.is_active_channel(conversation.id),
             topic: conversation.topic.clone(),
             mode_label: conversation.mode_label.clone(),
         }
@@ -1161,7 +1160,7 @@ impl crate::AppState {
         if self.stream.is_idle() {
             return;
         }
-        if let Some(position) = self.networks.iter().position(|network| network.id == id) {
+        if let Some(position) = self.networks().iter().position(|network| network.id == id) {
             let info = self.network_info(position);
             self.stream.publish(Change::Set(Value::Network(info)));
         }
@@ -1172,7 +1171,7 @@ impl crate::AppState {
         if self.stream.is_idle() {
             return;
         }
-        if let Some(position) = self.networks.iter().position(|network| network.id == id) {
+        if let Some(position) = self.networks().iter().position(|network| network.id == id) {
             self.stream
                 .publish(Change::NetworkAdded(self.network_info(position)));
         }
@@ -1180,8 +1179,8 @@ impl crate::AppState {
 
     /// Publishes every network again, after the list or its order changed.
     pub(crate) fn publish_networks(&mut self) {
-        for position in 0..self.networks.len() {
-            let id = self.networks[position].id;
+        for position in 0..self.networks().len() {
+            let id = self.networks()[position].id;
             self.publish_network(id);
         }
     }
