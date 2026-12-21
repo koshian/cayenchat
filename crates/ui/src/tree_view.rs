@@ -15,26 +15,7 @@ use super::*;
 use cayenchat_panes::tree;
 use channel_groups::{GroupEditTarget, highlight_icon, tree_icon};
 
-/// Keys of the tree's rows (`LogList::sync_unordered`): a server's rows have
-/// its position in the high half, a group's rows carry these bits.
-const GROUP_KEY: u64 = 1 << 63;
-const GROUP_CHANNEL_KEY: u64 = 1 << 62;
-const NEW_GROUP_KEY: u64 = 1 << 40;
-
-/// A row of the channel tree.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum TreeRow {
-    /// With the marks of the conversations listed under it, which a
-    /// collapsed heading shows.
-    Server(NetworkId, HeadingMarks),
-    /// The heading of a group (D075).
-    /// With the marks of its channels, which a collapsed heading shows.
-    Group(GroupId, HeadingMarks),
-    /// The row where the name of a group being created is typed.
-    NewGroup,
-    /// The conversation and its position within its server's channels (D009).
-    Channel(ConversationId, usize),
-}
+pub(crate) use tree::TreeRow;
 
 /// What a row shows besides what its [`TreeRow`] says.
 #[derive(Clone, PartialEq)]
@@ -69,8 +50,6 @@ pub(crate) struct TreeData {
     pub(crate) rows: Vec<TreeRow>,
     /// One per row.
     looks: Vec<RowLook>,
-    /// One per row, for [`LogList::sync_unordered`].
-    keys: Vec<u64>,
     /// Where each channel is listed, folded away or not.
     parents: HashMap<ConversationId, Parent>,
     selection: Option<Selection>,
@@ -95,7 +74,6 @@ impl TreeData {
         let display = state.display_tree();
         let conversations: HashMap<ConversationId, _> =
             state.conversations().iter().map(|c| (c.id, c)).collect();
-        let networks: HashMap<NetworkId, _> = state.networks().iter().map(|n| (n.id, n)).collect();
         let labels: HashMap<NetworkId, String> = state
             .networks()
             .iter()
@@ -124,104 +102,61 @@ impl TreeData {
                 joined: state.is_active_channel(id),
             })
         };
-        for (group, children) in &display.groups {
-            let marks = state.heading_marks(children);
-            let Some(shown) = state.group(*group) else {
-                continue;
-            };
-            let collapsed = shown.collapsed;
-            data.push(
-                TreeRow::Group(*group, marks),
-                RowLook::Group {
-                    name: shown.name.clone(),
-                    collapsed,
-                },
-                GROUP_KEY | u64::from(group.0),
-            );
-            for (position, id) in children.iter().enumerate() {
-                data.parents.insert(*id, Parent::Group(*group));
-                // A collapsed group still shows the selected channel.
-                if collapsed && selection != Selection::Channel(*id) {
-                    continue;
+        data.rows =
+            tree::visible_rows(&display, selection, naming_new_group, |parent, children| {
+                data.parents.extend(children.iter().map(|&id| (id, parent)));
+                let folded = match parent {
+                    Parent::Server(id) => chat.server_collapsed(id),
+                    Parent::Group(id) => state.group(id).is_some_and(|g| g.collapsed),
+                };
+                (state.heading_marks(children), folded)
+            });
+        data.rows.retain(|&row| {
+            let look = match row {
+                TreeRow::Group(id, _) => {
+                    let Some(group) = state.group(id) else {
+                        return false;
+                    };
+                    RowLook::Group {
+                        name: group.name.clone(),
+                        collapsed: group.collapsed,
+                    }
                 }
-                if let Some(look) = channel(*id, true) {
-                    data.push(
-                        TreeRow::Channel(*id, position),
-                        look,
-                        GROUP_CHANNEL_KEY | (u64::from(id.0) + 1),
-                    );
-                }
-            }
-        }
-        if naming_new_group {
-            data.push(
-                TreeRow::NewGroup,
-                RowLook::NewGroup,
-                GROUP_KEY | NEW_GROUP_KEY,
-            );
-        }
-        for (index, (network, children)) in display.servers.iter().enumerate() {
-            let base = (index as u64) << 32;
-            // Only what is listed under the server counts; channels moved
-            // into a group show their unread on the group heading.
-            let marks = state.heading_marks(children);
-            let collapsed = chat.server_collapsed(*network);
-            // Every server shows its state, also before any connection.
-            let status = state.status(*network);
-            if networks.contains_key(network) {
-                data.push(
-                    TreeRow::Server(*network, marks),
+                TreeRow::NewGroup => RowLook::NewGroup,
+                TreeRow::Server(id, _) => {
+                    let Some(label) = labels.get(&id) else {
+                        return false;
+                    };
+                    let status = state.status(id);
                     RowLook::Server {
-                        label: labels.get(network).cloned().unwrap_or_default(),
+                        label: label.clone(),
                         status: status.cloned(),
                         status_tip: match status {
                             None => chat.i18n.text(Key::StatusNotConnected).into(),
                             status => chat.status_text(status).into(),
                         },
-                        collapsed,
-                    },
-                    base,
-                );
-            }
-            for (position, id) in children.iter().enumerate() {
-                data.parents.insert(*id, Parent::Server(*network));
-                // A folded server still shows the selected channel.
-                if collapsed && selection != Selection::Channel(*id) {
-                    continue;
+                        collapsed: chat.server_collapsed(id),
+                    }
                 }
-                if let Some(look) = channel(*id, false) {
-                    // Private conversations follow the network's channels;
-                    // the bit keeps keys ascending in that order.
-                    let private = if conversations[id].is_private() {
-                        1 << 31
-                    } else {
-                        0
+                TreeRow::Channel(id, _) => {
+                    let grouped = matches!(data.parents.get(&id), Some(Parent::Group(_)));
+                    let Some(look) = channel(id, grouped) else {
+                        return false;
                     };
-                    data.push(
-                        TreeRow::Channel(*id, position),
-                        look,
-                        base | private | (u64::from(id.0) + 1),
-                    );
+                    look
                 }
-            }
-        }
+            };
+            data.looks.push(look);
+            true
+        });
         data
     }
 
-    fn push(&mut self, row: TreeRow, look: RowLook, key: u64) {
-        self.rows.push(row);
-        self.looks.push(look);
-        self.keys.push(key);
-    }
-
-    /// The row the selection is on.
     fn selected_row(&self) -> Option<usize> {
         let selection = self.selection?;
-        self.rows.iter().position(|row| match *row {
-            TreeRow::Server(id, _) => selection == Selection::Server(id),
-            TreeRow::Channel(id, _) => selection == Selection::Channel(id),
-            TreeRow::Group(..) | TreeRow::NewGroup => false,
-        })
+        self.rows
+            .iter()
+            .position(|row| row.selection() == Some(selection))
     }
 }
 
@@ -271,7 +206,7 @@ pub(crate) struct KeyCommand {
 /// The tree of servers, groups and conversations.
 pub(crate) struct ChannelTree {
     chat: WeakEntity<ChatWindow>,
-    pub(crate) list: LogList,
+    pub(crate) list: LogList<tree::TreeKey>,
     /// What the last draw showed.
     pub(crate) data: TreeData,
     /// The selection the tree last scrolled to; a different one is revealed.
@@ -404,7 +339,7 @@ impl ChannelTree {
         // Group headings are not selectable: the movement goes on to the
         // next row that is, in the direction of the key.
         let forward = matches!(key, ListKey::Next | ListKey::PageDown | ListKey::Last);
-        let selectable = |row: &TreeRow| matches!(row, TreeRow::Server(..) | TreeRow::Channel(..));
+        let selectable = |row: &TreeRow| row.selection().is_some();
         let at = target.and_then(|at| match key {
             ListKey::Activate => Some(at),
             _ if forward => (at..rows.len()).find(|&i| selectable(&rows[i])),
@@ -969,12 +904,10 @@ impl Render for ChannelTree {
             self.drop_heading = None;
         }
         // The tree is virtualized like the logs: it builds only the rows near
-        // the viewport. Keys identify rows (server position, then
-        // conversation id) and follow the order the user chose, so they need
-        // not ascend; rows that kept their place keep their measured heights
-        // and the scroll.
+        // the viewport. Stable row keys preserve the scroll anchor across
+        // moves, even when a server's position changes.
         self.data = TreeData::of(chat.read(cx), self.naming_new_group(), cx);
-        self.list.sync_unordered(0, &self.data.keys);
+        tree::sync(&mut self.list, &self.data.rows);
         self.reveal(window, cx);
         // The background is the pane's own (see `ChatWindow::render_chat`),
         // so the wallpaper behind this view shows.

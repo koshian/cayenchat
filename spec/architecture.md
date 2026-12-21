@@ -311,7 +311,8 @@ or lines without members, or a missing key that the host writes even as
 body cannot follow a newer one.
 
 The GPL-3.0-only `panes` crate contains chat-specific GPUI components.
-It uses `model`, GPUI and the generic splitters from `ui-common`. Desktop and WebUI use `panes::log`
+It uses `model`, the tree and selection types from `app`, GPUI and the generic
+splitters from `ui-common`. Desktop and WebUI use `panes::log`
 for the row layout, time column, sender prefix, body colors and styled text.
 Both draw a normal message as `alice: text`, an action as `* alice text`
 and activity without a sender. Desktop adds interactions, grouping, previews
@@ -336,11 +337,12 @@ label and a 256-character limit. Desktop's `MemberList` still reads its
 window for avatars and appearance and adds selection, tooltips and actions.
 
 The channel tree uses `ChatState::server_channels` for the order of servers
-and their conversations. Desktop adds local groups and folding. Both use
-`panes::tree` for GPUI rows and `LogList::sync_unordered` for virtualization.
-On a snapshot the browser keeps the top row by its server or conversation
-ID, discarding the anchor if the ID scope changes. Only visible rows and
-the list's overdraw build elements and format labels.
+and their conversations. Desktop adds local groups and folding. Both hosts
+pass a `DisplayTree` to `panes::tree::visible_rows`, which keeps the selected
+channel under a folded heading and counts its position before folding.
+`tree::sync` anchors the virtual list by row kind and ID, independent of
+server position. The browser resets the anchor when the ID scope changes.
+The hosts still supply row content, click actions and the list containers.
 
 Desktop and WebUI use `ui-common::log_list::LogList` to reconcile virtual
 rows by sequence and keep their measured heights. A new browser log starts
