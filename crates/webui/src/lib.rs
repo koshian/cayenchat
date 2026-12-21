@@ -2,9 +2,12 @@
 //! Web host for the shared GPUI chat screen. The loader supplies complete
 //! snapshots. Selection and pane positions stay local to this session.
 
+#[cfg(test)]
+use cayenchat_app::ConnectionStatus;
 use cayenchat_app::stream::MAX_DETAIL_CONVERSATIONS;
-use cayenchat_app::{ChatState, ConnectionStatus, DisplayTree, Selection};
-use cayenchat_model::{ConversationId, NetworkId, display, names::NameRule};
+use cayenchat_app::{ChatState, DisplayTree, Selection};
+use cayenchat_model::{ConversationId, NetworkId, names::NameRule};
+use cayenchat_panes::header::{ConversationHeader, InlineHeader, Notice};
 use cayenchat_panes::log::{LogColors, TimeColumn};
 use cayenchat_panes::log_pane::{BoundedLog, LogFrame, details_unavailable, sync_snapshot};
 #[cfg(test)]
@@ -13,10 +16,7 @@ use cayenchat_panes::members::{MemberSource, Participants, conversation_particip
 use cayenchat_panes::screen::{ChatScreen, Layout};
 use cayenchat_panes::tree::{self, TreeKey};
 use cayenchat_ui_common::log_list::LogList;
-use gpui::{
-    Context, IntoElement, ParentElement, Render, SharedString, Styled, Window, div, prelude::*, px,
-    rgb,
-};
+use gpui::{Context, IntoElement, Render, SharedString, Styled, Window, div, prelude::*, px, rgb};
 use std::rc::Rc;
 
 mod snapshot;
@@ -203,63 +203,29 @@ impl WebSession {
         source.clone()
     }
 
-    /// The selected conversation's server, name, connection status and topic,
-    /// with the notices about the whole view.
-    fn header(&self, max_height: f32) -> impl IntoElement + use<> {
-        let selected = self
-            .selected_conversation
-            .and_then(|id| self.chat.conversation(id));
-        let network = selected
-            .map(|conversation| conversation.network)
-            .or_else(|| self.chat.networks().first().map(|network| network.id));
-        let name = selected.map_or_else(
-            || "No conversation".to_owned(),
-            |conversation| {
-                format!(
-                    "{} / {}",
-                    display::shown_line(network_name(&self.chat, conversation.network), Some(1024)),
-                    display::shown_line(&conversation.name, Some(1024))
-                )
-            },
-        );
-        let status = network.map_or("Unavailable", |id| status_text(&self.chat, id));
-        let topic = selected
-            .filter(|conversation| !conversation.topic.is_empty())
-            .map(|conversation| {
-                display::shown_line(&display::strip_formatting(&conversation.topic), Some(1024))
-            });
+    fn notices(&self) -> Vec<Notice> {
+        let mut notices = Vec::new();
+        if !self.live {
+            notices.push(Notice::Info(
+                "Live updates are disconnected. Reconnecting…".into(),
+            ));
+        }
+        if self.load_error {
+            notices.push(Notice::Error(
+                "スナップショットを読み込めませんでした。".into(),
+            ));
+        }
         let omitted = &self.omitted;
-        let has_omitted_data =
-            omitted.networks > 0 || omitted.conversations > 0 || omitted.detail > 0;
-        div()
-            .id("header")
-            .flex_none()
-            .max_h(px(max_height))
-            .overflow_y_scroll()
-            .px_2()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(name)
-            .child(div().text_sm().text_color(rgb(MUTED)).child(status))
-            .when_some(topic, |view, topic| {
-                view.child(div().text_sm().whitespace_normal().child(topic))
-            })
-            .when(!self.live, |view| {
-                view.child(
-                    div()
-                        .text_sm()
-                        .child("Live updates are disconnected. Reconnecting…"),
-                )
-            })
-            .when(self.load_error, |view| {
-                view.child(div().child("スナップショットを読み込めませんでした。"))
-            })
-            .when(has_omitted_data, |view| {
-                view.child(div().text_sm().whitespace_normal().child(format!(
+        if omitted.networks > 0 || omitted.conversations > 0 || omitted.detail > 0 {
+            notices.push(Notice::Info(
+                format!(
                     "Initial snapshot omitted data ({} networks, {} conversations, {} details).",
                     omitted.networks, omitted.conversations, omitted.detail
-                )))
-            })
+                )
+                .into(),
+            ));
+        }
+        notices
     }
 
     fn screen_selection(&self) -> WebSelection {
@@ -268,23 +234,6 @@ impl WebSession {
             selected: self.selected_conversation,
             scope: self.id_space.clone(),
         }
-    }
-}
-
-fn network_name(chat: &ChatState, id: NetworkId) -> &str {
-    chat.networks()
-        .iter()
-        .find(|network| network.id == id)
-        .map_or("Network", |network| network.name.as_str())
-}
-
-fn status_text(chat: &ChatState, id: NetworkId) -> &'static str {
-    match chat.status(id) {
-        Some(ConnectionStatus::Connecting) => "Connecting",
-        Some(ConnectionStatus::SigningIn) => "Signing in",
-        Some(ConnectionStatus::Online) => "Connected",
-        Some(ConnectionStatus::Disconnected(_)) => "Disconnected",
-        None => "Unavailable",
     }
 }
 
@@ -330,10 +279,11 @@ impl tree::TreeSource for WebTree {
         match self.tree.key_at(index)? {
             TreeKey::Server(id) => {
                 let id = NetworkId(id);
+                let info = ConversationHeader::new(&self.data.chat, Selection::Server(id));
                 Some(tree::Item::Server {
                     id,
-                    label: network_name(&self.data.chat, id),
-                    status: Some((status_text(&self.data.chat, id), rgb(MUTED))),
+                    label: info.network_name(),
+                    status: Some((info.status_text(), rgb(MUTED))),
                 })
             }
             TreeKey::Channel(id) => {
@@ -429,8 +379,24 @@ impl Render for WebSession {
         let data = self.screen_selection();
         let tree = self.tree_source(&data, cx);
         let (time, colors) = log_style();
+        let selection = data
+            .selected
+            .map(Selection::Channel)
+            .or_else(|| {
+                self.chat
+                    .networks()
+                    .first()
+                    .map(|n| Selection::Server(n.id))
+            })
+            .unwrap_or(Selection::None);
         ChatScreen {
-            left: div().child(self.header(height / 3.)),
+            header: Some(InlineHeader {
+                info: ConversationHeader::new(&self.chat, selection),
+                max_height: px(height / 3.),
+                muted: rgb(MUTED),
+                notices: self.notices(),
+            }),
+            left: div(),
             right: div(),
             log_frame: LogFrame {
                 surface: div().id("channel-log").px_2(),

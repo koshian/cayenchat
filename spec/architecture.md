@@ -321,15 +321,23 @@ desktop UI.
 
 ### Browser screen (#1386)
 
-Desktop `ChatWindow::render_chat` and `webui::WebSession::render` supply member
-and tree data, frames for host listeners and backgrounds, and the remaining panes to
-`panes::screen::ChatScreen`. It builds both side panes and lays out the columns,
+Desktop `ChatWindow::render_chat` and `webui::WebSession::render` supply data,
+features and frames for host listeners and backgrounds to
+`panes::screen::ChatScreen`. It builds the conversation log, input, member
+list and tree, then lays out the columns,
 the panes within them and the two shared splitters. The host chooses the size limits
 and handles resize callbacks. Desktop also supplies its combined log and
 persists its layout. The web session owns snapshot application, connection
 notices and local interaction state. Its layout stays in memory. The tree's
 element ID includes the session's ID scope so a press cannot cross a restart.
 The click listener also checks the scope before a new frame has been drawn.
+
+`panes::header::ConversationHeader` resolves the conversation, network,
+connection status and topic from a screen's selection and `ChatState`.
+Desktop presents the result through the existing window title, including
+local profile labels, member counts and known modes. The OS title gate
+still applies. An inline header shows the bounded names, status without
+the disconnection reason, topic and host notices in the browser.
 
 The browser shows four panes on the screen: the selected
 conversation's log (with its server, status and topic) over an input pane on
@@ -1144,10 +1152,12 @@ while each pane reuses its previous layout and paint. A single router observes
 the chat window and notifies only the panes whose rendered inputs changed; a
 pane's own scroll or hover state notifies that pane directly. State changes
 that affect panes still call `cx.notify()` on the chat window.
-The draft row is a separate GPUI entity (`DraftInput`, `ui` `draft_input.rs`):
-it owns the per-selection `TextInput`s, their editing and focus state, the
-bounded sent-message history, and paste events. `ChatWindow` supplies the
-current `app::Selection` and draws the entity in the draft row; it owns send
+`panes::input::InputPane` draws either the active `TextInput` with optional
+upload controls or a read-only notice. The latter has no editor, file drop
+handler or send action. On desktop the GPUI entity `DraftInput` in
+`ui/src/draft_input.rs` owns the per-selection editors, their editing and
+focus state, the bounded sent-message history, and paste events.
+`ChatWindow` supplies the existing editor for the current `app::Selection` and owns send
 settings, action routing and the IRC boundary. Ordinary messages still pass
 through `app::Command::SendText` before the host carries out its effect. The
 input entity emits a send request with its selection, text and notice flag; the

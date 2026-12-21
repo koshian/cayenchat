@@ -3,6 +3,7 @@
 
 mod char_refs;
 pub mod compact_urls;
+pub mod header;
 pub mod input;
 pub mod log;
 pub mod log_pane;

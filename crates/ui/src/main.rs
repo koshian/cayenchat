@@ -1247,42 +1247,12 @@ impl ChatWindow {
         } else {
             "CayenChat"
         };
-        let Some(network) = state.selected_network() else {
-            return app.into();
-        };
-        // Without a connection the server and channel names would suggest
-        // something that can be switched to, so show the state instead.
-        if matches!(
-            state.status(network.id),
-            None | Some(ConnectionStatus::Disconnected(_))
-        ) {
-            return format!("{} — {app}", self.i18n.text(Key::TitleNotConnected));
-        }
-        let network_name = self.network_label(network);
-        match state.selected_channel() {
-            Some(channel) => {
-                // A channel shows how many members it has, once the roster is known.
-                let name = if channel.is_private() || channel.members.is_empty() {
-                    channel.name.clone()
-                } else {
-                    format!("{} ({})", channel.name, channel.members.len())
-                };
-                let name = display::neutralize_bidi_owned(name);
-                // Known, non-empty modes come first; unknown ones are left out.
-                let name = match channel.mode_label.as_deref() {
-                    Some(label) if !label.is_empty() => format!("[{label}] {name}"),
-                    _ => name,
-                };
-                let topic = cayenchat_irc_core::text::strip_formatting(&channel.topic);
-                let topic = topic.split_whitespace().collect::<Vec<_>>().join(" ");
-                if topic.is_empty() {
-                    format!("{name} @ {network_name} — {app}")
-                } else {
-                    format!("{name} @ {network_name}: {topic} — {app}")
-                }
-            }
-            None => format!("{network_name} — {app}"),
-        }
+        cayenchat_panes::header::ConversationHeader::new(state.chat(), state.selection())
+            .window_title(
+                app,
+                |network| self.network_label(network),
+                || self.i18n.text(Key::TitleNotConnected),
+            )
     }
 
     /// The selected server; `None` only while no server is configured.
@@ -6436,6 +6406,7 @@ impl ChatWindow {
             RIGHT_PANE_MIN_HEIGHT,
         );
         let screen = ChatScreen {
+            header: None, // The native window title already shows the conversation.
             left,
             right,
             log_frame: cayenchat_panes::log_pane::LogFrame {
