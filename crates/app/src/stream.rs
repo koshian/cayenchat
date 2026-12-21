@@ -39,6 +39,9 @@ use cayenchat_model::{
 
 use crate::{ChatState, ConnectionStatus};
 
+#[cfg(feature = "stream-wire")]
+pub mod wire;
+
 /// Subscriptions open at once.
 pub const MAX_SUBSCRIPTIONS: usize = 8;
 /// Changes a subscriber may have waiting, and their estimated bytes. Past

@@ -8,8 +8,11 @@ license = "MPL-2.0"
 
 [features]
 test-support = []
+stream-wire = ["dep:serde", "dep:ciborium"]
 
 [dependencies]
+serde = { workspace = true, optional = true }
+ciborium = { version = "0.2.2", optional = true }
 cayenchat-model.workspace = true
 jiff.workspace = true
 url = "2.5.8"

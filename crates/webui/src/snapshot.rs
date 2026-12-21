@@ -6,14 +6,11 @@
 
 use std::collections::HashSet;
 
-use cayenchat_app::{
-    ConnectionStatus,
-    stream::{ConversationInfo, NetworkInfo, Value},
+use cayenchat_app::stream::{
+    ConversationInfo, NetworkInfo, Value,
+    wire::{MemberView, MessageView, StatusView},
 };
-use cayenchat_model::{
-    ConversationId, ConversationKind, Highlights, Links, Member, Message, NetworkId, Provenance,
-    TimeOfDay, Timestamp,
-};
+use cayenchat_model::{ConversationId, ConversationKind, Member, NetworkId};
 use serde::{Deserialize, Deserializer, de::Error as _};
 
 pub(crate) struct Snapshot {
@@ -86,7 +83,7 @@ pub(crate) fn decode(json: &str) -> Option<Snapshot> {
         if let Some(messages) = messages {
             let lines = messages
                 .into_iter()
-                .map(MessageBody::into_message)
+                .map(MessageView::into_message)
                 .collect::<Option<Vec<_>>>()?;
             if !lines
                 .windows(2)
@@ -121,27 +118,7 @@ struct Body {
 struct NetworkBody {
     id: u32,
     name: String,
-    status: StatusBody,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "state", content = "reason", rename_all = "snake_case")]
-enum StatusBody {
-    Connecting,
-    SigningIn,
-    Online,
-    Disconnected(String),
-}
-
-impl From<StatusBody> for ConnectionStatus {
-    fn from(status: StatusBody) -> Self {
-        match status {
-            StatusBody::Connecting => Self::Connecting,
-            StatusBody::SigningIn => Self::SigningIn,
-            StatusBody::Online => Self::Online,
-            StatusBody::Disconnected(reason) => Self::Disconnected(reason),
-        }
-    }
+    status: StatusView,
 }
 
 #[derive(Deserialize)]
@@ -162,96 +139,12 @@ struct ConversationBody {
     // The host writes these keys even when the value is `null`; `serde` would
     // otherwise read a missing one as `null`.
     #[serde(deserialize_with = "Option::deserialize")]
-    members: Option<Vec<MemberBody>>,
+    members: Option<Vec<MemberView>>,
     #[serde(deserialize_with = "Option::deserialize")]
-    messages: Option<Vec<MessageBody>>,
+    messages: Option<Vec<MessageView>>,
     #[serde(deserialize_with = "Option::deserialize")]
     omitted_before: Option<Decimal>,
     history_gap: bool,
-}
-
-#[derive(Deserialize)]
-struct MemberBody {
-    nickname: String,
-    #[serde(deserialize_with = "Option::deserialize")]
-    symbol: Option<char>,
-    operator: bool,
-}
-
-impl From<MemberBody> for Member {
-    fn from(member: MemberBody) -> Self {
-        Self {
-            nickname: member.nickname,
-            symbol: member.symbol,
-            operator: member.operator,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct MessageBody {
-    sequence: Decimal,
-    time: String,
-    ordered_at: Decimal,
-    sender: String,
-    text: String,
-    #[serde(default)]
-    activity: bool,
-    #[serde(default)]
-    alert: bool,
-    #[serde(default)]
-    notice: bool,
-    #[serde(default)]
-    action: bool,
-    #[serde(default)]
-    delivery_failed: bool,
-    #[serde(default)]
-    highlights: Vec<std::ops::Range<usize>>,
-    #[serde(default)]
-    links: Vec<LinkBody>,
-}
-
-#[derive(Deserialize)]
-struct LinkBody {
-    range: std::ops::Range<usize>,
-    url: String,
-}
-
-impl MessageBody {
-    /// `None` for a time that is not `HH:MM`.
-    fn into_message(self) -> Option<Message> {
-        let time = parse_time_of_day(&self.time)?;
-        let text = self.text;
-        // A span that does not lie on the text is dropped, so whatever draws
-        // the line can slice by it.
-        let fits = |range: &std::ops::Range<usize>| text.get(range.clone()).is_some();
-        let highlights = Highlights::new(self.highlights.into_iter().filter(&fits).collect());
-        let links = Links::new(
-            self.links
-                .into_iter()
-                .filter(|link| fits(&link.range))
-                .map(|link| (link.range, link.url))
-                .collect(),
-        );
-        Some(Message {
-            time,
-            sequence: self.sequence.0,
-            timestamp: None,
-            ordered_at: Timestamp::from_millis(self.ordered_at.0),
-            native_id: None,
-            account: None,
-            sender: self.sender,
-            text,
-            highlights,
-            links,
-            activity: self.activity,
-            alert: self.alert,
-            notice: self.notice,
-            action: self.action,
-            provenance: Provenance::Live,
-            delivery_failed: self.delivery_failed,
-        })
-    }
 }
 
 /// A `u64` the host sends as decimal text, because JSON numbers lose it past
@@ -263,14 +156,4 @@ impl<'de> Deserialize<'de> for Decimal {
         let text = String::deserialize(deserializer)?;
         text.parse().map(Self).map_err(D::Error::custom)
     }
-}
-
-fn parse_time_of_day(value: &str) -> Option<TimeOfDay> {
-    let (hour, minute) = value.split_once(':')?;
-    if hour.len() != 2 || minute.len() != 2 {
-        return None;
-    }
-    let hour = hour.parse::<u8>().ok()?;
-    let minute = minute.parse::<u8>().ok()?;
-    (hour < 24 && minute < 60).then(|| TimeOfDay::new(hour, minute))
 }

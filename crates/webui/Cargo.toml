@@ -10,7 +10,7 @@ license = "GPL-3.0-only"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-cayenchat-app.workspace = true
+cayenchat-app = { workspace = true, features = ["stream-wire"] }
 cayenchat-model.workspace = true
 cayenchat-ui-common.workspace = true
 cayenchat-panes.workspace = true

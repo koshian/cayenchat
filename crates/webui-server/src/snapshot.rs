@@ -12,22 +12,25 @@
 use std::{
     collections::HashMap,
     io::{self, Write},
-    ops::Range,
     sync::Arc,
 };
 
+use cayenchat_app::stream::wire::{MemberView, MessageView, StatusView, bounded};
 use cayenchat_app::{
-    AppState, ChatState, ConnectionStatus,
+    AppState, ChatState,
     stream::{
         Change, ChatStateSync, Item, MAX_DETAIL_CONVERSATIONS, MAX_SYNC_LINES, Scope,
         SubscriptionId, Value,
     },
 };
-use cayenchat_model::{ConversationId, ConversationKind, Member, Message, NetworkId};
+#[cfg(test)]
+use cayenchat_app::{ConnectionStatus, stream::wire::MAX_FIELD_BYTES};
+use cayenchat_model::{ConversationId, ConversationKind, NetworkId};
+#[cfg(test)]
+use cayenchat_model::{Member, Message};
 use serde::Serialize;
 
 const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_FIELD_BYTES: usize = 1_024;
 
 /// The sync of one subscription, taken on the thread that owns the state.
 /// It owns its data, so the JSON is written elsewhere.
@@ -260,15 +263,6 @@ struct NetworkView {
 }
 
 #[derive(Serialize)]
-#[serde(tag = "state", content = "reason", rename_all = "snake_case")]
-enum StatusView {
-    Connecting,
-    SigningIn,
-    Online,
-    Disconnected(String),
-}
-
-#[derive(Serialize)]
 struct ConversationView {
     id: u32,
     network: u32,
@@ -286,47 +280,6 @@ struct ConversationView {
     history_gap: bool,
 }
 
-#[derive(Serialize)]
-struct MemberView {
-    nickname: String,
-    symbol: Option<char>,
-    operator: bool,
-}
-
-/// Flags that are false and lists that are empty are left out, which keeps
-/// an ordinary line small within the response cap.
-#[derive(Serialize)]
-struct MessageView {
-    /// A decimal `u64`, as text: JSON numbers lose it past 2^53.
-    sequence: String,
-    time: String,
-    /// Milliseconds since the Unix epoch, as text like `sequence`.
-    ordered_at: String,
-    sender: String,
-    text: String,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    activity: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    alert: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    notice: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    action: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    delivery_failed: bool,
-    /// Byte ranges of `text` as sent here (UTF-8).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    highlights: Vec<Range<usize>>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    links: Vec<LinkView>,
-}
-
-#[derive(Serialize)]
-struct LinkView {
-    range: Range<usize>,
-    url: String,
-}
-
 impl Snapshot {
     /// Copies display values only; credentials, paths, account metadata,
     /// native state and protocol types have no representation here.
@@ -340,17 +293,10 @@ impl Snapshot {
                 .map(|network| NetworkView {
                     id: network.id.0,
                     name: bounded(&network.name),
-                    status: match chat
+                    status: chat
                         .status(network.id)
-                        .expect("a synchronized network always carries its status")
-                    {
-                        ConnectionStatus::Connecting => StatusView::Connecting,
-                        ConnectionStatus::SigningIn => StatusView::SigningIn,
-                        ConnectionStatus::Online => StatusView::Online,
-                        ConnectionStatus::Disconnected(reason) => {
-                            StatusView::Disconnected(bounded(reason))
-                        }
-                    },
+                        .expect("synchronized network status")
+                        .into(),
                 })
                 .collect(),
             conversations: chat
@@ -385,73 +331,6 @@ impl Snapshot {
             },
         }
     }
-}
-
-impl MemberView {
-    fn of(member: &Member) -> Self {
-        Self {
-            nickname: bounded(&member.nickname),
-            symbol: member.symbol,
-            operator: member.operator,
-        }
-    }
-}
-
-impl MessageView {
-    fn of(message: &Message) -> Self {
-        // Spans are kept to what is left of a cut text: a highlight is
-        // shortened, a link that lost a part is dropped, as is one whose
-        // URL is too long to send whole.
-        let kept = kept_bytes(&message.text);
-        Self {
-            sequence: message.sequence.to_string(),
-            time: message.time.to_string(),
-            ordered_at: message.ordered_at.as_millis().to_string(),
-            sender: bounded(&message.sender),
-            text: bounded(&message.text),
-            activity: message.activity,
-            alert: message.alert,
-            notice: message.notice,
-            action: message.action,
-            delivery_failed: message.delivery_failed,
-            highlights: message
-                .highlights
-                .as_slice()
-                .iter()
-                .filter(|range| range.start < kept)
-                .map(|range| range.start..range.end.min(kept))
-                .collect(),
-            links: message
-                .links
-                .as_slice()
-                .iter()
-                .filter(|(range, url)| range.end <= kept && url.len() <= MAX_FIELD_BYTES)
-                .map(|(range, url)| LinkView {
-                    range: range.clone(),
-                    url: url.clone(),
-                })
-                .collect(),
-        }
-    }
-}
-
-/// How many bytes of `value` [`bounded`] keeps.
-fn kept_bytes(value: &str) -> usize {
-    if value.len() <= MAX_FIELD_BYTES {
-        return value.len();
-    }
-    let mut end = MAX_FIELD_BYTES - '…'.len_utf8();
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
-}
-
-fn bounded(value: &str) -> String {
-    if value.len() <= MAX_FIELD_BYTES {
-        return value.to_owned();
-    }
-    format!("{}…", &value[..kept_bytes(value)])
 }
 
 struct BoundedWriter(Vec<u8>);

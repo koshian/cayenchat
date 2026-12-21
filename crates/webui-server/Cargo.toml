@@ -7,7 +7,7 @@ publish.workspace = true
 license = "MPL-2.0"
 
 [dependencies]
-cayenchat-app.workspace = true
+cayenchat-app = { workspace = true, features = ["stream-wire"] }
 cayenchat-model.workspace = true
 http.workspace = true
 http-body-util.workspace = true
