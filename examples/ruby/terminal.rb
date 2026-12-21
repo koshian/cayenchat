@@ -25,10 +25,13 @@ class Terminal
         status = C.check(@h, C.cc_poll(@h, input ? 0 : 40))
         @note = C.cc_result(@h) if status == 2 && !@overflow
         changed = status.positive?
-        if input
+        # Drain a burst of input without delaying the next network poll.
+        128.times do
+          break unless input
           char = STDIN.getc
-          break if !char || ["\u0003", "\u0004"].include?(char)
+          return if !char || ["\u0003", "\u0004"].include?(char)
           changed = key(char.scrub) || changed
+          input = IO.select([STDIN], nil, nil, 0)
         end
         draw if changed || @size != STDOUT.winsize
       end
