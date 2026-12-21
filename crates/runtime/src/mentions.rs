@@ -7,6 +7,18 @@ use cayenchat_app::{
 };
 use cayenchat_model::NetworkId;
 
+pub fn notification_rules(settings: &cayenchat_storage::Notifications) -> NotificationRules {
+    NotificationRules {
+        enabled: settings.enabled,
+        mentions: settings.mentions,
+        keyword_alerts: settings.keyword_alerts,
+        keywords: settings.keywords.clone(),
+        exclude_keywords: settings.exclude_keywords.clone(),
+        private_messages: settings.private_messages,
+        sound: settings.sound,
+    }
+}
+
 /// What an incoming message's text mentions: found once when it arrives, and
 /// shared by the log, the channel tree and notifications.
 #[derive(Default)]

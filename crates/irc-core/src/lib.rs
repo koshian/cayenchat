@@ -1616,8 +1616,8 @@ fn hide_key_words<'a>(
 fn mode_words(modes: &[Mode<ChannelMode>]) -> Vec<String> {
     let has_key = modes.iter().any(|mode| match mode {
         Mode::Plus(ChannelMode::Key, _) | Mode::Minus(ChannelMode::Key, _) => true,
-        // Without a sign the parser drops the argument it pairs, which may
-        // have been the `+k` (`o +k key`).
+        // Without a sign no argument is paired, so a key may be anywhere
+        // after it (`k key`, `o k key`).
         Mode::NoPrefix(mode) => mode.takes_arg(),
         _ => false,
     });
@@ -1683,9 +1683,21 @@ fn without_channel_key(message: &IrcMessage) -> Option<IrcMessage> {
             let (words, _) = hide_key_words(std::iter::once(channel).chain(&modes), 1, false);
             IrcCommand::Raw("MODE".into(), words)
         }
-        // Spaces before the channel leave the whole line as a "nickname".
-        IrcCommand::UserMODE(target, _) if target.contains(' ') => {
-            let (words, hidden) = hide_key_words([target], 1, false);
+        // A "nickname" may be a forgotten channel (`MODE alice k key`), or,
+        // after spaces before the channel, hold the whole line.
+        IrcCommand::UserMODE(..) => {
+            let line = String::from(&message.command);
+            let params: Vec<String> = line
+                .split(' ')
+                .filter(|word| !word.is_empty())
+                .skip(1)
+                .map(str::to_owned)
+                .collect();
+            // Any later word may be read as the mode string (`o k key`).
+            let has_key = params
+                .split_last()
+                .is_some_and(|(_, followed)| followed.iter().skip(1).any(|w| w.contains('k')));
+            let (words, hidden) = hide_key_words(&params, 1, has_key);
             if !hidden {
                 return None;
             }

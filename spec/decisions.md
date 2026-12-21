@@ -2603,9 +2603,12 @@ menus and prompts) and, at connection start, by the auto-join list; `/join
   refresh is discarded while a key write is in flight. Completing a successful
   key write also advances the shared read revision, so a refresh that began
   during that write cannot apply a snapshot from before the change. A completed
-  save or deletion updates notes and the running configuration only while its
-  originating connection and that channel's latest write revision are still
-  current; writes to different channels each update their own result. The keys
+  save or deletion updates the running configuration only while its originating
+  connection and that channel's latest write revision are still current; writes
+  to different channels each update their own result. A successful write updates
+  the note even after its connection is gone, unless a newer success for that
+  profile and channel was already noted; that order is kept only while the
+  channel has a write in flight. The keys
   of a connection started from saved settings are read while its configuration
   is built, like the passwords it already reads there.
 - **Remember choice.** A dialog reopened after a refused typed key keeps the

@@ -77,11 +77,13 @@ impl Session {
         }
         let name = channel.to_ascii_lowercase();
         self.channel_key_writes_pending = self.channel_key_writes_pending.saturating_sub(1);
-        let current = self.lifecycle.generation() == generation
-            && self.channel_key_write_revisions.get(&name) == Some(&revision);
-        if current {
+        // The channel's latest write is over even when its connection is
+        // gone; a newer write keeps its own entry.
+        let latest = self.channel_key_write_revisions.get(&name) == Some(&revision);
+        if latest {
             self.channel_key_write_revisions.remove(&name);
         }
+        let current = latest && self.lifecycle.generation() == generation;
         if success {
             self.key_read_failed.remove(&name);
             self.channel_key_revision = self.channel_key_revision.wrapping_add(1);
@@ -127,5 +129,29 @@ mod tests {
         assert!(!session.finish_key_write("p", "#ROOM", generation, first, true));
         assert!(!session.key_refresh_current("p", generation, second));
         assert!(session.key_refresh_current("p", generation, session.channel_key_revision));
+    }
+
+    /// #1809: a finished write gives up its revision entry even after a
+    /// reconnect, but an older one leaves a newer write's entry alone.
+    #[test]
+    fn a_write_finished_after_a_reconnect_releases_only_its_own_revision() {
+        let mut session = Session::new("p".into());
+        let generation = session.lifecycle.generation();
+        let rule = NameRule::ascii_caseless(&[]);
+        let mut write = || {
+            session.track_key_join(KeyJoin {
+                channel: "#room".into(),
+                typed: Some(Secret::new("secret")),
+                remember: true,
+                stale: false,
+            });
+            session.confirm_key_join(rule, "#room").unwrap().1
+        };
+        let (first, second) = (write(), write());
+        session.lifecycle.connecting();
+        assert!(!session.finish_key_write("p", "#room", generation, first, true));
+        assert_eq!(session.channel_key_write_revisions.len(), 1);
+        assert!(!session.finish_key_write("p", "#room", generation, second, true));
+        assert!(session.channel_key_write_revisions.is_empty());
     }
 }

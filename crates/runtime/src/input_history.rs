@@ -102,15 +102,17 @@ fn irc_params(args: &str) -> impl Iterator<Item = &str> + Clone {
 /// key (`k`) with an argument. The first mode string follows the target; it
 /// may have no sign or change signs midway (`k`, `t+k`). Other words count
 /// when they are signed as the core's transcript reads them
-/// (`+o nick t+k key`), so plain arguments, such as nicknames, are not read
-/// as modes. The target counts only when it starts with a sign (a forgotten
-/// target), so a name such as `#k-dev` is not read as a mode string.
+/// (`+o nick t+k key`) or are a lone `k` (`o k key`), so other arguments,
+/// such as nicknames, are not read as modes. The target counts only when it
+/// starts with a sign (a forgotten target) or is a lone `k`, so a name such as
+/// `#k-dev` is not read as a mode string.
 fn may_carry_channel_key<'a>(params: impl Iterator<Item = &'a str> + Clone) -> bool {
     let followed = params.clone().skip(1);
     params.zip(followed).enumerate().any(|(i, (word, _))| {
-        (i == 1 && word.contains('k'))
-            || ((i > 0 || word.trim_start_matches(':').starts_with(['+', '-']))
-                && cayenchat_irc_core::names_key(word))
+        let word = word.trim_start_matches(':');
+        word == "k"
+            || (i == 1 && word.contains('k'))
+            || ((i > 0 || word.starts_with(['+', '-'])) && cayenchat_irc_core::names_key(word))
     })
 }
 
@@ -285,6 +287,8 @@ mod tests {
             "/mode #c -k dummykey",
             "/mode #c k dummykey",
             "/mode k dummykey",
+            "/mode #c o k dummykey",
+            "/raw MODE alice o k dummykey",
             "/ mode\t#c  +k  dummykey",
             "/raw MODE #c +k dummykey",
             "/quote mode +k dummykey",
