@@ -2615,7 +2615,8 @@ menus and prompts) and, at connection start, by the auto-join list; `/join
   more finds no saved key and asks for one.
 - **No leaks.** The key is not in the settings file, logs, the transcript
   (`JOIN #c [redacted]`), `Debug` output or the input history (`/join` with a
-  second word is never recorded). A key must be one IRC parameter: no
+  second word, and `/mode` with a `k` change and an argument, also through
+  `/raw` or `/quote`, are never recorded). A key must be one IRC parameter: no
   whitespace, controls or commas, and not starting with `:`.
 - **Limits.** The store cannot be listed, so keys are found from the profile
   (`ServerProfile::channel_key_secret_keys`): the channels in `keyed_channels`,
