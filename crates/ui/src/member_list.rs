@@ -1042,8 +1042,7 @@ mod tests {
                 cx.notify();
                 for name in ["#a", "#b"] {
                     state.joined_channel(network, name);
-                    let id = state.channel_id(network, name).unwrap();
-                    state.set_members_for(network, id, vec![Member::plain("alice")]);
+                    state.set_members(network, name, vec![Member::plain("alice")]);
                 }
                 let id = state.channel_id(network, "#a").unwrap();
                 state.dispatch(cayenchat_app::Command::SelectChannel(id));

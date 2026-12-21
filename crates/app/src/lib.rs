@@ -299,7 +299,7 @@ struct OlderHistory {
 
 /// One page of a conversation's older history, for its backend to ask for.
 /// Backends refer to the page by `request` when they answer
-/// ([`AppState::insert_older_history`], [`AppState::older_history_failed`]).
+/// ([`events::Event::OlderHistoryEnded`], [`AppState::older_history_failed`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OlderHistoryRequest {
     pub request: u64,
@@ -320,7 +320,7 @@ pub struct NetworkConfig {
     pub name: String,
     pub channels: Vec<String>,
     /// How names compare until the backend says otherwise
-    /// ([`AppState::set_name_rule`]).
+    /// ([`events::Event::NameRule`]).
     pub name_rule: NameRule,
 }
 
@@ -488,9 +488,19 @@ impl AppState {
         )
     }
 
-    /// Keep the backend identities of
-    /// configured conversations that survive a connection reset.
+    /// [`Self::reset_network`] keeping the backend identities of the
+    /// conversations that survive, for fixtures. Hosts restart a network
+    /// through [`Self::connection_starting`].
+    #[cfg(any(test, feature = "test-support"))]
     pub fn reset_network_with_ids(
+        &mut self,
+        network: NetworkId,
+        channels: Vec<(String, ConversationId)>,
+    ) -> Vec<ConversationId> {
+        self.restart_network(network, channels)
+    }
+
+    pub(crate) fn restart_network(
         &mut self,
         network: NetworkId,
         channels: Vec<(String, ConversationId)>,
@@ -832,7 +842,15 @@ impl AppState {
             .unwrap_or(&[])
     }
 
+    /// Puts `id` in `status` without the event that leads there, for fixtures.
+    /// Hosts report it through [`Self::apply`] or the `connection_*`
+    /// operations.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_status(&mut self, id: NetworkId, status: ConnectionStatus) {
+        self.change_status(id, status);
+    }
+
+    pub(crate) fn change_status(&mut self, id: NetworkId, status: ConnectionStatus) {
         if self.chat.networks.iter().any(|network| network.id == id) {
             if self.chat.statuses.get(&id) == Some(&status) {
                 return;
@@ -893,7 +911,7 @@ impl AppState {
 
     /// Adds an activity line to every channel and conversation of `id`, so
     /// each log shows where the connection was lost.
-    pub fn append_network_activity(&mut self, id: NetworkId, text: &str) {
+    pub(crate) fn append_network_activity(&mut self, id: NetworkId, text: &str) {
         let ids: Vec<_> = self
             .chat
             .conversations
@@ -912,7 +930,12 @@ impl AppState {
 
     /// Like [`AppState::append_server_message`], keeping the source's time,
     /// identifier and provenance from `meta`.
-    pub fn append_server_message_at(&mut self, id: NetworkId, text: String, meta: MessageMeta) {
+    pub(crate) fn append_server_message_at(
+        &mut self,
+        id: NetworkId,
+        text: String,
+        meta: MessageMeta,
+    ) {
         if !self.chat.networks.iter().any(|network| network.id == id) {
             return;
         }
@@ -924,7 +947,12 @@ impl AppState {
 
     /// Adds a system line to `id`'s server log and to the combined log. It
     /// never marks anything unread or notifies.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn append_system_message(&mut self, id: NetworkId, text: String) {
+        self.push_system_message(id, text);
+    }
+
+    pub(crate) fn push_system_message(&mut self, id: NetworkId, text: String) {
         if !self.chat.networks.iter().any(|network| network.id == id) {
             return;
         }
@@ -970,13 +998,13 @@ impl AppState {
     }
 
     /// How `network` compares names: as its backend last said
-    /// ([`NetworkConfig::name_rule`], [`Self::set_name_rule`]).
+    /// ([`NetworkConfig::name_rule`], [`events::Event::NameRule`]).
     pub fn name_rule(&self, network: NetworkId) -> NameRule {
         self.name_rules.get(&network).copied().unwrap_or_default()
     }
 
     /// Name comparison for display and membership. Routing belongs to the adapter.
-    pub fn set_name_rule(&mut self, network: NetworkId, rule: NameRule) {
+    pub(crate) fn set_name_rule(&mut self, network: NetworkId, rule: NameRule) {
         if self.name_rule(network) != rule {
             self.avatars.remove_network(network);
         }
@@ -1157,7 +1185,7 @@ impl AppState {
     /// Renames the private conversation selected by the backend adapter.
     /// The adapter has already resolved nickname collisions, so subscribers
     /// update this ID directly instead of choosing a route by name.
-    pub fn rename_private_id(
+    pub(crate) fn rename_private_id(
         &mut self,
         network: NetworkId,
         id: ConversationId,
@@ -1239,7 +1267,20 @@ impl AppState {
     /// Adds a message to conversation `id` (any kind). [`Unread::Mark`]
     /// marks it unread when it is not selected. Returns `false` for a
     /// duplicate.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn append_conversation_message(
+        &mut self,
+        id: ConversationId,
+        sender: &str,
+        text: &str,
+        kind: Kind,
+        meta: MessageMeta,
+        unread: Unread,
+    ) -> bool {
+        self.push_conversation_message(id, sender, text, kind, meta, unread)
+    }
+
+    pub(crate) fn push_conversation_message(
         &mut self,
         id: ConversationId,
         sender: &str,
@@ -1403,7 +1444,11 @@ impl AppState {
 
     /// Marks the adapter-resolved channel as joined without looking it up by
     /// name again.
-    pub fn joined_channel_with_id(&mut self, network: NetworkId, id: ConversationId) -> bool {
+    pub(crate) fn joined_channel_with_id(
+        &mut self,
+        network: NetworkId,
+        id: ConversationId,
+    ) -> bool {
         if !self.conversation(id).is_some_and(|channel| {
             channel.network == network && channel.kind == ConversationKind::Channel
         }) {
@@ -1428,7 +1473,7 @@ impl AppState {
         }
     }
 
-    pub fn set_channel_mode_label_for(
+    pub(crate) fn set_channel_mode_label_for(
         &mut self,
         network: NetworkId,
         id: ConversationId,
@@ -1469,7 +1514,7 @@ impl AppState {
         id
     }
 
-    pub fn parted_channel_for(&mut self, network: NetworkId, id: ConversationId) -> bool {
+    pub(crate) fn parted_channel_for(&mut self, network: NetworkId, id: ConversationId) -> bool {
         if !self.channel_is(network, id) || !self.chat.active_channels.contains(&id) {
             return false;
         }
@@ -1501,7 +1546,7 @@ impl AppState {
         }
     }
 
-    pub fn set_members_for(
+    pub(crate) fn set_members_for(
         &mut self,
         network: NetworkId,
         id: ConversationId,
@@ -1519,7 +1564,12 @@ impl AppState {
         }
     }
 
-    pub fn member_joined_for(&mut self, network: NetworkId, id: ConversationId, nickname: &str) {
+    pub(crate) fn member_joined_for(
+        &mut self,
+        network: NetworkId,
+        id: ConversationId,
+        nickname: &str,
+    ) {
         self.change_members_for(
             network,
             id,
@@ -1529,7 +1579,12 @@ impl AppState {
         );
     }
 
-    pub fn member_left_for(&mut self, network: NetworkId, id: ConversationId, nickname: &str) {
+    pub(crate) fn member_left_for(
+        &mut self,
+        network: NetworkId,
+        id: ConversationId,
+        nickname: &str,
+    ) {
         self.change_members_for(
             network,
             id,
@@ -1539,7 +1594,7 @@ impl AppState {
         );
     }
 
-    pub fn member_renamed_for(
+    pub(crate) fn member_renamed_for(
         &mut self,
         network: NetworkId,
         id: ConversationId,
@@ -1556,7 +1611,12 @@ impl AppState {
         );
     }
 
-    pub fn member_role_for(&mut self, network: NetworkId, id: ConversationId, member: Member) {
+    pub(crate) fn member_role_for(
+        &mut self,
+        network: NetworkId,
+        id: ConversationId,
+        member: Member,
+    ) {
         self.change_members_for(network, id, MemberChange::Role(member));
     }
 
@@ -1620,7 +1680,7 @@ impl AppState {
         }
     }
 
-    pub fn set_topic_for(&mut self, network: NetworkId, id: ConversationId, topic: &str) {
+    pub(crate) fn set_topic_for(&mut self, network: NetworkId, id: ConversationId, topic: &str) {
         if self.channel_is(network, id)
             && let Some(channel) = self.conversation_mut(id)
         {
@@ -1741,7 +1801,7 @@ impl AppState {
 
     /// Appends a refused-join alert to the channel ID resolved by the IRC
     /// adapter, creating no row and performing no name lookup.
-    pub fn append_requested_join_alert_for(
+    pub(crate) fn append_requested_join_alert_for(
         &mut self,
         network: NetworkId,
         id: ConversationId,
@@ -1754,7 +1814,7 @@ impl AppState {
     }
 
     /// The sequence of the newest message added anywhere, so a caller that
-    /// just appended one can find it again ([`AppState::confirm_message`]).
+    /// just appended one can find it again when it is confirmed.
     pub fn latest_sequence(&self) -> u64 {
         self.next_message_sequence
     }
@@ -1764,7 +1824,19 @@ impl AppState {
     /// replace the local ones. The confirmed message is remembered by the
     /// duplicate filter, so history that repeats it is dropped. Returns
     /// `false` when the message is gone.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn confirm_message(
+        &mut self,
+        id: ConversationId,
+        sequence: u64,
+        text: Option<String>,
+        kind: Kind,
+        meta: MessageMeta,
+    ) -> bool {
+        self.confirm_line(id, sequence, text, kind, meta)
+    }
+
+    pub(crate) fn confirm_line(
         &mut self,
         id: ConversationId,
         sequence: u64,
@@ -1805,7 +1877,12 @@ impl AppState {
     }
 
     /// Marks our message `sequence` of conversation `id` as not delivered.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn fail_message(&mut self, id: ConversationId, sequence: u64) {
+        self.fail_line(id, sequence);
+    }
+
+    pub(crate) fn fail_line(&mut self, id: ConversationId, sequence: u64) {
         if let Some((position, index)) = self.chat.line_position(id, sequence)
             && !self.chat.conversations[position].messages[index].delivery_failed
         {
@@ -2038,7 +2115,7 @@ impl AppState {
 
     /// Starts reconnect recovery for a resolved channel. Unlike a regular
     /// history request, this preserves the original resume point.
-    pub fn history_resumed_for(&mut self, id: ConversationId) {
+    pub(crate) fn history_resumed_for(&mut self, id: ConversationId) {
         self.pending_history.entry(id).or_default();
     }
 
@@ -2055,7 +2132,7 @@ impl AppState {
     }
 
     /// Starts a history request for the conversation chosen by the adapter.
-    pub fn history_requested_for(&mut self, id: ConversationId) {
+    pub(crate) fn history_requested_for(&mut self, id: ConversationId) {
         self.resume_points.remove(&id);
         self.pending_history.insert(id, Vec::new());
     }
@@ -2097,7 +2174,8 @@ impl AppState {
 
     /// Applies a complete history reply to the given ID, equivalent to
     /// [`AppState::push_history_line`] followed by [`AppState::finish_history_for`].
-    pub fn insert_history_for(
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn insert_history_for(
         &mut self,
         id: ConversationId,
         lines: Vec<timeline::TimelineLine>,
@@ -2116,7 +2194,11 @@ impl AppState {
     /// is held until the reply ends (see [`AppState::finish_history_for`]).
     /// A line without a pending request (a reset, a disconnect, another
     /// connection) changes nothing. Returns whether the line was taken.
-    pub fn push_history_line(&mut self, id: ConversationId, line: timeline::TimelineLine) -> bool {
+    pub(crate) fn push_history_line(
+        &mut self,
+        id: ConversationId,
+        line: timeline::TimelineLine,
+    ) -> bool {
         let Some(lines) = self.pending_history.get_mut(&id) else {
             return false;
         };
@@ -2132,7 +2214,11 @@ impl AppState {
     /// duplicate filter, at the end of the log with ordinary sequences.
     /// Nothing is marked unread or highlighted. Returns how many lines were
     /// added, the note included.
-    pub fn finish_history_for(&mut self, id: ConversationId, gap_note: Option<String>) -> usize {
+    pub(crate) fn finish_history_for(
+        &mut self,
+        id: ConversationId,
+        gap_note: Option<String>,
+    ) -> usize {
         let Some(lines) = self.pending_history.remove(&id) else {
             return 0;
         };
@@ -2266,7 +2352,12 @@ impl AppState {
 
     /// Whether `network`'s backend can page back through history now (IRC:
     /// registered with `draft/chathistory`). Disconnecting turns it off.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_history_paging(&mut self, network: NetworkId, available: bool) {
+        self.change_history_paging(network, available);
+    }
+
+    pub(crate) fn change_history_paging(&mut self, network: NetworkId, available: bool) {
         if available && self.chat.networks.iter().any(|server| server.id == network) {
             self.history_paging.insert(network);
         } else {
@@ -2281,7 +2372,7 @@ impl AppState {
     /// reached the beginning of what can be had, its log is full, or it
     /// holds no message its source identified. Call it only when the user
     /// scrolls to the top; answers come back through
-    /// [`AppState::insert_older_history`] or
+    /// [`events::Event::OlderHistoryEnded`] after their lines, or
     /// [`AppState::older_history_failed`].
     pub fn request_older_history(&mut self, id: ConversationId) -> Option<OlderHistoryRequest> {
         let conversation = self.conversation(id)?;
@@ -2346,6 +2437,7 @@ impl AppState {
     /// lines were added: the whole page at once, as
     /// [`AppState::push_older_history_line`] for each line and
     /// [`AppState::finish_older_history`].
+    #[cfg(any(test, feature = "test-support"))]
     pub fn insert_older_history(
         &mut self,
         id: ConversationId,
@@ -2370,7 +2462,7 @@ impl AppState {
     /// another request (a stale one: the session ended, the channel was
     /// left, the conversation was removed) changes nothing. Returns whether
     /// the line was added.
-    pub fn push_older_history_line(
+    pub(crate) fn push_older_history_line(
         &mut self,
         id: ConversationId,
         request: u64,
@@ -2448,7 +2540,7 @@ impl AppState {
     /// that adds nothing new ends paging as well,
     /// so the same request is not repeated. An answer to another request
     /// changes nothing.
-    pub fn finish_older_history(
+    pub(crate) fn finish_older_history(
         &mut self,
         id: ConversationId,
         request: u64,
@@ -2505,7 +2597,12 @@ impl AppState {
     /// Records a user's avatar (`None` removes it or ends the user's
     /// occupancy of the name). `key` is the protocol-folded user name. See
     /// [`avatars`] for the identity policy.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_avatar(&mut self, network: NetworkId, key: &str, avatar: Option<&str>) {
+        self.change_avatar(network, key, avatar);
+    }
+
+    pub(crate) fn change_avatar(&mut self, network: NetworkId, key: &str, avatar: Option<&str>) {
         let next = self.next_message_sequence + 1;
         self.avatars.set(network, key, avatar, next);
     }
@@ -2513,19 +2610,29 @@ impl AppState {
     /// Records a name's CTCP AVATAR picture (`None`: it has none). Unlike
     /// [`Self::set_avatar`] it is not tied to an occupancy of the name; see
     /// [`avatars`].
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_peer_avatar(&mut self, network: NetworkId, key: &str, avatar: Option<&str>) {
+        self.change_peer_avatar(network, key, avatar);
+    }
+
+    pub(crate) fn change_peer_avatar(
+        &mut self,
+        network: NetworkId,
+        key: &str,
+        avatar: Option<&str>,
+    ) {
         self.avatars.set_peer(network, key, avatar);
     }
 
     /// A user changed name; their avatar follows them.
-    pub fn rename_avatar(&mut self, network: NetworkId, from: &str, to: &str) {
+    pub(crate) fn rename_avatar(&mut self, network: NetworkId, from: &str, to: &str) {
         let next = self.next_message_sequence + 1;
         self.avatars.rename(network, from, to, next);
     }
 
     /// Every avatar of `network` becomes unknown (disconnect, reconnect or
     /// lost capability); messages already shown keep theirs.
-    pub fn end_avatars(&mut self, network: NetworkId) {
+    pub(crate) fn end_avatars(&mut self, network: NetworkId) {
         let next = self.next_message_sequence + 1;
         self.avatars.end_all(network, next);
     }
