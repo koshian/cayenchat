@@ -520,7 +520,7 @@ impl IncomingContext<'_> {
         &self,
         network: NetworkId,
         sender: &str,
-        kind: Kind,
+        kind: cayenchat_app::Kind,
         body: &str,
     ) -> cayenchat_runtime::mentions::Mentions {
         cayenchat_runtime::mentions::find_mentions(
