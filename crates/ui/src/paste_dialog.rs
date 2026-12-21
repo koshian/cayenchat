@@ -17,8 +17,7 @@ use cayenchat_model::{ConversationId, NetworkId, display::neutralize_bidi};
 use gpui::{prelude::*, *};
 
 use crate::{
-    ChatWindow, FocusNextField, FocusPreviousField, button_order, dialog, input::TextInput,
-    notices, theme,
+    ChatWindow, FocusNextField, FocusPreviousField, button_order, dialog, input::TextInput, theme,
 };
 
 const BOX_WIDTH: Pixels = px(520.);
@@ -346,9 +345,11 @@ impl ChatWindow {
         .map_err(|error| self.send_error(error));
         match result {
             Ok(()) => {
-                if lines.iter().any(|line| notices::is_spoken(line)) {
-                    self.note_spoken(network);
-                }
+                self.reply_guess.note(
+                    network,
+                    lines.iter().map(String::as_str),
+                    std::time::Instant::now(),
+                );
                 self.close_paste_prompt(window, cx);
             }
             Err(error) => {

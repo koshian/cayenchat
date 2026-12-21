@@ -2145,8 +2145,12 @@ with a Close button (`window.prompt`, `notices.rs`).
   `Event::CommandRejected` next to the `ServerLine`, so the server log keeps
   them. The window opens a dialog (server, code, command for a 400, the
   server's text without formatting codes) only as the answer to something the
-  user said from the draft: a message in a channel or query, or `/me`. That one
-  place in `send_draft` records the time per server (at most 8). A 417, or a
+  user said from the draft: a message in a channel or query, `/me`, or a
+  confirmed multi-line paste. This is a guess from the time and the command
+  name, made by the GPUI-free `runtime::reply_guess::ReplyGuess` (#1833),
+  which a client that wants it holds and feeds; it keeps the times per server
+  (at most 8). Whether to notify, the dialog and its text stay in `ui`, and
+  `cayenchatd` does not use it. A 417, or a
   400 whose command is PRIVMSG or NOTICE, within 10 seconds of it opens one
   dialog and uses that send up. Every other reply stays in the log: commands
   (`/msg`, `/raw`, `/names`, CTCP and the like), JOIN (also the one resent
