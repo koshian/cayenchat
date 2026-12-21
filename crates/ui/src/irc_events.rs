@@ -310,20 +310,15 @@ impl ChatWindow {
         event: cayenchat_irc_core::ConnectionEvent,
         cx: &mut Context<Self>,
     ) -> Option<app::Event> {
-        if let Some(session) = self.sessions.get_mut(&network) {
-            session.observe_connection_event(&event);
-        }
-        if let Some(end) = SessionEnd::of(&event, self.server_password_used(network)) {
+        let end = match self.sessions.get_mut(&network) {
+            Some(session) => session.observe_connection_event(&event),
+            None => SessionEnd::of(&event, false),
+        };
+        if let Some(end) = end {
             self.connection_ended(network, end, cx);
             return None;
         }
         cayenchat_runtime::events::translate_connection_event(event, self)
-    }
-
-    pub(crate) fn server_password_used(&self, network: NetworkId) -> bool {
-        self.sessions
-            .get(&network)
-            .is_some_and(|session| session.server_password_used)
     }
 
     fn connection_ended(&mut self, network: NetworkId, end: SessionEnd, cx: &mut Context<Self>) {
