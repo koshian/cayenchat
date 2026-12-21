@@ -14,7 +14,7 @@ use cayenchat_model::phrase;
 const CAPACITY: usize = 512;
 
 #[derive(Default)]
-pub(crate) struct PhraseJoins {
+pub struct PhraseJoins {
     cache: HashMap<Box<str>, Option<Arc<[u32]>>>,
 }
 
@@ -169,7 +169,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod layout_tests {
     use super::*;
     use gpui::{Font, FontFeatures, FontStyle, FontWeight, SharedString, TestAppContext, TextRun};

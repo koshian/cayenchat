@@ -326,7 +326,7 @@ pub(crate) struct ChannelLog {
     // The Reiwa mode leads of the selected channel's lines, with what they
     // were derived from: rebuilt only when that changes, not on every redraw.
     reiwa_shapes: Option<(ReiwaShapeKey, Vec<u8>)>,
-    phrase_joins: phrase_wrap::PhraseJoins,
+    phrase_joins: PhraseJoins,
     /// Whether the last draw included the jump button.
     #[cfg(test)]
     pub(crate) latest_button_drawn: bool,
@@ -832,78 +832,45 @@ impl ChannelLog {
         } else {
             self.previews.lookup(urls, preview_row)
         };
-        // Drawn text may differ from the message's; positions map back.
-        let compact = Rc::new(compact_urls::Compact::new(
-            &message.text,
-            urls,
-            style.compact_urls,
-            style.decode_char_refs,
-        ));
-        let originals: Vec<_> = compact
-            .decoded(&message.text)
-            .map(|(range, original)| (range, SharedString::from(original.to_owned())))
-            .collect();
-        let urls = compact.shown_urls(urls);
-        // Every URL shows its full form on hover, shortened or not.
-        let full_urls: Vec<_> = urls
-            .iter()
-            .map(|(range, url)| (range.clone(), SharedString::from(url.clone())))
-            .collect();
-        let chips: Vec<_> = compact.linked().collect();
+        let line = MessageLine::new(
+            message,
+            MessageFormat::Full {
+                reiwa_mode: style.reiwa_mode,
+                compact_urls: style.compact_urls,
+                decode_char_refs: style.decode_char_refs,
+            },
+        );
         let selected_range = self
             .selection
             .filter(|selection| selection.source == Selection::Channel(selected_channel))
             .and_then(|selection| {
                 selection.range((LineKind::Message, message.sequence), message.text.len())
             })
-            .map(|range| compact.shown_range(range));
-        let highlights: Vec<_> = message
-            .highlights
-            .as_slice()
-            .iter()
-            .map(|range| compact.shown_range(range.clone()))
-            .collect();
-        // Default layout: the nickname flows into the message text, so
-        // wrapped lines return to the left edge of the text column. Reiwa
-        // mode shows it on its own first line instead.
-        let reiwa = style.reiwa_mode && !message.activity;
-        let prefix = if message.activity || (reiwa && !message.action) {
-            String::new()
-        } else {
-            sender_prefix(&message.sender, message.action)
-        };
-        let prefix_len = prefix.len();
+            .map(|range| line.body.shown_range(range));
         for range in &mut search.ranges {
-            *range = compact.shown_range(range.clone());
+            *range = line.body.shown_range(range.clone());
         }
-        let styled = styled_log_text(
-            &prefix,
-            compact.text(),
-            &urls,
-            &chips,
-            &highlights,
+        let styled = line.styled(
+            &style.colors,
             &search.ranges,
             search.current,
             selected_range,
-            &style.colors,
+            Some((&mut self.phrase_joins, auto_phrase)),
         );
-        // Links, link chips and nick highlights keep their normal wrapping,
-        // as do activity lines; the prefix is never analysed.
-        let protected: Vec<_> = urls
-            .iter()
-            .map(|(range, _)| range.clone())
-            .chain(chips.iter().cloned())
-            .chain(highlights.iter().cloned())
+        let reiwa = line.reiwa;
+        let prefix_len = line.prefix.len();
+        let compact = Rc::new(line.body);
+        let chips = line.chips;
+        let urls = line.urls.into_owned();
+        let originals: Vec<_> = compact
+            .decoded(&message.text)
+            .map(|(range, original)| (range, SharedString::from(original.to_owned())))
             .collect();
-        let styled = match self.phrase_joins.joins(
-            auto_phrase && !message.activity,
-            prefix_len,
-            compact.text(),
-            &protected,
-        ) {
-            Some(joins) => styled.with_wrap_joins(joins),
-            None => styled,
-        };
+        // Every URL shows its full form on hover, shortened or not.
+        let full_urls: Vec<_> = urls
+            .iter()
+            .map(|(range, url)| (range.clone(), SharedString::from(url.clone())))
+            .collect();
         let layout = styled.layout().clone();
         // While a search jump to this line is unfinished, report where its
         // first match is painted (the layout is only valid once painted).

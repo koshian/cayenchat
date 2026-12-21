@@ -347,8 +347,12 @@ body cannot follow a newer one.
 
 The GPL-3.0-only `panes` crate contains chat-specific GPUI components.
 It uses `model`, the tree and selection types from `app`, GPUI and the generic
-splitters from `ui-common`. Desktop and WebUI use `panes::log`
-for the row layout, time column, sender prefix, body colors and styled text.
+splitters from `ui-common`. Desktop and WebUI pass a visible `Message`
+to `panes::log::MessageLine` for the sender prefix, displayed text,
+link and highlight positions, styling and wrapping. The same crate owns
+the time column, row layout, URL shortening, character reference mapping
+and Japanese phrase wrapping. Desktop uses the full text with its display
+settings; the browser chooses bounded lines without interactions.
 Both draw a normal message as `alice: text`, an action as `* alice text`
 and activity without a sender. Desktop adds interactions, grouping, previews
 and translation controls. Browser links have no click handler. The browser
@@ -1009,7 +1013,7 @@ goes through its gate; a change that cannot should say why.
 | Accessible names of the auto-join list's checkboxes (typed or imported channel names) | `model::display::shown_line(name, Some(100))` where the name is built (#1237) | Done |
 | Dialogs, desktop notifications, window title | `model::display::os_title` / `os_body` (bidirectional and other controls, IRC formatting, length): every `Window::prompt` and `set_window_title` goes through `ui::os_text`, notifications through `Notifier::show`; Linux notification markup is also escaped there. Clippy enforces the gates: `clippy.toml` disallows `Window::prompt`, `Window::set_window_title` and `Notification::show`, and only `os_text.rs` and `notifier.rs` allow them | Done (#558) |
 | One line of untrusted text drawn in the app | `model::display::shown_line(text, limit)`: controls become spaces, bidirectional controls U+200B, optional cut ending in `…`. Used by the rows below and by `ctcp::plain` (after `strip_formatting`) for the server log | Done (#1038) |
-| WebUI snapshot log lines | `webui`'s `displayed_line` applies `strip_formatting` then `shown_line` as a visible row is drawn (the topic too); channel/member/sender labels use `shown_line` with a length bound | Done (#1571) |
+| WebUI snapshot log lines | `panes::log::MessageLine` in bounded mode applies `strip_formatting` then `shown_line` (1,024 characters) as a visible row is drawn. Senders use `shown_line` (256 characters). The browser also limits the topic and channel/member labels at display time. | Done (#1571) |
 | Settings import and result dialogs | Imported server values and result lines (including refusal errors) are sanitized and bounded when drawn (`settings_transfer`, through `shown_line`) | Done (#552, #691) |
 | Avatar settings status and feedback lines (server `FAIL METADATA`, upload service errors) | `ircv3_settings::feedback_line` (`shown_line`) on the failure text in `outcome_text` and where `avatar_feedback` is drawn; `upload::http::display_message` is `shown_line` with a limit | Done (#714) |
 | Theme names (`.cayentheme` files, the theme library index) drawn on the Appearance tab | `storage::theme_file::clean_theme_name` on import and in `library_list` (an empty name drops the entry); `model::display::neutralize_bidi` where the name is drawn (#962) | Done |

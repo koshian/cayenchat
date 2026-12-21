@@ -5,10 +5,7 @@
 use cayenchat_app::stream::MAX_DETAIL_CONVERSATIONS;
 use cayenchat_app::{ChatState, ConnectionStatus, DisplayTree, Selection};
 use cayenchat_model::{ConversationId, Message, NetworkId, display, names::NameRule};
-use cayenchat_panes::log::{
-    LogColors, TimeColumn, history_gap_notice, message_row, message_text, sender_prefix,
-    styled_log_text,
-};
+use cayenchat_panes::log::{LogColors, TimeColumn, bounded_message_row, history_gap_notice};
 use cayenchat_panes::members::{MemberSource, Participants, conversation_participants};
 use cayenchat_panes::screen::{ChatScreen, Layout};
 use cayenchat_panes::tree::{self, TreeKey};
@@ -87,50 +84,6 @@ fn drawn_alike(a: &Message, b: &Message) -> bool {
         && a.sender == b.sender
         && a.text == b.text
         && a.highlights == b.highlights
-}
-
-fn displayed_line(message: &Message) -> (String, String) {
-    let text = display::strip_formatting(&message.text);
-    let text = display::shown_line(&text, Some(1024));
-    let prefix = if message.activity {
-        String::new()
-    } else {
-        sender_prefix(
-            &display::shown_line(&message.sender, Some(256)),
-            message.action,
-        )
-    };
-    (prefix, text)
-}
-
-fn render_line(
-    index: usize,
-    message: &Message,
-    colors: &LogColors,
-    time: &TimeColumn,
-) -> gpui::Div {
-    let (prefix, text) = displayed_line(message);
-    // Snapshot ranges are byte offsets into the original text. Never apply
-    // them to a string whose bytes changed at the display boundary.
-    let (links, highlights) = if text == message.text {
-        (message.links.as_slice(), message.highlights.as_slice())
-    } else {
-        (&[][..], &[][..])
-    };
-    let styled = styled_log_text(
-        &prefix,
-        &text,
-        links,
-        &[],
-        highlights,
-        &[],
-        false,
-        None,
-        colors,
-    );
-    message_row()
-        .child(time.draw(message.time))
-        .child(message_text(index, message, styled, colors, false))
 }
 
 impl WebSession {
@@ -384,11 +337,11 @@ impl WebSession {
             .child(
                 list(self.log.state.clone(), move |index, _, _| {
                     let line = selected.and_then(|id| lines_of(&chat, id).get(index));
-                    line.map(|message| render_line(index, message, &colors, &time))
-                        .unwrap_or_else(div)
-                        .w(line_width)
-                        .whitespace_normal()
-                        .into_any_element()
+                    line.map(|message| {
+                        bounded_message_row(index, message, &colors, &time, line_width)
+                    })
+                    .unwrap_or_else(div)
+                    .into_any_element()
                 })
                 .w_full()
                 .flex_1()
@@ -682,6 +635,7 @@ mod screen_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cayenchat_panes::log::{MessageFormat, MessageLine};
     use gpui::ListOffset;
 
     const ALPHA: ConversationId = ConversationId(42);
@@ -728,10 +682,24 @@ mod tests {
         // A span that is not on the text is dropped.
         assert_eq!(message.highlights.as_slice().to_vec(), vec![0..5]);
         assert_eq!(message.links.as_slice()[0].1, "https://example.com/");
-        assert_eq!(
-            displayed_line(message),
-            ("alice\u{200b}: ".into(), "hello world".into())
-        );
+        let line = MessageLine::new(message, MessageFormat::Bounded);
+        assert_eq!(line.prefix, "alice\u{200b}: ");
+        assert_eq!(line.body.text(), "hello world");
+        assert!(line.urls.is_empty() && line.highlights.is_empty());
+    }
+
+    #[test]
+    fn bounded_lines_drop_source_spans_when_truncated() {
+        let chat = WebSession::from_json(&body("a", &channel(ALPHA, &[line(1, "hello")])));
+        let mut message = lines_of(&chat.chat, ALPHA)[0].clone();
+        message.sender = "人".repeat(257);
+        message.text = format!("{} https://example.org/", "字".repeat(1025));
+        message.links = cayenchat_model::Links::new(cayenchat_app::links::find(&message.text));
+        assert_eq!(message.links.as_slice().len(), 1);
+        let line = MessageLine::new(&message, MessageFormat::Bounded);
+        assert_eq!(line.prefix, format!("{}…: ", "人".repeat(255)));
+        assert_eq!(line.body.text(), format!("{}…", "字".repeat(1023)));
+        assert!(line.urls.is_empty());
     }
 
     #[test]
@@ -741,9 +709,15 @@ mod tests {
         let mut edited = original.clone();
         edited.action = true;
         assert!(!drawn_alike(original, &edited));
-        assert_eq!(displayed_line(&edited), ("* alice ".into(), "waves".into()));
+        let action = MessageLine::new(&edited, MessageFormat::Bounded);
+        assert_eq!(action.prefix, "* alice ");
+        assert_eq!(action.body.text(), "waves");
         edited.activity = true;
-        assert!(displayed_line(&edited).0.is_empty());
+        assert!(
+            MessageLine::new(&edited, MessageFormat::Bounded)
+                .prefix
+                .is_empty()
+        );
         edited = original.clone();
         edited.highlights = cayenchat_model::Highlights::new(vec![0..2, 3..5]);
         assert!(!drawn_alike(original, &edited));

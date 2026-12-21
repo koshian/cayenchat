@@ -109,7 +109,7 @@ letters of the URL; the opportunity lets the room start a row.
 Upstream 0.3.12 already treats the no-break spaces as glue (the 0.2.2
 patch to `LineWrapper::is_word_char` is dropped with the word-character
 wrapper). The unit tests of the 0.2.2 copy do not run in this stripped crate;
-`crates/ui/src/phrase_wrap.rs` (`layout_tests`) and
+`crates/panes/src/phrase_wrap.rs` (`layout_tests`) and
 `crates/ui/src/main_tests/link_icon_tests.rs` exercise both changes.
 
 ## Hoverable link tooltips (#1081, CayenChat #232)

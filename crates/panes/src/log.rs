@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Message rows shared by desktop and browser. Hosts supply the displayed
-//! text and its spans, plus any interactions, media and overlays.
+//! Message rows shared by desktop and browser. Hosts supply the message,
+//! display settings and any interactions, media and overlays.
+
+use crate::compact_urls::Compact;
+pub use crate::phrase_wrap::PhraseJoins;
+use std::{borrow::Cow, ops::Range};
 
 use cayenchat_model::{Message, TimeOfDay, display};
 use gpui::{
@@ -45,9 +49,157 @@ impl TimeColumn {
     }
 }
 
+/// Only the visible rows are formatted. A bounded display strips IRC codes
+/// and limits sender and body. A full display preserves source positions for
+/// selection and search, even when a span is drawn as a different string.
+#[derive(Clone, Copy)]
+pub enum MessageFormat {
+    Bounded,
+    Full {
+        reiwa_mode: bool,
+        compact_urls: bool,
+        decode_char_refs: bool,
+    },
+}
+
+pub struct MessageLine<'a> {
+    message: &'a Message,
+    pub prefix: String,
+    pub body: Compact,
+    pub urls: Cow<'a, [(Range<usize>, String)]>,
+    pub chips: Vec<Range<usize>>,
+    pub highlights: Cow<'a, [Range<usize>]>,
+    pub reiwa: bool,
+}
+
+impl<'a> MessageLine<'a> {
+    pub fn new(message: &'a Message, format: MessageFormat) -> Self {
+        let urls = message.links.as_slice();
+        let highlights = message.highlights.as_slice();
+        let (body, urls, highlights, reiwa) = match format {
+            MessageFormat::Bounded => {
+                let plain = display::strip_formatting(&message.text);
+                let text = display::shown_line(&plain, Some(1024));
+                // Snapshot spans are byte offsets into the original text.
+                let unchanged = text == message.text;
+                (
+                    Compact::plain(text),
+                    Cow::Borrowed(if unchanged { urls } else { &[] }),
+                    Cow::Borrowed(if unchanged { highlights } else { &[] }),
+                    false,
+                )
+            }
+            MessageFormat::Full {
+                reiwa_mode,
+                compact_urls,
+                decode_char_refs,
+            } => {
+                let body = Compact::new(&message.text, urls, compact_urls, decode_char_refs);
+                let urls = Cow::Owned(body.shown_urls(urls));
+                let highlights = Cow::Owned(
+                    highlights
+                        .iter()
+                        .map(|r| body.shown_range(r.clone()))
+                        .collect(),
+                );
+                (body, urls, highlights, reiwa_mode && !message.activity)
+            }
+        };
+        // A stacked header replaces the normal prefix, but actions always
+        // keep their speaker in the text.
+        let prefix = if message.activity || (reiwa && !message.action) {
+            String::new()
+        } else {
+            let sender = match format {
+                MessageFormat::Bounded => {
+                    Cow::Owned(display::shown_line(&message.sender, Some(256)))
+                }
+                MessageFormat::Full { .. } => Cow::Borrowed(message.sender.as_str()),
+            };
+            sender_prefix(&sender, message.action)
+        };
+        let chips = body.linked().collect();
+        Self {
+            message,
+            prefix,
+            body,
+            urls,
+            chips,
+            highlights,
+            reiwa,
+        }
+    }
+
+    /// Offsets are relative to the displayed body. The nickname and body
+    /// flow together, so a wrapped line returns to the start of the column.
+    pub fn styled(
+        &self,
+        colors: &LogColors,
+        found: &[Range<usize>],
+        current: bool,
+        selected: Option<Range<usize>>,
+        phrases: Option<(&mut PhraseJoins, bool)>,
+    ) -> StyledText {
+        let styled = styled_log_text(
+            &self.prefix,
+            self.body.text(),
+            &self.urls,
+            &self.chips,
+            &self.highlights,
+            found,
+            current,
+            selected,
+            colors,
+        );
+        let Some((cache, enabled)) = phrases else {
+            return styled;
+        };
+        // Only phrase-wrap natural language, never the prefix, links or highlights.
+        let protected: Vec<_> = self
+            .urls
+            .iter()
+            .map(|(range, _)| range.clone())
+            .chain(self.chips.iter().cloned())
+            .chain(self.highlights.iter().cloned())
+            .collect();
+        match cache.joins(
+            enabled && !self.message.activity,
+            self.prefix.len(),
+            self.body.text(),
+            &protected,
+        ) {
+            Some(joins) => styled.with_wrap_joins(joins),
+            None => styled,
+        }
+    }
+}
+
+/// A message without interaction or media. The virtual list needs an
+/// explicit row width to measure wrapped lines.
+pub fn bounded_message_row(
+    index: usize,
+    message: &Message,
+    colors: &LogColors,
+    time: &TimeColumn,
+    width: Pixels,
+) -> Div {
+    let line = MessageLine::new(message, MessageFormat::Bounded);
+    let styled = line.styled(colors, &[], false, None, None);
+    message_row()
+        .w(width)
+        .child(time.draw(message.time))
+        .child(message_text(index, message, styled, colors, false))
+}
+
 /// The host can place a wallpaper behind the children or an avatar between them.
 pub fn message_row() -> Div {
-    div().w_full().flex().items_start().gap_1().py(px(1.))
+    div()
+        .w_full()
+        .whitespace_normal()
+        .flex()
+        .items_start()
+        .gap_1()
+        .py(px(1.))
 }
 
 /// Shown above a log whose values say that lines were lost between it and
