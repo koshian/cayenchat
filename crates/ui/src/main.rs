@@ -1211,7 +1211,14 @@ impl ChatWindow {
                     avatars.rows.clone(),
                 )
             }),
-            combined_log: cx.new(|cx| CombinedLog::new(&chat, cx)),
+            combined_log: cx.new(|cx| {
+                CombinedLog::new(
+                    state.clone(),
+                    cayenchat_app::ViewId::PRIMARY,
+                    LogStyle::new(&saved.appearance, theme::current(cx)),
+                    cx,
+                )
+            }),
             member_list: cx.insert_entity(members, |cx| {
                 member_list::MemberList::new(
                     state,
@@ -1388,6 +1395,7 @@ impl ChatWindow {
             },
         )
         .detach();
+        this.update_combined_labels(cx);
         cx.subscribe_in(&this.combined_log, window, |this, _, target, window, cx| {
             match *target {
                 log_view::CombinedTarget::Server(id) => {
@@ -2084,8 +2092,7 @@ impl ChatWindow {
             Selection::Channel(id) => !removed.contains(&id),
             _ => true,
         });
-        self.combined_log.update(cx, |log, _| log.invalidate());
-        self.redraw_logs(cx);
+        self.redraw_channel_log(cx);
     }
 
     /// Makes the networks follow the saved server profiles: new servers
@@ -2325,8 +2332,8 @@ impl ChatWindow {
         self.overlay_pending_notes(&mut settings);
         self.saved = settings;
         self.refresh_whois_avatars(cx);
-        // Server labels and whose avatars show are read from these.
-        self.redraw_logs(cx);
+        self.update_combined_labels(cx);
+        self.redraw_channel_log(cx);
         if member_avatar_settings_changed {
             App::notify(cx, self.member_list.entity_id());
         }
@@ -5788,7 +5795,7 @@ impl ChatWindow {
 
     #[cfg(test)]
     fn pane_renders(&self, cx: &App) -> usize {
-        self.pane_renders + self.member_list.read(cx).renders
+        self.pane_renders + self.member_list.read(cx).renders + self.combined_log.read(cx).renders
     }
 
     fn render_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -5985,6 +5992,14 @@ impl ChatWindow {
                 pane_line_height(appearance.combined_log_line_height),
                 |d, ratio| d.line_height(relative(ratio)),
             );
+
+        self.combined_log.update(cx, |log, cx| {
+            let style = LogStyle {
+                slice: combined_slice,
+                ..LogStyle::new(appearance, theme)
+            };
+            log.set_style(style, self.wallpapers.combined_log.image_id(), cx);
+        });
 
         let member_frame = div()
             .key_context("MemberList")
@@ -6951,13 +6966,22 @@ impl LogStyle {
 }
 
 impl ChatWindow {
-    /// Updates the virtualized log lists to match application state before
-    /// they lay out their visible rows.
+    fn update_combined_labels(&self, cx: &mut App) {
+        let labels = self
+            .state
+            .read(cx)
+            .networks()
+            .iter()
+            .map(|network| (network.id, self.network_label(network)))
+            .collect();
+        self.combined_log
+            .update(cx, |log, cx| log.set_labels(labels, cx));
+    }
+
+    /// Sync the channel log before layout or an immediate scroll.
     fn sync_log_lists(&mut self, cx: &mut Context<Self>) {
         self.channel_log
             .update(cx, |log, cx| log.sync(self.appearance.reiwa_mode, cx));
-        self.combined_log
-            .update(cx, |log, cx| log.sync(self.state.read(cx)));
     }
 
     /// Redraws the window and the channel log: for a change of what its rows
@@ -6983,11 +7007,8 @@ impl ChatWindow {
             return;
         };
         let channel = log_view::ChannelData::of(self, state);
-        let combined = log_view::CombinedData::of(self, state);
         self.channel_log
             .update(cx, |log, cx| log.notify_if_changed(&channel, cx));
-        self.combined_log
-            .update(cx, |log, cx| log.notify_if_changed(&combined, cx));
 
         let tree_changed = panes
             .channel_tree

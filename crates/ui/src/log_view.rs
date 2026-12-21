@@ -4,8 +4,8 @@
 //! Each owns what only its log needs: the scroll positions, the rows, the
 //! text selection, the hover and the jump emphasis. A change of that state
 //! redraws that log alone. Both logs borrow messages directly from the
-//! shared [`AppState`]. They read [`ChatWindow`] once per draw for settings
-//! and search highlights. Channel row renderers share the preview and
+//! shared [`AppState`]. The channel log reads [`ChatWindow`] once per draw
+//! for settings and search highlights. Channel row renderers share the preview and
 //! avatar caches with the host and emit events for loads and user actions.
 //! The host resolves each log's appearance and wallpaper once per draw
 //! ([`LogStyle`]); its rows do not read them from the window.
@@ -14,8 +14,8 @@
 //! GPUI's own notifications for hovering over the window's elements), so a
 //! notification alone redraws no log:
 //!
-//! - What [`ChannelData`] and [`CombinedData`] hold is compared with what the
-//!   log last drew.
+//! - The window compares [`ChannelData`] with the last draw. The combined
+//!   log observes state directly and compares [`CombinedSource`] for its view.
 //! - Everything else a row shows asks for the redraw where it changes, with
 //!   [`ChatWindow::redraw_logs`] or [`ChatWindow::redraw_channel_log`]. A new
 //!   input of a row needs one of the two.
@@ -24,7 +24,7 @@
 //! may read or update it through [`ChatWindow`]; listeners that do run later.
 
 use super::*;
-use cayenchat_app::ChatState;
+use cayenchat_app::{ChatState, ViewId};
 use cayenchat_model::Message;
 use cayenchat_panes::log_pane::{LogPane, LogRows, LogSource, sync_messages};
 
@@ -238,45 +238,31 @@ impl ChannelDraw {
 #[derive(Clone, Copy, PartialEq)]
 struct CombinedSource {
     selected: Option<ConversationId>,
-    /// The newest [`Conversation::revision`] of the other conversations.
-    lines: u64,
+    /// Count and newest revision of the nonempty logs. Removing an older
+    /// one leaves the maximum unchanged. A replacement with lines always
+    /// advances the shared revision clock, even for a late history page.
+    lines: (usize, u64),
     /// How many system lines there are and the newest one's sequence.
     system: (usize, u64),
 }
 
 impl CombinedSource {
-    fn of(state: &AppState) -> Self {
-        let selected = state.selected_channel().map(|channel| channel.id);
+    fn of(state: &AppState, view: ViewId) -> Self {
+        let selected = state.selected_channel_in(view).map(|channel| channel.id);
         let system = state.system_messages();
         Self {
             selected,
             lines: state
                 .conversations()
                 .iter()
-                .filter(|conversation| Some(conversation.id) != selected)
-                .map(|conversation| conversation.revision)
-                .max()
-                .unwrap_or(0),
+                .filter(|c| Some(c.id) != selected && !c.messages.is_empty())
+                .fold((0, 0), |(count, latest), c| {
+                    (count + 1, latest.max(c.revision))
+                }),
             system: (
                 system.len(),
                 system.back().map_or(0, |(_, message)| message.sequence),
             ),
-        }
-    }
-}
-
-/// [`ChannelData`] of the combined log.
-#[derive(PartialEq)]
-pub(crate) struct CombinedData {
-    source: CombinedSource,
-    wallpaper: Option<ImageId>,
-}
-
-impl CombinedData {
-    pub(crate) fn of(chat: &ChatWindow, state: &AppState) -> Self {
-        Self {
-            source: CombinedSource::of(state),
-            wallpaper: chat.wallpapers.combined_log.image_id(),
         }
     }
 }
@@ -1287,7 +1273,7 @@ impl LogSource for DesktopLog {
     fn prepare(&self, window: &mut Window, cx: &mut App) -> Option<LogRows> {
         match self {
             Self::Channel(log) => log.update(cx, |log, cx| log.prepare(window, cx)),
-            Self::Combined(log) => log.update(cx, |log, cx| log.prepare(cx)),
+            Self::Combined(log) => Some(log.update(cx, |log, cx| log.prepare(cx))),
         }
     }
 }
@@ -1385,106 +1371,105 @@ pub(crate) enum CombinedTarget {
 
 impl EventEmitter<CombinedTarget> for CombinedLog {}
 
-struct CombinedDraw {
-    state: Entity<AppState>,
-    labels: HashMap<NetworkId, String>,
-    style: LogStyle,
-}
-
-/// The newest lines of every conversation but the selected one.
+/// The newest lines of every conversation but the one selected in this view.
 pub(crate) struct CombinedLog {
-    chat: WeakEntity<ChatWindow>,
+    state: Entity<AppState>,
+    view: ViewId,
+    _state_changed: Subscription,
     pub(crate) list: LogList<CombinedKey>,
-    /// The logs that are not in time order, sorted once per change.
     orders: CombinedOrders,
     pub(crate) rows: Vec<CombinedRow>,
-    /// What the rows were built from.
     source: Option<CombinedSource>,
-    /// What the last draw showed.
-    drawn: Option<CombinedData>,
+    labels: HashMap<NetworkId, String>,
+    style: LogStyle,
+    wallpaper: Option<ImageId>,
     #[cfg(test)]
     pub(crate) renders: usize,
 }
 
 impl CombinedLog {
-    pub(crate) fn new(chat: &Entity<ChatWindow>, _cx: &mut Context<Self>) -> Self {
-        Self {
-            chat: chat.downgrade(),
+    pub(crate) fn new(
+        state: Entity<AppState>,
+        view: ViewId,
+        style: LogStyle,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let changed = cx.observe(&state, |this, state, cx| {
+            if this.sync(state.read(cx)) {
+                cx.notify();
+            }
+        });
+        let mut log = Self {
+            state: state.clone(),
+            view,
+            _state_changed: changed,
             list: LogList::new(),
             orders: CombinedOrders::default(),
             rows: Vec::new(),
             source: None,
-            drawn: None,
+            labels: HashMap::new(),
+            style,
+            wallpaper: None,
             #[cfg(test)]
             renders: 0,
-        }
+        };
+        log.sync(state.read(cx));
+        log
     }
 
-    pub(crate) fn notify_if_changed(&self, data: &CombinedData, cx: &mut Context<Self>) {
-        if self.drawn.as_ref() != Some(data) {
+    pub(crate) fn set_labels(
+        &mut self,
+        labels: HashMap<NetworkId, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.labels != labels {
+            self.labels = labels;
             cx.notify();
         }
     }
 
-    /// The next [`sync`](Self::sync) builds the rows again.
-    pub(crate) fn invalidate(&mut self) {
-        self.source = None;
+    pub(crate) fn set_style(
+        &mut self,
+        style: LogStyle,
+        wallpaper: Option<ImageId>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.wallpaper != wallpaper || self.style.theme != style.theme {
+            cx.notify();
+        }
+        self.wallpaper = wallpaper;
+        self.style = style;
     }
 
-    /// The combined log shows the newest lines every other conversation
-    /// holds, whatever their provenance or kind. Only the tail of each
-    /// channel can reach the combined tail. Rebuild it only when what it is
-    /// built from changes ([`CombinedSource`]), not on every redraw (each
-    /// keystroke redraws the window).
-    pub(crate) fn sync(&mut self, state: &AppState) {
-        let source = CombinedSource::of(state);
+    fn sync(&mut self, state: &AppState) -> bool {
+        let source = CombinedSource::of(state, self.view);
         if self.source == Some(source) {
-            return;
+            return false;
         }
         self.source = Some(source);
         let rows = self.orders.rows(state, source.selected, COMBINED_LOG_LIMIT);
         let keys: Vec<CombinedKey> = rows.iter().map(|(key, _)| *key).collect();
         self.list.sync(0, &keys);
         self.rows = rows.into_iter().map(|(_, row)| row).collect();
+        true
     }
 
-    fn prepare(&mut self, cx: &mut Context<Self>) -> Option<LogRows> {
-        let chat = self.chat.upgrade()?;
-        let theme = theme::current(cx);
+    fn prepare(&mut self, cx: &mut Context<Self>) -> LogRows {
         #[cfg(test)]
         {
             self.renders += 1;
-            chat.update(cx, |chat, _| chat.pane_renders += 1);
         }
-        let chat = chat.read(cx);
-        let state = chat.state.read(cx);
-        self.drawn = Some(CombinedData::of(chat, state));
-        let mut style = LogStyle::new(&chat.appearance, theme);
-        style.slice = chat
-            .wallpapers
-            .combined_log
-            .slice(combined_layers(&chat.appearance, &theme));
-        let draw = CombinedDraw {
-            state: chat.state.clone(),
-            labels: state
-                .networks()
-                .iter()
-                .map(|n| (n.id, chat.network_label(n)))
-                .collect(),
-            style,
-        };
         let filler = log_tail_filler(
             self.list.unfilled_from(),
-            theme.panes.combined_log,
-            draw.style.slice.as_ref(),
+            self.style.theme.panes.combined_log,
+            self.style.slice.as_ref(),
             |log: &Self| Some(&log.list),
             cx,
         );
         let mut rows = LogRows::new(
             self.list.state.clone(),
             cx.processor(move |log, row, _, cx| {
-                log.row(&draw, row, cx)
-                    .unwrap_or_else(|| div().into_any_element())
+                log.row(row, cx).unwrap_or_else(|| div().into_any_element())
             }),
         );
         if let Some(filler) = filler {
@@ -1492,15 +1477,19 @@ impl CombinedLog {
         }
         rows.overlay(log_scrollbar(
             "scrollbar-sub",
-            scrollbar::scrollbar("scrollbar-sub", &self.list.state, theme.text_muted),
+            scrollbar::scrollbar(
+                "scrollbar-sub",
+                &self.list.state,
+                self.style.theme.text_muted,
+            ),
         ));
-        Some(rows)
+        rows
     }
 
-    fn row(&self, draw: &CombinedDraw, row: usize, cx: &Context<Self>) -> Option<AnyElement> {
-        let state = draw.state.read(cx);
-        let style = &draw.style;
-        let label = |id| draw.labels.get(&id).map_or("", String::as_str);
+    fn row(&self, row: usize, cx: &Context<Self>) -> Option<AnyElement> {
+        let state = self.state.read(cx);
+        let style = &self.style;
+        let label = |id| self.labels.get(&id).map_or("", String::as_str);
         let (message, target, text) = match *self.rows.get(row)? {
             CombinedRow::Line(id, index) => {
                 let conversation = state.conversation(id)?;
@@ -1563,16 +1552,6 @@ impl CombinedLog {
                 .into_any_element(),
         )
     }
-}
-
-/// How the combined log's wallpaper is layered.
-fn combined_layers(appearance: &Appearance, theme: &Theme) -> channel_look::Layers {
-    channel_look::region_wallpaper(
-        &appearance.wallpapers(theme.dark).combined_log,
-        theme.panes.combined_log,
-        theme.dark,
-    )
-    .1
 }
 
 fn combined_message_text(name: &str, network: &str, message: &Message, style: &LogStyle) -> Div {
@@ -1679,6 +1658,66 @@ mod row_tests {
     };
 
     #[gpui::test]
+    fn combined_logs_exclude_each_views_selection_without_a_chat_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{CombinedLog, CombinedRow, DesktopLog, LogPane, LogStyle, ViewId};
+        use cayenchat_app::Command;
+        use gpui::AppContext as _;
+
+        crate::support::install_test_globals(cx);
+        let network = NetworkId(1);
+        let mut state = AppState::with_networks(vec![NetworkConfig {
+            id: network,
+            name: "test".into(),
+            channels: vec!["#a".into(), "#b".into()],
+            name_rule: cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
+        }]);
+        let [a, b] = ["#a", "#b"].map(|name| state.channel_id(network, name).unwrap());
+        let other = state.open_view();
+        state.dispatch(Command::SelectChannel(a));
+        state.dispatch_in(other, Command::SelectChannel(b));
+        state.append_conversation_activity(a, "first".into());
+        let state = cx.new(|_| state);
+        let pane = |view, cx: &mut gpui::TestAppContext| {
+            let log = cx.new(|cx| {
+                let style = LogStyle::new(&Default::default(), crate::theme::current(cx));
+                CombinedLog::new(state.clone(), view, style, cx)
+            });
+            cx.add_window_view(|_, cx| LogPane::new(DesktopLog::Combined(log.clone()), cx));
+            log
+        };
+        let first = pane(ViewId::PRIMARY, cx);
+        let second = pane(other, cx);
+        let rows = |log: &gpui::Entity<CombinedLog>, cx: &gpui::TestAppContext| {
+            cx.read(|cx| log.read(cx).rows.clone())
+        };
+        assert!(rows(&first, cx).is_empty());
+        assert_eq!(rows(&second, cx), [CombinedRow::Line(a, 0)]);
+        let before = cx.read(|cx| first.read(cx).renders);
+        cx.update(|cx| {
+            state
+                .as_mut(cx)
+                .append_conversation_activity(b, "second".into())
+        });
+        cx.run_until_parked();
+        assert!(cx.read(|cx| first.read(cx).renders) > before);
+        assert_eq!(rows(&first, cx), [CombinedRow::Line(b, 0)]);
+        assert_eq!(rows(&second, cx), [CombinedRow::Line(a, 0)]);
+        cx.update(|cx| {
+            let mut state = state.as_mut(cx);
+            state.dispatch_in(other, Command::SelectChannel(a));
+            state.append_system_message(network, "notice".into());
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            rows(&first, cx),
+            [CombinedRow::Line(b, 0), CombinedRow::System(0)]
+        );
+        assert_eq!(rows(&second, cx), rows(&first, cx));
+    }
+
+    #[gpui::test]
     fn combined_rows_draw_while_the_window_is_borrowed(cx: &mut gpui::TestAppContext) {
         let (chat, cx) = crate::support::window(&crate::settings_with_channels("#a"), cx);
         chat.update(cx, |chat, cx| {
@@ -1695,19 +1734,14 @@ mod row_tests {
                 );
                 state.append_system_message(network, "CTCP VERSION".into());
             });
-            let draw = super::CombinedDraw {
-                state: chat.state.clone(),
-                labels: [(network, "Example".to_owned())].into(),
-                style: super::LogStyle::new(&chat.appearance, crate::theme::current(cx)),
-            };
             chat.combined_log.update(cx, |log, cx| {
-                log.sync(draw.state.read(cx));
+                log.sync(chat.state.read(cx));
                 assert_eq!(log.rows.len(), 2);
-                assert!(log.row(&draw, 0, cx).is_some());
-                assert!(log.row(&draw, 1, cx).is_some());
+                assert!(log.row(0, cx).is_some());
+                assert!(log.row(1, cx).is_some());
                 // The old index no longer refers to the line at this key.
                 log.rows.swap(0, 1);
-                assert!(log.row(&draw, 0, cx).is_none());
+                assert!(log.row(0, cx).is_none());
             });
         });
     }

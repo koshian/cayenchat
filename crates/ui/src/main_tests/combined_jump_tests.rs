@@ -110,6 +110,37 @@ fn double_click_first_row(cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
+fn removing_an_older_conversation_drops_its_combined_rows(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx, 1);
+    let state = chat.read_with(cx, |chat, _| chat.state.clone());
+    let network = NetworkId(1);
+    // #a has the newest revision and stays visible throughout the removal.
+    state.update(cx, |state, cx| {
+        state.dispatch(Command::SelectServer(network));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let rows = |chat: &ChatWindow, cx: &gpui::App| chat.combined_log.read(cx).rows.clone();
+    let (a, b) = state.read_with(cx, |state, _| {
+        (
+            state.channel_id(network, "#a").unwrap(),
+            state.channel_id(network, "#b").unwrap(),
+        )
+    });
+    let before = chat.read_with(cx, rows);
+    assert!(before.contains(&super::CombinedRow::Line(b, 0)));
+    assert!(before.contains(&super::CombinedRow::Line(a, 0)));
+    state.update(cx, |state, cx| {
+        assert_eq!(state.remove_channel(b), Some(network));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let after = chat.read_with(cx, rows);
+    assert!(!after.contains(&super::CombinedRow::Line(b, 0)));
+    assert!(after.contains(&super::CombinedRow::Line(a, 0)));
+}
+
+#[gpui::test]
 fn a_system_line_opens_its_server_only_on_double_click(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx, 0);
     chat.update(cx, |chat, cx| {

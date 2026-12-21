@@ -1291,9 +1291,11 @@ typing, IME composition and channel switching slow, most visibly on Linux. The
 two logs, the member list and the channel tree are therefore separate views drawn
 with `AnyView::cached`: a keystroke redraws only the window shell and the input,
 while each pane reuses its previous layout and paint. A router observes
-the chat window for changes to log and tree inputs. The member list observes
-`AppState` directly (D138). A pane's own scroll or hover state notifies
-that pane directly.
+the window for changes to channel log and tree inputs. The member list and
+combined log observe `AppState` directly (D138). The desktop notifies this
+entity for display changes from IRC events, commands, server and layout
+settings, connection attempts and timers. Subscription bookkeeping and
+polling in `webui` stay silent. Scroll and hover state notify the pane directly.
 `panes::input::InputPane` draws either the active `TextInput` with optional
 upload controls or a read-only notice. The latter has no editor, file drop
 handler or send action. On desktop the GPUI entity `DraftInput` in
@@ -1339,8 +1341,10 @@ The window resolves the channel log's appearance (the channel's own colors
 over the theme, fonts, row options) and its wallpaper once per draw of the log
 (`channel_log_style`); the rows, the background and the filler below a short
 log share that one `LogStyle`, and no row reads them from the window.
-`CombinedDraw` likewise resolves style, wallpaper and network labels once
-per draw of the combined log.
+The combined log receives the style and wallpaper shared with its frame.
+The host supplies server labels at startup and on server settings changes.
+It handles navigation from double clicks. The same `LogPane` can draw this
+source without a window controller.
 The channel log prepares inputs for one visible row at a time. A list callback
 checks its selection, log revision and leading status row before borrowing a
 message and its predecessor from `ChatState`. Server logs stay local and use
@@ -1381,12 +1385,13 @@ paths. The channel log (`ChannelData`): the selection, the selected
 conversation's revision (or the newest line of the selected server's log), the
 own nickname, connection status and name rule of its network,
 automatic phrase breaks, the open log menu and the wallpaper picture. The
-combined log (`CombinedData`): the selected conversation, the newest revision
-of the other conversations, the system lines and the wallpaper picture. So a
-line in another channel or a member list update leaves the channel log as it
-is, and a line in the selected channel leaves the combined log. And
-everything else a row shows asks where it changes, with
-`ChatWindow::redraw_logs` (appearance, servers, removed conversations) or
+combined log compares `CombinedSource` for its own `ViewId`. It excludes the
+selected conversation, counts remaining nonempty conversations, and checks
+their maximum revision and the length and latest sequence of the system log.
+Removing an older log changes the count. Adding a line advances the shared
+revision clock even when the line is historical. Typing in the selected
+channel requires no merge. Other row inputs ask for a redraw where they
+change, with `ChatWindow::redraw_logs` (appearance) or
 `redraw_channel_log` (search, translation, avatar pictures and avatar
 metadata/reset events affecting displayed rows). Avatar metadata and resets
 are matched against the nicknames of rows laid out in the last drawn frame;
@@ -1431,8 +1436,8 @@ view's subscription can change.
 GPUI still reshapes rows it did not draw in the previous frame; on Linux the
 vendored GPUI caches cosmic-text shaping per word (bounded) so a switch does not
 pay full shaping cost for every newly visible line (issue #5). The
-combined log shows the newest 1,000 lines across other channels; it is
-rebuilt only when a message arrives or the selection changes, and log lists
+combined log shows the newest 1,000 lines across other channels. It is
+rebuilt only when its source changes. Log lists
 replace only the rows whose messages appeared or disappeared, so switching
 channels keeps the measured heights of lines shown before and after. Channel
 navigation commands are independent of GPUI. The UI binds macOS shortcuts from the
