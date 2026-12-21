@@ -2112,6 +2112,19 @@ fn slash_commands_infer_selected_channel_and_reject_injection() {
         wire("/mode #other +k ::dummy", None),
         "MODE #other +k ::dummy"
     );
+    // Spaces or many arguments must not join the last ones into one.
+    assert_eq!(
+        wire("/mode #other +ov            bob eve", None),
+        "MODE #other +o+v bob eve"
+    );
+    let flags = "+o".repeat(13);
+    assert_eq!(
+        wire(
+            "/mode #other +ooooooooooooo a b c d e f g h i j k l m",
+            None
+        ),
+        format!("MODE #other {flags} a b c d e f g h i j k l m")
+    );
     assert_eq!(
         wire("/kick bob goodbye", Some("#test")),
         "KICK #test bob goodbye"

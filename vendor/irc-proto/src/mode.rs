@@ -392,6 +392,8 @@ mod test {
             "MODE #foo +k :two words",
             "MODE #foo +k :",
             "MODE alice +s ::dummy",
+            // Past the parameter limit, the last words stay separate.
+            "MODE #foo +o+o+o+o+o+o+o+o+o+o+o+o+o a b c d e f g h i j k l m",
         ] {
             let message = line.parse::<Message>().unwrap();
             assert_eq!(message.to_string(), format!("{line}\r\n"));
