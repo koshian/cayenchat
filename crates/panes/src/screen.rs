@@ -42,6 +42,20 @@ impl Layout {
     }
 }
 
+/// The member list and tree split the right column and clip their contents
+/// at the boundary, even in a narrow window.
+pub fn side_pane(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .relative()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+}
+
 /// Both columns may carry extra host listeners and measurements. The
 /// combined log is optional. Input can be an editor or a read-only notice.
 pub struct ChatScreen {

@@ -87,7 +87,7 @@ fn the_snapshot_fills_four_panes_and_selection_stays_in_the_browser(cx: &mut Tes
     let mut host = host_state();
     let host_selection = host.selection();
     let body = get_snapshot(&mut host);
-    let (chat, cx) = cx.add_window_view(|_, _| BrowserChat::from_json(&body));
+    let (chat, cx) = cx.add_window_view(|_, _| WebSession::from_json(&body));
     cx.run_until_parked();
 
     let log = bounds(cx, "pane-log");
@@ -197,9 +197,40 @@ fn the_virtual_tree_follows_a_channel_only_in_its_id_scope(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn both_shared_splitters_resize_the_web_panes(cx: &mut TestAppContext) {
+    let (_session, cx) = show(cx, &get_snapshot(&mut host_state()));
+    cx.simulate_resize(gpui::size(px(800.), px(450.)));
+    cx.run_until_parked();
+    let drag = |cx: &mut VisualTestContext, selector, dx, dy| {
+        let start = bounds(cx, selector).center();
+        let end = start + gpui::point(px(dx), px(dy));
+        cx.simulate_mouse_move(start, None, Modifiers::none());
+        cx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::none());
+        for point in [start + gpui::point(px(dx / 2.), px(dy / 2.)), end] {
+            cx.simulate_mouse_move(point, gpui::MouseButton::Left, Modifiers::none());
+        }
+        cx.run_until_parked();
+        cx.simulate_mouse_up(end, gpui::MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+    };
+    let before = bounds(cx, "pane-members");
+    drag(cx, "right-split", -60., 0.);
+    drag(cx, "members-split", 0., 40.);
+    let after = bounds(cx, "pane-members");
+    assert_eq!(after.size.width, before.size.width + px(60.));
+    assert_eq!(after.size.height, before.size.height + px(40.));
+    assert!(bounds(cx, "pane-log").right() <= after.left());
+    assert!(after.bottom() <= bounds(cx, "pane-tree").top());
+    cx.simulate_resize(gpui::size(px(320.), px(165.)));
+    cx.run_until_parked();
+    assert!(bounds(cx, "pane-members").size.width <= px(160.));
+    assert!(bounds(cx, "pane-tree").size.height > px(0.));
+}
+
+#[gpui::test]
 fn small_windows_keep_all_four_panes(cx: &mut TestAppContext) {
     let body = get_snapshot(&mut host_state());
-    let (_, cx) = cx.add_window_view(|_, _| BrowserChat::from_json(&body));
+    let (_, cx) = cx.add_window_view(|_, _| WebSession::from_json(&body));
     for (width, height) in [(320., 240.), (380., 165.)] {
         cx.simulate_resize(gpui::size(px(width), px(height)));
         cx.run_until_parked();
@@ -231,7 +262,7 @@ fn members_that_were_not_sent_are_not_counted_as_none(cx: &mut TestAppContext) {
         ids,
     );
     let body = get_snapshot(&mut host);
-    let (chat, cx) = cx.add_window_view(|_, _| BrowserChat::from_json(&body));
+    let (chat, cx) = cx.add_window_view(|_, _| WebSession::from_json(&body));
     for (id, heading) in [(1, "Members: 0"), (17, "Members")] {
         chat.update(cx, |chat, cx| {
             assert!(chat.select_conversation(ConversationId(id)));
@@ -244,7 +275,7 @@ fn members_that_were_not_sent_are_not_counted_as_none(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn an_unreadable_snapshot_still_draws_the_panes(cx: &mut TestAppContext) {
-    let (chat, cx) = cx.add_window_view(|_, _| BrowserChat::from_json(""));
+    let (chat, cx) = cx.add_window_view(|_, _| WebSession::from_json(""));
     cx.run_until_parked();
     bounds(cx, "pane-log");
     bounds(cx, "pane-tree");
@@ -330,13 +361,13 @@ fn say(state: &mut AppState, text: &str) {
 fn show<'a>(
     cx: &'a mut TestAppContext,
     body: &str,
-) -> (gpui::Entity<BrowserChat>, &'a mut VisualTestContext) {
-    let (chat, cx) = cx.add_window_view(|_, _| BrowserChat::from_json(body));
+) -> (gpui::Entity<WebSession>, &'a mut VisualTestContext) {
+    let (chat, cx) = cx.add_window_view(|_, _| WebSession::from_json(body));
     cx.run_until_parked();
     (chat, cx)
 }
 
-fn update(chat: &gpui::Entity<BrowserChat>, cx: &mut VisualTestContext, body: &str) {
+fn update(chat: &gpui::Entity<WebSession>, cx: &mut VisualTestContext, body: &str) {
     chat.update(cx, |chat, cx| {
         assert!(chat.update_from_json(body));
         cx.notify();
@@ -345,7 +376,7 @@ fn update(chat: &gpui::Entity<BrowserChat>, cx: &mut VisualTestContext, body: &s
 }
 
 /// Scrolls so that row `item_ix` is at the top.
-fn read_at(chat: &gpui::Entity<BrowserChat>, cx: &mut VisualTestContext, item_ix: usize) {
+fn read_at(chat: &gpui::Entity<WebSession>, cx: &mut VisualTestContext, item_ix: usize) {
     chat.update(cx, |chat, cx| {
         chat.log.state.scroll_to(ListOffset {
             item_ix,
@@ -357,7 +388,7 @@ fn read_at(chat: &gpui::Entity<BrowserChat>, cx: &mut VisualTestContext, item_ix
 }
 
 /// The row at the top and the sequence of its line.
-fn top(chat: &gpui::Entity<BrowserChat>, cx: &mut VisualTestContext) -> (usize, u64) {
+fn top(chat: &gpui::Entity<WebSession>, cx: &mut VisualTestContext) -> (usize, u64) {
     chat.read_with(cx, |chat, _| {
         let row = chat.log.state.logical_scroll_top().item_ix;
         (row, lines_of(&chat.chat, ALPHA)[row].sequence)

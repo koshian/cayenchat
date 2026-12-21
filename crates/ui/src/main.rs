@@ -138,7 +138,7 @@ use cayenchat_model::{
 use cayenchat_panes::log::{
     LogColors, TimeColumn, message_row, message_text, sender_prefix, styled_log_text,
 };
-use cayenchat_panes::screen::{ChatScreen, Layout};
+use cayenchat_panes::screen::{ChatScreen, Layout, side_pane};
 use cayenchat_runtime::connection::{
     channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options, nick_collision,
     sasl_mechanism, saved_connection_secrets,
@@ -6286,8 +6286,7 @@ impl ChatWindow {
             )
             .child(panes.combined_log.clone().cached(pane_style()));
 
-        let members = div()
-            .id("member-list-pane")
+        let members = side_pane("member-list-pane")
             .key_context("MemberList")
             .track_focus(&self.members_focus)
             .on_key_down(cx.listener(Self::members_key_down))
@@ -6295,13 +6294,6 @@ impl ChatWindow {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| window.focus(&this.members_focus, cx)),
             )
-            .relative()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .w_full()
             .when(!members_shown, |d| d.bg(theme.panes.member_list))
             .when(!fonts.member_list_font.is_empty(), |d| {
                 d.font_family(fonts.member_list_font.clone())
@@ -6438,8 +6430,7 @@ impl ChatWindow {
             .absolute()
             .size_full(),
         );
-        let tree = div()
-            .id("channel-tree-pane")
+        let tree = side_pane("channel-tree-pane")
             .key_context("ChannelTree")
             .track_focus(&self.tree_focus)
             .on_key_down(cx.listener(Self::tree_key_down))
@@ -6447,13 +6438,6 @@ impl ChatWindow {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| window.focus(&this.tree_focus, cx)),
             )
-            .relative()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .w_full()
             .when(!tree_shown, |d| d.bg(theme.panes.channel_tree))
             .children(tree_wallpaper)
             .child(DraftInput::forward_from(

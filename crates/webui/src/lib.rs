@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! The browser's read-only chat screen: the desktop's four panes (log, input,
-//! members, channel tree) drawn with GPUI from the shared conversation model.
+//! Web host for the shared GPUI chat screen. The loader supplies complete
+//! snapshots. Selection and pane positions stay local to this session.
 
 use cayenchat_app::{ChatState, ConnectionStatus};
 use cayenchat_model::{ConversationId, Member, Message, NetworkId, display};
@@ -8,10 +8,11 @@ use cayenchat_panes::log::{
     LogColors, TimeColumn, message_row, message_text, sender_prefix, styled_log_text,
 };
 use cayenchat_panes::members::member_row;
+use cayenchat_panes::screen::{ChatScreen, Layout, side_pane};
 use cayenchat_panes::tree;
-use cayenchat_ui_common::{log_list::LogList, splitter};
+use cayenchat_ui_common::log_list::LogList;
 use gpui::{
-    AnyElement, Context, IntoElement, ParentElement, Render, SharedString,
+    AnyElement, Context, Div, IntoElement, ParentElement, Render, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled, Window, div, list, prelude::*, px, rgb, uniform_list,
 };
 use std::rc::Rc;
@@ -38,7 +39,7 @@ enum TreeKey {
 /// The values of the host's last snapshot. What is selected, how far each
 /// pane is scrolled and how large it is belong to this browser alone; the
 /// host is only ever read.
-pub struct BrowserChat {
+pub struct WebSession {
     chat: Rc<ChatState>,
     /// The scope of the IDs in `chat`: in another one, such as after a host
     /// restart, the same number names something else.
@@ -132,7 +133,7 @@ fn render_line(
         .child(message_text(index, message, styled, colors, false))
 }
 
-impl BrowserChat {
+impl WebSession {
     /// The view of one `/api/snapshot` body, or of a failed load when it
     /// cannot be read.
     pub fn from_json(json: &str) -> Self {
@@ -286,7 +287,7 @@ impl BrowserChat {
             })
     }
 
-    fn log_pane(&self, width: f32) -> impl IntoElement + use<> {
+    fn log_pane(&self, width: f32) -> Div {
         let selected = self.selected_conversation;
         let unavailable = selected.is_some_and(|id| details_unavailable(&self.chat, id));
         let chat = self.chat.clone();
@@ -369,17 +370,13 @@ impl BrowserChat {
         )
     }
 
-    fn members_pane(&self, height: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn members_pane(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let id = self.selected_conversation.map_or(0, |id| id.0);
         // Each conversation of each ID scope keeps a scroll position of its own.
         let list_id = SharedString::from(format!("members-{}-{id}", self.id_space));
         let count = self.members().map_or(0, <[_]>::len);
-        div()
+        side_pane("member-list-pane")
             .debug_selector(|| "pane-members".into())
-            .flex()
-            .flex_col()
-            .flex_none()
-            .h(px(height))
             .child(
                 div()
                     .px_2()
@@ -407,12 +404,11 @@ impl BrowserChat {
             )
     }
 
-    fn tree_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        div()
-            .id("tree")
+    fn tree_pane(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        // GPUI keeps presses by element ID path. Scope the whole tree so a
+        // release on a row after a restart cannot complete an earlier press.
+        side_pane(SharedString::from(format!("tree-{}", self.id_space)))
             .debug_selector(|| "pane-tree".into())
-            .flex_1()
-            .min_h_0()
             .child(list(self.tree.state.clone(), cx.processor(Self::tree_row)).size_full())
     }
 
@@ -442,24 +438,16 @@ impl BrowserChat {
                 };
                 let selected = self.selected_conversation == Some(id);
                 let scope = self.id_space.clone();
-                // GPUI keeps the pressed state by element ID path. The ID
-                // space in a parent ID keeps a press begun on another host's
-                // row from finishing on this one's.
-                div()
-                    .id(SharedString::from(format!("scope-{scope}")))
-                    .w_full()
-                    .child(
-                        tree::channel_row(id, false, selected.then(|| rgb(SELECTED)))
-                            .child(tree::channel_name(&conversation.name, false, Some(1024)))
-                            // Between a snapshot and the next frame GPUI still
-                            // dispatches to this listener; ignore it once the
-                            // host's ID space has changed.
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.id_space == scope && this.select_conversation(id) {
-                                    cx.notify();
-                                }
-                            })),
-                    )
+                tree::channel_row(id, false, selected.then(|| rgb(SELECTED)))
+                    .child(tree::channel_name(&conversation.name, false, Some(1024)))
+                    // Between a snapshot and the next frame GPUI still
+                    // dispatches to this listener; ignore it once the
+                    // host's ID space has changed.
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.id_space == scope && this.select_conversation(id) {
+                            cx.notify();
+                        }
+                    }))
                     .into_any_element()
             }
             None => div().into_any_element(),
@@ -467,71 +455,36 @@ impl BrowserChat {
     }
 }
 
-impl Render for BrowserChat {
+impl Render for WebSession {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
         let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
-        // The right column never takes more than half, and the member list
-        // leaves room for the tree.
-        let right_max = (width / 2.).max(RIGHT_WIDTH_MIN);
-        let right_width = self
-            .right_width
-            .unwrap_or(RIGHT_WIDTH.min(width * 0.35))
-            .clamp(RIGHT_WIDTH_MIN, right_max);
-        let members_max = (height - PANE_HEIGHT_MIN).max(PANE_HEIGHT_MIN);
-        let members_height = self
-            .members_height
-            .unwrap_or(height / 2.)
-            .clamp(PANE_HEIGHT_MIN, members_max);
-        let left_width = width - right_width - splitter::HANDLE_THICKNESS;
-
-        let left = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            // The log keeps the rest of a low window.
-            .child(self.header(height / 3.))
-            .child(self.log_pane(left_width))
-            .child(self.input_pane());
-        let right_split = splitter::splitter(
-            "right-split",
-            splitter::Axis::Horizontal,
-            splitter::Anchor::After,
-            right_width,
-            RIGHT_WIDTH_MIN..=right_max,
+        let layout = Layout::new(
+            self.right_width.unwrap_or(RIGHT_WIDTH.min(width * 0.35)),
+            RIGHT_WIDTH_MIN..=(width / 2.).max(RIGHT_WIDTH_MIN),
+            Some(self.members_height.unwrap_or(height / 2.)),
+            Some(height),
+            PANE_HEIGHT_MIN,
+        );
+        ChatScreen {
+            left: div().child(self.header(height / 3.)),
+            right: div(),
+            log: self.log_pane(layout.left_width(width)),
+            input: self.input_pane().into_any_element(),
+            combined: None,
+            members: self.members_pane(cx),
+            tree: self.tree_pane(cx),
+        }
+        .draw(
+            layout,
             rgb(LINE),
             cx,
-            |this: &mut Self, width, _, _| this.right_width = Some(width),
-        );
-        let members_split = splitter::splitter(
-            "members-split",
-            splitter::Axis::Vertical,
-            splitter::Anchor::Before,
-            members_height,
-            PANE_HEIGHT_MIN..=members_max,
-            rgb(LINE),
-            cx,
-            |this: &mut Self, height, _, _| this.members_height = Some(height),
-        );
-        let right = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(right_width))
-            .h_full()
-            .child(self.members_pane(members_height, cx))
-            .child(members_split)
-            .child(self.tree_pane(cx));
-        div()
-            .flex()
-            .size_full()
-            .bg(rgb(BACKGROUND))
-            .text_color(rgb(TEXT))
-            .child(left)
-            .child(right_split)
-            .child(right)
+            |this, width, _| this.right_width = Some(width),
+            |this, height, _| this.members_height = Some(height),
+        )
+        .size_full()
+        .bg(rgb(BACKGROUND))
+        .text_color(rgb(TEXT))
     }
 }
 
@@ -545,12 +498,12 @@ mod web {
     thread_local! {
         static APP_HANDLE: std::cell::RefCell<Option<ApplicationHandle>> =
             const { std::cell::RefCell::new(None) };
-        static CHAT: std::cell::RefCell<Option<gpui::Entity<BrowserChat>>> =
+        static CHAT: std::cell::RefCell<Option<gpui::Entity<WebSession>>> =
             const { std::cell::RefCell::new(None) };
     }
 
     /// Runs `f` on the chat view, from the loader's JavaScript callbacks.
-    fn with_chat(f: impl FnOnce(&mut BrowserChat, &mut Context<BrowserChat>)) {
+    fn with_chat(f: impl FnOnce(&mut WebSession, &mut Context<WebSession>)) {
         let Some(chat) = CHAT.with(|slot| slot.borrow().clone()) else {
             return;
         };
@@ -598,7 +551,7 @@ mod web {
                     "../assets/IBMPlexSans.ttf"
                 ))])
                 .expect("load browser UI font");
-            let chat = cx.new(|_| BrowserChat::from_json(&snapshot_json));
+            let chat = cx.new(|_| WebSession::from_json(&snapshot_json));
             CHAT.with(|slot| *slot.borrow_mut() = Some(chat.clone()));
             cx.open_window(WindowOptions::default(), move |_, _| chat)
                 .expect("open browser chat window");
@@ -644,7 +597,7 @@ mod tests {
         let messages = format!(
             r#"{{"sequence":"{big}","time":"12:34","ordered_at":"{big}","sender":"alice\u202e","text":"hello\u000304 world","highlights":[{{"start":0,"end":5}},{{"start":0,"end":99}}],"links":[{{"range":{{"start":0,"end":5}},"url":"https://example.com/"}}],"delivery_failed":true,"alert":true}}"#
         );
-        let chat = BrowserChat::from_json(&body("a", &channel(ALPHA, &[messages])));
+        let chat = WebSession::from_json(&body("a", &channel(ALPHA, &[messages])));
         assert!(!chat.load_error);
         assert_eq!(chat.selected_conversation, Some(ALPHA));
         assert_eq!(
@@ -667,7 +620,7 @@ mod tests {
 
     #[test]
     fn actions_and_activity_use_the_shared_sender_conventions() {
-        let chat = BrowserChat::from_json(&body("a", &channel(ALPHA, &[line(1, "waves")])));
+        let chat = WebSession::from_json(&body("a", &channel(ALPHA, &[line(1, "waves")])));
         let original = &lines_of(&chat.chat, ALPHA)[0];
         let mut edited = original.clone();
         edited.action = true;
@@ -682,7 +635,7 @@ mod tests {
 
     #[test]
     fn omitted_details_are_not_presented_as_empty() {
-        let chat = BrowserChat::from_json(&body(
+        let chat = WebSession::from_json(&body(
             "a",
             r##"{"id":42,"network":7,"kind":"private","name":"alice","joined":false,"topic":"","members":null,"messages":null,"omitted_before":null,"history_gap":false}"##,
         ));
@@ -694,7 +647,7 @@ mod tests {
     #[test]
     fn selection_is_kept_only_within_one_id_scope() {
         let both = format!("{},{}", channel(ALPHA, &[]), channel(BETA, &[]));
-        let mut chat = BrowserChat::from_json(&body("a", &both));
+        let mut chat = WebSession::from_json(&body("a", &both));
         assert!(chat.select_conversation(BETA));
         assert!(!chat.select_conversation(ConversationId(999)));
         assert!(chat.update_from_json(&body("a", &both)));
@@ -711,7 +664,7 @@ mod tests {
     #[test]
     fn a_broken_body_leaves_the_view_as_it_was() {
         let good = body("a", &channel(ALPHA, &[line(1, "one")]));
-        let mut chat = BrowserChat::from_json(&good);
+        let mut chat = WebSession::from_json(&good);
         let duplicate = format!("{},{}", channel(ALPHA, &[]), channel(ALPHA, &[]));
         for broken in [
             good[..good.len() - 10].to_owned(),
@@ -730,9 +683,9 @@ mod tests {
         }
         assert_eq!(chat.id_space, "a");
         assert_eq!(lines_of(&chat.chat, ALPHA)[0].text, "one");
-        assert!(BrowserChat::from_json("").load_error);
+        assert!(WebSession::from_json("").load_error);
         // The next good body clears a failed load.
-        let mut failed = BrowserChat::from_json("");
+        let mut failed = WebSession::from_json("");
         assert!(failed.update_from_json(&good));
         assert!(!failed.load_error);
     }
@@ -741,7 +694,7 @@ mod tests {
     fn a_body_without_a_required_key_or_with_half_the_details_changes_nothing() {
         let lines: Vec<_> = (1..=20).map(|n| line(n, "same")).collect();
         let good = body("a", &channel(ALPHA, &lines));
-        let mut chat = BrowserChat::from_json(&good);
+        let mut chat = WebSession::from_json(&good);
         chat.log.state.scroll_to(ListOffset {
             item_ix: 5,
             offset_in_item: px(3.),
@@ -781,7 +734,7 @@ mod tests {
                 let lines: Vec<_> = keys.iter().map(|n| line(*n, "same")).collect();
                 body("a", &channel(ALPHA, &lines))
             };
-            let mut chat = BrowserChat::from_json(&snapshot(old));
+            let mut chat = WebSession::from_json(&snapshot(old));
             assert!(chat.update_from_json(&snapshot(new)));
             assert_eq!(chat.log.state.item_count(), new.len(), "{old:?} -> {new:?}");
         }
