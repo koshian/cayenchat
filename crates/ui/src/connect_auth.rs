@@ -56,34 +56,7 @@ pub(crate) fn uses_key(config: &ConnectionConfig) -> bool {
     cayenchat_runtime::connection::uses_sasl_key(config)
 }
 
-/// Whether `config` still connects the way `profile` says: same server,
-/// port, TLS and certificate policy, plaintext-password policy, and SASL
-/// account and mechanism. The profile's stored secrets belong to that
-/// configuration; a `config` that differs (the settings changed while the
-/// session kept its old connection) must not be given them, or a password or
-/// key could go to another server, into another mechanism, or under an
-/// outdated transport policy.
-pub(crate) fn matches_profile(profile: &ServerProfile, config: &ConnectionConfig) -> bool {
-    let sasl = match (&config.sasl, profile.sasl_enabled) {
-        (None, false) => true,
-        (Some(credentials), true) => {
-            credentials.username == profile.sasl_username
-                && credentials.mechanism == crate::sasl_mechanism(profile.sasl_mechanism)
-        }
-        _ => false,
-    };
-    sasl && config.host == profile.host
-        && config.port == profile.port
-        && config.use_tls == profile.use_tls
-        && config.verify_tls_certificates == profile.verify_tls_certificates
-        && config.allow_plaintext_pass == profile.allow_plaintext_pass
-}
-
-/// Whether two configurations connect to the same server, so that what one
-/// learned about it (its `NICKLEN`) holds for the other.
-pub(crate) fn same_server(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
-    a.host == b.host && a.port == b.port && a.use_tls == b.use_tls
-}
+pub(crate) use cayenchat_runtime::connection::{matches_profile, same_server};
 
 /// The configuration a dialog connects with: built again from `profile`, as
 /// saved now, because a change made while the dialog was open belongs to the
@@ -97,20 +70,12 @@ pub(crate) fn rebuild_config(
     opened: &ConnectionConfig,
     language: cayenchat_storage::Language,
 ) -> Result<ConnectionConfig, String> {
-    let mut config = crate::connection_config_without_secrets(profile, language)?;
-    config.peer_avatar_cache = opened.peer_avatar_cache.clone();
-    if same_server(opened, &config) {
-        config.nicklen = opened.nicklen.clone();
-    }
-    if matches_profile(profile, opened) {
-        config.resume_history.clone_from(&opened.resume_history);
-        config.history_targets_since = opened.history_targets_since;
-        config.server_password.clone_from(&opened.server_password);
-        if let (Some(new), Some(old)) = (config.sasl.as_mut(), opened.sasl.as_ref()) {
-            new.password.clone_from(&old.password);
-        }
-    }
-    Ok(config)
+    cayenchat_runtime::connection::rebuild_config(
+        profile,
+        opened,
+        crate::shared_peer_avatar(profile),
+    )
+    .map_err(|error| crate::configuration_error(error, language))
 }
 
 /// The passwords `config` sends that the profile does not note as saved:

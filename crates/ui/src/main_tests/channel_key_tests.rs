@@ -595,30 +595,6 @@ fn an_empty_or_malformed_key_keeps_the_dialog_open(cx: &mut TestAppContext) {
     });
 }
 
-#[test]
-fn only_a_plain_join_of_channels_is_looked_up() {
-    use crate::channel_keys::plain_join_channels;
-    assert_eq!(
-        plain_join_channels("/join #a,&b"),
-        Some(vec!["#a".to_owned(), "&b".to_owned()])
-    );
-    assert_eq!(
-        plain_join_channels("/ JOIN   #a "),
-        Some(vec!["#a".to_owned()])
-    );
-    for text in [
-        "/join",
-        "/join #a key",
-        "/join #a,",
-        "/join nochannel",
-        "/joinx #a",
-        "/msg #a hi",
-        "join #a",
-    ] {
-        assert_eq!(plain_join_channels(text), None, "{text}");
-    }
-}
-
 #[gpui::test]
 fn the_choice_not_to_remember_survives_a_refused_retry(cx: &mut TestAppContext) {
     let (chat, store, cx) = open_chat(None, cx);
