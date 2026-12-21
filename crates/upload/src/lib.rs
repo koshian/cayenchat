@@ -16,11 +16,12 @@
 
 use std::{
     fmt,
+    path::Path,
     sync::{Arc, atomic::AtomicBool},
 };
 
 use cayenchat_media::policy::publishable_url;
-use cayenchat_model::attachment::{Attachment, FileAttachment};
+use cayenchat_model::attachment::{Attachment, FileAttachment, ImageFormat};
 use cayenchat_storage::Secret;
 
 mod http;
@@ -28,9 +29,7 @@ mod imgbb;
 pub mod strip;
 pub mod testing;
 
-pub use http::{
-    FileHostCredential, is_filehost_endpoint, outgoing, post_filehost, post_filehost_file,
-};
+pub use http::{FileHostCredential, is_filehost_endpoint};
 
 /// Static description of a hosting provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,12 +95,12 @@ impl ExternalUploader for FileHostUploader {
         &FILEHOST_INFO
     }
 
-    fn upload(&self, attachment: &Attachment) -> Result<UploadedImage, UploadError> {
+    fn upload(&self, image: &Prepared) -> Result<UploadedImage, UploadError> {
         let url = http::post_filehost(
             &self.endpoint,
-            &attachment.bytes,
-            attachment.format.media_type(),
-            &attachment.name,
+            image.bytes(),
+            image.format().media_type(),
+            image.name(),
             false,
             self.credential.as_ref(),
         )?;
@@ -126,6 +125,63 @@ impl ExternalUploader for FileHostUploader {
         )?;
         Ok(UploadedImage { url })
     }
+}
+
+/// Whether an image keeps the metadata (the location among it) it came with.
+/// There is no default: whoever prepares an image says which.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageMetadata {
+    Remove,
+    /// Send the bytes, format and name as they are. A
+    /// [`public_image_host`](ProviderInfo::public_image_host) does not allow
+    /// this and gets the image without metadata all the same.
+    Keep,
+}
+
+/// An image as it is to be sent: what [`prepare`] made, and the only thing
+/// [`ExternalUploader::upload`] takes. A confirmation describes it and the
+/// upload sends it without converting it again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prepared(Attachment);
+
+impl Prepared {
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    pub fn format(&self) -> ImageFormat {
+        self.0.format
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0.bytes
+    }
+}
+
+/// What `provider` gets for `attachment`, blocking. Removing metadata turns a
+/// BMP or TIFF into a PNG, and the name takes the extension of the new format.
+/// Nothing is made of an image whose metadata cannot be removed. The size
+/// limit is not judged here, so a confirmation can say how large an image
+/// over it is.
+pub fn prepare(
+    provider: &ProviderInfo,
+    mut attachment: Attachment,
+    metadata: ImageMetadata,
+) -> Result<Prepared, UploadError> {
+    if provider.public_image_host || metadata == ImageMetadata::Remove {
+        let bytes = strip::strip_metadata(&attachment.bytes)?;
+        // Of what is sent; every format that can be stripped is recognized.
+        let format = ImageFormat::sniff(&bytes).unwrap_or(attachment.format);
+        if format != attachment.format {
+            attachment.name = Path::new(&attachment.name)
+                .with_extension(format.extension())
+                .to_string_lossy()
+                .into_owned();
+        }
+        attachment.format = format;
+        attachment.bytes = bytes.into();
+    }
+    Ok(Prepared(attachment))
 }
 
 /// Where the uploaded image can be fetched.
@@ -194,7 +250,7 @@ impl std::error::Error for UploadError {}
 /// answers, so callers run them off the UI thread.
 pub trait ExternalUploader: Send + Sync {
     fn provider(&self) -> &'static ProviderInfo;
-    fn upload(&self, attachment: &Attachment) -> Result<UploadedImage, UploadError>;
+    fn upload(&self, image: &Prepared) -> Result<UploadedImage, UploadError>;
 
     /// Sends a file that is not an image as it is, streamed, stopping once
     /// `cancelled` is set. Only FILEHOST takes such files; image hosts send
@@ -229,6 +285,7 @@ pub(crate) fn checked_url(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cayenchat_model::attachment::AttachmentSource;
 
     #[test]
     fn registry_resolves_known_providers_only() {
@@ -236,6 +293,85 @@ mod tests {
         assert!(provider("gyazo").is_none());
         assert!(connect("imgbb", Secret::new("key")).is_some());
         assert!(connect("unknown", Secret::new("token")).is_none());
+    }
+
+    fn attachment(name: &str, bytes: &[u8]) -> Attachment {
+        Attachment::image(Some(name), bytes.to_vec(), AttachmentSource::Drop).unwrap()
+    }
+
+    #[test]
+    fn preparing_a_filehost_image_removes_its_metadata() {
+        // SOI, Exif, a comment, a scan and EOI.
+        let jpeg = b"\xff\xd8\xff\xe1\x00\x0bExif\0\0GPS\
+            \xff\xfe\x00\x06home\xff\xda\x00\x02\x01\xff\xd9";
+        let image = prepare(
+            &FILEHOST_INFO,
+            attachment("photo.jpg", jpeg),
+            ImageMetadata::Remove,
+        )
+        .unwrap();
+        assert_eq!(image.bytes(), b"\xff\xd8\xff\xda\x00\x02\x01\xff\xd9");
+        assert_eq!(image.format(), ImageFormat::Jpeg);
+        assert_eq!(image.name(), "photo.jpg");
+    }
+
+    #[test]
+    fn a_converted_filehost_image_takes_the_name_and_format_of_the_png() {
+        // One 24-bit pixel behind a 40-byte header.
+        let mut bmp = vec![0; 58];
+        bmp[..2].copy_from_slice(b"BM");
+        for (at, value) in [(2, 58), (10, 54), (14, 40), (18, 1), (22, 1)] {
+            bmp[at] = value;
+        }
+        bmp[26] = 1;
+        bmp[28] = 24;
+        let mut tiff = std::io::Cursor::new(Vec::new());
+        image::ImageEncoder::write_image(
+            image::codecs::tiff::TiffEncoder::new(&mut tiff),
+            &[7],
+            1,
+            1,
+            image::ExtendedColorType::L8,
+        )
+        .unwrap();
+        for (name, bytes) in [("home.bmp", &bmp), ("home.tiff", tiff.get_ref())] {
+            let image = prepare(
+                &FILEHOST_INFO,
+                attachment(name, bytes),
+                ImageMetadata::Remove,
+            )
+            .unwrap();
+            assert!(image.bytes().starts_with(b"\x89PNG"), "{name}");
+            assert_eq!(image.format(), ImageFormat::Png, "{name}");
+            assert_eq!(image.name(), "home.png");
+        }
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_cleaned_is_not_prepared() {
+        for (bytes, reason) in [
+            (&b"\0\0\0\x14ftypavif\0\0\0\0mif1"[..], NOT_SENT_FORMAT),
+            (b"\xff\xd8\xff\xe1\x00\x40Exif", NOT_SENT_DAMAGED),
+        ] {
+            let result = prepare(
+                &FILEHOST_INFO,
+                attachment("a", bytes),
+                ImageMetadata::Remove,
+            );
+            assert_eq!(result, Err(UploadError::NotSent(reason.into())));
+        }
+    }
+
+    #[test]
+    fn keeping_metadata_keeps_the_bytes_and_name_except_on_a_public_host() {
+        let jpeg = b"\xff\xd8\xff\xe1\x00\x0bExif\0\0GPS\xff\xda\x00\x02\x01\xff\xd9";
+        let name = "photo\t\"猫\".jpg";
+        let kept = prepare(&FILEHOST_INFO, attachment(name, jpeg), ImageMetadata::Keep).unwrap();
+        assert_eq!(kept.bytes(), jpeg);
+        assert_eq!(kept.format(), ImageFormat::Jpeg);
+        assert_eq!(kept.name(), name);
+        let public = prepare(&imgbb::INFO, attachment(name, jpeg), ImageMetadata::Keep).unwrap();
+        assert!(!public.bytes().windows(3).any(|part| part == b"GPS"));
     }
 
     #[test]
