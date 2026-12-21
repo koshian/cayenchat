@@ -583,6 +583,8 @@
   "paste_dialog_send": "Send",
   "shorten_amazon_urls": "Shorten a pasted long Amazon product URL",
   "shorten_amazon_urls_hint": "When you paste nothing but one long Amazon product link into the message box, it is inserted as https://<same Amazon site>/dp/<ASIN>; undo once to get the long link back. Pasted text that mixes a link with words, links that may select a variation, seller or affiliate, and short links such as amzn.to are inserted as they are.",
+  "detailed_ctcp_version": "Send detailed version information in CTCP VERSION replies",
+  "detailed_ctcp_version_hint": "Anyone who sends you a CTCP VERSION request then automatically gets, besides the version, your operating system's name, the CPU type the app was built for, whether it is a release or debug build, and its commit and CI build number. Off sends only the name and version.",
   "unread_log_position": "Log position for unread channels",
   "unread_log_position_previous": "Previous position",
   "unread_log_position_latest": "Latest message",

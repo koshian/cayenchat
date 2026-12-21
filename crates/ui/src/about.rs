@@ -37,7 +37,7 @@ impl BuildInfo {
     pub fn current() -> Self {
         Self {
             version: env!("CARGO_PKG_VERSION"),
-            commit: option_env!("CAYENCHAT_COMMIT"),
+            commit: cayenchat_irc_core::build_info::COMMIT,
             kind: if cfg!(feature = "test-build") {
                 BuildKind::Test
             } else if cfg!(debug_assertions) {

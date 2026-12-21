@@ -323,8 +323,8 @@ pub(crate) const APPLICATION_WINDOW: &[Item] = &[
     .only_if(cfg!(unix_desktop)),
 ];
 
-/// The Behavior group of the Application tab: confirmations and where the
-/// log opens.
+/// The Behavior group of the Application tab: confirmations, what CTCP
+/// VERSION tells and where the log opens.
 pub(crate) const APPLICATION_BEHAVIOR: &[Item] = &[
     Item::toggle(
         "confirm-quit",
@@ -354,6 +354,13 @@ pub(crate) const APPLICATION_BEHAVIOR: &[Item] = &[
         |s, on| s.confirm_channel_dblclick_part = on,
     )
     .hint(Key::ConfirmChannelDblclickPartHint),
+    Item::toggle(
+        "detailed-ctcp-version",
+        Key::DetailedCtcpVersion,
+        |s| s.detailed_ctcp_version,
+        |s, on| s.detailed_ctcp_version = on,
+    )
+    .hint(Key::DetailedCtcpVersionHint),
     Item::select(
         "unread_log_position",
         Key::UnreadLogPosition,

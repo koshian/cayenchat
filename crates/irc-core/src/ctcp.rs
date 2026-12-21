@@ -9,7 +9,9 @@
 //!
 //! Only live private requests from a user are answered, by NOTICE to the
 //! sender: PING echoes its argument, VERSION gives the client name and
-//! version (no OS or host), TIME the local time, USERINFO, FINGER and SOURCE
+//! version (no OS or host; only when the user turned on detailed replies
+//! also the OS name, CPU type, build kind, commit and CI build number, see
+//! [`build_details`]), TIME the local time, USERINFO, FINGER and SOURCE
 //! fixed public text (no login name, host or idle time), ERRMSG an
 //! "no error" answer echoing the query, and CLIENTINFO the tags answered here
 //! plus ACTION (and AVATAR while peer avatars are on). An unknown but
@@ -35,6 +37,10 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -43,7 +49,7 @@ use tokio::time::Instant;
 
 use crate::CaseMapping;
 use crate::{
-    Event,
+    Event, build_info,
     isupport::ChanTypes,
     metadata::Handled,
     text::{nickname_key, strip_formatting},
@@ -136,6 +142,8 @@ pub(crate) struct CtcpReplies {
     nonce: u64,
     counter: u64,
     local_time: fn() -> String,
+    /// VERSION also names the build ([`crate::Connection::set_detailed_version`]).
+    pub(crate) detailed_version: Arc<AtomicBool>,
 }
 
 impl CtcpReplies {
@@ -153,6 +161,7 @@ impl CtcpReplies {
                 .finish(),
             counter: 0,
             local_time,
+            detailed_version: Arc::default(),
         }
     }
 
@@ -416,6 +425,16 @@ impl CtcpReplies {
             "PING" if params.is_empty() => Some("PING".into()),
             "PING" if echoable(params) => Some(format!("PING {params}")),
             "PING" => None,
+            "VERSION" if self.detailed_version.load(Ordering::Relaxed) => Some(format!(
+                "VERSION {VERSION} ({})",
+                build_details(
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    cfg!(debug_assertions),
+                    build_info::COMMIT,
+                    build_info::BUILD_NUMBER,
+                )
+            )),
             "VERSION" => Some(format!("VERSION {VERSION}")),
             "TIME" => Some(format!("TIME {}", (self.local_time)())),
             "CLIENTINFO" => Some(format!("CLIENTINFO {}", self.client_info())),
@@ -438,6 +457,33 @@ impl CtcpReplies {
             "ACTION CLIENTINFO ERRMSG FINGER PING SOURCE TIME USERINFO VERSION"
         }
     }
+}
+
+/// The parenthesized part of a detailed VERSION reply, from what the binary
+/// was built as (`x86_64` stays `x86_64` under emulation). `os` is
+/// [`std::env::consts::OS`]; the commit is cut to 12 characters, and a
+/// missing commit or build number is left out.
+fn build_details(
+    os: &str,
+    arch: &str,
+    debug: bool,
+    commit: Option<&str>,
+    build_number: Option<&str>,
+) -> String {
+    let os = match os {
+        "linux" => "Linux",
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "freebsd" => "FreeBSD",
+        other => other,
+    };
+    let mut parts = vec![
+        format!("{os} {arch}"),
+        if debug { "debug" } else { "release" }.to_owned(),
+    ];
+    parts.extend(commit.map(|commit| commit.chars().take(12).collect()));
+    parts.extend(build_number.map(|number| format!("build {number}")));
+    parts.join("; ")
 }
 
 /// Whether a PING or ERRMSG argument may be echoed back: short and free of
@@ -968,6 +1014,59 @@ mod tests {
             let line = &lines(&ctcp.observe(&message, mapping, ME, false, now).unwrap())[0];
             assert_eq!(line.contains(" ms"), same, "{line}");
         }
+    }
+
+    #[test]
+    fn version_names_the_build_only_while_switched_on() {
+        let now = Instant::now();
+        let mut ctcp = replies();
+        let version = |ctcp: &CtcpReplies| ctcp.answer("VERSION", "").unwrap();
+        let plain_reply = format!("VERSION CayenChat {}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(version(&ctcp), plain_reply);
+        ctcp.detailed_version.store(true, Ordering::Relaxed);
+        let details = build_details(
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            cfg!(debug_assertions),
+            build_info::COMMIT,
+            build_info::BUILD_NUMBER,
+        );
+        let detailed = format!("{plain_reply} ({details})");
+        assert_eq!(version(&ctcp), detailed);
+        let handled = observe(&mut ctcp, ":bob!u@h PRIVMSG alice :\u{1}VERSION\u{1}", now).unwrap();
+        assert!(matches!(
+            handled.send.as_slice(),
+            [IrcCommand::NOTICE(to, text)]
+                if to == "bob" && *text == format!("\u{1}{detailed}\u{1}")
+        ));
+        ctcp.detailed_version.store(false, Ordering::Relaxed);
+        assert_eq!(version(&ctcp), plain_reply);
+    }
+
+    #[test]
+    fn build_details_leave_out_what_is_unknown() {
+        assert_eq!(
+            build_details(
+                "macos",
+                "aarch64",
+                false,
+                Some("f0f087320897abcdef"),
+                Some("1234")
+            ),
+            "macOS aarch64; release; f0f087320897; build 1234"
+        );
+        assert_eq!(
+            build_details("windows", "x86_64", true, None, Some("7")),
+            "Windows x86_64; debug; build 7"
+        );
+        assert_eq!(
+            build_details("linux", "x86_64", false, Some("abc"), None),
+            "Linux x86_64; release; abc"
+        );
+        assert_eq!(
+            build_details("freebsd", "x86_64", false, None, None),
+            "FreeBSD x86_64; release"
+        );
     }
 
     #[test]
