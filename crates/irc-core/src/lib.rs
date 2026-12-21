@@ -2116,9 +2116,28 @@ fn checked_raw(wire: &str) -> Result<Outgoing, String> {
     if !command.bytes().all(|byte| byte.is_ascii_alphabetic()) {
         return Err("IRC command name must contain only letters.".into());
     }
-    let message: IrcMessage = wire
+    // A run of spaces separates words like one space, but the parser counts
+    // each towards its parameter limit and keeps the rest of the line as one
+    // parameter. A trailing `:` parameter stays as typed.
+    let (words, trailing) = match wire.find(" :") {
+        Some(index) => wire.split_at(index),
+        None => (wire, ""),
+    };
+    let words: Vec<_> = words.split(' ').filter(|word| !word.is_empty()).collect();
+    let message: IrcMessage = format!("{}{trailing}", words.join(" "))
         .parse()
         .map_err(|error| format!("Invalid IRC command: {error}"))?;
+    // The command is written back letter by letter, each with its sign: a tab,
+    // a full-width space or a space inside `:` would be sent as a mode.
+    let printable = |flag: String| flag.bytes().all(|byte| byte.is_ascii_graphic());
+    let intact = match &message.command {
+        IrcCommand::ChannelMODE(_, modes) => modes.iter().all(|mode| printable(mode.flag())),
+        IrcCommand::UserMODE(_, modes) => modes.iter().all(|mode| printable(mode.flag())),
+        _ => true,
+    };
+    if !intact {
+        return Err("Separate modes and their arguments with spaces.".into());
+    }
     Ok(Outgoing::Raw(message))
 }
 

@@ -2090,6 +2090,49 @@ fn an_endless_line_disconnects_with_the_reason() {
 }
 
 #[test]
+fn many_spaces_in_a_command_do_not_change_what_is_sent() {
+    let wire =
+        |line: &str| match parse_slash_command(line, Some("#test")).map(|outgoing| match outgoing {
+            Outgoing::Raw(message) => message.to_string().trim_end().to_owned(),
+            other => panic!("expected raw command: {other:?}"),
+        }) {
+            Ok(wire) => wire,
+            Err(error) => error,
+        };
+    let pad = " ".repeat(13);
+    for (line, sent) in [
+        (format!("/mode #other{pad}+k xyz"), "MODE #other +k xyz"),
+        (
+            format!("/mode #other{pad}+o kate +k dummy"),
+            "MODE #other +o kate +k dummy",
+        ),
+        (format!("/mode{pad}+k{pad}xyz"), "MODE #test +k xyz"),
+        (format!("/raw MODE{pad}#other +k xyz"), "MODE #other +k xyz"),
+        (format!("/raw MODE me{pad}+i"), "MODE me +i"),
+        // Spaces in a trailing parameter are text.
+        (
+            format!("/raw TOPIC{pad}#other :a{pad}b"),
+            &format!("TOPIC #other :a{pad}b"),
+        ),
+    ] {
+        assert_eq!(wire(&line), sent, "{line}");
+    }
+    for line in [
+        "/mode +k\txyz",
+        "/mode #other +k\txyz",
+        "/mode +o\u{3000}kate",
+        "/mode #other :+k xyz",
+        "/raw MODE me +i\t+w",
+    ] {
+        assert_eq!(
+            wire(line),
+            "Separate modes and their arguments with spaces.",
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn slash_commands_infer_selected_channel_and_reject_injection() {
     let wire =
         |line: &str, selected: Option<&str>| match parse_slash_command(line, selected).unwrap() {
