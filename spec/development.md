@@ -1698,6 +1698,21 @@ URL it shows, and that moving to another URL (inside or outside the margin)
 replaces the bubble. It waits for the bubble to be drawn, because under Xvfb
 a still pointer can take seconds to show it.
 
+### Desktop WebUI
+
+With the wasm32 target and matching wasm-bindgen CLI described in
+[Headless operation](../HEADLESS.md), run `scripts/webui/package.sh target/debug/webui dev`
+once before starting the debug desktop build. Use a fresh output directory
+beside the executable, including when overriding `CARGO_TARGET_DIR`. Rebuild
+the files together with the host when changing the stream.
+
+The package workflow builds the browser files once for the same commit as
+the native programs. It stages `webui/` beside the Windows executable, under
+`Contents/Resources/` on macOS and under `share/cayenchat/` on Linux and
+FreeBSD. The intermediate artifact is excluded from release downloads.
+The headless archive reuses the same files. Running
+`scripts/headless/package.sh` locally builds them automatically.
+
 ### Visual checks under Xvfb (Linux)
 
 Much of what used to be left for a person to look at can be seen by the
