@@ -1015,6 +1015,10 @@ nothing itself:
   for the host to look up stored keys. `runtime::send::paste` sends literal
   lines to the original network and conversation after confirmation.
   Both use the adapter's current spelling and keep the ID for the echo.
+- `runtime::reply_guess::ReplyGuess` guesses, from the elapsed time and the
+  command name only, whether a 417 or 400 answers something the user just
+  said (D063). A host that wants this holds one, records its sends and asks
+  per reply; it is not part of `Session`.
 
 When a connection is retried, watched and given up is decided by
 `app::lifecycle::Lifecycle` (#1506), one per server, which `ui` keeps in its

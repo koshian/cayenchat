@@ -4,6 +4,7 @@ use crate::localization::Key;
 use cayenchat_irc_core::Event;
 use cayenchat_model::NetworkId;
 use gpui::{Focusable as _, TestAppContext};
+use std::time::Instant;
 
 fn install_globals(cx: &mut TestAppContext) {
     crate::support::install_test_globals(cx);
@@ -113,14 +114,15 @@ fn server_rejections_open_a_dialog_only_as_the_answer_to_the_user(cx: &mut TestA
 
     // Another server's command does not explain it.
     chat.update(cx, |chat, cx| {
-        chat.note_spoken(NetworkId(network.0 + 1));
+        chat.reply_guess
+            .note(NetworkId(network.0 + 1), ["hi"], Instant::now());
         chat.handle_event(network, reject(417, None, "Input line was too long"), cx)
     });
     cx.run_until_parked();
     assert!(!cx.has_pending_prompt());
 
     chat.update(cx, |chat, cx| {
-        chat.note_spoken(network);
+        chat.reply_guess.note(network, ["hi"], Instant::now());
         chat.handle_event(network, reject(417, None, "Input line was too long"), cx)
     });
     cx.run_until_parked();
@@ -140,7 +142,7 @@ fn server_rejections_open_a_dialog_only_as_the_answer_to_the_user(cx: &mut TestA
     assert!(!cx.has_pending_prompt());
 
     chat.update(cx, |chat, cx| {
-        chat.note_spoken(network);
+        chat.reply_guess.note(network, ["hi"], Instant::now());
         chat.handle_event(network, reject(400, Some("PRIVMSG"), "Cannot do that"), cx)
     });
     cx.run_until_parked();

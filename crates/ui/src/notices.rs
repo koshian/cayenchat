@@ -17,7 +17,7 @@
 
 use crate::localization::Key;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     time::{Duration, Instant},
 };
 
@@ -91,73 +91,6 @@ impl Notices {
     #[cfg(test)]
     pub fn all(&self) -> Vec<&Notice> {
         self.open.iter().chain(&self.pending).collect()
-    }
-}
-
-/// How long after a message the user sent a 417 or 400 still counts as its
-/// answer.
-const ANSWER_WINDOW: Duration = Duration::from_secs(10);
-/// The most sends remembered per server.
-const MAX_SENT: usize = 8;
-
-/// When the user lately spoke on each server (a message or `/me` from the
-/// draft), so that a 417 or 400 can be told from one a background process
-/// caused. A reply answers one send and uses it up; a reply with nothing to
-/// answer stays in the log.
-#[derive(Default)]
-pub(crate) struct SentMessages {
-    sent: HashMap<NetworkId, VecDeque<Instant>>,
-}
-
-impl SentMessages {
-    /// Remembers that a message was sent to `network` at `now`.
-    pub fn note(&mut self, network: NetworkId, now: Instant) {
-        let queue = self.sent.entry(network).or_default();
-        queue.retain(|at| now.duration_since(*at) < ANSWER_WINDOW);
-        if queue.len() >= MAX_SENT {
-            queue.pop_front();
-        }
-        queue.push_back(now);
-    }
-
-    /// Uses up the newest send of `network` that a reply can still answer.
-    /// A 400 answers only when it names PRIVMSG or NOTICE (one naming no
-    /// command or another one stays in the log); a 417 answers any send.
-    /// Returns whether there was one.
-    pub fn answer(
-        &mut self,
-        network: NetworkId,
-        code: u16,
-        command: Option<&str>,
-        now: Instant,
-    ) -> bool {
-        if code != 417
-            && !command.is_some_and(|command| {
-                command.eq_ignore_ascii_case("PRIVMSG") || command.eq_ignore_ascii_case("NOTICE")
-            })
-        {
-            return false;
-        }
-        let Some(queue) = self.sent.get_mut(&network) else {
-            return false;
-        };
-        queue.retain(|at| now.duration_since(*at) < ANSWER_WINDOW);
-        let answered = queue.pop_back().is_some();
-        if queue.is_empty() {
-            self.sent.remove(&network);
-        }
-        answered
-    }
-}
-
-/// Whether a draft goes out as something the user said: plain text or `/me`.
-pub(crate) fn is_spoken(text: &str) -> bool {
-    match text.strip_prefix('/') {
-        None => true,
-        Some(rest) => rest
-            .split_whitespace()
-            .next()
-            .is_some_and(|word| word.eq_ignore_ascii_case("me")),
     }
 }
 
@@ -281,17 +214,10 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// Remembers that the user just said something on `network` from the
-    /// draft (see [`SentMessages`]), so a 417 or 400 that follows can be told
-    /// from one a background process caused.
-    pub(crate) fn note_spoken(&mut self, network: NetworkId) {
-        self.sent_messages.note(network, Instant::now());
-    }
-
     /// A 417 or 400 reply. It is in the server log already. It opens a dialog
-    /// only as the answer to something the user just said from the draft on
-    /// this server (a 400 only when it names PRIVMSG or NOTICE), and only once
-    /// per send; any other reply stays in the log.
+    /// only when [`ReplyGuess`](cayenchat_runtime::reply_guess::ReplyGuess)
+    /// takes it for the answer to something the user just said from the draft
+    /// on this server; any other reply stays in the log.
     pub(crate) fn server_rejected(
         &mut self,
         network: NetworkId,
@@ -301,8 +227,8 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         if !self
-            .sent_messages
-            .answer(network, code, command.as_deref(), Instant::now())
+            .reply_guess
+            .take_likely_answer(network, code, command.as_deref(), Instant::now())
         {
             return;
         }
@@ -383,60 +309,6 @@ mod tests {
             assert!(notices.post(notice(&index.to_string()), Origin::User, now));
         }
         assert!(!notices.post(notice("more"), Origin::User, now));
-    }
-}
-
-#[cfg(test)]
-mod sent_tests {
-    use super::{ANSWER_WINDOW, SentMessages, is_spoken};
-    use cayenchat_model::NetworkId;
-    use std::time::Instant;
-
-    #[test]
-    fn a_400_for_another_command_does_not_use_up_the_message() {
-        let (a, now) = (NetworkId(1), Instant::now());
-        let mut sent = SentMessages::default();
-        sent.note(a, now);
-        assert!(!sent.answer(a, 400, Some("CHATHISTORY"), now));
-        assert!(!sent.answer(a, 400, Some("JOIN"), now));
-        assert!(!sent.answer(a, 400, None, now), "no command named");
-        assert!(sent.answer(a, 400, Some("privmsg"), now));
-        assert!(!sent.answer(a, 417, None, now), "one reply per send");
-        sent.note(a, now);
-        assert!(sent.answer(a, 400, Some("NOTICE"), now));
-        sent.note(a, now);
-        assert!(sent.answer(a, 417, None, now), "a 417 answers any send");
-    }
-
-    #[test]
-    fn only_messages_and_me_are_spoken() {
-        assert!(is_spoken("hello"));
-        assert!(is_spoken("/me waves"));
-        assert!(is_spoken("/ME"));
-        for text in [
-            "/msg bob hi",
-            "/notice bob hi",
-            "/join #a",
-            "/part",
-            "/names #a",
-            "/ctcp bob VERSION",
-            "/raw PRIVMSG #a :hi",
-            "/mean",
-            "/",
-        ] {
-            assert!(!is_spoken(text), "{text}");
-        }
-    }
-
-    #[test]
-    fn each_server_keeps_its_own_sends_and_they_expire() {
-        let (a, b, now) = (NetworkId(1), NetworkId(2), Instant::now());
-        let mut sent = SentMessages::default();
-        sent.note(a, now);
-        assert!(!sent.answer(b, 417, None, now));
-        assert!(sent.answer(a, 417, None, now));
-        sent.note(b, now);
-        assert!(!sent.answer(b, 417, None, now + ANSWER_WINDOW));
     }
 }
 
