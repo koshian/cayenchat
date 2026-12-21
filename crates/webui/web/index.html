@@ -13,25 +13,39 @@
     <script type="module">
       import init, { start, update, set_live } from "./pkg/cayenchat_webui.js";
       await init();
-      try {
-        const response = await fetch("/api/snapshot", { cache: "no-store" });
-        start(response.ok ? await response.text() : "");
-      } catch {
-        start("");
-      }
+
       // Live updates: every event carries all current values. The browser
       // reconnects by itself after a lost connection; one the server refused
       // (EventSource gives up) is retried here.
+      let events;
+      let retry;
+      let query = "";
       function follow() {
-        const events = new EventSource("/api/events");
+        clearTimeout(retry);
+        // A closed EventSource delivers nothing more, so an older stream
+        // cannot overwrite the values of a newer one.
+        events?.close();
+        events = new EventSource("/api/events" + query);
         events.addEventListener("snapshot", (event) => update(event.data));
         events.onopen = () => set_live(true);
         events.onerror = () => {
           set_live(false);
           if (events.readyState === EventSource.CLOSED) {
-            setTimeout(follow, 3000);
+            retry = setTimeout(follow, 3000);
           }
         };
+      }
+      // Called when the selected conversation came without members and lines.
+      window.cayenchatFollow = (idSpace, conversation) => {
+        query = "?" + new URLSearchParams({ id_space: idSpace, conversation });
+        follow();
+      };
+
+      try {
+        const response = await fetch("/api/snapshot", { cache: "no-store" });
+        start(response.ok ? await response.text() : "");
+      } catch {
+        start("");
       }
       follow();
     </script>

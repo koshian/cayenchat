@@ -45,6 +45,8 @@ pub struct WebSession {
     /// restart, the same number names something else.
     id_space: String,
     selected_conversation: Option<ConversationId>,
+    /// The conversation the live stream was last asked to carry first.
+    requested: Option<ConversationId>,
     omitted: snapshot::Omitted,
     load_error: bool,
     /// The live update stream is connected (it reconnects by itself).
@@ -141,6 +143,7 @@ impl WebSession {
             chat: Rc::default(),
             id_space: String::new(),
             selected_conversation: None,
+            requested: None,
             omitted: snapshot::Omitted::default(),
             load_error: false,
             live: true,
@@ -172,8 +175,25 @@ impl WebSession {
             self.selected_conversation = Some(id);
             // A different log starts at its top, as on the first load.
             self.log = conversation_log(lines_of(&self.chat, id));
+            self.request_selected();
         }
         true
+    }
+
+    /// Has the live stream replaced by one that carries the selected
+    /// conversation's details, if the values lack them. Asked once per
+    /// conversation in a row, so one the host has to leave out (a size limit)
+    /// does not reconnect for ever.
+    fn request_selected(&mut self) {
+        let Some(id) = self
+            .selected_conversation
+            .filter(|id| details_unavailable(&self.chat, *id) && self.requested != Some(*id))
+        else {
+            return;
+        };
+        self.requested = Some(id);
+        #[cfg(target_arch = "wasm32")]
+        web::follow_conversation(&self.id_space, id.0);
     }
 
     /// Replaces every value with the ones of a newer snapshot. In the same ID
@@ -187,7 +207,8 @@ impl WebSession {
             .filter(|id| same_scope && next.conversation(*id).is_some());
         let selected = kept.or_else(|| next.conversations().first().map(|c| c.id));
         let lines = selected.map_or(&[][..], |id| lines_of(&next, id));
-        if let Some(id) = kept {
+        // A log whose lines only now arrive starts like one just selected.
+        if let Some(id) = kept.filter(|id| !details_unavailable(&self.chat, *id)) {
             let old = lines_of(&self.chat, id);
             self.log
                 .sync_snapshot(&sequences(lines), |i, j| !drawn_alike(&old[i], &lines[j]));
@@ -196,6 +217,7 @@ impl WebSession {
         }
         if !same_scope {
             self.tree = LogList::new_top();
+            self.requested = None;
         }
         let mut keys = Vec::with_capacity(next.networks().len() + next.conversations().len());
         for (network, channels) in next.server_channels() {
@@ -208,6 +230,9 @@ impl WebSession {
         self.selected_conversation = selected;
         self.omitted = snapshot.omitted;
         self.load_error = false;
+        // Also after a stream asked for an earlier selection, or after the
+        // selected conversation was removed.
+        self.request_selected();
     }
 
     fn network_name(&self, id: NetworkId) -> &str {
@@ -488,6 +513,14 @@ mod web {
     use gpui::{App, Application, ApplicationHandle, WindowOptions};
     use wasm_bindgen::prelude::wasm_bindgen;
 
+    #[wasm_bindgen]
+    extern "C" {
+        /// The loader's: replaces the live stream with one that carries this
+        /// conversation's details.
+        #[wasm_bindgen(js_namespace = window, js_name = cayenchatFollow)]
+        pub(super) fn follow_conversation(id_space: &str, conversation: u32);
+    }
+
     thread_local! {
         static APP_HANDLE: std::cell::RefCell<Option<ApplicationHandle>> =
             const { std::cell::RefCell::new(None) };
@@ -652,6 +685,46 @@ mod tests {
         assert!(chat.update_from_json(&body("b", &channel(ALPHA, &[]))));
         assert_eq!(chat.selected_conversation, Some(ALPHA));
         assert!(chat.chat.conversation(BETA).is_none());
+    }
+
+    #[test]
+    fn details_are_asked_for_once_and_again_after_another_stream() {
+        const GAMMA: ConversationId = ConversationId(44);
+        let bare = |id: ConversationId| {
+            format!(
+                r##"{{"id":{},"network":7,"kind":"channel","name":"#bare","joined":true,"topic":"","members":null,"messages":null,"omitted_before":null,"history_gap":false}}"##,
+                id.0
+            )
+        };
+        let without = format!("{},{},{}", channel(ALPHA, &[]), bare(BETA), bare(GAMMA));
+        let with_beta = format!(
+            "{},{},{}",
+            channel(ALPHA, &[]),
+            channel(BETA, &[line(1, "one")]),
+            bare(GAMMA)
+        );
+        let mut chat = WebSession::from_json(&body("a", &without));
+        assert_eq!(chat.requested, None);
+        assert!(chat.select_conversation(BETA));
+        assert_eq!(chat.requested, Some(BETA));
+        // Left out again, for a limit: not asked twice.
+        assert!(chat.update_from_json(&body("a", &without)));
+        assert_eq!(chat.requested, Some(BETA));
+        assert!(chat.update_from_json(&body("a", &with_beta)));
+        assert_eq!(lines_of(&chat.chat, BETA).len(), 1);
+        // One held already needs no new stream.
+        assert!(chat.select_conversation(ALPHA));
+        assert_eq!(chat.requested, Some(BETA));
+        // Chosen while the stream for an earlier selection was on its way.
+        assert!(chat.select_conversation(GAMMA));
+        assert!(chat.select_conversation(BETA));
+        assert_eq!(chat.requested, Some(GAMMA));
+        assert!(chat.update_from_json(&body("a", &without)));
+        assert_eq!(chat.requested, Some(BETA));
+        // A restarted host starts over with its own first conversation.
+        assert!(chat.update_from_json(&body("b", &with_beta)));
+        assert_eq!(chat.selected_conversation, Some(ALPHA));
+        assert_eq!(chat.requested, None);
     }
 
     #[test]
