@@ -133,7 +133,7 @@ impl EventClient {
         let (batches, feed) = mpsc::channel(FEED_BATCHES);
         let (reply, response) = oneshot::channel();
         let open = EventOpen {
-            selected,
+            selected: selected.clone(),
             feed: EventFeed {
                 batches,
                 news: Arc::new(Notify::new()),
@@ -150,7 +150,7 @@ impl EventClient {
             .ok()
             .filter(|opened| *opened)?;
         let (frames, body) = mpsc::channel(OUTPUT_FRAMES);
-        tokio::spawn(pump(feed, frames, slot));
+        tokio::spawn(pump(feed, selected, frames, slot));
         Some(EventBody(body))
     }
 }
@@ -181,9 +181,11 @@ async fn write(frames: &mpsc::Sender<Bytes>, bytes: Bytes) -> bool {
 
 /// Applies the host's batches to a replica and writes each change of its
 /// JSON. Ends, and with it the subscription, when the host ends the feed,
-/// the peer is gone or stalls, or the values no longer fit the size cap.
+/// the peer is gone or stalls, or the values no longer fit the size cap
+/// (with a selection, only if they do not without any members and lines).
 async fn pump(
     mut feed: mpsc::Receiver<Batch>,
+    selected: Option<Selected>,
     frames: mpsc::Sender<Bytes>,
     _slot: OwnedSemaphorePermit,
 ) {
@@ -205,7 +207,7 @@ async fn pump(
                 if sync.is_syncing() {
                     continue;
                 }
-                let Ok(json) = encode(&chat, &sync) else { return };
+                let Ok(json) = encode(&chat, &sync, selected.as_ref()) else { return };
                 if last.as_deref() == Some(&*json) {
                     continue;
                 }
@@ -606,6 +608,59 @@ mod tests {
         );
         let (_host, server) = server(state);
         assert!(Stream::connect(&server).next().is_none());
+    }
+
+    #[test]
+    fn a_selection_over_the_size_cap_leaves_details_out_and_stays_connected() {
+        // #room2 to #room7 nearly fill the cap; #room17 alone is within it
+        // or, with its members, over it.
+        for (members, chosen_fits) in [(1, true), (1_400, false)] {
+            let mut state = state();
+            // Control characters take six bytes each in JSON.
+            let long = format!("x{}", "\u{7}".repeat(410));
+            for number in 2..=17 {
+                let name = format!("#room{number}");
+                state.joined_channel(NETWORK, &name);
+                let lines = if number <= 7 || number == 17 { 500 } else { 1 };
+                for _ in 0..lines {
+                    state.append_channel_message(
+                        NETWORK,
+                        &name,
+                        "bob",
+                        &long,
+                        Kind::Message,
+                        Provenance::Live,
+                    );
+                }
+            }
+            let nickname = "\u{7}".repeat(1_024);
+            state.set_members(
+                NETWORK,
+                "#room17",
+                vec![cayenchat_model::Member::plain(&nickname); members],
+            );
+            let chosen = state.conversations()[16].id;
+            let (host, server) = server(state);
+            let first = Stream::connect(&server).next().unwrap();
+            assert_eq!(first["omitted"]["detail"], 0);
+            let id_space = first["id_space"].as_str().unwrap();
+            let mut screen = Stream::get(
+                &server,
+                &format!("/api/events?id_space={id_space}&conversation={}", chosen.0),
+            );
+            let json = screen.next().unwrap();
+            assert_eq!(detailed(&json).contains(&"#room17".to_owned()), chosen_fits);
+            assert_eq!(names(&json), names(&first));
+            // Of the 16 in scope, the omitted are counted.
+            let omitted = json["omitted"]["detail"].as_u64().unwrap();
+            assert_eq!(omitted, 16 - detailed(&json).len() as u64);
+            assert_ne!(omitted, 0);
+            // The same stream goes on, for a conversation held before.
+            assert!(detailed(&json).contains(&"#test".to_owned()));
+            host.run(|state| say(state, "later"));
+            let json = screen.next().unwrap();
+            assert_eq!(texts(&json), ["hello", "later"]);
+        }
     }
 
     #[test]

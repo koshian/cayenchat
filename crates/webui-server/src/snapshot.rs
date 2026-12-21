@@ -140,20 +140,70 @@ impl Capture {
         for item in self.items {
             sync.feed(&mut chat, self.subscription, item);
         }
-        encode(&chat, &sync)
+        encode(&chat, &sync, None)
     }
 }
 
 /// The JSON of the values a replica holds, within the response size cap.
 /// The same text is the body of `GET /api/snapshot` and each `snapshot`
-/// event of the live stream.
-pub(crate) fn encode(chat: &ChatState, sync: &ChatStateSync) -> Result<Arc<[u8]>, io::Error> {
+/// event of the live stream. A stream with a selection in this ID scope
+/// leaves members and lines out rather than fail ([`Snapshot::fit`]).
+pub(crate) fn encode(
+    chat: &ChatState,
+    sync: &ChatStateSync,
+    selected: Option<&Selected>,
+) -> Result<Arc<[u8]>, io::Error> {
     if !sync.is_ready() {
         return Err(io::Error::other("the sync did not finish"));
     }
+    let mut snapshot = Snapshot::of(chat, sync);
+    let json = write_bounded(&snapshot).or_else(|error| {
+        let Some(selected) = selected.filter(|selected| selected.id_space == snapshot.id_space)
+        else {
+            return Err(error);
+        };
+        snapshot.fit(selected.conversation)?;
+        write_bounded(&snapshot)
+    })?;
+    Ok(json.into())
+}
+
+fn write_bounded(value: &impl Serialize) -> Result<Vec<u8>, io::Error> {
     let mut writer = BoundedWriter(Vec::new());
-    serde_json::to_writer(&mut writer, &Snapshot::of(chat, sync))?;
-    Ok(writer.0.into())
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(writer.0)
+}
+
+impl Snapshot {
+    /// Keeps the members and lines that fit the size cap, those of `first`
+    /// before the others in their order, and counts the rest as omitted.
+    fn fit(&mut self, first: ConversationId) -> Result<(), io::Error> {
+        let mut details: Vec<_> = self
+            .conversations
+            .iter_mut()
+            .map(|c| c.members.take().zip(c.messages.take()))
+            .collect();
+        // Measured with the largest count it can end up with.
+        self.omitted.detail += details.iter().flatten().count();
+        let mut room = MAX_SNAPSHOT_BYTES - write_bounded(self)?.len();
+        let mut order: Vec<usize> = (0..details.len()).collect();
+        order.sort_by_key(|&index| self.conversations[index].id != first.0);
+        for index in order {
+            let Some(detail) = details[index].take() else {
+                continue;
+            };
+            // A little more than the two values add in place of their `null`s.
+            if let Ok(json) = write_bounded(&detail)
+                && json.len() <= room
+            {
+                room -= json.len();
+                let conversation = &mut self.conversations[index];
+                (conversation.members, conversation.messages) = (Some(detail.0), Some(detail.1));
+                self.omitted.detail -= 1;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize)]
@@ -399,14 +449,14 @@ fn only_a_completed_sync_can_publish_an_empty_snapshot() {
     let sub = subscribe(&mut state, None).unwrap();
     let mut chat = ChatState::default();
     let mut sync = ChatStateSync::default();
-    assert!(encode(&chat, &sync).is_err());
+    assert!(encode(&chat, &sync, None).is_err());
     for item in poll(&mut state, sub, |_| String::new()).unwrap() {
-        assert!(encode(&chat, &sync).is_err());
+        assert!(encode(&chat, &sync, None).is_err());
         sync.feed(&mut chat, sub, item);
     }
-    assert!(encode(&chat, &sync).is_ok());
+    assert!(encode(&chat, &sync, None).is_ok());
     sync.disconnected();
-    assert!(encode(&chat, &sync).is_err());
+    assert!(encode(&chat, &sync, None).is_err());
 }
 
 #[cfg(test)]
@@ -503,7 +553,7 @@ mod tests {
         }
 
         fn room(&self) -> serde_json::Value {
-            let body = encode(&self.chat, &self.sync).unwrap();
+            let body = encode(&self.chat, &self.sync, None).unwrap();
             let text = std::str::from_utf8(&body).unwrap();
             for secret in ["secret", "account", "peer_key", "native"] {
                 assert!(!text.contains(secret), "{secret}");
@@ -600,6 +650,6 @@ mod tests {
         let text = "\u{1}".repeat(MAX_FIELD_BYTES);
         let lines = (0..1_500).map(|index| line(index, &text)).collect();
         let replica = Replica::new(Vec::new(), lines, None);
-        assert!(encode(&replica.chat, &replica.sync).is_err());
+        assert!(encode(&replica.chat, &replica.sync, None).is_err());
     }
 }

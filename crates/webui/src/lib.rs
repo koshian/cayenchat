@@ -47,6 +47,9 @@ pub struct WebSession {
     selected_conversation: Option<ConversationId>,
     /// The conversation the live stream was last asked to carry first.
     requested: Option<ConversationId>,
+    /// How many streams were asked for.
+    #[cfg(test)]
+    requests: usize,
     omitted: snapshot::Omitted,
     load_error: bool,
     /// The live update stream is connected (it reconnects by itself).
@@ -144,6 +147,8 @@ impl WebSession {
             id_space: String::new(),
             selected_conversation: None,
             requested: None,
+            #[cfg(test)]
+            requests: 0,
             omitted: snapshot::Omitted::default(),
             load_error: false,
             live: true,
@@ -192,6 +197,10 @@ impl WebSession {
             return;
         };
         self.requested = Some(id);
+        #[cfg(test)]
+        {
+            self.requests += 1;
+        }
         #[cfg(target_arch = "wasm32")]
         web::follow_conversation(&self.id_space, id.0);
     }
@@ -709,7 +718,7 @@ mod tests {
         assert_eq!(chat.requested, Some(BETA));
         // Left out again, for a limit: not asked twice.
         assert!(chat.update_from_json(&body("a", &without)));
-        assert_eq!(chat.requested, Some(BETA));
+        assert_eq!((chat.requested, chat.requests), (Some(BETA), 1));
         assert!(chat.update_from_json(&body("a", &with_beta)));
         assert_eq!(lines_of(&chat.chat, BETA).len(), 1);
         // One held already needs no new stream.

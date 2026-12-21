@@ -247,8 +247,13 @@ the stream the snapshot is the first sync of. Its parts:
 - **Connection** (HTTP thread): each connection applies items in order to its
   own `ChatState` with `ChatStateSync`. When the public values change it writes
   one `snapshot` event whose `data` is the same JSON as `GET /api/snapshot`
-  (the one `snapshot::encode`, capped at 8 MiB). An unchanged value is not sent
-  again; `: keep-alive` comments are sent every 20 s; the first line sets
+  (the one `snapshot::encode`, capped at 8 MiB). A connection with a selection
+  of this ID scope does not end at that cap (#1785): the event keeps the members
+  and lines that fit, the selected conversation's first, then in the host's
+  order, sends `null` for the others and counts them in `omitted.detail`. So a
+  selection never turns a working stream into one that reconnects for ever, also
+  when the selected conversation alone does not fit. An unchanged value is not
+  sent again; `: keep-alive` comments are sent every 20 s; the first line sets
   `retry: 3000`. The format is "all current values", not deltas, so a browser
   that replaces its values with each event cannot miss or repeat a change, and
   there is nothing to reconcile after a reconnect.
