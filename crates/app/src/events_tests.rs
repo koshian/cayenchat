@@ -1275,3 +1275,20 @@ fn a_replayed_activity_is_shown_but_not_logged_again() {
     assert!(replayed.is_empty(), "{replayed:?}");
     assert_eq!(texts(&state, "#a"), ["bob has joined", "bob has joined"]);
 }
+
+#[test]
+fn a_start_given_up_leaves_a_signed_in_connection_alone() {
+    let mut state = state();
+    state.connection_pending(NET, "Connecting…".into());
+    assert_eq!(state.status(NET), Some(&ConnectionStatus::Connecting));
+    assert_eq!(state.server_messages(NET).len(), 1);
+    state.connection_not_started(NET, "cancelled".into());
+    assert_eq!(
+        state.status(NET),
+        Some(&ConnectionStatus::Disconnected("cancelled".into()))
+    );
+
+    online(&mut state);
+    state.connection_not_started(NET, "late".into());
+    assert_eq!(state.status(NET), Some(&ConnectionStatus::Online));
+}

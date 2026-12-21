@@ -830,7 +830,7 @@ impl ChatWindow {
             if waiting && self.state.read(cx).status(network) == Some(&ConnectionStatus::Connecting)
             {
                 self.state.update(cx, |state, _| {
-                    state.set_status(network, ConnectionStatus::Disconnected(cancelled.clone()))
+                    state.connection_not_started(network, cancelled.clone())
                 });
             }
             self.state.update(cx, |state, _| {

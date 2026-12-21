@@ -564,7 +564,7 @@ until the server advertises one (the UI's IRC adapter configures each network
 with it, `NetworkConfig::name_rule`), and again on each new connection. The
 worker sends `Event::NameRule` when the mapping changes;
 the IRC adapter rebuilds its channel and peer indexes from the original
-spellings on that network. `AppState::set_name_rule` updates the comparison
+spellings on that network. Applying the event updates the comparison
 rule for display and drops obsolete avatar keys. If a mapping change makes two
 existing channel rows share an index key, a PART or own KICK resolves among
 currently joined rows matching the current `NameRule`: an exact spelling wins;
@@ -969,6 +969,18 @@ What a backend reports changes that state through one entry,
   gone, catch the window up with a channel a typed join selected.
 - The host passes what decides effects with each call (`EventContext`: the
   notification rules and whether the window is in front of the user).
+
+A connection that the host starts has its own operations, because no backend
+reports it yet: `connection_pending` (announced, nothing to connect with yet),
+`connection_starting` (forgets the previous connection, and with `Restart`
+starts the conversations and logs again; `runtime::start::begin` calls it) and
+`connection_not_started` (given up before the server's sign-in). Hosts have no
+other way to set the connection status, and the steps a backend's events
+drive (roster, delivery results, history, avatars) are not public: they go
+through `apply`. Fixtures that need them use the `test-support` feature. A
+line that only adds to the server log or a conversation is still written
+directly (`append_server_message`, `append_conversation_activity`), as it has
+no other state to keep in step.
 
 What the user asks for goes through the other entry,
 `AppState::dispatch(Command) -> Vec<commands::Effect>` (#1505), which also runs
@@ -3180,7 +3192,7 @@ top (disconnected) the row inserted below it still appears below it.
 ### Reconnect gap recovery
 
 ```text
-app::AppState::set_status(Disconnected), session had history
+app::AppState::apply(Disconnected), session had history
         |   joined channel -> ResumePoint { newest native_id/timestamp }
         v
 ui::ChatWindow::reconnect_config -> ConnectionConfig::resume_history
@@ -4254,9 +4266,9 @@ closed search costs nothing per message or frame.
 
 `irc-core::echo::Echoes` (worker) tracks each sent message until its echo,
 ACK, error or expiry; `Event::OutgoingAccepted { local_id }`,
-`OutgoingConfirmed`, `OutgoingFailed` connect it to the application, which
-keeps `ServerSession::pending_sends` and calls `AppState::confirm_message` /
-`fail_message` on the optimistic line. The worker schedules expiry only while
+`OutgoingConfirmed`, `OutgoingFailed` connect it to the application, where
+`AppState::apply` keeps the pending sends and confirms or fails the
+optimistic line. The worker schedules expiry only while
 messages are pending, so an unanswered send is reported after 60 seconds even
 if no further server line arrives.
 
