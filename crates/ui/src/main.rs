@@ -614,9 +614,8 @@ struct ChatWindow {
     notices: notices::Notices,
     /// A dialog of this window is open; another one must wait for it.
     prompt_open: bool,
-    /// When the user last spoke on each server, to tell the 417
-    /// or 400 that answers it from one a background process caused.
-    sent_messages: notices::SentMessages,
+    /// The user's recent sends, to guess whether a 417 or 400 answers one.
+    reply_guess: cayenchat_runtime::reply_guess::ReplyGuess,
     /// The image file being read off the UI thread; a newer drop replaces it.
     file_read: Option<Task<()>>,
     /// What startup reported, such as where unreadable settings were kept.
@@ -1232,7 +1231,7 @@ impl ChatWindow {
                 notices
             },
             prompt_open: false,
-            sent_messages: Default::default(),
+            reply_guess: Default::default(),
             file_read: None,
             sessions,
             next_network_id,
@@ -5324,9 +5323,7 @@ impl ChatWindow {
             send::Outcome::Sent(network) => {
                 self.note_join_request(network, text, cx);
                 self.note_join_switch(network, text, window, cx);
-                if notices::is_spoken(text) {
-                    self.note_spoken(network);
-                }
+                self.reply_guess.note(network, [text], Instant::now());
             }
         }
         self.draft_input
