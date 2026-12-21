@@ -666,8 +666,8 @@ Secrets never enter the preferences file.
 
 Every file it writes (settings, window layout, channel order, and local
 credentials) goes through `private_file::write`: a fresh `0600` temporary
-file, then renamed over the old one, so an interrupted save leaves the old or
-the new file whole. Missing parent directories are created with mode `0700`.
+file of the call's own, then renamed over the old one, so an interrupted or
+concurrent save leaves a whole file. Missing parent directories are created with mode `0700`.
 Settings that cannot be loaded at startup are copied to
 `settings-unreadable-<seconds>.json` before the defaults are used, since the
 next save replaces the file. The credential and layout files are flushed to
@@ -1664,7 +1664,11 @@ is not offered reads as 2048 and a quality moves to the nearest step (#1330;
 uploads do not apply them yet, #1329). The light and dark halves of `Appearance` also hold standard
 wallpapers for four areas and the origin of their values (a theme name and a
 fingerprint); `storage::theme_file` reads and writes `.cayentheme` files and
-keeps the library of imported themes (D089). The UI keeps the
+keeps the library of imported themes (D089). Every wallpaper file the
+application writes (applying a theme, a file chosen on the Appearance tab, a
+cut-out range) goes through `theme_file`: named by its content, written whole
+or not at all, user-only; a file of the right length is reused and any other
+is replaced (#1828). The UI keeps the
 effective colors in a GPUI global `Theme`: System follows the appearance GPUI
 reports (macOS/Windows appearance, or the XDG desktop portal color scheme on
 Linux) and switches live when it changes. Native title bars on macOS and Windows

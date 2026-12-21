@@ -75,7 +75,6 @@ cayenchat-webui-server = { path = "../webui-server" }
 cayenchat-translate-ui.workspace = true
 cayenchat-model.workspace = true
 cayenchat-storage = { path = "../storage" }
-sha2 = "0.10"
 gpui.workspace = true
 # Pixel buffers for GPUI's `RenderImage`; the same crate GPUI decodes with.
 image = { version = "0.25", default-features = false }
@@ -134,6 +133,7 @@ demo = ["cayenchat-storage/test-build", "preview-fixture"]
 cayenchat-app = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+sha2 = "0.10"
 
 # The same systems as `cfg(unix_desktop)` in build.rs, which cannot be used here.
 [target.'cfg(target_os = "freebsd")'.dependencies]

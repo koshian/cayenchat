@@ -15,7 +15,7 @@
 use std::{
     collections::BTreeSet,
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -594,11 +594,8 @@ impl ThemeFile {
             let digest = Sha256::digest(&bytes);
             let stem: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
             let path = wallpaper_dir.join(format!("{stem}.{extension}"));
-            if fs::metadata(&path).ok().map(|m| m.len()) != Some(bytes.len() as u64) {
-                private_file::create_dir(wallpaper_dir)
-                    .and_then(|()| private_file::write(&path, &bytes, private_file::Flush::Skip))
-                    .map_err(|e| format!("Could not save a wallpaper: {e}"))?;
-            }
+            save_wallpaper(&path, &bytes)
+                .map_err(|e| format!("Could not save a wallpaper: {e}"))?;
             *wallpapers.get_mut(region) = RegionWallpaper {
                 path: Some(path.to_string_lossy().into_owned()),
                 opacity: theme_wallpaper.opacity,
@@ -1185,6 +1182,25 @@ pub fn wallpaper_directory() -> Result<PathBuf, String> {
         .parent()
         .ok_or("Could not find the settings directory.")?
         .join("wallpapers"))
+}
+
+/// Keeps an image the user chose or cut out as `wallpaper-<SHA-256>` in
+/// `directory` and returns its path, so equal images share one file. The
+/// prefix keeps [`prune_wallpapers`] off it: saved settings may still name it.
+pub fn keep_wallpaper(directory: &Path, bytes: &[u8], extension: &str) -> io::Result<PathBuf> {
+    let path = directory.join(format!("wallpaper-{:x}.{extension}", Sha256::digest(bytes)));
+    save_wallpaper(&path, bytes)?;
+    Ok(path)
+}
+
+/// Writes a wallpaper whole or not at all. `path` is named by the content, so
+/// a file of the same length is reused; anything else (a write cut short) is
+/// replaced.
+fn save_wallpaper(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64) {
+        return Ok(());
+    }
+    private_file::write(path, bytes, private_file::Flush::Skip)
 }
 
 /// The directory of the imported themes.
