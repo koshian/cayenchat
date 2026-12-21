@@ -110,6 +110,35 @@ fn double_click_first_row(cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
+fn a_system_line_opens_its_server_only_on_double_click(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx, 0);
+    chat.update(cx, |chat, cx| {
+        let b = chat.state.read(cx).conversations()[1].id;
+        chat.state.as_mut(cx).remove_channel(b);
+        chat.state
+            .as_mut(cx)
+            .append_system_message(NetworkId(1), "CTCP VERSION".into());
+        cx.notify();
+    });
+    draw(cx);
+    let position = cx.debug_bounds("sub-text-0").expect("system line").center();
+    cx.simulate_click(position, Default::default());
+    draw(cx);
+    chat.read_with(cx, |chat, cx| {
+        assert_eq!(chat.state.read(cx).selected_channel().unwrap().name, "#a");
+    });
+    double_click_first_row(cx);
+    draw(cx);
+    chat.read_with(cx, |chat, cx| {
+        assert_eq!(
+            chat.state.read(cx).selection(),
+            super::Selection::Server(NetworkId(1))
+        );
+        assert!(chat.channel_log.read(cx).reveal_flash.is_none());
+    });
+}
+
+#[gpui::test]
 fn a_double_click_scrolls_to_the_line_and_flashes_it_without_following(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx, 300);
     // The oldest row of the combined log is `#b`'s first line.
