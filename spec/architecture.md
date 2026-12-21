@@ -190,8 +190,10 @@ passes every resulting `app::Effect` to `logs::ConversationLogs::persist`, which
 alone decides what is written, held for the server's confirmation or dropped,
 and then acts on the effects that concern its frontend. An ended connection is
 given to `Session::observe_connection_event` (records a close of ours and
-classifies a refusal), `events::apply_session_end` (state) and, once the batch
-is applied, `Session::finish_connection` (retry, give up, or ask for a
+classifies a refusal) and `events::apply_session_end` (state). Both hosts use
+`session::BatchEnd` to preserve a refusal across a trailing disconnect and
+supply a missing disconnect when the worker stops. Once the batch
+is applied, `Session::finish_connection` decides the next step (retry, give up, or ask for a
 password). Saved channel keys and password completeness are prepared by the
 runtime from the profile and credential store. The desktop's GPUI driver keeps
 dialogs, wording, timers and presentation effects, and uses these runtime

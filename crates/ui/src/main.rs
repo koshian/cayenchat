@@ -5156,9 +5156,7 @@ impl ChatWindow {
         let worker_closed = worker == Worker::Closed;
         let changed = !batch.is_empty();
         self.announce_conversation_log(cx);
-        let mut disconnected = false;
-        let mut refused = false;
-        let mut password_refusal = None;
+        let mut summary = cayenchat_runtime::session::BatchEnd::default();
         // The IRCv3 settings tab shows our own avatar and whether it can
         // be published; it is redrawn only when that may have changed.
         let own_avatar_changed = batch.iter().any(|event| {
@@ -5199,17 +5197,8 @@ impl ChatWindow {
             // These side effects run before translation and preserve event
             // order; the batch still owns its disconnect/retry summary.
             self.handle_connection_batch_event(network, &event, cx);
-            if let Event::Connection(connection) = &event
-                && let Some(end) = cayenchat_runtime::session::SessionEnd::of(
-                    connection,
-                    self.server_password_used(network),
-                )
-            {
-                disconnected = true;
-                refused |= end.refused;
-                if end.refused {
-                    password_refusal = end.password;
-                }
+            if let Event::Connection(event) = &event {
+                summary.observe(event, self.sessions.get(&network));
             }
             if self.handle_join_batch_event(network, &event, cx) {
                 continue;
@@ -5247,28 +5236,22 @@ impl ChatWindow {
             })
             .detach();
         }
-        if worker_closed && !disconnected {
+        if let Some(event) = summary.missing_disconnect(worker_closed) {
             self.push_diagnostic(
                 network,
                 "IRC worker ended without a disconnect event.".into(),
                 cx,
             );
-            self.handle_event(
-                network,
-                Event::Connection(cayenchat_irc_core::ConnectionEvent::Disconnected(
-                    "IRC worker stopped unexpectedly.".into(),
-                )),
-                cx,
-            );
+            self.handle_event(network, event, cx);
             cx.notify();
         }
-        if disconnected || worker_closed {
+        if let Some(end) = summary.end() {
             self.state
                 .update(cx, |state, _| state.set_join_switch(network, None));
             let after = self
                 .sessions
                 .get_mut(&network)
-                .map(|session| session.finish_connection(refused, password_refusal));
+                .map(|session| session.finish_connection(end.refused, end.password));
             self.end_key_tracking(network);
             match after {
                 Some(AfterEnd::PasswordRefused(refusal)) => {

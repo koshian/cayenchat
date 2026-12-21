@@ -24,7 +24,7 @@ use cayenchat_runtime::{
     events::{self, DisconnectWording},
     host::{self, Configured},
     logs::{ConversationLogs, LogSource, Notice},
-    session::{AfterEnd, SessionEnd},
+    session::{AfterEnd, BatchEnd},
     stage_line,
 };
 use cayenchat_storage::{CredentialStore, Settings};
@@ -512,42 +512,28 @@ impl Host {
     }
 
     fn handle_events(&mut self, network: NetworkId, batch: Vec<Event>, closed: bool) {
-        let mut disconnected = false;
-        let mut refused = false;
-        let mut password = None;
+        let mut summary = BatchEnd::default();
         let superseded = host::superseded_rosters(&batch);
-        let missing_end = closed.then(|| {
-            Event::Connection(ConnectionEvent::Disconnected(
-                "IRC worker stopped unexpectedly.".into(),
-            ))
-        });
         for (index, event) in batch.into_iter().enumerate() {
             if superseded.contains(&index) {
                 continue;
             }
-            if let Event::Connection(event) = &event
-                && let Some(end) = self.end_of(network, event)
-            {
-                disconnected = true;
-                refused |= end.refused;
-                if end.refused {
-                    password = end.password;
-                }
+            if let Event::Connection(event) = &event {
+                summary.observe(event, self.sessions.get(&network));
             }
             self.handle_event(network, event);
         }
-        if !disconnected && let Some(Event::Connection(event)) = missing_end {
-            self.end_of(network, &event);
-            self.handle_event(network, Event::Connection(event));
+        if let Some(event) = summary.missing_disconnect(closed) {
+            self.handle_event(network, event);
         }
-        if !(disconnected || closed) {
+        let Some(end) = summary.end() else {
             return;
-        }
+        };
         self.state.set_join_switch(network, None);
         let after = self
             .sessions
             .get_mut(&network)
-            .map(|session| session.finish_connection(refused, password));
+            .map(|session| session.finish_connection(end.refused, end.password));
         match after {
             Some(AfterEnd::Retry(retry)) => self.run_lifecycle(network, retry),
             Some(AfterEnd::Refused | AfterEnd::PasswordRefused(_)) => {
@@ -558,11 +544,6 @@ impl Host {
             }
             None => {}
         }
-    }
-
-    fn end_of(&self, network: NetworkId, event: &ConnectionEvent) -> Option<SessionEnd> {
-        let session = self.sessions.get(&network)?;
-        SessionEnd::of(event, session.server_password_used)
     }
 
     fn handle_event(&mut self, network: NetworkId, event: Event) {

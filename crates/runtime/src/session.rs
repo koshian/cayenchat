@@ -89,6 +89,35 @@ impl SessionEnd {
     }
 }
 
+/// One decision per batch. A refusal wins over a trailing disconnect,
+/// including when the worker closes immediately afterwards.
+#[derive(Default)]
+pub struct BatchEnd(Option<SessionEnd>);
+
+impl BatchEnd {
+    pub fn observe(&mut self, event: &ConnectionEvent, session: Option<&Session>) {
+        if let Some(end) = SessionEnd::of(event, session.is_some_and(|s| s.server_password_used))
+            && (self.0.is_none() || end.refused)
+        {
+            self.0 = Some(end);
+        }
+    }
+
+    /// Deliver this through the ordinary event path before finishing.
+    pub fn missing_disconnect(&mut self, closed: bool) -> Option<cayenchat_irc_core::Event> {
+        if !closed || self.0.is_some() {
+            return None;
+        }
+        let event = ConnectionEvent::Disconnected("IRC worker stopped unexpectedly.".into());
+        self.0 = SessionEnd::of(&event, false);
+        Some(cayenchat_irc_core::Event::Connection(event))
+    }
+
+    pub fn end(self) -> Option<SessionEnd> {
+        self.0
+    }
+}
+
 /// What the host does once the events of an ended connection are applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AfterEnd {
@@ -293,6 +322,24 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worker_close_only_supplies_a_missing_end_and_never_overrides_a_refusal() {
+        let mut batch = BatchEnd::default();
+        assert!(batch.missing_disconnect(false).is_none());
+        assert!(batch.missing_disconnect(true).is_some());
+        assert!(batch.missing_disconnect(true).is_none());
+        assert!(!batch.end().unwrap().refused);
+
+        let mut batch = BatchEnd::default();
+        batch.observe(
+            &ConnectionEvent::Refused(cayenchat_irc_core::SASL_FAILED.into()),
+            None,
+        );
+        batch.observe(&ConnectionEvent::Disconnected("lost".into()), None);
+        assert!(batch.missing_disconnect(true).is_none());
+        assert_eq!(batch.end().unwrap().password, Some(Refusal::Sasl));
+    }
 
     #[test]
     fn connection_events_update_session_lifecycle_and_filehost_state() {
