@@ -798,6 +798,26 @@ fn a_key_write_finished_after_a_reconnect_is_noted_but_not_applied(cx: &mut Test
     drop(file);
 }
 
+/// #1809: a finished write gives up its revision entry even after a
+/// reconnect, but an older one leaves a newer write's entry alone.
+#[gpui::test]
+fn a_key_write_finished_after_a_reconnect_releases_only_its_own_revision(cx: &mut TestAppContext) {
+    let (chat, _store, cx) = open_chat(None, cx);
+    chat.update(cx, |chat, cx| {
+        chat.sessions
+            .get_mut(&NET)
+            .unwrap()
+            .channel_key_write_revisions
+            .insert("#secret".into(), 2);
+        for (revision, left) in [(1, 1), (2, 0)] {
+            let mut write = written(chat, revision, Some("k"), 1);
+            write.revision = revision;
+            chat.key_store_written(NET, write, store_refused(), cx);
+            assert_eq!(chat.sessions[&NET].channel_key_write_revisions.len(), left);
+        }
+    });
+}
+
 /// A note the settings file refused stays pending and is written later.
 #[gpui::test]
 fn a_note_the_file_refused_stays_pending(cx: &mut TestAppContext) {

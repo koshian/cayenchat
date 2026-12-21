@@ -510,10 +510,11 @@ impl ChatWindow {
         {
             session.channel_key_writes_pending =
                 session.channel_key_writes_pending.saturating_sub(1);
-            if current {
-                session
-                    .channel_key_write_revisions
-                    .remove(&write.channel.to_ascii_lowercase());
+            // The channel's latest write is over even when its connection is
+            // gone; a newer write keeps its own entry.
+            let channel = write.channel.to_ascii_lowercase();
+            if session.channel_key_write_revisions.get(&channel) == Some(&write.revision) {
+                session.channel_key_write_revisions.remove(&channel);
             }
             if result.is_ok() {
                 session
