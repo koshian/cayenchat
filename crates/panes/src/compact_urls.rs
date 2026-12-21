@@ -19,10 +19,10 @@ const LIMIT: usize = 28;
 /// (`icons/ui/link.svg`) over the
 /// figure spaces, which are a little wider than it, so a gap is left before
 /// the URL. Never copied.
-pub(crate) const ICON: &str = "\u{a0}\u{2007}\u{2007}\u{202f}";
+pub const ICON: &str = "\u{a0}\u{2007}\u{2007}\u{202f}";
 
 /// The pad before the icon (a no-break space); the icon starts after it.
-pub(crate) const LEAD: &str = "\u{a0}";
+pub const LEAD: &str = "\u{a0}";
 
 /// The pad after every URL, so the link background does not end at the text.
 const TRAIL: &str = "\u{a0}";
@@ -36,7 +36,7 @@ struct Span {
 }
 
 /// A message's text as drawn, with the URLs found in it.
-pub(crate) struct Compact {
+pub struct Compact {
     text: String,
     spans: Vec<Span>,
 }
@@ -60,15 +60,17 @@ fn label(url: &str) -> (String, bool) {
 }
 
 impl Compact {
+    pub(crate) fn plain(text: String) -> Self {
+        Self {
+            text,
+            spans: Vec::new(),
+        }
+    }
+
     /// Draws the URLs of `text` (original byte ranges) in short form when
     /// `shorten`, and its numeric character references as characters when
     /// `decode`. References inside URLs are never decoded.
-    pub(crate) fn new(
-        text: &str,
-        urls: &[(Range<usize>, String)],
-        shorten: bool,
-        decode: bool,
-    ) -> Self {
+    pub fn new(text: &str, urls: &[(Range<usize>, String)], shorten: bool, decode: bool) -> Self {
         // (original range, shown text, decoded reference)
         let mut replacements: Vec<(Range<usize>, String, bool)> = Vec::new();
         if shorten {
@@ -105,7 +107,7 @@ impl Compact {
 
     /// The text to copy for the original byte range `range`: what is drawn,
     /// except that short URLs keep their full text.
-    pub(crate) fn copy_text(&self, text: &str, range: Range<usize>) -> String {
+    pub fn copy_text(&self, text: &str, range: Range<usize>) -> String {
         let mut copied = String::new();
         let mut cursor = range.start;
         for span in self.spans.iter().filter(|span| span.decoded) {
@@ -123,7 +125,7 @@ impl Compact {
 
     /// The decoded character references: where their characters are drawn
     /// and the text as received.
-    pub(crate) fn decoded<'a>(
+    pub fn decoded<'a>(
         &'a self,
         text: &'a str,
     ) -> impl Iterator<Item = (Range<usize>, &'a str)> + 'a {
@@ -133,13 +135,13 @@ impl Compact {
             .map(|span| (span.shown.clone(), &text[span.original.clone()]))
     }
 
-    pub(crate) fn text(&self) -> &str {
+    pub fn text(&self) -> &str {
         &self.text
     }
 
     /// The original byte for a byte of the drawn text. Inside a short URL it
     /// is the URL's start or end, whichever is nearer.
-    pub(crate) fn original(&self, byte: usize) -> usize {
+    pub fn original(&self, byte: usize) -> usize {
         let mut delta: isize = 0;
         for span in &self.spans {
             if byte >= span.shown.end {
@@ -160,7 +162,7 @@ impl Compact {
 
     /// The drawn range covering an original byte range; a short URL the range
     /// touches is covered whole.
-    pub(crate) fn shown_range(&self, range: Range<usize>) -> Range<usize> {
+    pub fn shown_range(&self, range: Range<usize>) -> Range<usize> {
         self.shown(range.start, false)..self.shown(range.end, true)
     }
 
@@ -183,17 +185,14 @@ impl Compact {
     }
 
     /// `urls` (original ranges) as ranges of the drawn text.
-    pub(crate) fn shown_urls(
-        &self,
-        urls: &[(Range<usize>, String)],
-    ) -> Vec<(Range<usize>, String)> {
+    pub fn shown_urls(&self, urls: &[(Range<usize>, String)]) -> Vec<(Range<usize>, String)> {
         urls.iter()
             .map(|(range, url)| (self.shown_range(range.clone()), url.clone()))
             .collect()
     }
 
     /// Where every URL is drawn with its icon, shortened or not.
-    pub(crate) fn linked(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+    pub fn linked(&self) -> impl Iterator<Item = Range<usize>> + '_ {
         self.spans
             .iter()
             .filter(|span| !span.decoded)

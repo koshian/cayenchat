@@ -29,13 +29,11 @@ mod channel_groups;
 mod channel_keys;
 mod channel_look;
 mod channel_settings_dialog;
-mod char_refs;
 mod charset_command;
 mod cli;
 #[cfg(unix)]
 mod cli_link;
 mod color_picker;
-mod compact_urls;
 mod connect_auth;
 mod conversation_log;
 mod crop_editor;
@@ -73,7 +71,6 @@ mod paste_hooks;
 mod path_entry;
 #[cfg(test)]
 mod perf_baseline;
-mod phrase_wrap;
 #[cfg(any(target_os = "windows", test))]
 mod placement;
 mod previews;
@@ -135,8 +132,10 @@ use cayenchat_irc_core::{
 use cayenchat_model::{
     ConversationId, Member, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display, names,
 };
+use cayenchat_panes::compact_urls;
 use cayenchat_panes::log::{
-    LogColors, TimeColumn, message_row, message_text, sender_prefix, styled_log_text,
+    LogColors, MessageFormat, MessageLine, PhraseJoins, TimeColumn, message_row, message_text,
+    sender_prefix, styled_log_text,
 };
 use cayenchat_panes::screen::{ChatScreen, Layout};
 use cayenchat_runtime::connection::{

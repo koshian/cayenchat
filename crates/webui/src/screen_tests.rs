@@ -7,6 +7,7 @@ use cayenchat_app::{
     AppState, Kind, MessageMeta, NetworkConfig, Selection, Unread, stream::SubscriptionId,
 };
 use cayenchat_model::Member;
+use cayenchat_panes::log::{MessageFormat, MessageLine};
 use cayenchat_webui_server::{
     Batch, EventFeed, Server, capture, event_channel, poll, snapshot_channel, subscribe,
 };
@@ -82,6 +83,55 @@ fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> 
         .unwrap_or_else(|| panic!("{selector} is not drawn"))
 }
 
+#[test]
+fn messages_read_directly_and_from_a_snapshot_have_the_same_flow_and_spans() {
+    let mut host = host_state();
+    for kind in [Kind::Message, Kind::Action, Kind::Notice] {
+        host.append_conversation_message(
+            ALPHA,
+            "alice",
+            "日本語 abc https://example.org/",
+            kind,
+            MessageMeta {
+                highlights: vec![0..9, 10..13],
+                ..MessageMeta::live()
+            },
+            Unread::Leave,
+        );
+    }
+    let web = WebSession::from_json(&get_snapshot(&mut host));
+    let direct = host.chat().lines(ALPHA).unwrap();
+    let streamed = lines_of(&web.chat, ALPHA);
+    assert_eq!(direct.len(), 4);
+    assert_eq!(direct.len(), streamed.len());
+    for (original, received) in direct[1..].iter().zip(&streamed[1..]) {
+        let full = MessageLine::new(
+            original,
+            MessageFormat::Full {
+                reiwa_mode: false,
+                compact_urls: false,
+                decode_char_refs: false,
+            },
+        );
+        let bounded = MessageLine::new(received, MessageFormat::Bounded);
+        assert_eq!(original.notice, received.notice);
+        assert_eq!(
+            full.prefix,
+            if original.action {
+                "* alice "
+            } else {
+                "alice: "
+            }
+        );
+        assert_eq!(full.prefix, bounded.prefix);
+        assert_eq!(full.body.text(), bounded.body.text());
+        assert_eq!(full.urls.len(), 1);
+        assert_eq!(full.urls, bounded.urls);
+        assert_eq!(full.highlights.len(), 2);
+        assert_eq!(full.highlights, bounded.highlights);
+    }
+}
+
 #[gpui::test]
 fn the_snapshot_fills_four_panes_and_selection_stays_in_the_browser(cx: &mut TestAppContext) {
     let mut host = host_state();
@@ -107,10 +157,9 @@ fn the_snapshot_fills_four_panes_and_selection_stays_in_the_browser(cx: &mut Tes
         assert_eq!(chat.selected_conversation, Some(ALPHA));
         assert_eq!(network_name(&chat.chat, NetworkId(7)), "Example");
         assert_eq!(status_text(&chat.chat, NetworkId(7)), "Connected");
-        assert_eq!(
-            displayed_line(&lines_of(&chat.chat, ALPHA)[0]),
-            ("alice: ".into(), "alpha log".into())
-        );
+        let line = MessageLine::new(&lines_of(&chat.chat, ALPHA)[0], MessageFormat::Bounded);
+        assert_eq!(line.prefix, "alice: ");
+        assert_eq!(line.body.text(), "alpha log");
     });
 
     let text = bounds(cx, "message-text-0");
