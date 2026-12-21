@@ -595,30 +595,6 @@ fn an_empty_or_malformed_key_keeps_the_dialog_open(cx: &mut TestAppContext) {
     });
 }
 
-#[test]
-fn only_a_plain_join_of_channels_is_looked_up() {
-    use crate::channel_keys::plain_join_channels;
-    assert_eq!(
-        plain_join_channels("/join #a,&b"),
-        Some(vec!["#a".to_owned(), "&b".to_owned()])
-    );
-    assert_eq!(
-        plain_join_channels("/ JOIN   #a "),
-        Some(vec!["#a".to_owned()])
-    );
-    for text in [
-        "/join",
-        "/join #a key",
-        "/join #a,",
-        "/join nochannel",
-        "/joinx #a",
-        "/msg #a hi",
-        "join #a",
-    ] {
-        assert_eq!(plain_join_channels(text), None, "{text}");
-    }
-}
-
 #[gpui::test]
 fn the_choice_not_to_remember_survives_a_refused_retry(cx: &mut TestAppContext) {
     let (chat, store, cx) = open_chat(None, cx);
@@ -796,26 +772,6 @@ fn a_key_write_finished_after_a_reconnect_is_noted_but_not_applied(cx: &mut Test
         assert_eq!(profile.channel_key_secret_keys().len(), 1);
     });
     drop(file);
-}
-
-/// #1809: a finished write gives up its revision entry even after a
-/// reconnect, but an older one leaves a newer write's entry alone.
-#[gpui::test]
-fn a_key_write_finished_after_a_reconnect_releases_only_its_own_revision(cx: &mut TestAppContext) {
-    let (chat, _store, cx) = open_chat(None, cx);
-    chat.update(cx, |chat, cx| {
-        chat.sessions
-            .get_mut(&NET)
-            .unwrap()
-            .channel_key_write_revisions
-            .insert("#secret".into(), 2);
-        for (revision, left) in [(1, 1), (2, 0)] {
-            let mut write = written(chat, revision, Some("k"), 1);
-            write.revision = revision;
-            chat.key_store_written(NET, write, store_refused(), cx);
-            assert_eq!(chat.sessions[&NET].channel_key_write_revisions.len(), left);
-        }
-    });
 }
 
 /// A note the settings file refused stays pending and is written later.
