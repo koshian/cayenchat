@@ -542,7 +542,7 @@ impl Host {
         let after = self
             .sessions
             .get_mut(&network)
-            .map(|session| session.finish_connection(end.refused, end.password));
+            .map(|session| session.finish_connection(end.refusal.is_some(), end.password));
         match after {
             Some(AfterEnd::Retry(retry)) => self.run_lifecycle(network, retry),
             Some(AfterEnd::Refused | AfterEnd::PasswordRefused(_)) => {

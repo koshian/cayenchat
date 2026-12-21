@@ -960,7 +960,56 @@ pub enum ConnectionEvent {
     /// The server rejected credentials or this configuration. Terminal like
     /// `Disconnected`, but reconnecting with the same settings would only be
     /// rejected again, so callers must not retry automatically.
-    Refused(String),
+    Refused(ConnectionRefusal),
+}
+
+/// Why the server refused the connection. Callers branch on the variant;
+/// [`ConnectionRefusal::reason`] is only text to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionRefusal {
+    /// The server answered registration with 464 (password missing or
+    /// wrong).
+    ServerPassword,
+    /// SASL authentication failed (902, 904 and the like), so a caller can
+    /// ask for the SASL password again.
+    SaslFailed,
+    /// The server refused the SASL key of `ECDSA-NIST256P-CHALLENGE`. There
+    /// is no password to ask for again.
+    SaslKey,
+    /// Any other refusal, with its text to show.
+    Other(String),
+}
+
+impl ConnectionRefusal {
+    /// The English reason for diagnostics, not localized.
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::ServerPassword => "Server rejected the password (464).",
+            Self::SaslFailed => "SASL authentication failed.",
+            Self::SaslKey => {
+                "SASL authentication failed: the server refused the key. Check that the key is registered for this account."
+            }
+            Self::Other(reason) => reason,
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
+impl From<String> for ConnectionRefusal {
+    fn from(reason: String) -> Self {
+        Self::Other(reason)
+    }
+}
+
+impl From<&str> for ConnectionRefusal {
+    fn from(reason: &str) -> Self {
+        Self::Other(reason.into())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4454,9 +4503,11 @@ impl Worker {
             let _ = self
                 .events
                 .send(Event::Connection(crate::ConnectionEvent::Refused(
-                    "Server requires UTF-8 (UTF8ONLY); change this server's character \
-                     encoding to UTF-8."
-                        .into(),
+                    ConnectionRefusal::Other(
+                        "Server requires UTF-8 (UTF8ONLY); change this server's character \
+                         encoding to UTF-8."
+                            .into(),
+                    ),
                 )))
                 .await;
             return ControlFlow::Break(());
@@ -5414,20 +5465,6 @@ async fn send_all(
     }
     Ok(())
 }
-
-/// The reason of [`crate::ConnectionEvent::Refused`] when the server answered registration
-/// with 464 (password missing or wrong), so a caller can ask for the server
-/// password instead of showing an error.
-pub const PASSWORD_REFUSED: &str = "Server rejected the password (464).";
-
-/// The reason of [`crate::ConnectionEvent::Refused`] when SASL authentication failed (902,
-/// 904 and the like), so a caller can ask for the SASL password again.
-pub const SASL_FAILED: &str = "SASL authentication failed.";
-
-/// The reason of [`crate::ConnectionEvent::Refused`] when the server refused the SASL key of
-/// `ECDSA-NIST256P-CHALLENGE`. There is no password to ask for again, so
-/// this is shown as an error and the connection is not retried.
-pub const SASL_KEY_REFUSED: &str = "SASL authentication failed: the server refused the key. Check that the key is registered for this account.";
 
 /// Who is in the joined channels: the members with their roles
 /// (`members`) and the per-user index the other trackers ask (`presence`).

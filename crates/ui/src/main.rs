@@ -5190,7 +5190,7 @@ impl ChatWindow {
             let after = self
                 .sessions
                 .get_mut(&network)
-                .map(|session| session.finish_connection(end.refused, end.password));
+                .map(|session| session.finish_connection(end.refusal.is_some(), end.password));
             self.end_key_tracking(network);
             match after {
                 Some(AfterEnd::PasswordRefused(refusal)) => {
