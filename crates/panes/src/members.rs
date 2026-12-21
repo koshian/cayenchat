@@ -3,8 +3,8 @@
 
 use cayenchat_model::{Conversation, Member, display, names::NameRule};
 use gpui::{
-    AnyElement, App, Div, ElementId, Rgba, Stateful, UniformListScrollHandle, Window, div,
-    prelude::*, px, uniform_list,
+    AnyElement, App, Context, Div, ElementId, Render, Rgba, Stateful, UniformListScrollHandle,
+    Window, div, prelude::*, px, uniform_list,
 };
 use std::{borrow::Cow, ops::Range};
 
@@ -89,26 +89,77 @@ pub fn conversation_participants<'a>(
     }
 }
 
-/// A member pane, with an optional heading and an optional external scrollbar.
-/// GPUI borrows the visible rows later, so even a large roster stays in place.
-pub struct MemberPane<'a> {
-    pub id: ElementId,
-    pub heading: Option<(&'a str, Rgba)>,
-    pub scroll: Option<&'a UniformListScrollHandle>,
+/// Only the current data and optional host interactions cross this boundary.
+/// The pane owns layout, list construction and visible-range rendering.
+pub trait MemberSource: Clone + 'static {
+    fn id(&self) -> ElementId {
+        "members".into()
+    }
+    fn heading(&self) -> Option<(&'static str, Rgba)> {
+        None
+    }
+    fn participants<'a>(&'a self, cx: &'a App) -> Participants<'a>;
+
+    fn name_limit(&self) -> Option<usize> {
+        None
+    }
+    fn rows(&self, range: Range<usize>, _: &mut Window, cx: &mut App) -> Vec<AnyElement> {
+        self.participants(cx).draw(range, self.name_limit())
+    }
+
+    /// A stable source may cache its view until a notification.
+    fn cache_key(&self) -> Option<gpui::EntityId> {
+        None
+    }
+    fn observe(&self, _: &mut Context<MemberPane<Self>>) -> Option<gpui::Subscription> {
+        None
+    }
+
+    fn begin_draw(&self, _: &mut Window, _: &mut App) {}
+
+    fn scrollbar(&self, _: &App) -> Option<(UniformListScrollHandle, AnyElement)> {
+        None
+    }
 }
 
-impl MemberPane<'_> {
-    pub fn draw(
-        self,
-        participants: &Participants<'_>,
-        render: impl Fn(Range<usize>, &mut Window, &mut App) -> Vec<AnyElement> + 'static,
-    ) -> Div {
+pub struct MemberPane<S> {
+    source: S,
+    _changes: Option<gpui::Subscription>,
+}
+
+impl<S: MemberSource> MemberPane<S> {
+    pub fn new(source: S, cx: &mut Context<Self>) -> Self {
+        Self {
+            _changes: source.observe(cx),
+            source,
+        }
+    }
+}
+
+impl<S: MemberSource> Render for MemberPane<S> {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Self::draw(&self.source, window, cx)
+    }
+}
+
+impl<S: MemberSource> MemberPane<S> {
+    pub(crate) fn draw(data: &S, window: &mut Window, cx: &mut App) -> Div {
+        data.begin_draw(window, cx);
+        let participants = data.participants(cx);
+        let source = data.clone();
+        let mut list = uniform_list(data.id(), participants.len(), move |range, window, cx| {
+            source.rows(range, window, cx)
+        });
+        let scrollbar = data.scrollbar(cx);
+        if let Some((handle, _)) = &scrollbar {
+            list = list.track_scroll(handle);
+        }
         div()
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .when_some(self.heading, |pane, (text, color)| {
+            .when_some(data.heading(), |pane, (text, color)| {
                 pane.child(
                     div()
                         .px_2()
@@ -118,13 +169,8 @@ impl MemberPane<'_> {
                         .child(participants.heading(text)),
                 )
             })
-            .child(
-                uniform_list(self.id, participants.len(), render)
-                    .when_some(self.scroll, |list, scroll| list.track_scroll(scroll))
-                    .flex_1()
-                    .min_h_0()
-                    .w_full(),
-            )
+            .child(list.flex_1().min_h_0().w_full())
+            .children(scrollbar.map(|(_, bar)| bar))
     }
 }
 
@@ -180,46 +226,34 @@ fn member_row(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use gpui::{Context, Render, TestAppContext};
+    use gpui::TestAppContext;
+    use std::rc::Rc;
 
-    struct Roster(Vec<Member>);
+    #[derive(Clone)]
+    struct Roster(Rc<Vec<Member>>);
 
-    impl Roster {
-        fn participants(&self) -> Participants<'_> {
+    impl MemberSource for Roster {
+        fn participants<'a>(&'a self, _: &'a App) -> Participants<'a> {
             Participants::own_first(NameRule::EXACT, &self.0, Some("me"))
-        }
-    }
-
-    impl Render for Roster {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            MemberPane {
-                id: "members".into(),
-                heading: None,
-                scroll: None,
-            }
-            .draw(
-                &self.participants(),
-                cx.processor(|this, range, _, _| this.participants().draw(range, None)),
-            )
         }
     }
 
     #[gpui::test]
     fn member_pane_runs_on_a_roster_alone(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| {
+        let (view, cx) = cx.add_window_view(|_, cx| {
             let mut rows: Vec<_> = (0..500)
                 .map(|i| Member::plain(format!("nick{i}")))
                 .collect();
             rows.push(Member::plain("me"));
-            Roster(rows)
+            MemberPane::new(Roster(Rc::new(rows)), cx)
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("member-row-0").is_some());
         assert!(cx.debug_bounds("member-row-1").is_some());
         assert!(cx.debug_bounds("member-row-500").is_none());
         view.update(cx, |view, cx| {
-            assert_eq!(view.participants().get(0).unwrap().nickname, "me");
-            view.0.truncate(1);
+            assert_eq!(view.source.participants(cx).get(0).unwrap().nickname, "me");
+            Rc::make_mut(&mut view.source.0).truncate(1);
             cx.notify();
         });
         cx.run_until_parked();

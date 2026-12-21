@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! The member list, a view of its own (#1509).
+//! Desktop state and interactions for the shared member pane (#1509).
 //!
 //! It owns what only the list needs: its scroll position, which members are
 //! chosen and the context menu opened on them. What a row shows of the
@@ -11,7 +11,7 @@
 //! call the window, which then updates the list.
 
 use super::*;
-use cayenchat_panes::members::{MemberPane, Participants, conversation_participants};
+use cayenchat_panes::members::{MemberPane, MemberSource, Participants, conversation_participants};
 use member_selection::{Click, MemberSelection};
 
 /// The context menu of a right click on a member.
@@ -333,10 +333,10 @@ impl MemberList {
     }
 }
 
-impl Render for MemberList {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl MemberList {
+    fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(chat) = self.chat.upgrade() else {
-            return div().into_any_element();
+            return;
         };
         #[cfg(test)]
         chat.update(cx, |chat, _| chat.pane_renders += 1);
@@ -350,20 +350,45 @@ impl Render for MemberList {
         });
         self.avatars
             .begin_draw(avatars::Pane::MemberList, window, cx);
-        let participants = selected_participants(self.state.read(cx));
-        let theme = theme::current(cx);
-        MemberPane {
-            id: "members".into(),
-            heading: None,
-            scroll: Some(&self.scroll),
-        }
-        .draw(&participants, cx.processor(Self::rows))
-        .child(scrollbar::scrollbar(
-            "scrollbar-members",
-            &self.scroll,
-            theme.text_muted,
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct DesktopMembers(pub Entity<MemberList>);
+
+impl MemberSource for DesktopMembers {
+    fn cache_key(&self) -> Option<gpui::EntityId> {
+        Some(self.0.entity_id())
+    }
+
+    fn observe(&self, cx: &mut Context<MemberPane<Self>>) -> Option<Subscription> {
+        Some(cx.observe(&self.0, |_, _, cx| cx.notify()))
+    }
+
+    fn begin_draw(&self, window: &mut Window, cx: &mut App) {
+        self.0.update(cx, |list, cx| list.prepare(window, cx));
+    }
+
+    fn participants<'a>(&'a self, cx: &'a App) -> Participants<'a> {
+        selected_participants(self.0.read(cx).state.read(cx))
+    }
+
+    fn rows(
+        &self,
+        range: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<AnyElement> {
+        self.0.update(cx, |list, cx| list.rows(range, window, cx))
+    }
+
+    fn scrollbar(&self, cx: &App) -> Option<(UniformListScrollHandle, AnyElement)> {
+        let scroll = &self.0.read(cx).scroll;
+        Some((
+            scroll.clone(),
+            scrollbar::scrollbar("scrollbar-members", scroll, theme::current(cx).text_muted)
+                .into_any_element(),
         ))
-        .into_any_element()
     }
 }
 
