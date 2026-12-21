@@ -1573,7 +1573,8 @@ const REDACTED_KEY: &str = "[redacted]";
 
 /// A signed mode string naming a key, such as `+k` or `t+k`. The parser only
 /// reads the first mode string of a `MODE`, so a later one is an argument.
-fn names_key(word: &str) -> bool {
+/// The input history asks the same of what the user typed.
+pub fn names_key(word: &str) -> bool {
     word.contains(['+', '-']) && word.contains('k')
 }
 

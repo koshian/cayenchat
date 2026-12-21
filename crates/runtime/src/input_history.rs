@@ -101,14 +101,15 @@ fn irc_params(args: &str) -> impl Iterator<Item = &str> + Clone {
 /// Whether the parameters of a `MODE`, target first, set or clear a channel
 /// key (`k`) with an argument. The first mode string follows the target; it
 /// may have no sign or change signs midway (`k`, `t+k`). Other words count
-/// when they start with a sign (`+o nick +k key`, or a forgotten target), so
-/// other arguments, such as nicknames, are not read as modes.
+/// when they are signed as the core's transcript reads them
+/// (`+o nick t+k key`, or a forgotten target), so plain arguments, such as
+/// nicknames, are not read as modes.
 fn may_carry_channel_key<'a>(params: impl Iterator<Item = &'a str> + Clone) -> bool {
     let followed = params.clone().skip(1);
-    params.zip(followed).enumerate().any(|(i, (word, _))| {
-        let word = word.trim_start_matches(':');
-        word.contains('k') && (i == 1 || word.starts_with(['+', '-']))
-    })
+    params
+        .zip(followed)
+        .enumerate()
+        .any(|(i, (word, _))| (i == 1 && word.contains('k')) || cayenchat_irc_core::names_key(word))
 }
 
 impl InputHistory {
@@ -293,6 +294,10 @@ mod tests {
             "/raw MODE #room\u{3000}name t+k dummykey",
             "/raw MODE +other t+k dummykey",
             "/quote MODE +other t+k dummykey",
+            "/mode #other +o bob t+k dummykey",
+            "/mode +o bob t+k dummykey",
+            "/raw MODE #other +o bob t+k dummykey",
+            "/quote MODE #other +o bob :t+k dummykey",
             "/msg NickServ,bob regain me pw",
             "/squery NickServ identify pw",
             "/quote IDENTIFY pw",
