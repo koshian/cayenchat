@@ -464,6 +464,38 @@ fn the_live_stream_and_the_snapshot_give_the_same_view(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn live_reordering_moves_rows_without_changing_the_selected_conversation(cx: &mut TestAppContext) {
+    let mut host = host_state();
+    let mut live = Live::connect(&mut host);
+    let (chat, cx) = show(cx, &live.event());
+    assert!(bounds(cx, "conversation-1").top() < bounds(cx, "conversation-2").top());
+    let selection = host.selection();
+    assert_eq!(
+        host.move_conversation(BETA, cayenchat_app::MoveTo::First),
+        Some(NetworkId(7))
+    );
+    let event = live.next(&mut host);
+    assert_eq!(event, get_snapshot(&mut host));
+    update(&chat, cx, &event);
+    let beta = bounds(cx, "conversation-2");
+    assert!(beta.top() < bounds(cx, "conversation-1").top());
+    chat.read_with(cx, |chat, _| {
+        assert_eq!(chat.selected_conversation, Some(ALPHA))
+    });
+    cx.simulate_click(beta.center(), Modifiers::none());
+    cx.run_until_parked();
+    chat.read_with(cx, |chat, _| {
+        assert_eq!(chat.selected_conversation, Some(BETA));
+        assert_eq!(
+            chat.member_source().members().get(0).unwrap().nickname,
+            "bob"
+        );
+        assert_eq!(lines_of(&chat.chat, BETA)[0].text, "beta log");
+    });
+    assert_eq!(host.selection(), selection);
+}
+
+#[gpui::test]
 fn a_replacement_remeasures_only_the_corrected_line(cx: &mut TestAppContext) {
     let mut host = host_state();
     say(&mut host, "correct me");
