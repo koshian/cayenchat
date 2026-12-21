@@ -40,6 +40,16 @@ pub(super) struct KeyStoreWrite {
     pub(super) key: Option<String>,
 }
 
+/// What a channel's note needs while its store writes are in flight: an older
+/// success arriving late must not undo a newer one. Dropped with the last
+/// write, as no older success can arrive then.
+#[derive(Default)]
+pub(super) struct KeyNoteOrder {
+    in_flight: usize,
+    /// `KeyStoreWrite::order` of the newest success noted, 0 for none.
+    noted: u64,
+}
+
 struct JoinRead {
     profile: String,
     generation: u64,
@@ -382,8 +392,7 @@ impl ChatWindow {
             StoreChange::Save(typed) => Some(typed.expose().to_owned()),
             StoreChange::Forget => None,
         };
-        self.key_write_clock += 1;
-        let order = self.key_write_clock;
+        let order = self.queue_key_note(&profile, &channel);
         let failure = match &change {
             StoreChange::Save(_) => Key::ChannelKeySaveFailed,
             StoreChange::Forget => Key::ChannelKeyForgetFailed,
@@ -419,6 +428,15 @@ impl ChatWindow {
         .detach();
     }
 
+    /// Counts a store write about to be queued and gives its place in the
+    /// order. `key_store_written` must take in its result.
+    pub(super) fn queue_key_note(&mut self, profile: &str, channel: &str) -> u64 {
+        let key = (profile.to_owned(), channel.to_ascii_lowercase());
+        self.key_note_orders.entry(key).or_default().in_flight += 1;
+        self.key_write_clock += 1;
+        self.key_write_clock
+    }
+
     /// The store answered a save or removal.
     pub(super) fn key_store_written(
         &mut self,
@@ -440,25 +458,24 @@ impl ChatWindow {
         // became of its connection, so the note follows it (CRED-4); only a
         // newer success that already arrived wins over it. The running
         // connection is touched only when this is still its write.
-        let mut noted = false;
-        if result.is_ok() {
-            let key = (write.profile.clone(), write.channel.to_ascii_lowercase());
-            if self
-                .key_notes_applied
-                .get(&key)
-                .is_none_or(|&newest| newest < write.order)
-            {
-                self.key_notes_applied.insert(key, write.order);
-                noted = true;
-                // The store holds the key now (or no longer): note it, so
-                // the next connection reads it (or leaves the store alone).
-                // A note the file did not take stays pending for the next
-                // save.
-                self.update_profile_note(&write.profile, |p| {
-                    p.note_channel_key(&write.channel, write.key.is_some())
-                });
-                self.write_pending_notes();
-            }
+        let key = (write.profile.clone(), write.channel.to_ascii_lowercase());
+        let order = self.key_note_orders.entry(key.clone()).or_default();
+        order.in_flight = order.in_flight.saturating_sub(1);
+        let noted = result.is_ok() && order.noted < write.order;
+        if noted {
+            order.noted = write.order;
+        }
+        if order.in_flight == 0 {
+            self.key_note_orders.remove(&key);
+        }
+        if noted {
+            // The store holds the key now (or no longer): note it, so the
+            // next connection reads it (or leaves the store alone). A note
+            // the file did not take stays pending for the next save.
+            self.update_profile_note(&write.profile, |p| {
+                p.note_channel_key(&write.channel, write.key.is_some())
+            });
+            self.write_pending_notes();
         }
         // The profile was removed while the save was running: the removal
         // could not know of this key, so it is deleted here (#1001).
