@@ -152,6 +152,20 @@ impl MemberList {
         }
     }
 
+    /// Nicknames can be reused before the next draw, even on a reconnect.
+    pub(crate) fn forget_if(&mut self, removed: impl Fn(ConversationId) -> bool) -> bool {
+        let changed = self.selection.forget_if(&removed);
+        if self
+            .menu
+            .as_ref()
+            .is_some_and(|menu| removed(menu.conversation))
+        {
+            self.menu = None;
+            return true;
+        }
+        changed
+    }
+
     fn needs_redraw(&self, data: MemberData<'_>) -> bool {
         self.drawn.as_ref().is_none_or(|drawn| {
             drawn.selection_revision != self.selection_revision

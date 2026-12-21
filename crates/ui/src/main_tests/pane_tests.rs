@@ -1316,6 +1316,62 @@ fn member_keys_scroll_only_when_the_row_leaves_the_view(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn reconnect_does_not_choose_a_new_user_of_the_same_nickname(cx: &mut TestAppContext) {
+    use cayenchat_irc_core::{ChannelEvent, ConnectionEvent, Event, RosterEvent};
+
+    let (chat, cx) = crate::support::window(&crate::settings_with_channels("#a"), cx);
+    let network = NetworkId(1);
+    let joined = || {
+        vec![
+            Event::Connection(ConnectionEvent::Registered {
+                nickname: "me".into(),
+            }),
+            Event::Channel(ChannelEvent::Joined {
+                channel: "#a".into(),
+            }),
+            Event::Roster(RosterEvent::Names {
+                channel: "#a".into(),
+                users: crate::support::members(&["alice"]),
+            }),
+        ]
+    };
+    let id = chat.update_in(cx, |chat, window, cx| {
+        chat.handle_events(network, joined(), Worker::Running, cx);
+        let id = chat.state.read(cx).channel_id(network, "#a").unwrap();
+        chat.dispatch(cayenchat_app::Command::SelectChannel(id), window, cx);
+        window.focus(&chat.members_focus, cx);
+        chat.click_member(0, crate::member_selection::Click::Only, cx);
+        id
+    });
+    cx.run_until_parked();
+    let chosen = |chat: &ChatWindow, cx: &gpui::App| chat.member_list.read(cx).selection.count(id);
+    assert_eq!(chat.read_with(cx, chosen), 1);
+    chat.update(cx, |chat, cx| {
+        let lost = Event::Connection(ConnectionEvent::Disconnected("connection lost".into()));
+        chat.handle_events(network, vec![lost], Worker::Running, cx);
+        assert_eq!(chosen(chat, cx), 0);
+        assert!(
+            chat.state
+                .read(cx)
+                .conversation(id)
+                .unwrap()
+                .members
+                .is_empty()
+        );
+    });
+    cx.run_until_parked();
+    chat.update(cx, |chat, cx| {
+        chat.handle_events(network, joined(), Worker::Running, cx);
+        assert_eq!(
+            chat.state.read(cx).conversation(id).unwrap().members[0].nickname,
+            "alice"
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(chat.read_with(cx, chosen), 0);
+}
+
+#[gpui::test]
 fn a_member_who_leaves_stays_unchosen_when_the_nickname_is_taken_again(cx: &mut TestAppContext) {
     use cayenchat_irc_core::Event;
     use gpui::{Modifiers, MouseButton, point, px};

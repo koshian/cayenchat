@@ -2050,6 +2050,11 @@ impl ChatWindow {
     }
 
     fn forget_conversation_views(&mut self, removed: &[ConversationId], cx: &mut Context<Self>) {
+        self.member_list.update(cx, |list, cx| {
+            if list.forget_if(|id| removed.contains(&id)) {
+                cx.notify();
+            }
+        });
         for id in removed {
             self.draft_input.update(cx, |draft, _| {
                 draft.forget(Selection::Channel(*id));

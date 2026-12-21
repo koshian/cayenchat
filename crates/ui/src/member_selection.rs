@@ -128,11 +128,9 @@ impl MemberSelection {
         *self = Self::default();
     }
 
-    /// Forgets the choice and the range start when it belongs to
-    /// `conversation`, e.g. after we left that channel: whoever is listed on
-    /// a rejoin is not the member who was chosen before.
-    pub fn forget_conversation(&mut self, conversation: ConversationId) -> bool {
-        if self.conversation == Some(conversation) {
+    /// Forget both the choice and the range start when their roster ends.
+    pub fn forget_if(&mut self, removed: impl FnOnce(ConversationId) -> bool) -> bool {
+        if self.conversation.is_some_and(removed) {
             self.clear();
             true
         } else {
@@ -345,9 +343,9 @@ mod tests {
     fn leaving_the_channel_forgets_its_choice_only() {
         let (mut selection, members) = (MemberSelection::default(), roster());
         selection.click(M, A, &members, 1, Click::Only);
-        selection.forget_conversation(B);
+        selection.forget_if(|id| id == B);
         assert_eq!(selection.count(A), 1);
-        selection.forget_conversation(A);
+        selection.forget_if(|id| id == A);
         assert_eq!(selection.count(A), 0);
         assert_eq!(selection.anchor_index(M, A, &members), None);
         // The same member listed again after a rejoin is not chosen.
