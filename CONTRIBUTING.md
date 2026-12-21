@@ -8,13 +8,11 @@ reviewed.
 
 ## Licensing of contributions
 
-This repository has two licenses (see [README](README.md#license) and
-decision D042 in [`spec/decisions.md`](spec/decisions.md)):
-
-- the core crates `crates/model`, `irc-core`, `storage`, `media`, `upload`
-  and `app` are under the Mozilla Public License 2.0;
-- the GPUI application `crates/ui` and everything else are under GPL
-  version 3 only.
+The [core crates](spec/architecture.md#license-boundary-d042) and the
+`.rb` files in [the Ruby example](examples/ruby/) use MPL-2.0. The GPUI
+applications and components use GPL-3.0-only. See the [README](README.md#license)
+and [D042](spec/decisions.md#d042--mpl-20-core-gpl-30-user-interface-275)
+for the license boundary and exceptions.
 
 By submitting a contribution, you agree that:
 
