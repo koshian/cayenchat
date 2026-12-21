@@ -75,6 +75,37 @@ fn draft(chat: &gpui::Entity<ChatWindow>, cx: &mut VisualTestContext) -> String 
 }
 
 #[gpui::test]
+fn switching_before_a_queued_send_keeps_both_drafts(cx: &mut TestAppContext) {
+    use cayenchat_app::{Command, Selection};
+
+    let (chat, cx) = open_chat(cx, SendKey::Enter);
+    let first = chat.update_in(cx, |chat, window, cx| {
+        let state = chat.state.read(cx);
+        let first = state.selection();
+        let second = state
+            .conversations()
+            .iter()
+            .find(|c| Selection::Channel(c.id) != first)
+            .unwrap()
+            .id;
+        chat.draft_for(Selection::Channel(second), cx)
+            .update(cx, |input, cx| input.set_text("other", cx));
+        chat.draft_input
+            .update(cx, |draft, cx| draft.request_send(false, cx));
+        chat.dispatch(Command::SelectChannel(second), window, cx);
+        first
+    });
+    cx.run_until_parked();
+    assert!(!attempted(cx));
+    assert_eq!(draft(&chat, cx), "other");
+    chat.read_with(cx, |chat, cx| {
+        assert_eq!(chat.draft_for(first, cx).read(cx).text(), "hello");
+    });
+    press(cx, "enter");
+    assert!(attempted(cx));
+}
+
+#[gpui::test]
 fn enter_mode_sends_with_enter_only(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx, SendKey::Enter);
     press(cx, "ctrl-enter");

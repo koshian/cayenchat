@@ -4,6 +4,8 @@
 
 use std::ops::RangeInclusive;
 
+use crate::header::InlineHeader;
+use crate::input::InputPane;
 use crate::log_pane::{LogFrame, LogPane, LogSource};
 use crate::members::{MemberPane, MemberSource};
 use crate::tree::{ChannelTreePane, TreeSource};
@@ -81,12 +83,13 @@ fn side_frame(frame: Div, id: impl Into<gpui::ElementId>) -> Stateful<Div> {
 
 /// Both columns may carry extra host listeners and measurements. The
 /// combined log is optional. Input can be an editor or a read-only notice.
-pub struct ChatScreen<S, T, L> {
+pub struct ChatScreen<'a, S, T, L> {
+    pub header: Option<InlineHeader<'a>>,
     pub left: Div,
     pub right: Div,
     pub log_frame: LogFrame,
     pub log: L,
-    pub input: AnyElement,
+    pub input: InputPane,
     pub combined: Option<Div>,
     /// Host focus, key bindings and wallpaper behind the roster.
     pub member_frame: Div,
@@ -95,7 +98,7 @@ pub struct ChatScreen<S, T, L> {
     pub tree: Entity<T>,
 }
 
-impl<S: MemberSource, T: TreeSource, L: LogSource> ChatScreen<S, T, L> {
+impl<S: MemberSource, T: TreeSource, L: LogSource> ChatScreen<'_, S, T, L> {
     pub fn draw<V: 'static>(
         self,
         layout: Layout,
@@ -159,8 +162,9 @@ impl<S: MemberSource, T: TreeSource, L: LogSource> ChatScreen<S, T, L> {
             .flex_1()
             .min_w_0()
             .h_full()
+            .children(self.header.map(|h| h.draw(border)))
             .child(log_frame)
-            .child(self.input)
+            .child(self.input.draw(border))
             .children(self.combined);
         let members = match self.members.cache_key() {
             Some(key) => cached_pane(("roster", key), window, cx, |cx| {

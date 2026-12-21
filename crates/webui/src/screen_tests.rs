@@ -155,8 +155,9 @@ fn the_snapshot_fills_four_panes_and_selection_stays_in_the_browser(cx: &mut Tes
 
     chat.read_with(cx, |chat, _| {
         assert_eq!(chat.selected_conversation, Some(ALPHA));
-        assert_eq!(network_name(&chat.chat, NetworkId(7)), "Example");
-        assert_eq!(status_text(&chat.chat, NetworkId(7)), "Connected");
+        let header = ConversationHeader::new(&chat.chat, Selection::Channel(ALPHA));
+        assert_eq!(header.network_name(), "Example");
+        assert_eq!(header.status_text(), "Connected");
         let line = MessageLine::new(&lines_of(&chat.chat, ALPHA)[0], MessageFormat::Bounded);
         assert_eq!(line.prefix, "alice: ");
         assert_eq!(line.body.text(), "alpha log");

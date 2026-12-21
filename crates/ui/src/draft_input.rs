@@ -328,14 +328,6 @@ impl InputHandler for PaneInput {
     }
 }
 
-impl Render for DraftInput {
-    fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        self.input(self.selection)
-            .map(|input| input.into_any_element())
-            .unwrap_or_else(|| div().into_any_element())
-    }
-}
-
 pub(crate) fn selection_scope(selection: Selection) -> u64 {
     match selection {
         Selection::Channel(id) => u64::from(id.0),

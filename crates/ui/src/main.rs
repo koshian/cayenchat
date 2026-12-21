@@ -133,6 +133,7 @@ use cayenchat_model::{
     ConversationId, Member, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display, names,
 };
 use cayenchat_panes::compact_urls;
+use cayenchat_panes::input::{InputPane, Upload};
 use cayenchat_panes::log::{
     LogColors, MessageFormat, MessageLine, PhraseJoins, TimeColumn, message_row, message_text,
     sender_prefix, styled_log_text,
@@ -1246,42 +1247,12 @@ impl ChatWindow {
         } else {
             "CayenChat"
         };
-        let Some(network) = state.selected_network() else {
-            return app.into();
-        };
-        // Without a connection the server and channel names would suggest
-        // something that can be switched to, so show the state instead.
-        if matches!(
-            state.status(network.id),
-            None | Some(ConnectionStatus::Disconnected(_))
-        ) {
-            return format!("{} — {app}", self.i18n.text(Key::TitleNotConnected));
-        }
-        let network_name = self.network_label(network);
-        match state.selected_channel() {
-            Some(channel) => {
-                // A channel shows how many members it has, once the roster is known.
-                let name = if channel.is_private() || channel.members.is_empty() {
-                    channel.name.clone()
-                } else {
-                    format!("{} ({})", channel.name, channel.members.len())
-                };
-                let name = display::neutralize_bidi_owned(name);
-                // Known, non-empty modes come first; unknown ones are left out.
-                let name = match channel.mode_label.as_deref() {
-                    Some(label) if !label.is_empty() => format!("[{label}] {name}"),
-                    _ => name,
-                };
-                let topic = cayenchat_irc_core::text::strip_formatting(&channel.topic);
-                let topic = topic.split_whitespace().collect::<Vec<_>>().join(" ");
-                if topic.is_empty() {
-                    format!("{name} @ {network_name} — {app}")
-                } else {
-                    format!("{name} @ {network_name}: {topic} — {app}")
-                }
-            }
-            None => format!("{network_name} — {app}"),
-        }
+        cayenchat_panes::header::ConversationHeader::new(state.chat(), state.selection())
+            .window_title(
+                app,
+                |network| self.network_label(network),
+                || self.i18n.text(Key::TitleNotConnected),
+            )
     }
 
     /// The selected server; `None` only while no server is configured.
@@ -6206,7 +6177,8 @@ impl ChatWindow {
         let draft_row_height = self.draft_row_height(theme.dark);
         let input_size = pane_text_size(fonts.input_font_size, None);
         // The input draws its own text size, so the pane's size goes to it.
-        self.draft_for(selection, cx).update(cx, |input, _| {
+        let draft = self.draft_for(selection, cx);
+        draft.update(cx, |input, _| {
             input.set_font_size(input_size.map(f32::from));
         });
         let channel_log_bg = look.theme.panes.channel_log;
@@ -6350,51 +6322,25 @@ impl ChatWindow {
             .child(combined_log)
             .child(split_handle);
         combined_pane.style().flex_grow = Some((1. - self.log_split) * 2.);
-        let editor = div()
-            .flex()
-            .items_center()
-            .h(px(draft_row_height))
-            .flex_shrink_0()
-            .px_1()
-            .border_t_1()
-            .border_b_1()
-            .border_color(border)
-            .bg(theme.surface)
-            .when(!fonts.input_font.is_empty(), |d| {
-                d.font_family(fonts.input_font.clone())
-            })
-            .when_some(pane_text_size(fonts.input_font_size, None), |d, size| {
-                d.text_size(size)
-            })
-            .id("draft-row")
-            // Dropped image files join the same attachment flow as pasted ones.
-            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(theme.selected))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.drop_paths(paths.paths(), paths.keep_alive(), window, cx)
-            }))
-            .child(div().flex_1().min_w_0().child(self.draft_input.clone()))
-            .when_some(self.upload_status(), |d, status| {
-                d.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .px_1()
-                        .text_color(theme.text_secondary)
-                        .child(status)
-                        .child(
-                            div()
-                                .id("cancel-upload")
-                                .px_1()
-                                .border_1()
-                                .border_color(border)
-                                .cursor_pointer()
-                                .child(self.i18n.text(Key::UploadCancel))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.cancel_upload(window, cx)
-                                })),
-                        ),
-                )
-            });
+        let editor = InputPane::Editor {
+            input: draft,
+            height: px(draft_row_height),
+            background: theme.surface,
+            font: (!fonts.input_font.is_empty()).then(|| fonts.input_font.clone().into()),
+            size: input_size,
+            drop_files: Some((
+                theme.selected,
+                Box::new(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                    this.drop_paths(paths.paths(), paths.keep_alive(), window, cx)
+                })),
+            )),
+            upload: self.upload_status().map(|status| Upload {
+                status,
+                color: theme.text_secondary,
+                cancel_label: self.i18n.text(Key::UploadCancel),
+                cancel: Box::new(cx.listener(|this, _, window, cx| this.cancel_upload(window, cx))),
+            }),
+        };
         let column_bounds = self.left_column_bounds.clone();
         let left = div()
             .child(
@@ -6460,6 +6406,7 @@ impl ChatWindow {
             RIGHT_PANE_MIN_HEIGHT,
         );
         let screen = ChatScreen {
+            header: None, // The native window title already shows the conversation.
             left,
             right,
             log_frame: cayenchat_panes::log_pane::LogFrame {
@@ -6468,7 +6415,7 @@ impl ChatWindow {
                 overlay: Some(panes.preview_spinners.clone().into_any_element()),
             },
             log: log_view::DesktopLog(self.channel_log.clone()),
-            input: editor.into_any_element(),
+            input: editor,
             combined: Some(combined_pane),
             member_frame,
             members: member_list::DesktopMembers(self.member_list.clone()),
