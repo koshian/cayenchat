@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MPL-2.0
 //! The local `/charset` command: a channel's own character encodings.
 //! The syntax follows WeeChat's: `/charset <encoding>` sets both
 //! directions, `decode` and `encode` one of them, `reset` removes the

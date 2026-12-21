@@ -29,7 +29,6 @@ mod channel_groups;
 mod channel_keys;
 mod channel_look;
 mod channel_settings_dialog;
-mod charset_command;
 mod cli;
 #[cfg(unix)]
 mod cli_link;
@@ -50,10 +49,8 @@ mod failure_reason;
 mod file_dialog;
 mod focus_reveal;
 mod heic;
-mod help_command;
 mod image_upload;
 mod input;
-mod input_history;
 mod irc_events;
 mod ircv3_settings;
 mod localization;
@@ -148,6 +145,7 @@ use cayenchat_runtime::connection::{
 };
 use cayenchat_runtime::host::{startup_profiles, superseded_rosters};
 use cayenchat_runtime::session::AfterEnd;
+use cayenchat_runtime::{charset_command, help_command, input_history};
 use cayenchat_storage::{
     Appearance, ChannelLook, ChannelNumberModifier, CredentialError, CredentialStore, Language,
     NoticeKey, Notifications, Secret, SecretKey, SendKey, ServerProfile, Settings, TextKeyTheme,
@@ -8046,7 +8044,6 @@ mod selected_peer_command_tests {
     }
 }
 
-#[cfg(test)]
 #[cfg(test)]
 #[path = "main_tests/combined_jump_tests.rs"]
 mod combined_jump_tests;

@@ -1,21 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::ChatWindow;
-use crate::help_command::{Request, parse};
+use crate::help_command::Request;
 use cayenchat_model::NetworkId;
 use gpui::{TestAppContext, VisualTestContext};
-
-#[test]
-fn only_the_help_word_matches() {
-    assert_eq!(parse("/help"), Some(Request::List));
-    assert_eq!(parse("  /HeLp  "), Some(Request::List));
-    assert_eq!(parse("/help topic"), Some(Request::Usage));
-    assert_eq!(parse("/help keys now"), Some(Request::Usage));
-    assert_eq!(parse("/helper"), None);
-    assert_eq!(parse("/helpme x"), None);
-    assert_eq!(parse("help"), None);
-    assert_eq!(parse("/raw help"), None);
-    assert_eq!(parse("/msg bob /help"), None);
-}
 
 fn open_chat(cx: &mut TestAppContext) -> (gpui::Entity<ChatWindow>, &mut VisualTestContext) {
     crate::support::install_test_globals(cx);
