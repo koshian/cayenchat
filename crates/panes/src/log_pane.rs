@@ -63,6 +63,20 @@ pub fn sync_snapshot(
     }
 }
 
+/// Reconcile live changes without retaining a second copy of the old logs.
+/// Only surviving sequences present in the batch can have changed height.
+pub fn sync_changes(
+    log: &mut LogList,
+    chat: &ChatState,
+    id: ConversationId,
+    changes: &std::collections::HashSet<(ConversationId, u64)>,
+) {
+    let lines = lines_of(chat, id);
+    log.sync_snapshot(&sequences(lines), |_, j| {
+        changes.contains(&(id, lines[j].sequence))
+    });
+}
+
 /// Decorations outside the cached viewport, e.g. keyboard focus, wallpaper
 /// and a spinner painted over a preview.
 pub struct LogFrame {

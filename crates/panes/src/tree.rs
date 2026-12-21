@@ -94,12 +94,12 @@ pub fn sync(list: &mut LogList<TreeKey>, rows: &[TreeRow]) {
 pub enum Item<'a> {
     Server {
         id: NetworkId,
-        label: &'a str,
+        label: std::borrow::Cow<'a, str>,
         status: Option<(&'a str, Rgba)>,
     },
     Channel {
         id: ConversationId,
-        name: &'a str,
+        name: std::borrow::Cow<'a, str>,
         unread: bool,
         dragging: bool,
         selection: Option<Rgba>,
@@ -156,7 +156,7 @@ impl<T: TreeSource> ChannelTreePane<T> {
     fn row(source: &mut T, index: usize, _: &mut Window, cx: &mut Context<T>) -> AnyElement {
         let (row, label) = match source.item(index, cx) {
             Some(Item::Server { id, label, status }) => {
-                let label = server_name(display::shown_line(label, source.name_limit()));
+                let label = server_name(display::shown_line(&label, source.name_limit()));
                 let row = server_row(id);
                 if let Some((text, color)) = status {
                     return row
@@ -181,7 +181,7 @@ impl<T: TreeSource> ChannelTreePane<T> {
                 selection,
             }) => (
                 channel_row(id, dragging, selection).on_click(source.on_channel(id, cx)),
-                channel_name(name, unread, source.name_limit()),
+                channel_name(&name, unread, source.name_limit()),
             ),
             Some(Item::Extra(element)) => return element,
             None => return div().into_any_element(),
@@ -281,7 +281,7 @@ mod tests {
             };
             Some(Item::Channel {
                 id: ConversationId(id),
-                name: "#room",
+                name: "#room".into(),
                 unread: false,
                 dragging: false,
                 selection: None,

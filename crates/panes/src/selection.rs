@@ -18,7 +18,13 @@ type SelectChannel = Rc<dyn Fn(ConversationId, &str, &mut gpui::App)>;
 
 /// Virtual rows and the selection action for a plain server/channel tree.
 pub struct ConversationTree {
-    data: ChatSelection,
+    // Keeping a strong owner between draws would force a copy of the
+    // entire chat history for each incoming change.
+    chat: std::rc::Weak<ChatState>,
+    selected: Option<ConversationId>,
+    scope: String,
+    muted: gpui::Rgba,
+    highlight: gpui::Rgba,
     tree: LogList<TreeKey>,
     select: SelectChannel,
 }
@@ -34,20 +40,28 @@ impl ConversationTree {
     ) -> Entity<Self> {
         if let Some(source) = tree {
             source.update(cx, |source, _| {
-                if source.data.scope != data.scope {
+                if source.scope != data.scope {
                     source.tree = LogList::new_top();
                 }
-                if source.data.scope != data.scope || !Rc::ptr_eq(&source.data.chat, &data.chat) {
+                if source.scope != data.scope || !source.chat.ptr_eq(&Rc::downgrade(&data.chat)) {
                     source.sync(data);
                 }
-                source.data = data.clone();
+                source.chat = Rc::downgrade(&data.chat);
+                source.scope.clone_from(&data.scope);
+                source.selected = data.selected;
+                source.muted = data.muted;
+                source.highlight = data.highlight;
             });
             return source.clone();
         }
         let host = cx.weak_entity();
         let source = cx.new(|_| {
             let mut source = Self {
-                data: data.clone(),
+                chat: Rc::downgrade(&data.chat),
+                scope: data.scope.clone(),
+                selected: data.selected,
+                muted: data.muted,
+                highlight: data.highlight,
                 tree: LogList::new_top(),
                 select: Rc::new(move |id, scope, cx| {
                     let _ = host.update(cx, |this, cx| select(this, id, scope, cx));
@@ -80,31 +94,32 @@ impl tree::TreeSource for ConversationTree {
         &self.tree
     }
     fn scope(&self) -> &str {
-        &self.data.scope
+        &self.scope
     }
     fn name_limit(&self) -> Option<usize> {
         Some(1024)
     }
 
     fn item(&self, index: usize, _: &mut Context<Self>) -> Option<tree::Item<'_>> {
+        let chat = self.chat.upgrade()?;
         match self.tree.key_at(index)? {
             TreeKey::Server(id) => {
                 let id = NetworkId(id);
-                let info = ConversationHeader::new(&self.data.chat, Selection::Server(id));
+                let info = ConversationHeader::new(&chat, Selection::Server(id));
                 Some(tree::Item::Server {
                     id,
-                    label: info.network_name(),
-                    status: Some((info.status_text(), self.data.muted)),
+                    label: info.network_name().to_owned().into(),
+                    status: Some((info.status_text(), self.muted)),
                 })
             }
             TreeKey::Channel(id) => {
                 let id = ConversationId(id);
                 Some(tree::Item::Channel {
                     id,
-                    name: &self.data.chat.conversation(id)?.name,
+                    name: chat.conversation(id)?.name.clone().into(),
                     unread: false,
                     dragging: false,
-                    selection: (self.data.selected == Some(id)).then_some(self.data.highlight),
+                    selection: (self.selected == Some(id)).then_some(self.highlight),
                 })
             }
             TreeKey::Group(_) | TreeKey::NewGroup => None,
@@ -117,7 +132,7 @@ impl tree::TreeSource for ConversationTree {
         _: &Context<Self>,
     ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static {
         // A new snapshot may already have arrived before the next frame.
-        let scope = self.data.scope.clone();
+        let scope = self.scope.clone();
         let select = self.select.clone();
         move |_, _, cx| select(id, &scope, cx)
     }

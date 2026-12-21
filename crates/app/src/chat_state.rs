@@ -14,7 +14,7 @@ use cayenchat_model::{
 /// Networks and conversations in display order, with their status and logs.
 /// This is an in-process model. Only explicitly public fields may be sent
 /// to a remote client.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ChatState {
     pub(super) networks: Vec<Network>,
     pub(super) conversations: Vec<Conversation>,
@@ -84,13 +84,13 @@ impl ChatState {
 
 /// Only a subscriber needs to distinguish unavailable details from empty
 /// lists. Keep the index with the values it describes, including during sync.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Received {
     positions: HashMap<NetworkId, usize>,
     conversations: HashMap<ConversationId, Detail>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Detail {
     index: usize,
     members: bool,

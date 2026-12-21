@@ -446,13 +446,13 @@ impl tree::TreeSource for ChannelTree {
             match (*self.data.rows.get(index)?, self.data.looks.get(index)?) {
                 (TreeRow::Server(id, _), RowLook::Server { label, .. }) => tree::Item::Server {
                     id,
-                    label,
+                    label: label.as_str().into(),
                     status: None,
                 },
                 (TreeRow::Channel(id, _), RowLook::Channel { name, unread, .. }) => {
                     tree::Item::Channel {
                         id,
-                        name,
+                        name: name.as_str().into(),
                         unread: *unread,
                         dragging: self.dragging_channel.is_some(),
                         selection: (self.data.selection == Some(Selection::Channel(id)))
