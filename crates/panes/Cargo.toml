@@ -10,3 +10,6 @@ license = "GPL-3.0-only"
 cayenchat-model.workspace = true
 cayenchat-ui-common.workspace = true
 gpui.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

@@ -3,17 +3,17 @@
 //! snapshots. Selection and pane positions stay local to this session.
 
 use cayenchat_app::{ChatState, ConnectionStatus};
-use cayenchat_model::{ConversationId, Member, Message, NetworkId, display};
+use cayenchat_model::{ConversationId, Message, NetworkId, display, names::NameRule};
 use cayenchat_panes::log::{
     LogColors, TimeColumn, message_row, message_text, sender_prefix, styled_log_text,
 };
-use cayenchat_panes::members::member_row;
+use cayenchat_panes::members::{MemberPane, Participants, conversation_participants};
 use cayenchat_panes::screen::{ChatScreen, Layout, side_pane};
 use cayenchat_panes::tree;
 use cayenchat_ui_common::log_list::LogList;
 use gpui::{
     AnyElement, Context, Div, IntoElement, ParentElement, Render, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled, Window, div, list, prelude::*, px, rgb, uniform_list,
+    StatefulInteractiveElement as _, Styled, Window, div, list, prelude::*, px, rgb,
 };
 use std::rc::Rc;
 
@@ -354,54 +354,13 @@ impl WebSession {
             .child("Read-only: messages cannot be sent from this page.")
     }
 
-    /// The selected conversation's members, when they are known.
-    fn members(&self) -> Option<&[Member]> {
+    fn members(&self) -> Participants<'_> {
         self.selected_conversation
             .filter(|id| !details_unavailable(&self.chat, *id))
-            .and_then(|id| self.chat.members(id))
-    }
-
-    /// The member list's heading. It has no count when the members are not
-    /// known, which is not the same as there being none.
-    fn members_heading(&self) -> String {
-        self.members().map_or_else(
-            || "Members".to_owned(),
-            |members| format!("Members: {}", members.len()),
-        )
-    }
-
-    fn members_pane(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let id = self.selected_conversation.map_or(0, |id| id.0);
-        // Each conversation of each ID scope keeps a scroll position of its own.
-        let list_id = SharedString::from(format!("members-{}-{id}", self.id_space));
-        let count = self.members().map_or(0, <[_]>::len);
-        side_pane("member-list-pane")
-            .debug_selector(|| "pane-members".into())
-            .child(
-                div()
-                    .px_2()
-                    .flex_none()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child(self.members_heading()),
-            )
-            .child(
-                uniform_list(
-                    list_id,
-                    count,
-                    cx.processor(|this, range: std::ops::Range<usize>, _, _| {
-                        let members = this.members().unwrap_or_default();
-                        range
-                            .filter_map(|index| {
-                                let member = members.get(index)?;
-                                Some(member_row(index, member, Some(256), None))
-                            })
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .flex_1()
-                .min_h_0(),
-            )
+            .and_then(|id| self.chat.conversation(id))
+            // The snapshot has the peer's name but no local nickname.
+            .map(|conversation| conversation_participants(NameRule::EXACT, conversation, None))
+            .unwrap_or_default()
     }
 
     fn tree_pane(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -466,13 +425,26 @@ impl Render for WebSession {
             Some(height),
             PANE_HEIGHT_MIN,
         );
+        // A scroll position belongs to one conversation in one host ID space.
+        let id = self.selected_conversation.map_or(0, |id| id.0);
+        let members = MemberPane {
+            id: SharedString::from(format!("members-{}-{id}", self.id_space)).into(),
+            heading: Some(("Members", rgb(MUTED))),
+            scroll: None,
+        }
+        .draw(
+            &self.members(),
+            cx.processor(|this, range, _, _| this.members().draw(range, Some(256))),
+        );
         ChatScreen {
             left: div().child(self.header(height / 3.)),
             right: div(),
             log: self.log_pane(layout.left_width(width)),
             input: self.input_pane().into_any_element(),
             combined: None,
-            members: self.members_pane(cx),
+            members: side_pane("member-list-pane")
+                .debug_selector(|| "pane-members".into())
+                .child(members),
             tree: self.tree_pane(cx),
         }
         .draw(
@@ -641,7 +613,7 @@ mod tests {
         ));
         assert_eq!(chat.selected_conversation, Some(ALPHA));
         assert!(details_unavailable(&chat.chat, ALPHA));
-        assert_eq!(chat.members_heading(), "Members");
+        assert_eq!(chat.members().heading("Members"), "Members");
     }
 
     #[test]

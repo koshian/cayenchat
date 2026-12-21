@@ -6,11 +6,10 @@
 //! reorder or re-prefix the list. It belongs to one channel: asking about
 //! another channel starts empty.
 
-use std::borrow::Cow;
-
-use cayenchat_irc_core::text::{nickname_key, same_nickname};
+use cayenchat_irc_core::text::nickname_key;
 use cayenchat_model::names::NameRule;
 use cayenchat_model::{ConversationId, Member};
+use cayenchat_panes::members::Participants;
 
 /// What a click on a row asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,61 +49,9 @@ impl Roster for Vec<Member> {
     }
 }
 
-/// What the member list shows: the roster with our own row moved to the top.
-/// The roster is borrowed as it is, so drawing never copies it; a row's
-/// index here is its position on screen.
-pub struct Participants<'a> {
-    rows: Cow<'a, [Member]>,
-    /// Index in `rows` of the row shown first, when it is not row 0.
-    first: Option<usize>,
-}
-
-impl<'a> Participants<'a> {
-    /// `rows` as they are.
-    pub fn plain(rows: Cow<'a, [Member]>) -> Self {
-        Self { rows, first: None }
-    }
-
-    /// `members` with our own entry (`own`, compared as IRC nicknames)
-    /// first and the others in their order. Unchanged when we
-    /// are not listed.
-    pub fn own_first(mapping: NameRule, members: &'a [Member], own: Option<&str>) -> Self {
-        let first = own.and_then(|own| {
-            members
-                .iter()
-                .position(|member| same_nickname(mapping, &member.nickname, own))
-        });
-        Self {
-            rows: Cow::Borrowed(members),
-            first: first.filter(|&at| at != 0),
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.rows.len()
-    }
-
-    pub fn get(&self, index: usize) -> Option<&Member> {
-        let at = match self.first {
-            Some(first) if index == 0 => first,
-            Some(first) if index <= first => index - 1,
-            _ => index,
-        };
-        self.rows.get(at)
-    }
-}
-
 impl Roster for Participants<'_> {
     fn entries(&self) -> impl Iterator<Item = &Member> {
-        let first = self.first.and_then(|at| self.rows.get(at));
-        let skipped = self.first;
-        first.into_iter().chain(
-            self.rows
-                .iter()
-                .enumerate()
-                .filter(move |(at, _)| Some(*at) != skipped)
-                .map(|(_, row)| row),
-        )
+        (0..self.len()).filter_map(|index| self.get(index))
     }
 }
 

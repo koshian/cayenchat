@@ -315,11 +315,15 @@ and translation controls. Browser links have no click handler. The browser
 uses the supplied byte ranges for links and highlights only if display
 sanitization left the text unchanged.
 
-Both hosts use `panes::members::member_row` inside a GPUI `UniformList`.
-Rank and name pass through `display::shown_line` and stay on one line,
-with space for a picture when supplied. The browser draws the received
-roster in order and keeps its 256-character display limit. Desktop supplies
-its local participant order, avatars, selection, tooltips and actions.
+Both hosts use `panes::members::MemberPane` and `conversation_participants`.
+The pane draws the visible range of a borrowed channel roster in a GPUI
+`UniformList`. When the host knows our nickname, our row comes first.
+A private conversation shows the peer and, when known and distinct, ourselves.
+The browser knows only the peer, so it shows the name without a total.
+An omitted roster also has no count. Rank and name pass through
+`display::shown_line` and stay on one line. The browser supplies the heading
+label and a 256-character limit. Desktop's `MemberList` still reads its
+window for avatars and appearance and adds selection, tooltips and actions.
 
 The channel tree uses `ChatState::server_channels` for the order of servers
 and their conversations. Desktop adds local groups and folding. Both use

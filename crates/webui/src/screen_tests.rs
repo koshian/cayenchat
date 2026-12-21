@@ -243,6 +243,23 @@ fn small_windows_keep_all_four_panes(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_private_conversation_shows_the_known_peer(cx: &mut TestAppContext) {
+    let mut host = host_state();
+    let id = ConversationId(3);
+    host.private_conversation_with_id(NetworkId(7), "bob", "Bob", id);
+    let body = get_snapshot(&mut host);
+    let (chat, cx) = cx.add_window_view(|_, _| WebSession::from_json(&body));
+    chat.update(cx, |chat, cx| {
+        assert!(chat.select_conversation(id));
+        assert_eq!(chat.members().get(0).unwrap().nickname, "Bob");
+        assert_eq!(chat.members().heading("Members"), "Members");
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("member-row-0").is_some());
+}
+
+#[gpui::test]
 fn members_that_were_not_sent_are_not_counted_as_none(cx: &mut TestAppContext) {
     // The snapshot carries the details of the first 16 conversations only.
     let network = NetworkId(7);
@@ -269,7 +286,9 @@ fn members_that_were_not_sent_are_not_counted_as_none(cx: &mut TestAppContext) {
             cx.notify();
         });
         cx.run_until_parked();
-        chat.read_with(cx, |chat, _| assert_eq!(chat.members_heading(), heading));
+        chat.read_with(cx, |chat, _| {
+            assert_eq!(chat.members().heading("Members"), heading)
+        });
     }
 }
 
