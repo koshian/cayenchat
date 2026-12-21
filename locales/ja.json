@@ -583,6 +583,8 @@
   "paste_dialog_send": "送信",
   "shorten_amazon_urls": "貼り付け時に長い Amazon 商品 URL を短縮する",
   "shorten_amazon_urls_hint": "メッセージ入力欄に長い Amazon 商品リンクだけを貼り付けたとき、https://<元の Amazon サイト>/dp/<ASIN> に変えて入力します。取り消し 1 回で長いリンクに戻ります。文章を含む貼り付け、バリエーション・出品者・アフィリエイトを指しうるリンク、amzn.to などの短縮リンクは、そのまま貼り付けます。",
+  "detailed_ctcp_version": "CTCP VERSION で詳細なバージョン情報を返す",
+  "detailed_ctcp_version_hint": "CTCP VERSION で問い合わせた相手に、バージョンに加えて OS 名、アプリの対象 CPU の種類、ビルド種別（release / debug）、コミット、CI ビルド番号を自動で公開します。OFF ではアプリ名とバージョンだけを返します。",
   "unread_log_position": "未読チャンネルを開いたときのログ位置",
   "unread_log_position_previous": "前回の位置",
   "unread_log_position_latest": "最新発言",

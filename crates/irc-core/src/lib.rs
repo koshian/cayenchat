@@ -2376,6 +2376,8 @@ pub struct Connection {
     closed: Option<Mutex<std_mpsc::Receiver<()>>>,
     /// Whether IRC lines are recorded after registration.
     transcript: Arc<AtomicBool>,
+    /// Whether the CTCP VERSION reply names the build.
+    detailed_version: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for Connection {
@@ -2416,6 +2418,8 @@ impl Connection {
         let (alive, closed) = std_mpsc::channel::<()>();
         let transcript = Arc::new(AtomicBool::new(false));
         let worker_transcript = transcript.clone();
+        let detailed_version = Arc::new(AtomicBool::new(false));
+        let worker_detailed_version = detailed_version.clone();
         thread::Builder::new()
             .name("cayenchat-irc".into())
             .spawn(move || {
@@ -2437,6 +2441,7 @@ impl Connection {
                             worker_relay_prefix,
                             worker_transcript,
                             worker_charsets,
+                            worker_detailed_version,
                         )),
                         Err(error) => {
                             let _ = event_tx.blocking_send(Event::Connection(
@@ -2469,6 +2474,7 @@ impl Connection {
             relay_prefix,
             closed: Some(Mutex::new(closed)),
             transcript,
+            detailed_version,
         })
     }
 
@@ -2500,6 +2506,13 @@ impl Connection {
     /// costs work on each message that only the debug transcript reads.
     pub fn set_transcript(&self, on: bool) {
         self.transcript.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether CTCP VERSION answers name the OS, CPU type, build kind,
+    /// commit and CI build number besides the client version. Off by default;
+    /// hosts set it from the user's saved choice.
+    pub fn set_detailed_version(&self, on: bool) {
+        self.detailed_version.store(on, Ordering::Relaxed);
     }
 
     /// Moves the event stream out; afterwards `try_recv` returns `None` and
@@ -2983,6 +2996,7 @@ async fn run(
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicBool::new(true)),
         Arc::new(ChannelCharsets::new(&config_encodings).expect("valid channel encodings")),
+        Arc::default(),
     )
     .await
 }
@@ -2998,6 +3012,7 @@ async fn run_cancellable(
     relay_prefix: Arc<AtomicUsize>,
     transcript: Arc<AtomicBool>,
     charsets: Arc<ChannelCharsets>,
+    detailed_version: Arc<AtomicBool>,
 ) {
     let started = Instant::now();
     let transcript = Transcript {
@@ -3072,7 +3087,8 @@ async fn run_cancellable(
             config.peer_avatar_cache.clone(),
         )
     });
-    let ctcp = ctcp::CtcpReplies::new(config.ircv3.peer_avatars, &config.host);
+    let mut ctcp = ctcp::CtcpReplies::new(config.ircv3.peer_avatars, &config.host);
+    ctcp.detailed_version = detailed_version;
     let mut negotiation = cap::CapNegotiation::new(
         config.ircv3,
         config.sasl,

@@ -41,6 +41,7 @@ impl SettingsWindow {
                         || current.always_on_top == defaults.always_on_top)
                     && current.confirm_quit == defaults.confirm_quit
                     && current.shorten_amazon_urls == defaults.shorten_amazon_urls
+                    && current.detailed_ctcp_version == defaults.detailed_ctcp_version
                     && current.confirm_multiline_paste == defaults.confirm_multiline_paste
                     && current.confirm_server_dblclick_disconnect
                         == defaults.confirm_server_dblclick_disconnect
@@ -115,6 +116,7 @@ impl SettingsWindow {
                 }
                 values.confirm_quit = defaults.confirm_quit;
                 values.shorten_amazon_urls = defaults.shorten_amazon_urls;
+                values.detailed_ctcp_version = defaults.detailed_ctcp_version;
                 values.confirm_multiline_paste = defaults.confirm_multiline_paste;
                 values.confirm_server_dblclick_disconnect =
                     defaults.confirm_server_dblclick_disconnect;
@@ -483,6 +485,7 @@ mod tests {
                 }
                 values.confirm_quit = !values.confirm_quit;
                 values.shorten_amazon_urls = !values.shorten_amazon_urls;
+                values.detailed_ctcp_version = !values.detailed_ctcp_version;
                 values.confirm_multiline_paste = !values.confirm_multiline_paste;
                 values.confirm_server_dblclick_disconnect =
                     !values.confirm_server_dblclick_disconnect;

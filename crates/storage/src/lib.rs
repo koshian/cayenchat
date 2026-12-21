@@ -2485,6 +2485,11 @@ pub struct Settings {
     /// puts on the wire; the draft keeps what was typed. On by default, also
     /// for files saved before it existed.
     pub shorten_amazon_urls: bool,
+    /// Name the OS, CPU type, build kind, commit and CI build number in the
+    /// CTCP VERSION reply, which anyone who asks gets. Off by default, also
+    /// for files saved before it existed (added after version 15 without a
+    /// version change).
+    pub detailed_ctcp_version: bool,
     /// Ask before a multi-line text pasted into a message draft goes in
     /// (the paste dialog, #605). Off by default: lines are joined with
     /// spaces. Also off for files saved before it existed.
@@ -2553,6 +2558,7 @@ impl Default for Settings {
             always_on_top: false,
             confirm_quit: false,
             shorten_amazon_urls: true,
+            detailed_ctcp_version: false,
             confirm_multiline_paste: false,
             confirm_server_dblclick_disconnect: true,
             confirm_channel_dblclick_part: true,
@@ -5739,6 +5745,20 @@ mod tests {
         let loaded = load_from(&path).unwrap().unwrap();
         assert!(!loaded.confirm_server_dblclick_disconnect);
         assert!(loaded.confirm_channel_dblclick_part);
+    }
+
+    #[test]
+    fn detailed_ctcp_version_is_off_until_switched_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(&path, r#"{"version":15,"selected_server":"","servers":[]}"#).unwrap();
+        let mut settings = load_from(&path).unwrap().unwrap();
+        assert!(!settings.detailed_ctcp_version, "absent reads as off");
+        for on in [true, false] {
+            settings.detailed_ctcp_version = on;
+            save_to(&path, &settings).unwrap();
+            assert_eq!(load_from(&path).unwrap().unwrap().detailed_ctcp_version, on);
+        }
     }
 
     #[test]
