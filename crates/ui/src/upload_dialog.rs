@@ -21,13 +21,13 @@ use cayenchat_model::{
     display,
 };
 use cayenchat_storage::{MIN_UPLOAD_JPEG_QUALITY, UPLOAD_JPEG_QUALITY_STEP, UPLOAD_LONG_EDGES};
-use cayenchat_upload::{ExternalUploader, FileHostCredential};
+use cayenchat_upload::{ExternalUploader, FileHostCredential, ImageMetadata};
 use gpui::{prelude::*, *};
 use gpui_component::select::{Select, SelectEvent, SelectState};
 
 use crate::{
     ChatWindow, FindInLog, FocusNextField, FocusPreviousField, button_order, dialog, heic,
-    image_upload::{self, FileHostUpload, Preview},
+    image_upload::{self, FileHostUpload, Preview, Ready},
     localization::Key,
     settings_theme, theme,
 };
@@ -56,7 +56,7 @@ pub(crate) struct UploadDialog {
     /// The dimensions and length of what was made for `options`.
     pub(crate) made: Option<(Option<(u32, u32)>, usize)>,
     /// What Upload sends, or why nothing can be; `None` while converting.
-    pub(crate) ready: Option<Result<Outgoing, UploadFailure>>,
+    pub(crate) ready: Option<Result<Ready, UploadFailure>>,
     /// The running conversion. Closing the dialog drops it with its result.
     converting: Option<Task<()>>,
     cancel: FocusHandle,
@@ -131,7 +131,7 @@ impl ChatWindow {
         let (made, ready) = match &attachment {
             Outgoing::File(file) => (
                 Some((None, usize::try_from(file.len).unwrap_or(usize::MAX))),
-                Some(Ok(attachment.clone())),
+                Some(Ok(Ready::File(file.clone()))),
             ),
             Outgoing::Image(_) => (None, None),
         };
@@ -208,14 +208,16 @@ impl ChatWindow {
         let uploader = dialog.uploader.clone();
         let options = dialog.options;
         let strip_metadata = dialog.strip_metadata;
+        // FILEHOST takes the picture at its own size; only there is keeping
+        // the metadata a choice.
+        let resize = dialog.filehost.is_none().then_some(options);
+        let metadata = if strip_metadata {
+            ImageMetadata::Remove
+        } else {
+            ImageMetadata::Keep
+        };
         let converted = cx.background_spawn(async move {
-            image_upload::preview_with_metadata_policy(
-                &*uploader,
-                attachment,
-                options,
-                strip_metadata,
-                heic::to_jpeg,
-            )
+            image_upload::preview(&*uploader, attachment, resize, metadata, heic::to_jpeg)
         });
         dialog.converting = Some(cx.spawn(async move |this, cx| {
             let preview = converted.await;
@@ -243,7 +245,7 @@ impl ChatWindow {
             return;
         }
         dialog.made = preview.made;
-        dialog.ready = Some(preview.ready.map(Outgoing::Image));
+        dialog.ready = Some(preview.ready.map(Ready::Image));
         cx.notify();
     }
 
@@ -305,7 +307,7 @@ impl ChatWindow {
         &mut self,
         filehost: FileHostUpload,
         credential: Option<Result<Option<FileHostCredential>, String>>,
-        prepared: Outgoing,
+        prepared: Ready,
         attachment: Outgoing,
         target: cayenchat_app::Selection,
         window: &mut Window,

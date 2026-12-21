@@ -2206,8 +2206,10 @@ mod avatar_editor_upload_tests {
                 assert!(!encoded.bytes.is_empty());
                 // The scripted host takes 64 bytes at most; the encoded
                 // picture is checked above, a small stand-in is sent.
-                let attachment =
-                    Attachment::avatar(b"\x89PNG\r\n\x1a\nxx".to_vec(), editor.source_kind);
+                let stand_in = b"\x89PNG\r\n\x1a\n\
+                    \0\0\0\x0dIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0\0\0\0\0\
+                    \0\0\0\0IEND\0\0\0\0";
+                let attachment = Attachment::avatar(stand_in.to_vec(), editor.source_kind);
                 let readiness = UploaderReadiness::Ready {
                     provider: "Fake Host".into(),
                 };
