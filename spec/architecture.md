@@ -232,12 +232,17 @@ startup profiles, a network's public name, the history a reconnect resumes,
 rosters superseded within a batch and quitting. The WebUI settings start the
 listener through `webui_server::Server::start`.
 
-The daemon hands `webui-server` the browser screen's files (`index.html` and
-the wasm-bindgen output under `pkg/`), read once. Only those fixed paths exist,
-under the same Host/Origin and GET-only rules as the API, and their connections
-close after the response. The desktop passes none and serves the API alone.
-`scripts/headless/package.sh` builds the daemon and those files into the
-distributed layout; `HEADLESS.md` is the user's guide.
+Both packages supply the same browser files to `webui-server`. Only the fixed
+paths for `index.html` at `/` and the wasm-bindgen output under `/pkg/` exist,
+under the same Host/Origin and GET-only rules as the API. Connections for
+these files close after the response.
+
+When enabled, the desktop reads the files once in the background. A settings
+change invalidates an outstanding load. The settings page opens the running
+listener's root URL in the default browser. With no usable files (e.g. a
+plain Cargo build), the desktop serves the API and shows the snapshot URL
+without the browser button. The daemon requires the files when enabled and
+also accepts an explicit directory (see [Headless operation](../HEADLESS.md)).
 
 ### Local read-only WebUI HTTP service (#1570)
 
@@ -398,8 +403,8 @@ The WebUI runs in a browser on the same machine as the CayenChat desktop host;
 the desktop host runs on macOS, Windows and Linux, and the headless one is
 distributed for Linux. A browser needs WebAssembly,
 WebGL2 and streaming Fetch support, and must reach the host through the same origin.
-The checked browser path is Chrome for Testing 155 on Linux under Xvfb; other
-browser and OS combinations have not been validated. The host may also be the
+Chrome for Testing 155 and Firefox ESR have been checked on Linux under Xvfb.
+The host may also be the
 headless daemon above. The WebUI does not send
 messages or IRC commands or expose settings.
 Its browser selection and scroll position are local and do not control the

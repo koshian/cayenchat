@@ -84,6 +84,12 @@ Where the chooser cannot be opened, a dialog to type the path opens instead. A b
 - **Avatars through Tiarra, or on ISO-2022-JP servers (peer avatars).** KVIrc's mark for "has an avatar" cannot survive ISO-2022-JP, so on those servers CayenChat adds an invisible mark (control codes that other clients do not display) to the start of the real name instead, from the next connection. There is no switch for it. CayenChat clients that see the mark ask you for your avatar; KVIrc does not recognize it.
   Through a bouncer (Tiarra, soju and so on), on a server of any encoding, the mark CayenChat adds (KVIrc's on UTF-8 and similar, the invisible one on ISO-2022-JP) does not reach the server, because the bouncer sends its own real name for that network. Write a mark that fits the network's encoding in the bouncer's real name for it. See [Bouncer setup](https://github.com/koshian/cayenchat/wiki/Bouncer-setup) on the wiki for how. See [D025](spec/decisions.md) and [D057](spec/decisions.md).
 
+## WebUI
+
+In a desktop package, go to **Settings → Experimental → WebUI**, turn on **Enable the local WebUI** and click **Open in browser**. You can read conversations on your current connections. Sending messages and changing settings are disabled. No separate daemon is needed.
+
+The WebUI is off by default. When enabled it listens on `127.0.0.1` without authentication. Other users and programs on the same computer that can reach the port can also read conversations.
+
 ## Headless operation
 
 `cayenchatd` runs CayenChat without a desktop, keeps the conversation logs and serves the read-only WebUI (for a NAS or VPS). See [Headless operation](HEADLESS.md).

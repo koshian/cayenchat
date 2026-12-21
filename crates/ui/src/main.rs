@@ -1131,10 +1131,6 @@ impl ChatWindow {
         self.webui.apply(settings, cx);
     }
 
-    pub(crate) fn webui_status(&self) -> Option<Result<String, String>> {
-        self.webui.status()
-    }
-
     fn with_settings(
         saved: Settings,
         feedback: Option<String>,

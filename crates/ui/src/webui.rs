@@ -5,11 +5,24 @@
 use cayenchat_runtime::host::public_name;
 use cayenchat_storage::Experimental;
 use cayenchat_webui_server::{
-    Batch, EventRequests, Server, SnapshotRequests, UPDATE_INTERVAL, capture, poll, subscribe,
+    Assets, Batch, EventRequests, Server, SnapshotRequests, UPDATE_INTERVAL, capture, poll,
+    subscribe,
 };
 use gpui::{AppContext as _, Context, Task};
 
 use crate::ChatWindow;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Status {
+    #[default]
+    Disabled,
+    Starting,
+    Listening {
+        address: std::net::SocketAddr,
+        screen: bool,
+    },
+    Failed,
+}
 
 /// The listener the settings ask for and how it fares. Settings and the
 /// listener's own failure both end up in [`WebuiService::status`].
@@ -18,7 +31,7 @@ pub(crate) struct WebuiService {
     /// The settings the listener was last applied for.
     applied: Option<(bool, u16, String)>,
     server: Option<Server>,
-    error: Option<String>,
+    pub(crate) status: Status,
     /// Answers the server's snapshot requests, and waits for its failure.
     /// Both end with the server, so they are replaced with it.
     tasks: Vec<Task<()>>,
@@ -42,27 +55,47 @@ impl WebuiService {
         self.applied = Some(config);
         self.generation = self.generation.wrapping_add(1);
         self.server = None;
-        self.error = None;
+        self.status = Status::Disabled;
         self.tasks.clear();
         if settings.webui_enabled {
-            match self.start(settings, cx) {
-                Ok(()) => {}
-                Err(error) => {
-                    log::warn!("WebUI HTTP service could not start: {error}");
-                    self.error = Some(error);
-                }
-            }
+            self.status = Status::Starting;
+            let generation = self.generation;
+            // Reading the wasm file can take time. Keep it off the UI thread.
+            let load = cx.background_spawn(async {
+                Assets::installed_directory().and_then(|dir| {
+                    Assets::load(&dir)
+                        .inspect_err(|error| log::warn!("WebUI files unavailable: {error}"))
+                        .ok()
+                })
+            });
+            self.tasks.push(cx.spawn(async move |chat, cx| {
+                let assets = load.await;
+                let _ = chat.update(cx, |chat, cx| {
+                    if chat.webui.generation == generation {
+                        if let Err(error) = chat.webui.start(assets, cx) {
+                            log::warn!("WebUI HTTP service could not start: {error}");
+                            chat.webui.status = Status::Failed;
+                        }
+                        cx.notify();
+                    }
+                });
+            }));
         }
         cx.notify();
     }
 
     fn start(
         &mut self,
-        settings: &Experimental,
+        assets: Option<Assets>,
         cx: &mut Context<ChatWindow>,
     ) -> Result<(), String> {
-        let (mut server, requests, event_requests) =
-            Server::start(settings.webui_port, &settings.webui_proxy_origins, None)?;
+        let (_, port, origins) = self.applied.as_ref().expect("settings applied");
+        let screen = assets.is_some();
+        let (mut server, requests, event_requests) = Server::start(*port, origins, assets)?;
+        self.status = Status::Listening {
+            address: server.address(),
+            screen,
+        };
         if let Some(failure) = server.take_failure_receiver() {
             let generation = self.generation;
             self.tasks.push(cx.spawn(async move |chat, cx| {
@@ -72,7 +105,8 @@ impl WebuiService {
                         if webui.generation == generation && webui.server.is_some() {
                             webui.server = None;
                             webui.tasks.clear();
-                            webui.error = Some(error);
+                            log::warn!("WebUI HTTP service stopped: {error}");
+                            webui.status = Status::Failed;
                             cx.notify();
                         }
                     });
@@ -83,22 +117,6 @@ impl WebuiService {
         self.tasks.push(serve_events(event_requests, cx));
         self.server = Some(server);
         Ok(())
-    }
-
-    /// The address it serves, or why it does not; `None` when it is off.
-    pub(crate) fn status(&self) -> Option<Result<String, String>> {
-        if !self
-            .applied
-            .as_ref()
-            .is_some_and(|(enabled, _, _)| *enabled)
-        {
-            return None;
-        }
-        match (&self.server, &self.error) {
-            (Some(server), _) => Some(Ok(format!("http://{}/api/snapshot", server.address()))),
-            (_, Some(error)) => Some(Err(error.clone())),
-            _ => Some(Err("HTTP listener is unavailable".into())),
-        }
     }
 }
 
@@ -200,4 +218,36 @@ fn serve_events(mut requests: EventRequests, cx: &mut Context<ChatWindow>) -> Ta
             .detach();
         }
     })
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn disabling_while_loading_prevents_a_late_start(cx: &mut gpui::TestAppContext) {
+    crate::support::install_test_globals(cx);
+    let mut settings = crate::settings_with_channels("#test");
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    let config = &mut settings.experimental;
+    config.webui_port = 0; // A late start would report an error.
+    chat.update(cx, |chat, cx| {
+        assert_eq!(chat.webui.status, Status::Disabled);
+        config.webui_enabled = true;
+        chat.apply_webui_settings(config, cx);
+        assert_eq!(chat.webui.status, Status::Starting);
+        config.webui_enabled = false;
+        chat.apply_webui_settings(config, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        chat.read_with(cx, |chat, _| chat.webui.status),
+        Status::Disabled
+    );
+    config.webui_enabled = true;
+    chat.update(cx, |chat, cx| chat.apply_webui_settings(config, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        chat.read_with(cx, |chat, _| chat.webui.status),
+        Status::Failed
+    );
 }
