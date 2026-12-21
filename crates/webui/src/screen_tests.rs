@@ -4,7 +4,8 @@
 
 use super::*;
 use cayenchat_app::{
-    AppState, Kind, MessageMeta, NetworkConfig, Selection, Unread, stream::SubscriptionId,
+    AppState, Kind, MessageMeta, NetworkConfig, Selection, Unread,
+    stream::{Change, Item, SubscriptionId, Value, wire},
 };
 use cayenchat_model::Member;
 use cayenchat_panes::header::ConversationHeader;
@@ -562,7 +563,7 @@ impl Live {
             .unwrap();
         write!(
             socket,
-            "GET /api/events{query} HTTP/1.1\r\nHost: {address}\r\n\r\n"
+            "GET /api/events{query} HTTP/1.0\r\nHost: {address}\r\n\r\n"
         )
         .unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -575,27 +576,32 @@ impl Live {
             subscription,
             items
         })));
+        let feed = request.respond(true);
+        let mut stream = BufReader::new(socket);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert_ne!(stream.read_line(&mut headers).unwrap(), 0);
+        }
+        assert!(headers.contains("200 OK"));
+        assert!(headers.contains("application/octet-stream"));
         Self {
             _server: server,
-            stream: BufReader::new(socket),
-            feed: request.respond(true),
+            stream,
+            feed,
             subscription,
             runtime,
         }
     }
 
-    fn event(&mut self) -> String {
-        loop {
-            let mut line = String::new();
-            assert_ne!(self.stream.read_line(&mut line).unwrap(), 0);
-            if let Some(json) = line.strip_prefix("data: ") {
-                return json.trim_end().to_owned();
-            }
-        }
+    fn event(&mut self) -> Vec<u8> {
+        let mut len = [0; 4];
+        self.stream.read_exact(&mut len).unwrap();
+        let mut bytes = vec![0; u32::from_be_bytes(len) as usize];
+        self.stream.read_exact(&mut bytes).unwrap();
+        bytes
     }
 
-    /// The event for what changed on the host since the last one.
-    fn next(&mut self, state: &mut AppState) -> String {
+    fn next(&mut self, state: &mut AppState) -> Vec<u8> {
         let items = poll(state, self.subscription, |_| "Example".into()).unwrap();
         let batch = Batch {
             subscription: self.subscription,
@@ -604,6 +610,22 @@ impl Live {
         assert!(self.runtime.block_on(self.feed.send(batch)));
         self.event()
     }
+}
+
+fn deliver(
+    chat: &gpui::Entity<WebSession>,
+    cx: &mut VisualTestContext,
+    bytes: &[u8],
+    reconnect: bool,
+) {
+    chat.update(cx, |view, cx| {
+        if reconnect {
+            view.sync = ChatStateSync::default();
+        }
+        assert!(view.receive(bytes));
+        cx.notify();
+    });
+    cx.run_until_parked();
 }
 
 fn say(state: &mut AppState, text: &str) {
@@ -654,17 +676,127 @@ fn top(chat: &gpui::Entity<WebSession>, cx: &mut VisualTestContext) -> (usize, u
     })
 }
 
+#[test]
+fn a_partial_sync_and_a_corrupt_change_never_replace_the_visible_log() {
+    let mut host = host_state();
+    let mut view = WebSession::from_json(&get_snapshot(&mut host));
+    say(&mut host, "after reconnect");
+    let id = subscribe(&mut host, None).unwrap();
+    let mut items = poll(&mut host, id, |_| "Example".into()).unwrap();
+    let end = items.pop().unwrap();
+    let mut bytes = Vec::new();
+    for item in items {
+        wire::append(&item, &mut bytes).unwrap();
+    }
+    assert!(view.receive(&bytes));
+    assert_eq!(lines_of(&view.chat, ALPHA).len(), 1);
+    bytes.clear();
+    wire::append(&end, &mut bytes).unwrap();
+    assert!(view.receive(&bytes));
+    assert_eq!(lines_of(&view.chat, ALPHA).len(), 2);
+
+    say(&mut host, "must not appear");
+    bytes.clear();
+    for item in poll(&mut host, id, |_| "Example".into()).unwrap() {
+        wire::append(&item, &mut bytes).unwrap();
+    }
+    assert!(!bytes.is_empty());
+    bytes.push(0xff);
+    assert!(!view.receive(&bytes));
+    assert_eq!(lines_of(&view.chat, ALPHA).len(), 2);
+}
+
+fn frame<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for item in items {
+        wire::append(item, &mut bytes).unwrap();
+    }
+    bytes
+}
+
+#[test]
+fn a_broken_sync_or_replacement_changes_nothing() {
+    let mut host = host_state();
+    let mut view = WebSession::from_json("");
+    let id = subscribe(&mut host, None).unwrap();
+    let sync = poll(&mut host, id, |_| "Example".into()).unwrap();
+    assert!(view.receive(&frame(&sync)));
+    assert!(view.select_conversation(BETA));
+    let query = view.stream_query();
+    assert!(query.contains("&resume="), "{query}");
+
+    let find = |wanted: fn(&Value) -> bool| {
+        sync.iter()
+            .position(|item| matches!(item, Item::Value(value) if wanted(value)))
+            .unwrap()
+    };
+    let network = find(|value| matches!(value, Value::Network(_)));
+    let conversation = find(|value| matches!(value, Value::Conversation(_)));
+    let members = find(|value| matches!(value, Value::Members { .. }));
+    let lines = find(|value| matches!(value, Value::Lines { .. }));
+    let mut broken = Vec::new();
+    // No network for the conversations; a detail without the other.
+    for missing in [network, conversation, members, lines] {
+        let mut items = sync.clone();
+        items.remove(missing);
+        broken.push(frame(&items));
+    }
+    for repeated in [network, conversation, members, lines] {
+        let mut items = sync.clone();
+        items.insert(repeated, items[repeated].clone());
+        broken.push(frame(&items));
+    }
+    // `End` declares five elements and holds four.
+    let mut short = frame(&sync[..1]);
+    short.extend_from_slice(b"\xa1\x63End\x85\x00\x00\x00\x01");
+    broken.push(short);
+
+    for (case, bytes) in broken.iter().enumerate() {
+        // As a reconnect does: the sync may also arrive in parts.
+        view.sync = ChatStateSync::default();
+        assert!(!view.receive(bytes), "case {case}");
+        assert_eq!(view.selected_conversation, Some(BETA), "case {case}");
+        assert_eq!(view.chat.conversations().len(), 2, "case {case}");
+        assert_eq!(view.stream_query(), query, "case {case}");
+    }
+
+    // A replacement holding a line outside the range it replaces.
+    view.sync = ChatStateSync::default();
+    let id = subscribe(&mut host, None).unwrap();
+    let sync = poll(&mut host, id, |_| "Example".into()).unwrap();
+    assert!(view.receive(&frame(&sync)));
+    say(&mut host, "outside");
+    let mut changes = poll(&mut host, id, |_| "Example".into()).unwrap();
+    let replaced = changes
+        .iter_mut()
+        .find_map(|item| match item {
+            Item::Change(Change::Lines { from, to, .. }) => Some((from, to)),
+            _ => None,
+        })
+        .unwrap();
+    *replaced.1 = *replaced.0;
+    let before = lines_of(&view.chat, ALPHA).len();
+    assert!(!view.receive(&frame(&changes)));
+    assert_eq!(lines_of(&view.chat, ALPHA).len(), before);
+}
+
 #[gpui::test]
 fn the_live_stream_and_the_snapshot_give_the_same_view(cx: &mut TestAppContext) {
     let mut host = host_state();
     let mut live = Live::connect(&mut host);
-    let first = live.event();
-    assert_eq!(first, get_snapshot(&mut host));
-    let (chat, cx) = show(cx, &first);
+    let (chat, cx) = cx.add_window_view(|_, _| WebSession::new());
+    deliver(&chat, cx, &live.event(), true);
+    let snapshot = WebSession::from_json(&get_snapshot(&mut host));
+    chat.read_with(cx, |chat, _| {
+        assert_eq!(chat.id_space, snapshot.id_space);
+        assert_eq!(chat.chat.members(ALPHA), snapshot.chat.members(ALPHA));
+        assert_eq!(chat.chat.resume_points(), snapshot.chat.resume_points());
+        // No live tree or row callback retains history across frames.
+        assert_eq!(Rc::strong_count(&chat.chat), 1);
+    });
     say(&mut host, "one more");
     let event = live.next(&mut host);
-    assert_eq!(event, get_snapshot(&mut host));
-    update(&chat, cx, &event);
+    deliver(&chat, cx, &event, false);
     chat.read_with(cx, |chat, _| {
         assert_eq!(lines_of(&chat.chat, ALPHA).len(), 2);
     });
@@ -674,7 +806,8 @@ fn the_live_stream_and_the_snapshot_give_the_same_view(cx: &mut TestAppContext) 
 fn live_reordering_moves_rows_without_changing_the_selected_conversation(cx: &mut TestAppContext) {
     let mut host = host_state();
     let mut live = Live::connect(&mut host);
-    let (chat, cx) = show(cx, &live.event());
+    let (chat, cx) = cx.add_window_view(|_, _| WebSession::new());
+    deliver(&chat, cx, &live.event(), true);
     assert!(bounds(cx, "conversation-1").top() < bounds(cx, "conversation-2").top());
     let selection = host.selection();
     assert_eq!(
@@ -682,8 +815,7 @@ fn live_reordering_moves_rows_without_changing_the_selected_conversation(cx: &mu
         Some(NetworkId(7))
     );
     let event = live.next(&mut host);
-    assert_eq!(event, get_snapshot(&mut host));
-    update(&chat, cx, &event);
+    deliver(&chat, cx, &event, false);
     let beta = bounds(cx, "conversation-2");
     assert!(beta.top() < bounds(cx, "conversation-1").top());
     chat.read_with(cx, |chat, _| {
@@ -844,13 +976,13 @@ fn a_restarted_host_inherits_nothing_by_number(cx: &mut TestAppContext) {
     chat.update(cx, |chat, _| assert!(chat.select_conversation(BETA)));
     // Reconnecting to the same host keeps the choice and the place.
     let mut live = Live::connect(&mut host);
-    update(&chat, cx, &live.event());
+    deliver(&chat, cx, &live.event(), true);
     chat.read_with(cx, |chat, _| {
         assert_eq!(chat.selected_conversation, Some(BETA));
     });
     chat.update(cx, |chat, _| assert!(chat.select_conversation(ALPHA)));
     read_at(&chat, cx, 40);
-    update(&chat, cx, &Live::connect(&mut host).event());
+    deliver(&chat, cx, &Live::connect(&mut host).event(), true);
     assert_eq!(top(&chat, cx).0, 40);
 
     // The same IDs and sequences in another host are other things.
@@ -922,7 +1054,7 @@ fn reconnect(
 ) -> Live {
     let query = chat.update(cx, |chat, _| chat.stream_query());
     let mut live = Live::open(host, &query);
-    update(chat, cx, &live.event());
+    deliver(chat, cx, &live.event(), true);
     live
 }
 
@@ -954,7 +1086,7 @@ fn a_reconnect_reports_lines_lost_after_the_last_one_received(cx: &mut TestAppCo
     for n in 0..10 {
         say(&mut host, &format!("live {n}"));
     }
-    update(&chat, cx, &live.next(&mut host));
+    deliver(&chat, cx, &live.next(&mut host), false);
     drop(live);
 
     // As many new lines as a sync holds: none is lost.

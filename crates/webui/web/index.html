@@ -11,41 +11,60 @@
   </head>
   <body>
     <script type="module">
-      import init, { start, update, set_live, stream_query } from "./pkg/cayenchat_webui.js";
+      import init, { start, update, stream_error, set_live, stream_query } from "./pkg/cayenchat_webui.js";
       await init();
 
-      // Live updates: every event carries all current values. The query names
-      // the selected conversation and where the held logs end, so every
-      // connection is opened here with a fresh one: the browser's own
-      // reconnect would repeat the old address.
-      let events;
+      let current;
       let retry;
-      function follow(query = stream_query()) {
+      // Frames can span arbitrary HTTP chunks. Only Rust reads the payload.
+      async function follow(query = stream_query()) {
         clearTimeout(retry);
-        // A closed EventSource delivers nothing more, so an older stream
-        // cannot overwrite the values of a newer one.
-        events?.close();
-        events = new EventSource("/api/events" + query);
-        events.addEventListener("snapshot", (event) => update(event.data));
-        events.onopen = () => set_live(true);
-        events.onerror = () => {
+        current?.abort();
+        const request = current = new AbortController();
+        const { signal } = request;
+        try {
+          const response = await fetch("/api/events" + query, { signal, cache: "no-store" });
+          if (signal.aborted) return;
+          if (!response.ok) throw new Error("Stream unavailable");
+          set_live(true);
+          const reader = response.body.getReader();
+          let rest = new Uint8Array();
+          async function read(length) {
+            const result = new Uint8Array(length);
+            for (let offset = 0; offset < length;) {
+              if (!rest.length) {
+                const { value, done } = await reader.read();
+                if (done || signal.aborted) throw new Error("Stream ended");
+                rest = value;
+              }
+              const n = Math.min(length - offset, rest.length);
+              result.set(rest.subarray(0, n), offset);
+              rest = rest.subarray(n);
+              offset += n;
+            }
+            return result;
+          }
+          while (!signal.aborted) {
+            const length = new DataView((await read(4)).buffer).getUint32(0);
+            if (signal.aborted) return;
+            if (!length) continue;
+            const bytes = length <= 8 * 1024 * 1024 ? await read(length) : null;
+            if (signal.aborted) return;
+            if (!bytes || !update(bytes)) {
+              request.abort();
+              stream_error();
+              return;
+            }
+          }
+        } catch {
+          if (signal.aborted) return;
+          request.abort();
           set_live(false);
-          events.close();
-          clearTimeout(retry);
           retry = setTimeout(() => follow(), 3000);
-        };
+        }
       }
-      // Called when the selected conversation came without members and lines.
-      // The query is passed in: the caller cannot be asked for it meanwhile.
       window.cayenchatFollow = follow;
-
-      try {
-        const response = await fetch("/api/snapshot", { cache: "no-store" });
-        start(response.ok ? await response.text() : "");
-      } catch {
-        start("");
-      }
-      follow();
+      start();
     </script>
   </body>
 </html>

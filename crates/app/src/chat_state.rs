@@ -14,7 +14,7 @@ use cayenchat_model::{
 /// Networks and conversations in display order, with their status and logs.
 /// This is an in-process model. Only explicitly public fields may be sent
 /// to a remote client.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ChatState {
     pub(super) networks: Vec<Network>,
     pub(super) conversations: Vec<Conversation>,
@@ -84,13 +84,13 @@ impl ChatState {
 
 /// Only a subscriber needs to distinguish unavailable details from empty
 /// lists. Keep the index with the values it describes, including during sync.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Received {
     positions: HashMap<NetworkId, usize>,
     conversations: HashMap<ConversationId, Detail>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Detail {
     index: usize,
     members: bool,
@@ -138,6 +138,39 @@ impl ChatState {
         self.conversation(id)
             .filter(|_| self.detail(id).is_none_or(|d| d.lines))
             .map(|c| c.messages.as_slice())
+    }
+
+    /// Whether a sync received over a transport may carry `value` next:
+    /// each network, conversation and detail once, and after what it
+    /// belongs to.
+    #[cfg(feature = "stream-wire")]
+    pub(super) fn admits_in_sync(&self, value: &Value) -> bool {
+        let Some(received) = &self.received else {
+            return false;
+        };
+        match value {
+            Value::Network(network) => !received.positions.contains_key(&network.id),
+            Value::Conversation(info) => {
+                received.positions.contains_key(&info.network)
+                    && !received.conversations.contains_key(&info.id)
+            }
+            Value::Members { conversation, .. } => {
+                self.detail(*conversation).is_some_and(|d| !d.members)
+            }
+            Value::Lines { conversation, .. } => {
+                self.detail(*conversation).is_some_and(|d| !d.lines)
+            }
+            // A sync lists conversations in their order.
+            Value::Order { .. } => false,
+        }
+    }
+
+    /// A host sends the members and lines of a conversation together.
+    #[cfg(feature = "stream-wire")]
+    pub(super) fn details_are_paired(&self) -> bool {
+        self.received
+            .as_ref()
+            .is_some_and(|r| r.conversations.values().all(|d| d.members == d.lines))
     }
 
     pub(super) fn set(&mut self, value: Value) {

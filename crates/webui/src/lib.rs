@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Web host for the shared GPUI chat screen. The loader supplies complete
-//! snapshots. Selection and pane positions stay local to this session.
+//! Web host for the shared GPUI chat screen. The browser consumes the
+//! common subscription. Selection and pane positions stay local.
 
 use cayenchat_app::ChatState;
 #[cfg(test)]
 use cayenchat_app::ConnectionStatus;
-use cayenchat_app::stream::MAX_DETAIL_CONVERSATIONS;
+use cayenchat_app::stream::{ChatStateSync, MAX_DETAIL_CONVERSATIONS, Omitted};
 use cayenchat_model::ConversationId;
 #[cfg(test)]
 use cayenchat_model::NetworkId;
 use cayenchat_panes::header::Notice;
 use cayenchat_panes::input::InputPane;
 use cayenchat_panes::log::{LogColors, TimeColumn};
-use cayenchat_panes::log_pane::{details_unavailable, sync_snapshot};
+use cayenchat_panes::log_pane::{details_unavailable, sync_changes, sync_snapshot};
 #[cfg(test)]
 use cayenchat_panes::log_pane::{drawn_alike, lines_of};
 use cayenchat_panes::screen::{ChatScreen, Layout};
@@ -23,6 +23,7 @@ use gpui::AppContext;
 use gpui::{Context, IntoElement, Render, Styled, Window, px, rgb, size};
 use std::rc::Rc;
 
+#[cfg(test)]
 mod snapshot;
 
 const BACKGROUND: u32 = 0x17191f;
@@ -35,7 +36,7 @@ const RIGHT_WIDTH_MIN: f32 = 80.;
 const RIGHT_WIDTH: f32 = 200.;
 const PANE_HEIGHT_MIN: f32 = 40.;
 
-/// The values of the host's last snapshot. What is selected, how far each
+/// The values delivered by the subscription. What is selected, how far each
 /// pane is scrolled and how large it is belong to this browser alone; the
 /// host is only ever read.
 pub struct WebSession {
@@ -49,7 +50,8 @@ pub struct WebSession {
     /// How many streams were asked for.
     #[cfg(test)]
     requests: usize,
-    omitted: snapshot::Omitted,
+    omitted: Omitted,
+    sync: ChatStateSync,
     load_error: bool,
     /// The live update stream is connected (it reconnects by itself).
     live: bool,
@@ -61,36 +63,48 @@ pub struct WebSession {
 }
 
 impl WebSession {
-    /// The view of one `/api/snapshot` body, or of a failed load when it
-    /// cannot be read.
-    pub fn from_json(json: &str) -> Self {
-        let mut view = Self {
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn new() -> Self {
+        Self {
             chat: Rc::default(),
             id_space: String::new(),
             selected_conversation: None,
             requested: None,
             #[cfg(test)]
             requests: 0,
-            omitted: snapshot::Omitted::default(),
+            omitted: Omitted::default(),
+            sync: ChatStateSync::default(),
             load_error: false,
             live: true,
             log: LogList::new_top(),
             tree: None,
             right_width: None,
             members_height: None,
-        };
+        }
+    }
+
+    #[cfg(test)]
+    fn from_json(json: &str) -> Self {
+        let mut view = Self::new();
         view.load_error = !view.update_from_json(json);
         view
     }
 
-    /// Applies a snapshot body, as the first load and each event of the live
-    /// stream carry it. A body that cannot be read changes nothing (`false`):
-    /// the next event replaces all values anyway.
-    pub fn update_from_json(&mut self, json: &str) -> bool {
+    #[cfg(test)]
+    fn update_from_json(&mut self, json: &str) -> bool {
         let Some(snapshot) = snapshot::decode(json) else {
             return false;
         };
-        self.apply(snapshot);
+        let omitted = snapshot.omitted;
+        self.install(
+            self.chat.replaced_by(snapshot.values),
+            snapshot.id_space,
+            Omitted {
+                networks: omitted.networks,
+                conversations: omitted.conversations,
+                detail: omitted.detail,
+            },
+        );
         true
     }
 
@@ -154,12 +168,41 @@ impl WebSession {
         query
     }
 
-    /// Replaces every value with the ones of a newer snapshot. In the same ID
-    /// scope the selected conversation stays selected while it exists, and its
-    /// log keeps its place, or keeps following the end if it was there.
-    fn apply(&mut self, snapshot: snapshot::Snapshot) {
-        let next = Rc::new(self.chat.replaced_by(snapshot.values));
-        let same_scope = self.id_space == snapshot.id_space;
+    /// A new connection starts with an atomic sync. Keep showing the old
+    /// selection until SyncEnd, even if the transport splits the sync.
+    pub fn receive(&mut self, bytes: &[u8]) -> bool {
+        if !self.sync.is_ready() {
+            let mut next = ChatState::default();
+            if self.sync.feed_frame(&mut next, bytes).is_none() {
+                return false;
+            }
+            if self.sync.is_ready() {
+                self.install(next, self.sync.id_space().to_string(), self.sync.omitted());
+            }
+            return true;
+        }
+
+        let selected = self.selected_conversation;
+        let available = selected.is_some_and(|id| !details_unavailable(&self.chat, id));
+        let Some(changes) = self.sync.feed_frame(Rc::make_mut(&mut self.chat), bytes) else {
+            return false;
+        };
+        self.selected_conversation = selected
+            .filter(|id| self.chat.conversation(*id).is_some())
+            .or_else(|| self.chat.conversations().first().map(|c| c.id));
+        if available && selected == self.selected_conversation {
+            if let Some(id) = selected {
+                sync_changes(&mut self.log, &self.chat, id, &changes);
+            }
+        } else {
+            sync_snapshot(&mut self.log, None, &self.chat, self.selected_conversation);
+        }
+        self.request_selected();
+        true
+    }
+
+    fn install(&mut self, next: ChatState, id_space: String, omitted: Omitted) {
+        let same_scope = self.id_space == id_space;
         let kept = self
             .selected_conversation
             .filter(|id| same_scope && next.conversation(*id).is_some());
@@ -173,10 +216,10 @@ impl WebSession {
         if !same_scope {
             self.requested = None;
         }
-        self.chat = next;
-        self.id_space = snapshot.id_space;
+        self.chat = Rc::new(next);
+        self.id_space = id_space;
         self.selected_conversation = selected;
-        self.omitted = snapshot.omitted;
+        self.omitted = omitted;
         self.load_error = false;
         // Also after a stream asked for an earlier selection, or after the
         // selected conversation was removed.
@@ -192,14 +235,14 @@ impl WebSession {
         }
         if self.load_error {
             notices.push(Notice::Error(
-                "スナップショットを読み込めませんでした。".into(),
+                "同期データを読み込めませんでした。ページを再読み込みしてください。".into(),
             ));
         }
         let omitted = &self.omitted;
         if omitted.networks > 0 || omitted.conversations > 0 || omitted.detail > 0 {
             notices.push(Notice::Info(
                 format!(
-                    "Initial snapshot omitted data ({} networks, {} conversations, {} details).",
+                    "Initial sync omitted data ({} networks, {} conversations, {} details).",
                     omitted.networks, omitted.conversations, omitted.detail
                 )
                 .into(),
@@ -318,11 +361,20 @@ mod web {
         });
     }
 
-    /// Applies one `snapshot` event of `/api/events`.
+    /// Returns false for an incompatible or malformed frame. Do not
+    /// reconnect forever to a server sending the same invalid sync.
     #[wasm_bindgen]
-    pub fn update(snapshot_json: String) {
+    pub fn update(bytes: &[u8]) -> bool {
+        let mut valid = false;
+        with_chat(|chat, _| valid = chat.receive(bytes));
+        valid
+    }
+
+    #[wasm_bindgen]
+    pub fn stream_error() {
         with_chat(|chat, _| {
-            chat.update_from_json(&snapshot_json);
+            chat.sync.disconnected();
+            chat.load_error = true;
         });
     }
 
@@ -342,11 +394,15 @@ mod web {
     /// Whether the live update stream is connected.
     #[wasm_bindgen]
     pub fn set_live(live: bool) {
-        with_chat(|chat, _| chat.live = live);
+        with_chat(|chat, _| {
+            chat.live = live;
+            chat.sync = ChatStateSync::default();
+            chat.load_error = false;
+        });
     }
 
     #[wasm_bindgen]
-    pub fn start(snapshot_json: String) {
+    pub fn start() {
         use gpui_pre_web::{CanvasFontFallback, WebBackendPreference, WebPlatform};
 
         gpui_platform::web_init();
@@ -363,10 +419,13 @@ mod web {
                     "../assets/IBMPlexSans.ttf"
                 ))])
                 .expect("load browser UI font");
-            let chat = cx.new(|_| WebSession::from_json(&snapshot_json));
+            let chat = cx.new(|_| WebSession::new());
             CHAT.with(|slot| *slot.borrow_mut() = Some(chat.clone()));
             cx.open_window(WindowOptions::default(), move |_, _| chat)
                 .expect("open browser chat window");
+            // WebPlatform initializes graphics asynchronously. An earlier
+            // response could reach update() before the session exists.
+            follow_conversation("");
         });
         APP_HANDLE.with(|slot| *slot.borrow_mut() = Some(handle));
     }
