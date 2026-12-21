@@ -6,6 +6,11 @@ Build a modern cross-platform IRC client inspired by the open-source version of 
 
 The application should feel like a focused desktop tool rather than a modern social/chat product: compact, direct, keyboard-friendly, information-dense, and unobtrusive.
 
+The GPUI desktop client is the reference implementation for other front ends.
+Our [portability goal](architecture.md#portable-chat-core-d137) is to ship the
+source of a working Ruby terminal client that uses the same Rust core through
+the `ffi` gem. The desktop build and application must remain usable without Ruby.
+
 ## Reference applications
 
 ### LimeChat
