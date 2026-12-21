@@ -421,8 +421,10 @@ It uses `model`, the tree and selection types from `app`, GPUI and the generic
 splitters from `ui-common`. Desktop and WebUI pass a visible `Message`
 to `panes::log::MessageLine` for the sender prefix, displayed text,
 link and highlight positions, styling and wrapping. The same crate owns
-the time column, row layout, URL shortening, character reference mapping
-and Japanese phrase wrapping. Desktop uses the full text with its display
+the time column, row layout, link icon spacing and Japanese phrase wrapping.
+`app::compact_urls::Compact` shortens URLs, decodes numeric character
+references and maps source, display and copy ranges. The panes supply
+their own URL padding. Desktop uses the full text with its display
 settings; the browser chooses bounded lines without interactions.
 Both draw a normal message as `alice: text`, an action as `* alice text`
 and activity without a sender. Desktop adds interactions, grouping, previews
