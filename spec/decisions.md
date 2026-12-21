@@ -7179,3 +7179,14 @@ watching while Cayenslate is not running, only when the user turns it on.
   checkbox keeps its own behavior on Windows.
 - **The text** reaches the window by `cayenslate --panel`'s road
   (`cayenslate::panel::open_panel`): sent once, never to another program.
+
+## D137 — A Ruby terminal client to verify core portability
+
+**Status:** Design goal. Implementation pending.
+
+D042 permits other front ends and D134 shares session operations. A second
+GPUI screen can still depend on GPUI-specific behavior, and the headless
+daemon does not exercise interactive input. Verify both boundaries with a
+working Ruby terminal client, included as source. The `ffi` gem calls a
+small language-neutral C ABI exported by a Rust `cdylib`. Grow that API from
+actual client operations. See the [completion checks](architecture.md#portable-chat-core-d137).

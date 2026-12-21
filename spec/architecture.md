@@ -47,6 +47,67 @@ crates gets the identifier of its new crate.
 
 ## Responsibilities
 
+### Portable chat core (D137)
+
+**Goal.** A developer building a GTK, Qt or native desktop client can learn
+CayenChat's behavior from the public core API and its documentation. The GPUI
+client shows how to present it. If a port has to read `ChatWindow` to discover
+where a message goes or when a channel key may be saved, expose that rule
+through the core API.
+
+The [shared screen](shared-chat-screen.md) demonstrates reuse of GPUI panes
+across desktop and WebUI. A Ruby terminal client will demonstrate reuse of
+the application across languages and UI toolkits. These are separate goals.
+
+| Responsibility | Owner |
+| --- | --- |
+| Conversation identity, connections, authentication, retries and persistence | Rust session and protocol code in `runtime`, `irc-core` and `storage` |
+| Chat values, per-view selection and unread state, commands and effects | `model` and `app`, with the host executing each effect once |
+| Calling Rust from another language | A thin C ABI over the GPUI-free core, with opaque handles and documented buffer lifetimes, errors and cleanup |
+| Keyboard input, editing, focus, layout, rendering, safe output and integration with the event loop | Each UI using its own toolkit |
+
+Ruby will load the Rust shared library in process with `ffi`. It issues
+operations for its view and reads initial values and ordered changes through
+the [common stream](chat-stream.md). Selection and unread marks belong to
+the requesting view. The binding exposes these separately from shared
+conversation data. It must not serialize all of `AppState` on each change
+or introduce a Ruby-specific chat model. The client runs without HTTP,
+the desktop application or `cayenchatd`.
+
+Start with one end-to-end operation. When the terminal client needs a rule
+that lives in the GPUI client, move it behind the smallest useful public
+operation and exercise it from both clients. For example, resolving a send
+target belongs in shared code. Deciding which focused editor handles Enter
+belongs in the UI. Keep the existing command, effect and stream contracts
+where they suffice. Avoid a common widget framework or an abstraction over
+all event loops.
+
+#### Completion checks
+
+1. **Build from source.** From a clean checkout, follow the included
+   instructions to build the shared library and run the Ruby client in a
+   terminal without a display server. Check the library's dependency graph
+   for direct and transitive GPUI dependencies and verify none are built.
+2. **Use it for a conversation.** Load an existing CayenChat profile, connect,
+   join a channel, see its members, switch conversations, send and receive
+   messages, visit an unread conversation and quit cleanly. An incoming
+   message must appear while the user is editing a draft.
+3. **Compare behavior.** Exercise the same cases in the desktop and terminal
+   clients against a test IRC server. Change the selection after submitting a
+   message. It must still reach the original conversation and appear once on
+   confirmation. Compare JOIN success and refusal, unread and mention handling,
+   and recovery after a disconnect using the commands sent and resulting state.
+4. **Check the boundary.** Run the shared behavior tests without a GPUI
+   window. Verify that Ruby calls the public API for command interpretation,
+   credentials and reconnection. Check that secrets stay out of input history
+   and logs, and that remote text cannot execute terminal control sequences.
+   Test repeated open and close, failed operations and release of returned
+   buffers through the binding.
+5. **Include the working client.** Keep the Ruby source, dependency list,
+   binding, public API documentation and reproducible build, run and test
+   instructions in the repository. Binary packages, translation and inline
+   image previews are optional for this goal.
+
 ### Shared presentation state and host boundary (D126)
 
 The [shared chat screen goal for 1.3.0](shared-chat-screen.md) defines the
