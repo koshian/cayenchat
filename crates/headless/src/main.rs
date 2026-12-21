@@ -3,7 +3,7 @@
 //! to connect at startup, keeps their conversation logs and serves the
 //! read-only WebUI, using the settings and credentials of the desktop app.
 
-mod host;
+use cayenchat_headless::host;
 #[cfg(test)]
 mod host_tests;
 

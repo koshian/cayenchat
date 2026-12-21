@@ -8,15 +8,14 @@ use std::{collections::HashMap, path::Path, sync::Arc, time::Instant};
 
 use cayenchat_app::{
     AppState, ConnectionStatus,
-    events::{self as app, EventContext, Incoming},
+    events::{self as app, EventContext},
     lifecycle,
     notifications::NotificationRules,
     stream::SubscriptionId,
-    timeline::TimelineLine,
 };
 use cayenchat_irc_core::{
-    ChannelActivityKind, ConnectionConfig, ConnectionEvent, DiagnosticEvent, Event, HistoryMessage,
-    NickCollision, OpRegainStatus, RealNameFailure, RosterEvent,
+    ChannelActivityKind, ConnectionConfig, ConnectionEvent, DiagnosticEvent, Event, NickCollision,
+    OpRegainStatus, RealNameFailure, RosterEvent,
 };
 use cayenchat_model::{NetworkId, display};
 use cayenchat_runtime::{
@@ -32,6 +31,9 @@ use cayenchat_webui_server::{
     Assets, Batch, EventOpen, Server, SnapshotReply, UPDATE_INTERVAL, capture, poll, subscribe,
 };
 use tokio::sync::{mpsc, oneshot};
+
+mod client;
+pub use client::Client;
 
 /// How long a stop waits for the logs still queued to be written.
 const LOG_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -75,6 +77,8 @@ struct Host {
     /// at startup. Never printed.
     configs: HashMap<NetworkId, ConnectionConfig>,
     logs: ConversationLogs,
+    interactive: bool,
+    last_failure: Option<&'static str>,
     notifications: NotificationRules,
     messages: mpsc::Sender<Message>,
 }
@@ -233,6 +237,8 @@ impl Host {
             sessions,
             configs: HashMap::new(),
             logs,
+            interactive: false,
+            last_failure: None,
             notifications: NotificationRules::default(),
             messages,
         }
@@ -566,20 +572,20 @@ impl Host {
                             disconnect_wording(end.reason),
                             &EventContext {
                                 notifications: &self.notifications,
-                                window_active: false,
+                                window_active: self.interactive,
                             },
                         );
                         self.persist(network, &effects);
                         None
                     }
-                    None => events::translate_connection_event(event, &Words(&self.sessions)),
+                    None => events::translate_connection_event(event, &Words(self)),
                 }
             }
             Event::Channel(event) => {
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.observe_channel_event(&event, self.state.name_rule(network));
                 }
-                events::translate_channel_event(event, &Words(&self.sessions))
+                events::translate_channel_event(event, &Words(self))
             }
             Event::Roster(event) => {
                 if let RosterEvent::ChannelActivity {
@@ -589,27 +595,40 @@ impl Host {
                 } = &event
                 {
                     self.report_server(network, &format!("could not join {channel}"));
+                    if self.interactive {
+                        self.last_failure = Some("Could not join the channel.");
+                    }
                 }
                 Some(events::translate_roster_event(event))
             }
             Event::Message(event) => Some(events::translate_message_event(
                 network,
                 event,
-                &Words(&self.sessions),
+                &Words(self),
             )),
-            Event::History(event) => {
-                events::translate_history_event(network, event, &Words(&self.sessions))
-            }
+            Event::History(event) => Some(events::translate_history_event(
+                network,
+                event,
+                &Words(self),
+            )),
             Event::Diagnostic(event) => match event {
                 DiagnosticEvent::Diagnostic {
                     elapsed, message, ..
                 } => Some(app::Event::Diagnostic(stage_line(Some(elapsed), &message))),
                 DiagnosticEvent::ServerLine(line) => Some(app::Event::ServerNotice(line)),
                 DiagnosticEvent::CtcpLine(line) => Some(app::Event::SystemNotice(line)),
-                // The raw lines are never asked for, and nothing is sent.
-                DiagnosticEvent::Wire { .. }
-                | DiagnosticEvent::SendFailed { .. }
-                | DiagnosticEvent::CommandRejected { .. } => None,
+                // A rejection can be unsolicited. Do not repeat a command or
+                // arbitrary server text in the input area.
+                DiagnosticEvent::CommandRejected { .. } | DiagnosticEvent::SendFailed { .. } => {
+                    if self.interactive {
+                        self.last_failure = Some(match event {
+                            DiagnosticEvent::SendFailed { .. } => "Could not send the line.",
+                            _ => "The server reported a command error.",
+                        });
+                    }
+                    None
+                }
+                DiagnosticEvent::Wire { .. } => None,
             },
             // Avatars and WHOIS are only drawn by the desktop.
             Event::Metadata(_) | Event::Whois(_) => None,
@@ -627,7 +646,7 @@ impl Host {
             event,
             &EventContext {
                 notifications: &self.notifications,
-                window_active: false,
+                window_active: self.interactive,
             },
         );
         self.persist(network, &effects);
@@ -693,13 +712,14 @@ fn disconnect_wording(reason: String) -> DisconnectWording {
     }
 }
 
-/// The wording of shared events. The daemon speaks English, and finds no
-/// mentions: it shows no notifications and the WebUI no highlights.
-struct Words<'a>(&'a HashMap<NetworkId, Session>);
+/// The daemon opts out of highlighting. Interactive clients use the
+/// profile's rules even when no desktop notification is shown.
+struct Words<'a>(&'a Host);
 
 impl Words<'_> {
     fn channel(&self, network: NetworkId, name: &str) -> bool {
         self.0
+            .sessions
             .get(&network)
             .and_then(|session| session.irc.as_ref())
             .map_or_else(
@@ -714,33 +734,10 @@ impl events::MessageContext for Words<'_> {
         self.channel(network, name)
     }
 
-    fn incoming(
-        &self,
-        _: NetworkId,
-        sender: String,
-        text: String,
-        notice: bool,
-        server_time: Option<std::time::SystemTime>,
-        msgid: Option<&str>,
-        account: Option<&str>,
-        replayed: bool,
-    ) -> Incoming {
-        let (kind, shown) = events::received_kind(&text, notice);
-        // Only an action's own text is a part of what arrived.
-        let action = (shown.len() != text.len()).then(|| shown.to_owned());
-        Incoming {
-            sender,
-            text: action.unwrap_or(text),
-            kind,
-            meta: events::message_meta(
-                server_time,
-                msgid,
-                account,
-                events::event_provenance(replayed),
-            ),
-            mentioned: false,
-            keyword: false,
-        }
+    fn attention(&self) -> Option<(&AppState, &NotificationRules)> {
+        self.0
+            .interactive
+            .then_some((&self.0.state, &self.0.notifications))
     }
 
     fn queued_notice(&self, target: &str) -> String {
@@ -749,27 +746,6 @@ impl events::MessageContext for Words<'_> {
 
     fn failed_notice(&self, reason: String) -> String {
         format!("Message was not sent: {reason}")
-    }
-}
-
-impl events::HistoryContext for Words<'_> {
-    fn is_channel(&self, network: NetworkId, name: &str) -> bool {
-        self.channel(network, name)
-    }
-
-    fn history_line(&self, _: NetworkId, _: bool, message: HistoryMessage) -> Option<TimelineLine> {
-        let (kind, shown) = events::received_kind(&message.text, message.notice);
-        let action = kind.is_action().then(|| shown.to_owned());
-        Some(events::history_timeline_line(
-            message,
-            action,
-            Vec::new(),
-            false,
-        ))
-    }
-
-    fn gap_note(&self) -> String {
-        events::HISTORY_GAP_NOTE.to_owned()
     }
 }
 

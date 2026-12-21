@@ -335,7 +335,9 @@ where
                 '-' => cur_mod = Minus,
                 _ => {
                     let mode = T::from_char(c);
-                    let arg = if mode.takes_arg() {
+                    // An unsigned mode has nowhere to hold an argument, so
+                    // it takes none and every word stays as `Extra`.
+                    let arg = if mode.takes_arg() && !matches!(cur_mod, NoPrefix) {
                         // TODO: if there's no arg, this should error
                         args.next()
                     } else {
@@ -380,6 +382,20 @@ mod test {
     fn parse_no_mode() {
         let cmd = "MODE #foo".parse::<Message>().unwrap().command;
         assert_eq!(Command::ChannelMODE("#foo".to_string(), vec![]), cmd);
+    }
+
+    #[test]
+    fn arguments_survive_writing_back() {
+        for line in [
+            "MODE #foo k dummy",
+            "MODE #foo bk mask key",
+            "MODE #foo k+o key nick",
+            "MODE alice +s +cF",
+            "MODE alice s cF",
+        ] {
+            let message = line.parse::<Message>().unwrap();
+            assert_eq!(message.to_string(), format!("{line}\r\n"));
+        }
     }
 
     #[test]
