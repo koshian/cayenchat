@@ -80,7 +80,8 @@ impl ChatWindow {
             notifications: &self.notification_rules,
             window_active: self.window_active,
         };
-        let effects = self.state.update(cx, |state, _| {
+        let effects = self.state.update(cx, |state, cx| {
+            cx.notify();
             cayenchat_runtime::events::apply_event(
                 &mut self.conversation_ids,
                 state,
@@ -186,16 +187,6 @@ impl ChatWindow {
                 self.redraw_channel_log(cx);
             }
             if member_avatar_changed {
-                self.member_list.update(cx, |list, _| {
-                    list.avatar_revision = list.avatar_revision.wrapping_add(1);
-                });
-            }
-            let member_list_changed = if avatar_event {
-                member_avatar_changed
-            } else {
-                self.member_list_needs_redraw(cx)
-            };
-            if member_list_changed {
                 App::notify(cx, self.member_list.entity_id());
             }
         }
@@ -342,7 +333,8 @@ impl ChatWindow {
             notifications: &self.notification_rules,
             window_active: self.window_active,
         };
-        let effects = self.state.update(cx, |state, _| {
+        let effects = self.state.update(cx, |state, cx| {
+            cx.notify();
             cayenchat_runtime::events::apply_session_end(
                 &mut self.conversation_ids,
                 state,
@@ -366,9 +358,6 @@ impl ChatWindow {
                 channel.network == network && channel.is_private() && self.avatars_shown(network)
             });
         if selected_dm {
-            self.member_list.update(cx, |list, _| {
-                list.avatar_revision = list.avatar_revision.wrapping_add(1);
-            });
             App::notify(cx, self.member_list.entity_id());
         }
         self.announce_disconnect(network, line, announce, cx);

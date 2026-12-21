@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Desktop state and interactions for the shared member pane (#1509).
 //!
-//! It owns what only the list needs: its scroll position, which members are
-//! chosen and the context menu opened on them. What a row shows of the
-//! conversation (the roster, names, rank marks, avatars) stays app and window
-//! state. Rows read those values and share the avatar cache with the log.
-//!
-//! The window reads and updates the list, so the list never updates itself
-//! while the window might reach into it: row listeners are plain closures that
-//! call the window, which then updates the list.
+//! The list observes the selected conversation of its view. It owns the
+//! scroll position and selection. The host supplies avatar inputs and opens
+//! context menus in response to row actions.
 
 use super::*;
+use cayenchat_app::ViewId;
 use cayenchat_panes::members::{MemberPane, MemberSource, Participants, conversation_participants};
 use member_selection::{Click, MemberSelection};
 
@@ -51,56 +47,52 @@ enum MemberMenuChoice {
     Deop,
 }
 
+pub(crate) struct MenuRequest {
+    conversation: ConversationId,
+    index: usize,
+    nickname: SharedString,
+    position: Point<Pixels>,
+}
+
+impl EventEmitter<MenuRequest> for MemberList {}
+
 /// The list of the selected conversation's participants.
 pub(crate) struct MemberList {
     state: Entity<AppState>,
+    view: ViewId,
+    focus: FocusHandle,
     avatars: Rc<avatars::AvatarRows>,
-    chat: WeakEntity<ChatWindow>,
+    pub(crate) avatar_draw: Option<avatars::AvatarDraw>,
     pub(crate) scroll: UniformListScrollHandle,
     avatar_visible_start: usize,
     /// Members chosen in the list of the selected channel.
     pub(crate) selection: MemberSelection,
-    pub(crate) selection_revision: u64,
-    pub(crate) avatar_revision: u64,
     pub(crate) menu: Option<MemberMenu>,
-    drawn: Option<DrawnMembers>,
+    drawn: Option<MemberData<'static>>,
+    _state_changed: Subscription,
     _theme_changed: Subscription,
+    #[cfg(test)]
+    pub(crate) checks: usize,
+    #[cfg(test)]
+    pub(crate) renders: usize,
 }
 
-struct DrawnMembers {
-    avatars: Option<avatars::AvatarDraw>,
-    data: MemberData<'static>,
-    selection_revision: u64,
-    avatar_revision: u64,
-    menu_open: bool,
-}
-
-/// Host inputs for one draw. Window notifications only borrow strings and
-/// settings for comparison. Only the last actual draw keeps an owned copy.
+/// Compare borrowed data on notification. Only a draw saves owned strings.
 #[derive(PartialEq)]
 struct MemberData<'a> {
-    selection: Selection,
     conversation: Option<ConversationId>,
     peer_name: Option<Cow<'a, str>>,
     members_revision: u64,
     network: Option<NetworkId>,
     own_nickname: Option<Cow<'a, str>>,
     name_rule: Option<names::NameRule>,
-    avatars_shown: bool,
-    appearance: Cow<'a, Appearance>,
 }
 
-impl ChatWindow {
-    pub(crate) fn member_list_needs_redraw(&self, cx: &App) -> bool {
-        self.member_list.read(cx).needs_redraw(self.member_data(cx))
-    }
-
-    fn member_data<'a>(&'a self, cx: &'a App) -> MemberData<'a> {
-        let state = self.state.read(cx);
-        let channel = state.selected_channel();
+impl<'a> MemberData<'a> {
+    fn of(state: &'a AppState, view: ViewId) -> Self {
+        let channel = state.selected_channel_in(view);
         let network = channel.map(|channel| channel.network);
         MemberData {
-            selection: state.selection(),
             conversation: channel.map(|channel| channel.id),
             peer_name: channel
                 .filter(|channel| channel.is_private())
@@ -111,8 +103,6 @@ impl ChatWindow {
                 .and_then(|network| state.own_nickname(network))
                 .map(Cow::Borrowed),
             name_rule: network.map(|network| state.name_rule(network)),
-            avatars_shown: network.is_some_and(|network| self.avatars_shown(network)),
-            appearance: Cow::Borrowed(&self.appearance),
         }
     }
 }
@@ -122,7 +112,6 @@ impl MemberData<'_> {
         MemberData {
             peer_name: self.peer_name.map(|name| Cow::Owned(name.into_owned())),
             own_nickname: self.own_nickname.map(|name| Cow::Owned(name.into_owned())),
-            appearance: Cow::Owned(self.appearance.into_owned()),
             ..self
         }
     }
@@ -132,20 +121,36 @@ impl EventEmitter<avatars::Queued> for MemberList {}
 
 impl MemberList {
     pub(crate) fn new(
-        chat: &Entity<ChatWindow>,
         state: Entity<AppState>,
+        view: ViewId,
+        focus: FocusHandle,
         avatars: Rc<avatars::AvatarRows>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let changed = cx.observe(&state, |this, state, cx| {
+            #[cfg(test)]
+            {
+                this.checks += 1;
+            }
+            let data = MemberData::of(state.read(cx), this.view);
+            if this.drawn.as_ref() != Some(&data) {
+                cx.notify();
+            }
+        });
         Self {
             state,
-            chat: chat.downgrade(),
+            view,
+            focus,
+            _state_changed: changed,
+            avatar_draw: None,
             avatars,
             scroll: UniformListScrollHandle::new(),
             avatar_visible_start: 0,
             selection: MemberSelection::default(),
-            selection_revision: 0,
-            avatar_revision: 0,
+            #[cfg(test)]
+            checks: 0,
+            #[cfg(test)]
+            renders: 0,
             menu: None,
             drawn: None,
             _theme_changed: cx.observe_global::<Theme>(|_, cx| cx.notify()),
@@ -166,21 +171,26 @@ impl MemberList {
         changed
     }
 
-    fn needs_redraw(&self, data: MemberData<'_>) -> bool {
-        self.drawn.as_ref().is_none_or(|drawn| {
-            drawn.selection_revision != self.selection_revision
-                || drawn.avatar_revision != self.avatar_revision
-                || drawn.menu_open != self.menu.is_some()
-                || drawn.data != data
-        })
+    fn row_is_current(
+        &self,
+        conversation: ConversationId,
+        index: usize,
+        nickname: &str,
+        cx: &App,
+    ) -> bool {
+        let state = self.state.read(cx);
+        state.selection_in(self.view) == Selection::Channel(conversation)
+            && selected_participants(state, self.view)
+                .get(index)
+                .is_some_and(|member| member.nickname == nickname)
     }
 
     /// Applies a click on row `index` of the selected channel's list.
     fn click(&mut self, state: &AppState, index: usize, click: Click) {
-        let Some(channel) = state.selected_channel() else {
+        let Some(channel) = state.selected_channel_in(self.view) else {
             return;
         };
-        let members = selected_participants(state);
+        let members = selected_participants(state, self.view);
         self.selection.click(
             state.name_rule(channel.network),
             channel.id,
@@ -192,12 +202,12 @@ impl MemberList {
 
     /// Moves the one chosen member by a list key; whether it moved.
     fn move_by_key(&mut self, state: &AppState, key: list_keys::ListKey) -> bool {
-        let Some(channel) = state.selected_channel() else {
+        let Some(channel) = state.selected_channel_in(self.view) else {
             return false;
         };
         let conversation = channel.id;
         let mapping = state.name_rule(channel.network);
-        let members = selected_participants(state);
+        let members = selected_participants(state, self.view);
         let current = self.selection.anchor_index(mapping, conversation, &members);
         // The measured row height and the pixel range now in view.
         let (row_height, view_top, view_bottom) = {
@@ -226,7 +236,6 @@ impl MemberList {
         } else if row_bottom > view_bottom {
             self.scroll.scroll_to_item(index, ScrollStrategy::Bottom);
         }
-        self.selection_revision = self.selection_revision.wrapping_add(1);
         true
     }
 
@@ -247,13 +256,13 @@ impl MemberList {
         };
         let theme = theme::current(cx);
         let state = self.state.read(cx);
-        let Some(channel) = state.selected_channel() else {
+        let Some(channel) = state.selected_channel_in(self.view) else {
             return Vec::new();
         };
-        if drawn.data.conversation != Some(channel.id) {
+        if drawn.conversation != Some(channel.id) {
             return Vec::new();
         }
-        let participants = selected_participants(state);
+        let participants = selected_participants(state, self.view);
         let network = channel.network;
         let conversation = channel.id;
         let mapping = state.name_rule(network);
@@ -271,7 +280,7 @@ impl MemberList {
                     );
                 }
                 let nickname = member.nickname.as_str();
-                drawn.avatars.as_ref().map(|draw| {
+                self.avatar_draw.as_ref().map(|draw| {
                     let url = draw.url(state, network, nickname, None);
                     self.avatars.slot(
                         url.as_deref()
@@ -293,7 +302,6 @@ impl MemberList {
             |index, member, row| {
                 let selected = selection.contains(mapping, conversation, member);
                 let nickname: SharedString = member.nickname.clone().into();
-                let (click_chat, menu_chat) = (self.chat.clone(), self.chat.clone());
                 let clicked = nickname.clone();
                 exclusive_row(row)
                     .when(selected, |d| d.bg(theme.selected))
@@ -308,38 +316,35 @@ impl MemberList {
                             }
                         })
                     })
-                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                        let click = if event.modifiers.secondary(cx) {
-                            Click::Toggle
-                        } else if event.modifiers.shift {
-                            Click::Range
-                        } else {
-                            Click::Only
-                        };
-                        let _ = click_chat.update(cx, |chat, cx| {
-                            // The row blocks the pane's own handler below it.
-                            window.focus(&chat.members_focus, cx);
-                            if chat.member_row_is_current(conversation, index, &clicked, cx) {
-                                chat.click_member(index, click, cx);
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |list, event: &MouseDownEvent, window, cx| {
+                            window.focus(&list.focus, cx);
+                            if list.row_is_current(conversation, index, &clicked, cx) {
+                                let click = if event.modifiers.secondary(cx) {
+                                    Click::Toggle
+                                } else if event.modifiers.shift {
+                                    Click::Range
+                                } else {
+                                    Click::Only
+                                };
+                                list.click(list.state.read(cx), index, click);
+                                cx.notify();
                             }
-                            cx.notify();
-                        });
-                    })
-                    .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                        cx.stop_propagation();
-                        let _ = menu_chat.update(cx, |chat, cx| {
-                            if !chat.member_row_is_current(conversation, index, &nickname, cx) {
-                                return;
-                            }
-                            chat.open_member_menu(
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(MenuRequest {
+                                conversation,
                                 index,
-                                nickname.to_string(),
-                                event.position,
-                                window,
-                                cx,
-                            );
-                        });
-                    })
+                                nickname: nickname.clone(),
+                                position: event.position,
+                            });
+                        }),
+                    )
             },
         );
         self.avatars.finish_rows(queued, window, cx);
@@ -349,19 +354,12 @@ impl MemberList {
 
 impl MemberList {
     fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(chat) = self.chat.upgrade() else {
-            return;
-        };
         #[cfg(test)]
-        chat.update(cx, |chat, _| chat.pane_renders += 1);
+        {
+            self.renders += 1;
+        }
         self.avatar_visible_start = self.scroll.0.borrow().base_handle.logical_scroll_top().0;
-        self.drawn = Some(DrawnMembers {
-            avatars: avatars::AvatarDraw::selected(chat.read(cx), self.state.read(cx)),
-            data: chat.read(cx).member_data(cx).into_owned(),
-            selection_revision: self.selection_revision,
-            avatar_revision: self.avatar_revision,
-            menu_open: self.menu.is_some(),
-        });
+        self.drawn = Some(MemberData::of(self.state.read(cx), self.view).into_owned());
         self.avatars
             .begin_draw(avatars::Pane::MemberList, window, cx);
     }
@@ -384,7 +382,8 @@ impl MemberSource for DesktopMembers {
     }
 
     fn participants<'a>(&'a self, cx: &'a App) -> Participants<'a> {
-        selected_participants(self.0.read(cx).state.read(cx))
+        let list = self.0.read(cx);
+        selected_participants(list.state.read(cx), list.view)
     }
 
     fn rows(
@@ -408,8 +407,8 @@ impl MemberSource for DesktopMembers {
 
 /// [`conversation_participants`] of the selected conversation. Takes the app
 /// state alone so the rows can be held while the selection is changed.
-fn selected_participants(state: &AppState) -> Participants<'_> {
-    let Some(conversation) = state.selected_channel() else {
+fn selected_participants(state: &AppState, view: ViewId) -> Participants<'_> {
+    let Some(conversation) = state.selected_channel_in(view) else {
         return Participants::default();
     };
     let own = state.own_nickname(conversation.network);
@@ -425,9 +424,9 @@ pub(crate) fn member_menu_choice_count(private: bool, total: usize) -> usize {
 /// What the window does with its member list.
 impl ChatWindow {
     pub(crate) fn clear_member_selection(&mut self, cx: &mut Context<Self>) {
-        self.member_list.update(cx, |list, _| {
+        self.member_list.update(cx, |list, cx| {
             list.selection.clear();
-            list.selection_revision = list.selection_revision.wrapping_add(1);
+            cx.notify();
         });
         cx.notify();
     }
@@ -436,7 +435,7 @@ impl ChatWindow {
     pub(crate) fn click_member(&mut self, index: usize, click: Click, cx: &mut Context<Self>) {
         self.member_list.update(cx, |list, cx| {
             list.click(self.state.read(cx), index, click);
-            list.selection_revision = list.selection_revision.wrapping_add(1);
+            cx.notify();
         });
     }
 
@@ -446,7 +445,11 @@ impl ChatWindow {
     }
 
     pub(crate) fn take_member_menu(&mut self, cx: &mut Context<Self>) -> Option<MemberMenu> {
-        self.member_list.update(cx, |list, _| list.menu.take())
+        self.member_list.update(cx, |list, cx| {
+            let menu = list.menu.take()?;
+            cx.notify();
+            Some(menu)
+        })
     }
 
     /// The standard list keys while the member list has focus: they move
@@ -467,40 +470,35 @@ impl ChatWindow {
             return;
         }
         cx.stop_propagation();
-        if self
-            .member_list
-            .update(cx, |list, cx| list.move_by_key(self.state.read(cx), key))
-        {
+        if self.member_list.update(cx, |list, cx| {
+            let moved = list.move_by_key(self.state.read(cx), key);
+            if moved {
+                cx.notify();
+            }
+            moved
+        }) {
             cx.notify();
         }
     }
 
-    /// Whether row `index` still shows `nickname` of `conversation`. A row's
-    /// listener belongs to the drawn frame, while the selected conversation
-    /// or its roster may have changed since; acting then would mix the two.
-    fn member_row_is_current(
-        &self,
-        conversation: ConversationId,
-        index: usize,
-        nickname: &str,
-        cx: &App,
-    ) -> bool {
-        let state = self.state.read(cx);
-        state.selected_channel().map(|channel| channel.id) == Some(conversation)
-            && selected_participants(state)
-                .get(index)
-                .is_some_and(|member| member.nickname == nickname)
-    }
-
-    /// A right click on row `index`, showing `nickname`.
-    fn open_member_menu(
+    /// Reject input from a frame that showed a different conversation or roster.
+    pub(crate) fn open_member_menu(
         &mut self,
-        index: usize,
-        nickname: String,
-        position: Point<Pixels>,
+        request: &MenuRequest,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let index = request.index;
+        let position = request.position;
+        if !self.member_list.read(cx).row_is_current(
+            request.conversation,
+            index,
+            &request.nickname,
+            cx,
+        ) {
+            return;
+        }
+        let nickname = request.nickname.to_string();
         let Some(channel) = self.state.read(cx).selected_channel() else {
             return;
         };
@@ -534,7 +532,7 @@ impl ChatWindow {
             Some(self.member_list.read(cx).selection.nicknames(
                 mapping,
                 conversation,
-                &selected_participants(self.state.read(cx)),
+                &selected_participants(self.state.read(cx), ViewId::PRIMARY),
             ))
             .filter(|chosen| chosen.len() >= 2)
             .unwrap_or_default()
@@ -557,8 +555,10 @@ impl ChatWindow {
             group,
             ctcp_open: false,
         };
-        self.member_list
-            .update(cx, |list, _| list.menu = Some(menu));
+        self.member_list.update(cx, |list, cx| {
+            list.menu = Some(menu);
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -935,11 +935,111 @@ impl ChatWindow {
 mod tests {
     use super::{Member, NetworkId};
     #[gpui::test]
+    fn two_member_panes_follow_their_own_view_without_a_chat_window(cx: &mut gpui::TestAppContext) {
+        use super::{
+            AppState, DesktopMembers, MemberList, MemberPane, MemberSource, ViewId, avatars,
+        };
+        use cayenchat_app::{Command, Missing, NetworkConfig};
+        use gpui::AppContext as _;
+
+        crate::support::install_test_globals(cx);
+        let network = NetworkId(1);
+        let mut state = AppState::with_networks(vec![NetworkConfig {
+            id: network,
+            name: "test".into(),
+            channels: vec!["#a".into()],
+            name_rule: cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
+        }]);
+        let second = state.open_view();
+        let a = state.channel_id(network, "#a").unwrap();
+        let dm = state
+            .private_conversation(network, "bob", "Bob", Missing::Create)
+            .unwrap();
+        state.dispatch(Command::SelectChannel(a));
+        state.dispatch_in(second, Command::SelectChannel(dm));
+        let state = cx.new(|_| state);
+        // Just the cached view boundary used by ChatScreen. An uncached
+        // window root always draws when any entity it reads changes.
+        struct Frame(gpui::Entity<MemberPane<DesktopMembers>>);
+        impl gpui::Render for Frame {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                use gpui::Styled as _;
+                self.0
+                    .clone()
+                    .cached(gpui::StyleRefinement::default().size_full())
+            }
+        }
+        let pane = |view, cx: &mut gpui::TestAppContext| {
+            let slot = cx.reserve_entity();
+            let avatars = avatars::Avatars::new(false, state.entity_id(), slot.entity_id());
+            let list = cx.insert_entity(slot, |cx| {
+                MemberList::new(state.clone(), view, cx.focus_handle(), avatars.rows, cx)
+            });
+            cx.add_window_view(|_, cx| {
+                Frame(cx.new(|cx| MemberPane::new(DesktopMembers(list.clone()), cx)))
+            });
+            list
+        };
+        let primary = pane(ViewId::PRIMARY, cx);
+        let other = pane(second, cx);
+        let first = |list: &gpui::Entity<MemberList>, cx: &gpui::TestAppContext| {
+            cx.read(|cx| {
+                DesktopMembers(list.clone())
+                    .participants(cx)
+                    .get(0)
+                    .map(|m| m.nickname.clone())
+            })
+        };
+        let renders = |cx: &gpui::TestAppContext| {
+            cx.read(|cx| (primary.read(cx).renders, other.read(cx).renders))
+        };
+        assert_eq!(first(&primary, cx), None);
+        assert_eq!(first(&other, cx).as_deref(), Some("Bob"));
+        let before = renders(cx);
+        cx.update(|cx| {
+            state
+                .as_mut(cx)
+                .set_members_for(network, a, vec![Member::plain("alice")]);
+        });
+        cx.run_until_parked();
+        assert_eq!(first(&primary, cx).as_deref(), Some("alice"));
+        assert_eq!(renders(cx), (before.0 + 1, before.1));
+        cx.update(|cx| {
+            state
+                .as_mut(cx)
+                .rename_private(network, "bob", "bob", "BOB");
+        });
+        cx.run_until_parked();
+        assert_eq!(first(&other, cx).as_deref(), Some("BOB"));
+        assert_eq!(renders(cx), (before.0 + 1, before.1 + 1));
+        cx.update(|cx| {
+            state
+                .as_mut(cx)
+                .dispatch_in(second, Command::SelectChannel(a));
+        });
+        cx.run_until_parked();
+        assert_eq!(first(&other, cx).as_deref(), Some("alice"));
+        assert_eq!(renders(cx), (before.0 + 1, before.1 + 2));
+        cx.update(|cx| {
+            state.as_mut(cx).set_members_for(network, a, Vec::new());
+        });
+        cx.run_until_parked();
+        assert_eq!(first(&primary, cx), None);
+        assert_eq!(first(&other, cx), None);
+        assert_eq!(renders(cx), (before.0 + 2, before.1 + 3));
+    }
+
+    #[gpui::test]
     fn member_rows_can_draw_while_the_window_is_borrowed(cx: &mut gpui::TestAppContext) {
         let (chat, cx) = crate::support::window(&crate::settings_with_channels("#a,#b"), cx);
         let network = NetworkId(1);
         chat.update(cx, |chat, cx| {
-            chat.state.update(cx, |state, _| {
+            chat.state.update(cx, |state, cx| {
+                cx.notify();
                 for name in ["#a", "#b"] {
                     state.joined_channel(network, name);
                     let id = state.channel_id(network, name).unwrap();

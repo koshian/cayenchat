@@ -439,12 +439,12 @@ fn run_with(
     // samples after it must reuse them.
     cx.simulate_input("a");
     cx.run_until_parked();
-    let renders = chat.read_with(cx, |chat, _| chat.pane_renders);
+    let renders = chat.read_with(cx, crate::ChatWindow::pane_renders);
     let mut typing = Timings::new(servers, "typing");
     for _ in 0..TYPING_SAMPLES {
         typing.time(|| cx.simulate_input("a"));
     }
-    assert_eq!(chat.read_with(cx, |chat, _| chat.pane_renders), renders);
+    assert_eq!(chat.read_with(cx, crate::ChatWindow::pane_renders), renders);
     typing.report();
 
     // Selecting another channel through the same path as the shortcuts.

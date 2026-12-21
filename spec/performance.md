@@ -53,7 +53,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | WHOIS collection capped (32 pending nicknames, 512 items each, 256 KiB total channel-entry bytes and 256 KiB total extra-line bytes); rosters cached only for joined channels | `irc-core` `MAX_PENDING_WHOIS`, `MAX_WHOIS_ITEMS`, `MAX_WHOIS_CHANNEL_BYTES`, `MAX_WHOIS_EXTRA_BYTES` | Same. |
 | Virtualized panes: both logs, member list and channel tree use GPUI `list`/`uniform_list` with 400 px overdraw | `ui-common::log_list` | Only rows near the viewport are laid out. |
 | `LogList::sync` splices only rows whose sequences appeared or disappeared | `ui-common::log_list` | Measured row heights and scroll position survive appends, trims and channel switches. |
-| The four panes are separate views drawn with `AnyView::cached`; one window router sends redraws to panes whose displayed inputs changed | `ui` `ChatWindow::notify_changed_panes`, `log_view`, `member_list`, `tree_view` | A keystroke redraws only the window shell and the draft; a GPUI test (`typing_reuses_panes_and_new_messages_redraw_them`) asserts it. The logs own their selection, hover, emphasis and scroll state, and a change of it redraws that log alone. The member list compares the selected roster and avatar revisions, so line-only changes leave it cached. |
+| The four panes are separate views drawn with `AnyView::cached`; the member list observes app state and the window routes log and tree updates | `ui` `ChatWindow::notify_changed_panes`, `log_view`, `member_list`, `tree_view` | A keystroke redraws only the window shell and the draft; a GPUI test (`typing_reuses_panes_and_new_messages_redraw_them`) asserts it. The logs own their selection, hover, emphasis and scroll state, and a change of it redraws that log alone. The member list compares its view's roster inputs once per state notification, so line-only changes leave it cached. |
 | Message times stored as minutes (`TimeOfDay`); a retained `Message` is 64 bytes plus its sender and text | `model` | Smaller logs, one fewer allocation per line. |
 | Member changes are sent as deltas (the whole list only at the end of NAMES); a QUIT or NICK touches only the channels that listed the user; a delta is placed by binary search in the sorted list; roster sort keys computed once per member; IRC channel lookup uses the exact JOIN spelling or a folded-name index (an ambiguous fold resolves to nothing) | `irc-core` `MemberTable` and `PresenceIndex`, `sorted_members` | Large channels and late CASEMAPPING changes. |
 | Linux: bounded per-word shaping cache (swept every 128 lines, entries unused for four sweeps dropped). **Not applied since GPUI 0.3.12 (D094):** the cache key lacks the text direction | `vendor/gpui` (0.2.2 reference), see `PATCHES.md` | A channel switch does not reshape every newly visible line from scratch (issue #5). |
@@ -176,6 +176,28 @@ Typing is 3.5% higher and typing after is 3.8% lower; p95 medians are 288 / 296
 and 354 / 307 µs respectively. These differences are within the observed
 run-to-run spread. The edit path adds no pane redraw: the existing
 `typing_reuses_panes_and_new_messages_redraw_them` test still passes.
+
+## Member list observation (#1843, 2026-12-22)
+
+Eight alternating pairs of headless release runs of `perf_baseline::perf_baseline`
+on Linux x86_64, Ryzen 7 PRO 8840U, rustc 1.99.1. Both builds had test counters.
+Values are medians of run medians in µs, with medians of p95 in parentheses.
+
+| Build | typing | event_batch_256 | roster_2000 | roster_burst_32 |
+| --- | ---: | ---: | ---: | ---: |
+| 445f8f1b | 216 (274) | 1711 (1965) | 664 (754) | 1423 (1597) |
+| Working tree | 216 (252) | 1581 (1861) | 660 (750) | 1448 (1649) |
+
+The mixed event batch took 7.6% less time. The roster burst took 1.8% more
+(p95 up 3.3%). Run medians for the latter spanned 1406–2008 and 1423–1984 µs
+on the shared machine. Six more pairs pinned to one CPU with alternating
+execution order gave 1418 → 1424 µs for the burst (p95 1608 → 1540 µs)
+and 1705 → 1558 µs for the mixed batch. The small burst difference is
+inconclusive. For 32 successive NAMES rosters the test verifies a single
+comparison and a single redraw.
+A separate GPUI test sends 256 ordinary messages through `handle_events`.
+Member input comparisons fell from 257 to one. Neither build redrew the
+member list, and both drew the window once.
 
 ### Grouped IRC events (#264, 2026-12-15)
 
