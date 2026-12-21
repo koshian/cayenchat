@@ -110,8 +110,6 @@ mod webui;
 mod whois;
 mod window_layout;
 
-#[cfg(test)]
-use cayenchat_app::combined::newest_lines;
 use cayenchat_app::combined::{CombinedKey, CombinedOrders, CombinedRow, combined_key};
 use cayenchat_app::{
     AppState, Command, ConnectionStatus, GroupId, HeadingMarks, LineKey, LineKind, MessageMeta,
