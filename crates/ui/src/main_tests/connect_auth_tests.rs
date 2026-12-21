@@ -115,11 +115,17 @@ fn a_reconnect_without_a_saved_sasl_password_asks_and_cancel_stops_it(cx: &mut T
     chat.update_in(cx, |chat, window, cx| {
         chat.cancel_credential_prompt(NET, window, cx)
     });
-    chat.update(cx, |chat, cx| {
+    chat.update(cx, |chat, _| {
         assert!(chat.credential_prompts.is_empty());
         assert!(chat.sessions[&NET].lifecycle.manual_disconnect());
         // Neither the retry timer nor the wake-up starts it again.
-        chat.schedule_retry(NET, cx);
+        assert!(
+            chat.sessions
+                .get_mut(&NET)
+                .unwrap()
+                .schedule_retry()
+                .is_none()
+        );
         assert!(!chat.sessions[&NET].lifecycle.retry_pending());
         assert!(chat.sessions[&NET].irc.is_none());
     });

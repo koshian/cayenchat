@@ -93,7 +93,12 @@ impl ChatWindow {
     }
 
     /// Logs what the effects ask for, then does the rest of them here.
-    fn run_effects(&mut self, network: NetworkId, effects: Vec<app::Effect>, cx: &mut App) {
+    pub(crate) fn run_effects(
+        &mut self,
+        network: NetworkId,
+        effects: Vec<app::Effect>,
+        cx: &mut App,
+    ) {
         for effect in effects {
             let source = LogSource {
                 ids: &self.conversation_ids,

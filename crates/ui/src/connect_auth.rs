@@ -56,7 +56,7 @@ pub(crate) fn uses_key(config: &ConnectionConfig) -> bool {
     cayenchat_runtime::connection::uses_sasl_key(config)
 }
 
-pub(crate) use cayenchat_runtime::connection::{matches_profile, same_server};
+pub(crate) use cayenchat_runtime::connection::matches_profile;
 
 /// The configuration a dialog connects with: built again from `profile`, as
 /// saved now, because a change made while the dialog was open belongs to the
@@ -76,30 +76,6 @@ pub(crate) fn rebuild_config(
         crate::shared_peer_avatar(profile),
     )
     .map_err(|error| crate::configuration_error(error, language))
-}
-
-/// The passwords `config` sends that the profile does not note as saved:
-/// the ones a refusal of the other password would otherwise lose.
-pub(crate) fn unsaved_secrets(
-    profile: Option<&ServerProfile>,
-    config: &ConnectionConfig,
-) -> (Option<Secret>, Option<Secret>) {
-    let server = config
-        .server_password
-        .as_deref()
-        .filter(|password| !password.is_empty())
-        .filter(|_| !profile.is_some_and(ServerProfile::server_password_saved))
-        .map(Secret::new);
-    // A key is always in the store; nothing of it is kept for a dialog.
-    let sasl = config
-        .sasl
-        .as_ref()
-        .filter(|_| !uses_key(config))
-        .map(|credentials| credentials.password.as_str())
-        .filter(|password| !password.is_empty())
-        .filter(|_| !profile.is_some_and(ServerProfile::sasl_password_saved))
-        .map(Secret::new);
-    (server, sasl)
 }
 
 /// Runs `check` on `config` as if the SASL password it lacks were there, so
@@ -1075,10 +1051,10 @@ fn saved_keys(
 #[cfg(test)]
 mod tests {
     use super::{
-        Missing, apply_secrets, fill, matches_profile, note_found, rebuild_config, unsaved_secrets,
-        while_incomplete,
+        Missing, apply_secrets, fill, matches_profile, note_found, rebuild_config, while_incomplete,
     };
     use cayenchat_irc_core::{ConnectionConfig, SaslCredentials};
+    use cayenchat_runtime::connection::unsaved_secrets;
     use cayenchat_storage::Secret;
 
     fn config(sasl: bool) -> ConnectionConfig {
