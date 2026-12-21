@@ -140,6 +140,13 @@ pub enum Value {
         omitted_before: Option<u64>,
         history_gap: bool,
     },
+    /// The order of a network's conversations on the host. A sync already
+    /// lists them in that order; this follows a later change of it. IDs the
+    /// receiver does not hold are ignored.
+    Order {
+        network: NetworkId,
+        conversations: Vec<ConversationId>,
+    },
 }
 
 /// Something that happened after the subscription's values were fixed.
@@ -200,7 +207,7 @@ impl Value {
             Self::Members { conversation, .. } | Self::Lines { conversation, .. } => {
                 Some(*conversation)
             }
-            Self::Network(_) | Self::Conversation(_) => None,
+            Self::Network(_) | Self::Conversation(_) | Self::Order { .. } => None,
         }
     }
 
@@ -224,6 +231,7 @@ impl Value {
             }
             Self::Members { members, .. } => members_cost(members),
             Self::Lines { lines, .. } => lines_cost(lines),
+            Self::Order { conversations, .. } => std::mem::size_of_val(conversations.as_slice()),
         }
     }
 }
@@ -414,6 +422,7 @@ impl Hub {
             Change::NetworkAdded(info) => Some(info.id),
             Change::NetworkRemoved(id) => Some(*id),
             Change::ConversationAdded(info) => Some(info.network),
+            Change::Set(Value::Order { network, .. }) => Some(*network),
             _ => None,
         };
         // A subscriber that cannot be given the change is dropped, queue and
@@ -440,6 +449,7 @@ impl Hub {
                 let known = subscriber.networks.contains(&id);
                 if matches!(&change, Change::NetworkAdded(_)) && known
                     || matches!(&change, Change::Set(Value::Network(_))) && !known
+                    || matches!(&change, Change::Set(Value::Order { .. })) && !known
                     || matches!(&change, Change::NetworkRemoved(_)) && !known
                     || matches!(&change, Change::ConversationAdded(_)) && !known
                 {
@@ -557,6 +567,7 @@ impl Hub {
             .filter(|value| match value {
                 Value::Network(info) => add_network && Some(info.id) == network,
                 Value::Conversation(info) => info.id == conversation,
+                Value::Order { .. } => add_conversation,
                 _ => true,
             })
             .collect();
@@ -789,6 +800,7 @@ impl crate::AppState {
         let shown = ordered.len().min(MAX_SYNC_CONVERSATIONS);
         sync.skip_conversations(ordered.len() - shown);
         let mut included_conversations = HashSet::new();
+        let first_conversation = sync.items.len();
         for conversation in ordered.into_iter().take(shown) {
             if !included_networks.contains(&conversation.network)
                 || !sync.push_bounded(Value::Conversation(self.conversation_info(conversation)))
@@ -797,6 +809,20 @@ impl crate::AppState {
             } else {
                 included_conversations.insert(conversation.id);
             }
+        }
+        // Preferred ones were chosen first; all are listed in the host's order.
+        if !preferred.is_empty() {
+            let places: HashMap<_, _> = self
+                .conversations()
+                .iter()
+                .enumerate()
+                .map(|(place, conversation)| (conversation.id, place))
+                .collect();
+            sync.items[first_conversation..].sort_by_key(|item| match item {
+                Item::Value(Value::Conversation(info)) => places.get(&info.id).copied(),
+                // Only conversations were pushed since `first_conversation`.
+                _ => None,
+            });
         }
         let mut detail = HashSet::new();
         let mut requested = HashSet::new();
@@ -882,6 +908,7 @@ impl crate::AppState {
             Value::Conversation(info),
         ];
         values.extend(self.detail_values(conversation, lines, None));
+        values.push(self.order_value(self.networks()[position].id));
         if values.iter().map(Value::cost).sum::<usize>() > MAX_SYNC_BYTES {
             return false;
         }
@@ -1000,16 +1027,44 @@ impl crate::AppState {
         }
     }
 
+    fn order_value(&self, network: NetworkId) -> Value {
+        Value::Order {
+            network,
+            conversations: self
+                .conversations()
+                .iter()
+                .filter(|conversation| conversation.network == network)
+                .map(|conversation| conversation.id)
+                .collect(),
+        }
+    }
+
+    /// Publishes the order of `network`'s conversations, after it changed.
+    pub(crate) fn publish_order(&mut self, network: NetworkId) {
+        if self.stream.is_idle() {
+            return;
+        }
+        let order = self.order_value(network);
+        self.stream.publish(Change::Set(order));
+    }
+
     /// Publishes the first value of a conversation created after a sync
     /// boundary. Existing conversations use `publish_conversation` instead.
+    /// A receiver appends it, so one the host placed earlier is followed by
+    /// the order.
     pub(crate) fn publish_conversation_added(&mut self, id: ConversationId) {
         if self.stream.is_idle() {
             return;
         }
         if let Some(conversation) = self.conversation(id) {
-            self.stream.publish(Change::ConversationAdded(
-                self.conversation_info(conversation),
-            ));
+            let info = self.conversation_info(conversation);
+            let network = info.network;
+            let last = self.conversations().iter().rfind(|c| c.network == network);
+            let appended = last.is_some_and(|last| last.id == id);
+            self.stream.publish(Change::ConversationAdded(info));
+            if !appended {
+                self.publish_order(network);
+            }
         }
     }
 
@@ -1544,6 +1599,164 @@ mod tests {
         drain(&mut state, subscription, &mut replica);
         expected.push(added);
         assert_eq!(order(&replica), expected);
+    }
+
+    /// The host, the subscription open from the start and a new one list the
+    /// conversations alike.
+    fn assert_one_order(
+        state: &mut crate::AppState,
+        live: SubscriptionId,
+        replica: &mut Receiver,
+        detail: &[ConversationId],
+    ) -> Vec<ConversationId> {
+        drain(state, live, replica);
+        let fresh = state
+            .subscribe(&Scope {
+                detail: detail.to_vec(),
+                ..Scope::default()
+            })
+            .unwrap();
+        let mut again = Receiver::default();
+        drain(state, fresh, &mut again);
+        state.unsubscribe(fresh);
+        let host = state.chat().server_channels();
+        assert_eq!(replica.chat.server_channels(), host, "live");
+        assert_eq!(again.chat.server_channels(), host, "fresh");
+        // The index follows the rows.
+        for conversation in replica.chat.conversations() {
+            let held = replica.chat.conversation(conversation.id).unwrap();
+            assert_eq!(held.id, conversation.id);
+        }
+        host.into_iter().flat_map(|(_, ids)| ids).collect()
+    }
+
+    #[test]
+    fn additions_moves_and_saved_orders_reach_replicas_in_the_host_order() {
+        let [a, b, c, d] = [1, 3, 4, 5].map(ConversationId);
+        let other = NetworkId(2);
+        let bob = ConversationId(10);
+        let config = |id, channels: &[&str]| NetworkConfig {
+            id,
+            name: format!("network {}", id.0),
+            channels: channels.iter().map(|&name| name.into()).collect(),
+            name_rule: test_rules::ASCII,
+        };
+        let mut state =
+            crate::AppState::with_networks(vec![config(NETWORK, &["#a"]), config(other, &["#x"])]);
+        let x = state.channel_id(other, "#x").unwrap();
+        state.ensure_channel_with_id(NETWORK, "#b", b);
+        state.private_conversation_with_id(NETWORK, "bob", "bob", bob);
+        let live = state.subscribe(&Scope::default()).unwrap();
+        let mut replica = Receiver::default();
+        let order = assert_one_order(&mut state, live, &mut replica, &[]);
+        assert_eq!(order, [a, b, bob, x]);
+
+        // Before the private conversation, not after it.
+        state.ensure_channel_with_id(NETWORK, "#c", c);
+        let order = assert_one_order(&mut state, live, &mut replica, &[]);
+        assert_eq!(order, [a, b, c, bob, x]);
+
+        assert!(state.move_conversation(b, crate::MoveTo::First).is_some());
+        let order = assert_one_order(&mut state, live, &mut replica, &[]);
+        assert_eq!(order, [b, a, c, bob, x]);
+
+        state.set_channel_order(NETWORK, vec!["#c".into(), "#d".into(), "#a".into()]);
+        let order = assert_one_order(&mut state, live, &mut replica, &[]);
+        assert_eq!(order, [c, a, b, bob, x]);
+
+        // A channel that joins takes its saved place.
+        state.ensure_channel_with_id(NETWORK, "#d", d);
+        let order = assert_one_order(&mut state, live, &mut replica, &[]);
+        assert_eq!(order, [c, d, a, b, bob, x]);
+
+        // Back from a group to a chosen place.
+        let group = state.create_group("work").unwrap();
+        assert!(state.move_to_group(b, group, None));
+        assert!(
+            state
+                .move_conversation(b, crate::MoveTo::Place(c))
+                .is_some()
+        );
+        let order = assert_one_order(&mut state, live, &mut replica, &[]);
+        assert_eq!(order, [b, c, d, a, bob, x]);
+
+        // A detail target is preferred, not moved.
+        assert_one_order(&mut state, live, &mut replica, &[bob, a]);
+    }
+
+    #[test]
+    fn a_detail_target_past_the_limit_is_included_in_its_host_place() {
+        let networks = (1..=3)
+            .map(|id| NetworkConfig {
+                id: NetworkId(id),
+                name: format!("network {id}"),
+                channels: Vec::new(),
+                name_rule: test_rules::ASCII,
+            })
+            .collect();
+        let mut state = crate::AppState::with_networks(networks);
+        for raw in 1..=MAX_SYNC_CONVERSATIONS as u32 + 1 {
+            let network = NetworkId((raw - 1) % 3 + 1);
+            state.ensure_channel_with_id(network, &format!("#room{raw}"), ConversationId(raw));
+        }
+        let host: Vec<_> = state.conversations().iter().map(|c| c.id).collect();
+        let order = |replica: &Receiver| -> Vec<_> {
+            replica.chat.conversations().iter().map(|c| c.id).collect()
+        };
+        // The last one of the first network, past the limit, takes its place.
+        let omitted = *host.last().unwrap();
+        let target = host[host.len() / 3];
+        for detail in [vec![], vec![omitted], vec![target]] {
+            let subscription = state
+                .subscribe(&Scope {
+                    detail: detail.clone(),
+                    ..Scope::default()
+                })
+                .unwrap();
+            let mut replica = Receiver::default();
+            drain(&mut state, subscription, &mut replica);
+            state.unsubscribe(subscription);
+            let held = order(&replica);
+            let mut expected = host.clone();
+            expected.retain(|id| held.contains(id));
+            assert_eq!(held, expected, "{detail:?}");
+            assert!(detail.iter().all(|id| held.contains(id)));
+        }
+
+        // Followed later, once there is room, it takes its place too.
+        let subscription = state.subscribe(&Scope::default()).unwrap();
+        let mut replica = Receiver::default();
+        drain(&mut state, subscription, &mut replica);
+        let missing = *host
+            .iter()
+            .find(|id| replica.chat.conversation(**id).is_none())
+            .unwrap();
+        // Put it first on its network, so appending it would be wrong.
+        let network = state.conversation(missing).unwrap().network;
+        assert!(
+            state
+                .move_conversation(missing, crate::MoveTo::First)
+                .is_some()
+        );
+        drain(&mut state, subscription, &mut replica);
+        let gone = *order(&replica).last().unwrap();
+        state.remove_channel(gone).unwrap();
+        assert!(state.follow(subscription, missing, 0));
+        drain(&mut state, subscription, &mut replica);
+        assert_eq!(
+            replica.chat.server_channels(),
+            state.chat().server_channels()
+        );
+        assert_eq!(
+            replica
+                .chat
+                .conversations()
+                .iter()
+                .find(|c| c.network == network)
+                .unwrap()
+                .id,
+            missing
+        );
     }
 
     #[test]
