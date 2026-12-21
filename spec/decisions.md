@@ -1945,7 +1945,7 @@ D021 that stored typed passwords with Save of the server.
   library keeps its copy of the server password in its `Config` while the
   connection lives; that remains, and is the accepted limit.
 - **Refusals.** A 464 and a SASL failure (902, 904 and the like,
-  `SASL_FAILED`) open the dialog instead of the error notice (D063); the
+  `ConnectionRefusal::SaslFailed`) open the dialog instead of the error notice (D063); the
   refusal stays in the server log and nothing reconnects by itself, so only
   the user's answer tries again. The password that was refused is not read
   from the store again: the server password for 464, the SASL password for a
@@ -3728,8 +3728,8 @@ list). The account name is the same field as for the other mechanisms.
 - **Failures.** A missing or invalid key stops the connection before it
   starts (a message pointing to the settings, no dialog, no network
   traffic); the same check in the handshake covers a key that became invalid.
-  A refusal (902, 904–907) is `Event::Refused(SASL_KEY_REFUSED)`, not
-  `SASL_FAILED`: the password dialog is not opened, the error says to check
+  A refusal (902, 904–907) is `Refused(ConnectionRefusal::SaslKey)`, not
+  `SaslFailed`: the password dialog is not opened, the error says to check
   that the key is registered for the account, and nothing reconnects.
 - **Diagnostics.** The connection diagnostics record whether the key was read,
   the account name's size, the challenge's size, that it was signed and the

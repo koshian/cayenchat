@@ -1984,6 +1984,33 @@ fn utf8_only_switches_off_other_channel_encodings() {
     server.join().unwrap();
 }
 
+#[test]
+fn utf8_only_refuses_a_connection_in_another_encoding() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        registered_server(listener, b":server 005 alice UTF8ONLY :are supported\r\n");
+    });
+    let mut config = ConnectionConfig::tls("127.0.0.1".into(), "alice".into(), Vec::new());
+    config.port = port;
+    config.use_tls = false;
+    config.encoding = "ISO-2022-JP".into();
+    let mut connection = Connection::connect(config).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let refusal = loop {
+        assert!(Instant::now() < deadline, "no refusal");
+        match connection.try_recv() {
+            Some(Event::Connection(crate::ConnectionEvent::Refused(refusal))) => break refusal,
+            _ => thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    assert!(
+        matches!(&refusal, crate::ConnectionRefusal::Other(reason) if reason.contains("UTF8ONLY")),
+        "{refusal}"
+    );
+    server.join().unwrap();
+}
+
 /// Every encoding the application offers is accepted by the connection and
 /// by a channel override, and its text survives the wire in both directions.
 #[test]
@@ -3506,12 +3533,10 @@ fn disconnect_during_tls_handshake_ends_immediately() {
             Some(Event::Connection(crate::ConnectionEvent::Closed(detail))) => {
                 reason = Some(detail)
             }
-            Some(
-                Event::Connection(crate::ConnectionEvent::Disconnected(detail))
-                | Event::Connection(crate::ConnectionEvent::Refused(detail)),
-            ) => {
-                panic!("not a user disconnect: {detail}")
-            }
+            Some(Event::Connection(
+                end
+                @ (crate::ConnectionEvent::Disconnected(_) | crate::ConnectionEvent::Refused(_)),
+            )) => panic!("not a user disconnect: {end:?}"),
             Some(_) => {}
             None => thread::sleep(Duration::from_millis(10)),
         }
@@ -3580,12 +3605,10 @@ fn opted_in_plaintext_connection_sends_server_password() {
     while Instant::now() < deadline && !registered {
         match connection.try_recv() {
             Some(Event::Connection(crate::ConnectionEvent::Registered { .. })) => registered = true,
-            Some(
-                Event::Connection(crate::ConnectionEvent::Disconnected(reason))
-                | Event::Connection(crate::ConnectionEvent::Refused(reason)),
-            ) => {
-                panic!("unexpected disconnect: {reason}")
-            }
+            Some(Event::Connection(
+                end
+                @ (crate::ConnectionEvent::Disconnected(_) | crate::ConnectionEvent::Refused(_)),
+            )) => panic!("unexpected disconnect: {end:?}"),
             _ => thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -4169,7 +4192,7 @@ fn sasl_failure_stops_registration() {
             _ => thread::sleep(Duration::from_millis(10)),
         }
     }
-    assert_eq!(failure.as_deref(), Some("SASL authentication failed."));
+    assert_eq!(failure, Some(crate::ConnectionRefusal::SaslFailed));
     server.join().unwrap();
     worker.join().unwrap();
 }
@@ -4245,8 +4268,8 @@ fn welcome_before_sasl_success_stops_registration() {
         }
     }
     assert_eq!(
-        failure.as_deref(),
-        Some("SASL authentication did not complete before registration.")
+        failure,
+        Some("SASL authentication did not complete before registration.".into())
     );
     server.join().unwrap();
     worker.join().unwrap();
@@ -4299,10 +4322,7 @@ fn password_mismatch_is_refused_instead_of_retryable() {
             _ => thread::sleep(Duration::from_millis(10)),
         }
     }
-    assert_eq!(
-        failure.as_deref(),
-        Some("Server rejected the password (464).")
-    );
+    assert_eq!(failure, Some(crate::ConnectionRefusal::ServerPassword));
     server.join().unwrap();
     worker.join().unwrap();
 }
@@ -4362,12 +4382,10 @@ fn nickname_in_use_waits_for_another_nickname() {
             Ok(Event::Connection(crate::ConnectionEvent::Registered { nickname })) => {
                 registered = Some(nickname)
             }
-            Ok(
-                Event::Connection(crate::ConnectionEvent::Disconnected(reason))
-                | Event::Connection(crate::ConnectionEvent::Refused(reason)),
-            ) => {
-                panic!("disconnected after 433: {reason}")
-            }
+            Ok(Event::Connection(
+                end
+                @ (crate::ConnectionEvent::Disconnected(_) | crate::ConnectionEvent::Refused(_)),
+            )) => panic!("disconnected after 433: {end:?}"),
             _ => thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -4427,12 +4445,10 @@ fn known_nicklen_lets_a_rejected_nickname_be_retried_once_automatically() {
             Ok(Event::Connection(crate::ConnectionEvent::NicknameRejected { nickname })) => {
                 rejected = Some(nickname)
             }
-            Ok(
-                Event::Connection(crate::ConnectionEvent::Disconnected(reason))
-                | Event::Connection(crate::ConnectionEvent::Refused(reason)),
-            ) => {
-                panic!("disconnected after 433: {reason}")
-            }
+            Ok(Event::Connection(
+                end
+                @ (crate::ConnectionEvent::Disconnected(_) | crate::ConnectionEvent::Refused(_)),
+            )) => panic!("disconnected after 433: {end:?}"),
             _ => thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -4550,10 +4566,12 @@ fn run_fixture(config: ConnectionConfig, done: impl Fn(&[Event]) -> bool) -> Vec
     while Instant::now() < deadline && !done(&received) {
         match event_rx.try_recv() {
             Ok(event) => {
-                if let Event::Connection(crate::ConnectionEvent::Disconnected(reason))
-                | Event::Connection(crate::ConnectionEvent::Refused(reason)) = &event
+                if let Event::Connection(
+                    end @ (crate::ConnectionEvent::Disconnected(_)
+                    | crate::ConnectionEvent::Refused(_)),
+                ) = &event
                 {
-                    panic!("unexpected end: {reason}");
+                    panic!("unexpected end: {end:?}");
                 }
                 received.push(event);
             }
@@ -5457,10 +5475,12 @@ fn run_fixture_driven(
     while Instant::now() < deadline && !done {
         match event_rx.try_recv() {
             Ok(event) => {
-                if let Event::Connection(crate::ConnectionEvent::Disconnected(reason))
-                | Event::Connection(crate::ConnectionEvent::Refused(reason)) = &event
+                if let Event::Connection(
+                    end @ (crate::ConnectionEvent::Disconnected(_)
+                    | crate::ConnectionEvent::Refused(_)),
+                ) = &event
                 {
-                    panic!("unexpected end: {reason}");
+                    panic!("unexpected end: {end:?}");
                 }
                 received.push(event);
                 done = step(&received, &command_tx);
@@ -9137,7 +9157,7 @@ fn disconnect_after_the_worker_has_ended_is_not_an_error() {
 /// the proof with `server_final` computed from the real exchange unless
 /// `forge` is set. Returns the refusal (if any) and everything the worker
 /// reported, as debug text.
-fn scram_login(forge: bool) -> (Option<String>, String) {
+fn scram_login(forge: bool) -> (Option<crate::ConnectionRefusal>, String) {
     use crate::scram::{Hash, mock};
     let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
         let FakeServerIo {
@@ -9222,7 +9242,7 @@ fn scram_login(forge: bool) -> (Option<String>, String) {
     while Instant::now() < deadline {
         match event_rx.try_recv() {
             Ok(Event::Connection(crate::ConnectionEvent::Refused(reason))) => {
-                reported.push_str(&reason);
+                reported.push_str(reason.reason());
                 refusal = Some(reason);
                 break;
             }
@@ -9266,8 +9286,8 @@ fn sasl_scram_logs_in_over_a_multiline_cap_ls_and_leaks_nothing() {
 fn sasl_scram_with_a_forged_server_signature_is_refused() {
     let (refusal, reported) = scram_login(true);
     assert_eq!(
-        refusal.as_deref(),
-        Some("The SCRAM server signature does not match."),
+        refusal,
+        Some("The SCRAM server signature does not match.".into()),
         "{reported}"
     );
     assert!(reported.contains("Negotiation refused"), "{reported}");
@@ -9295,7 +9315,7 @@ enum EcdsaServer {
 /// Runs an ECDSA-NIST256P-CHALLENGE login against a local server. Returns the
 /// refusal (if any), everything the worker reported as debug text, and the
 /// key, challenge and signature the exchange used.
-fn ecdsa_login(scenario: EcdsaServer) -> (Option<String>, String, Vec<String>) {
+fn ecdsa_login(scenario: EcdsaServer) -> (Option<crate::ConnectionRefusal>, String, Vec<String>) {
     use base64::engine::general_purpose::STANDARD;
     use p256::ecdsa::signature::hazmat::PrehashVerifier;
     let secret = crate::generate_sasl_key().unwrap();
@@ -9420,7 +9440,7 @@ fn ecdsa_login(scenario: EcdsaServer) -> (Option<String>, String, Vec<String>) {
     while Instant::now() < deadline {
         match event_rx.try_recv() {
             Ok(Event::Connection(crate::ConnectionEvent::Refused(reason))) => {
-                reported.push_str(&reason);
+                reported.push_str(reason.reason());
                 refusal = Some(reason);
                 break;
             }
@@ -9477,7 +9497,11 @@ fn sasl_ecdsa_logs_in_with_a_verifiable_signature_and_leaks_nothing() {
 #[test]
 fn sasl_ecdsa_refusal_is_a_sasl_failure_without_leaks() {
     let (refusal, reported, secrets) = ecdsa_login(EcdsaServer::Refuses);
-    assert_eq!(refusal.as_deref(), Some(SASL_KEY_REFUSED), "{reported}");
+    assert_eq!(
+        refusal,
+        Some(crate::ConnectionRefusal::SaslKey),
+        "{reported}"
+    );
     assert!(reported.contains("refused ECDSA-NIST256P-CHALLENGE with 904"));
     assert_no_ecdsa_secret(&reported, &secrets);
 }
@@ -9486,9 +9510,7 @@ fn sasl_ecdsa_refusal_is_a_sasl_failure_without_leaks() {
 fn sasl_ecdsa_signs_at_most_once_per_handshake() {
     let (refusal, reported, secrets) = ecdsa_login(EcdsaServer::RepeatsChallenge);
     assert!(
-        refusal
-            .as_deref()
-            .is_some_and(|reason| reason.contains("Unexpected SASL challenge")),
+        refusal.is_some_and(|reason| reason.reason().contains("Unexpected SASL challenge")),
         "{reported}"
     );
     assert_no_ecdsa_secret(&reported, &secrets);
@@ -9500,10 +9522,8 @@ fn sasl_ecdsa_registration_before_result_is_refused_without_password_prompt() {
     let refusal = refusal.unwrap_or_else(|| panic!("no refusal: {reported}"));
     assert_eq!(
         refusal,
-        "SASL authentication did not complete before registration."
+        "SASL authentication did not complete before registration.".into()
     );
-    assert_ne!(refusal, SASL_FAILED);
-    assert_ne!(refusal, SASL_KEY_REFUSED);
     assert!(reported.contains("Negotiation refused"), "{reported}");
     assert_no_ecdsa_secret(&reported, &secrets);
 }
@@ -9518,8 +9538,10 @@ fn sasl_ecdsa_unexpected_challenges_are_refused_safely() {
     ] {
         let (refusal, reported, secrets) = ecdsa_login(scenario);
         let refusal = refusal.unwrap_or_else(|| panic!("no refusal: {reported}"));
-        assert!(refusal.contains(expected), "{refusal}: expected {expected}");
-        assert_ne!(refusal, SASL_FAILED);
+        assert!(
+            matches!(&refusal, crate::ConnectionRefusal::Other(reason) if reason.contains(expected)),
+            "{refusal}: expected {expected}"
+        );
         assert_no_ecdsa_secret(&reported, &secrets);
     }
 }

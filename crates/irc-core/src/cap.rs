@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 
 use irc_proto::{CapSubCommand, Command as IrcCommand, Message as IrcMessage};
 
+use crate::ConnectionRefusal;
 use crate::sasl::{Out, SaslHandshake};
 use crate::scram;
 
@@ -257,7 +258,7 @@ impl CapNegotiation {
 
     /// Advances negotiation. An error is a refusal the caller must not retry
     /// automatically (a missing or rejected SASL mechanism, failed SASL).
-    pub fn observe(&mut self, message: &IrcMessage) -> Result<CapStep, String> {
+    pub fn observe(&mut self, message: &IrcMessage) -> Result<CapStep, ConnectionRefusal> {
         let mut step = CapStep::default();
         if self.phase == Phase::Inactive {
             return Ok(step);
@@ -361,7 +362,7 @@ impl CapNegotiation {
         }
     }
 
-    fn request_after_listing(&mut self, step: &mut CapStep) -> Result<(), String> {
+    fn request_after_listing(&mut self, step: &mut CapStep) -> Result<(), ConnectionRefusal> {
         self.phase = Phase::Requesting;
         if let Some(sasl) = &self.sasl {
             let wanted = sasl.mechanism().name();
@@ -374,7 +375,7 @@ impl CapNegotiation {
                 None => false,
             };
             if !offered {
-                return Err(format!("Server does not offer SASL {wanted}."));
+                return Err(format!("Server does not offer SASL {wanted}.").into());
             }
             step.notes
                 .push(format!("SASL {wanted} is offered; requesting sasl."));
@@ -403,7 +404,11 @@ impl CapNegotiation {
         }
     }
 
-    fn acknowledge(&mut self, acknowledged: &[String], step: &mut CapStep) -> Result<(), String> {
+    fn acknowledge(
+        &mut self,
+        acknowledged: &[String],
+        step: &mut CapStep,
+    ) -> Result<(), ConnectionRefusal> {
         for token in acknowledged {
             if let Some(name) = token.strip_prefix('-') {
                 self.enabled.retain(|cap| *cap != name);
@@ -431,7 +436,10 @@ impl CapNegotiation {
     }
 
     /// The finished SCRAM derivation (see [`CapStep::derive`]).
-    pub(crate) fn derived(&mut self, derived: scram::Derived) -> Result<CapStep, String> {
+    pub(crate) fn derived(
+        &mut self,
+        derived: scram::Derived,
+    ) -> Result<CapStep, ConnectionRefusal> {
         let mut step = CapStep::default();
         let sasl = self.sasl.as_mut().ok_or("Unexpected SCRAM result.")?;
         step.take(sasl.derived(derived)?);
@@ -773,7 +781,10 @@ mod tests {
             let error = cap
                 .observe(&line(&format!(":s CAP * LS :{offered}")))
                 .unwrap_err();
-            assert_eq!(error, format!("Server does not offer SASL {name}."));
+            assert_eq!(
+                error.reason(),
+                format!("Server does not offer SASL {name}.")
+            );
         }
         // The list may span lines, and names compare case-insensitively.
         let mut cap = CapNegotiation::new(
@@ -797,7 +808,7 @@ mod tests {
         let error = cap
             .observe(&line(&format!(":s CAP * LS :sasl=EXTERNAL,{padding}")))
             .unwrap_err();
-        assert_eq!(error, "Server does not offer SASL PLAIN.");
+        assert_eq!(error.reason(), "Server does not offer SASL PLAIN.");
 
         // Bare `sasl` and a plain list are still accepted.
         for offered in ["sasl", "sasl=PLAIN"] {
@@ -816,7 +827,7 @@ mod tests {
         cap.start();
         assert_eq!(
             cap.observe(&line(":s CAP * LS :server-time")).unwrap_err(),
-            "Server does not offer SASL PLAIN."
+            "Server does not offer SASL PLAIN.".into()
         );
 
         let mut cap = CapNegotiation::new(Ircv3Options::default(), Some(credentials()), true);
@@ -828,7 +839,7 @@ mod tests {
         cap.observe(&line(":s CAP * LS :sasl")).unwrap();
         assert_eq!(
             cap.observe(&line(":s CAP * NAK :sasl")).unwrap_err(),
-            "Server rejected SASL capability."
+            "Server rejected SASL capability.".into()
         );
 
         let mut cap = CapNegotiation::new(Ircv3Options::default(), Some(credentials()), true);

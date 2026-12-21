@@ -12,7 +12,7 @@ use std::time::Duration;
 use irc_proto::{Command as IrcCommand, Message as IrcMessage, Response};
 use tokio::time::Instant;
 
-use crate::{NickCollision, NickLenCache, PASSWORD_REFUSED};
+use crate::{ConnectionRefusal, NickCollision, NickLenCache};
 
 /// The commands that open registration, `cap_opening` being the CAP
 /// negotiation's first.
@@ -34,12 +34,14 @@ pub(crate) fn opening(
 
 /// Registration replies after which the server closes the link and an
 /// identical reconnect would be refused again.
-fn refusal_of(message: &IrcMessage) -> Option<String> {
+fn refusal_of(message: &IrcMessage) -> Option<ConnectionRefusal> {
     match &message.command {
-        IrcCommand::Response(Response::ERR_PASSWDMISMATCH, _) => Some(PASSWORD_REFUSED.into()),
-        IrcCommand::Response(Response::ERR_YOUREBANNEDCREEP, _) => {
-            Some("Server refused the connection because this client is banned (465).".into())
+        IrcCommand::Response(Response::ERR_PASSWDMISMATCH, _) => {
+            Some(ConnectionRefusal::ServerPassword)
         }
+        IrcCommand::Response(Response::ERR_YOUREBANNEDCREEP, _) => Some(ConnectionRefusal::Other(
+            "Server refused the connection because this client is banned (465).".into(),
+        )),
         _ => None,
     }
 }
@@ -49,7 +51,7 @@ pub(crate) struct Registration {
     /// Registration is paused while the UI asks for another nickname.
     pub(crate) awaiting_nick: bool,
     /// Why the server refused us, reported when it closes the link.
-    pub(crate) refusal: Option<String>,
+    pub(crate) refusal: Option<ConnectionRefusal>,
     pub(crate) deadline: Instant,
     timeout: Duration,
     /// The configured nickname automatic tries build on, how many were made,
@@ -132,7 +134,9 @@ impl Registration {
     /// The server refused `nickname` and no other is left to try.
     pub(crate) fn reject_nickname(&mut self, nickname: &str) {
         self.awaiting_nick = true;
-        self.refusal = Some(format!("Nickname {nickname} is unavailable (432/433)."));
+        self.refusal = Some(ConnectionRefusal::Other(format!(
+            "Nickname {nickname} is unavailable (432/433)."
+        )));
     }
 
     /// A `NICK` went out before registration: registration goes on with a
@@ -220,6 +224,19 @@ mod tests {
     fn a_password_refusal_is_kept_until_registered() {
         let mut registration = registration();
         registration.observe(&":s 464 alice :Bad password".parse().unwrap());
-        assert_eq!(registration.refusal.as_deref(), Some(PASSWORD_REFUSED));
+        assert_eq!(
+            registration.refusal,
+            Some(ConnectionRefusal::ServerPassword)
+        );
+    }
+
+    #[test]
+    fn a_ban_is_a_refusal_no_password_answers() {
+        let mut registration = registration();
+        registration.observe(&":s 465 alice :You are banned".parse().unwrap());
+        assert!(matches!(
+            registration.refusal,
+            Some(ConnectionRefusal::Other(reason)) if reason.contains("(465)")
+        ));
     }
 }

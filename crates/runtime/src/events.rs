@@ -534,7 +534,7 @@ mod tests {
         session::{AfterEnd, Refusal},
     };
     use cayenchat_app::{ConnectionStatus, NetworkConfig};
-    use cayenchat_irc_core::ConnectionEvent;
+    use cayenchat_irc_core::{ConnectionEvent, ConnectionRefusal};
     use cayenchat_model::names::NameRule;
     use cayenchat_storage::Secret;
 
@@ -667,7 +667,8 @@ mod tests {
                 },
                 &context,
             );
-            self.session.finish_connection(end.refused, end.password)
+            self.session
+                .finish_connection(end.refusal.is_some(), end.password)
         }
     }
 
@@ -788,8 +789,16 @@ mod tests {
             (ConnectionEvent::Closed("bye".into()), "stopped"),
             (ConnectionEvent::Disconnected("lost".into()), "retry"),
             (
-                ConnectionEvent::Refused(cayenchat_irc_core::SASL_FAILED.into()),
+                ConnectionEvent::Refused(ConnectionRefusal::SaslFailed),
                 "password",
+            ),
+            (
+                ConnectionEvent::Refused(ConnectionRefusal::ServerPassword),
+                "server password",
+            ),
+            (
+                ConnectionEvent::Refused(ConnectionRefusal::SaslKey),
+                "refused",
             ),
             (ConnectionEvent::Refused("banned".into()), "refused"),
         ] {
@@ -807,7 +816,7 @@ mod tests {
             assert_eq!(followed, expected, "{event:?}");
             assert_eq!(
                 host.session.sent_secrets.0.is_some(),
-                expected == "password"
+                matches!(expected, "password" | "server password")
             );
             assert_eq!(
                 host.session.lifecycle.manual_disconnect(),

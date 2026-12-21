@@ -329,9 +329,9 @@ impl ChatWindow {
         // Only a refusal (no automatic reconnect) needs the user; a
         // connection that ended by itself is reconnected and logged.
         // A refused password is answered by its dialog instead.
-        let announce = end.refused && end.password.is_none();
+        let announce = end.refusal.is_some() && end.password.is_none();
         // A refused key has no dialog to ask again; the error says what to check.
-        let reason = if end.reason == cayenchat_irc_core::SASL_KEY_REFUSED {
+        let reason = if end.refusal == Some(cayenchat_irc_core::ConnectionRefusal::SaslKey) {
             self.i18n.text(Key::SaslKeyRefused)
         } else {
             end.reason

@@ -7,7 +7,9 @@ use std::{
 };
 
 use cayenchat_app::{AppState, lifecycle::Lifecycle, own_avatar::OwnAvatar};
-use cayenchat_irc_core::{ChannelEvent, Connection, ConnectionConfig, ConnectionEvent};
+use cayenchat_irc_core::{
+    ChannelEvent, Connection, ConnectionConfig, ConnectionEvent, ConnectionRefusal,
+};
 use cayenchat_model::NetworkId;
 use cayenchat_model::names::NameRule;
 use cayenchat_storage::Secret;
@@ -38,17 +40,15 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    /// The refusal a `Refused` event's reason stands for, if a password
-    /// answers it. `server_password_sent`: the connection sent one.
-    pub fn of(reason: &str, server_password_sent: bool) -> Option<Self> {
-        if reason == cayenchat_irc_core::PASSWORD_REFUSED {
-            Some(Self::Server {
+    /// The password question a `Refused` event raises, if a password answers
+    /// it. `server_password_sent`: the connection sent one.
+    pub fn of(refusal: &ConnectionRefusal, server_password_sent: bool) -> Option<Self> {
+        match refusal {
+            ConnectionRefusal::ServerPassword => Some(Self::Server {
                 sent: server_password_sent,
-            })
-        } else if reason == cayenchat_irc_core::SASL_FAILED {
-            Some(Self::Sasl)
-        } else {
-            None
+            }),
+            ConnectionRefusal::SaslFailed => Some(Self::Sasl),
+            ConnectionRefusal::SaslKey | ConnectionRefusal::Other(_) => None,
         }
     }
 
@@ -63,8 +63,8 @@ impl Refusal {
 pub struct SessionEnd {
     /// As the connection reported it, not localized.
     pub reason: String,
-    /// The server refused us, so it is not retried by itself.
-    pub refused: bool,
+    /// Set when the server refused us, so it is not retried by itself.
+    pub refusal: Option<ConnectionRefusal>,
     /// Set when a password would answer the refusal.
     pub password: Option<Refusal>,
 }
@@ -72,19 +72,17 @@ pub struct SessionEnd {
 impl SessionEnd {
     /// `None` for an event that does not end the connection.
     pub fn of(event: &ConnectionEvent, server_password_sent: bool) -> Option<Self> {
-        let (reason, refused) = match event {
+        let (reason, refusal) = match event {
             ConnectionEvent::Disconnected(reason) | ConnectionEvent::Closed(reason) => {
-                (reason, false)
+                (reason.clone(), None)
             }
-            ConnectionEvent::Refused(reason) => (reason, true),
+            ConnectionEvent::Refused(refusal) => (refusal.reason().to_owned(), Some(refusal)),
             _ => return None,
         };
         Some(Self {
-            reason: reason.clone(),
-            refused,
-            password: refused
-                .then(|| Refusal::of(reason, server_password_sent))
-                .flatten(),
+            reason,
+            password: refusal.and_then(|refusal| Refusal::of(refusal, server_password_sent)),
+            refusal: refusal.cloned(),
         })
     }
 }
@@ -97,7 +95,7 @@ pub struct BatchEnd(Option<SessionEnd>);
 impl BatchEnd {
     pub fn observe(&mut self, event: &ConnectionEvent, session: Option<&Session>) {
         if let Some(end) = SessionEnd::of(event, session.is_some_and(|s| s.server_password_used))
-            && (self.0.is_none() || end.refused)
+            && (self.0.is_none() || end.refusal.is_some())
         {
             self.0 = Some(end);
         }
@@ -329,11 +327,11 @@ mod tests {
         assert!(batch.missing_disconnect(false).is_none());
         assert!(batch.missing_disconnect(true).is_some());
         assert!(batch.missing_disconnect(true).is_none());
-        assert!(!batch.end().unwrap().refused);
+        assert!(batch.end().unwrap().refusal.is_none());
 
         let mut batch = BatchEnd::default();
         batch.observe(
-            &ConnectionEvent::Refused(cayenchat_irc_core::SASL_FAILED.into()),
+            &ConnectionEvent::Refused(ConnectionRefusal::SaslFailed),
             None,
         );
         batch.observe(&ConnectionEvent::Disconnected("lost".into()), None);

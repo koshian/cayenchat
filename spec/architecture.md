@@ -1769,6 +1769,9 @@ sends QUIT and flushes it before closing. The core reports a terminal `Refused` 
 for SASL failures (902 account locked or held, 904–907), a missing offer of the chosen SASL mechanism, a bad SCRAM or ECDSA challenge or a bad SCRAM signature, UTF8ONLY with a legacy encoding,
 and 464/465 during registration; the UI does not retry those automatically,
 because repeating rejected credentials risks account lockout or a server ban.
+`Refused` carries a `ConnectionRefusal` (server password, SASL failure, SASL
+key, or other with its text), set where the core detects it. The runtime and the
+UI branch on the variant; its English `reason()` is only for logs and display.
 The link stays usable after a 432/433. Before registration the core turns it
 into `NicknameRejected`, pauses its registration timeout and keeps the link
 open. First, though, the per-server
