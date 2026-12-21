@@ -101,14 +101,18 @@ fn irc_params(args: &str) -> impl Iterator<Item = &str> + Clone {
 /// Whether the parameters of a `MODE`, target first, set or clear a channel
 /// key (`k`) with an argument. The first mode string follows the target; it
 /// may have no sign or change signs midway (`k`, `t+k`). Other words count
-/// when they start with a sign (`+o nick +k key`, or a forgotten target) or
-/// are a lone `k` (`o k key`), so other arguments, such as nicknames, are not
-/// read as modes.
+/// when they are signed as the core's transcript reads them
+/// (`+o nick t+k key`) or are a lone `k` (`o k key`), so other arguments,
+/// such as nicknames, are not read as modes. The target counts only when it
+/// starts with a sign (a forgotten target) or is a lone `k`, so a name such as
+/// `#k-dev` is not read as a mode string.
 fn may_carry_channel_key<'a>(params: impl Iterator<Item = &'a str> + Clone) -> bool {
     let followed = params.clone().skip(1);
     params.zip(followed).enumerate().any(|(i, (word, _))| {
         let word = word.trim_start_matches(':');
-        word == "k" || (word.contains('k') && (i == 1 || word.starts_with(['+', '-'])))
+        word == "k"
+            || (i == 1 && word.contains('k'))
+            || ((i > 0 || word.starts_with(['+', '-'])) && cayenchat_irc_core::names_key(word))
     })
 }
 
@@ -296,6 +300,12 @@ mod tests {
             "/raw MODE #room\u{3000}name t+k dummykey",
             "/raw MODE +other t+k dummykey",
             "/quote MODE +other t+k dummykey",
+            "/mode #other +o bob t+k dummykey",
+            "/mode +o bob t+k dummykey",
+            "/raw MODE #other +o bob t+k dummykey",
+            "/quote MODE #other +o bob :t+k dummykey",
+            "/mode #k-dev t+k dummykey",
+            "/raw MODE #k-dev +o bob t+k dummykey",
             "/msg NickServ,bob regain me pw",
             "/squery NickServ identify pw",
             "/quote IDENTIFY pw",
@@ -340,6 +350,9 @@ mod tests {
             "/mode #kitchen",
             "/mode #kitchen +nt",
             "/mode #kitchen +o alice",
+            "/mode #k-dev +nt",
+            "/mode #k-dev +o alice",
+            "/raw MODE #k-dev +nt",
             "/mode #c +o kate",
             "/mode +ov kate bob",
             "/mode #c +ov kate bob",
