@@ -1023,7 +1023,7 @@ jobs:
           # Fat LTO (the dist profile) needs more than the default 6 GB.
           mem: "12288"
           copyback: true
-          envs: BUILD_PROFILE FEATURES PACKAGES DAEMON LINKED_PKGS PACKAGE PKG_NAME PKG_VERSION CAYENCHAT_COMMIT GGML_SSE42 GGML_AVX GGML_AVX2 GGML_BMI2 GGML_FMA GGML_F16C
+          envs: BUILD_PROFILE FEATURES PACKAGES DAEMON LINKED_PKGS PACKAGE PKG_NAME PKG_VERSION CAYENCHAT_COMMIT GITHUB_RUN_NUMBER GGML_SSE42 GGML_AVX GGML_AVX2 GGML_BMI2 GGML_FMA GGML_F16C
           prepare: |
             # Use rustup's toolchain so its host binaries match this VM.
             pkg install -y curl ca_root_nss pkgconf cmake libxcb libxkbcommon wayland fontconfig freetype2
