@@ -4,15 +4,14 @@
 //! notifications and window effects stay here.
 
 use super::*;
-use cayenchat_app::events::{self as app, EventContext, Incoming, Received};
+use cayenchat_app::events::{self as app, EventContext, Received};
 #[cfg(test)]
-use cayenchat_app::events::{Effect, Place};
+use cayenchat_app::events::{Effect, Incoming, Place};
 
 pub(crate) use cayenchat_runtime::ConversationIds;
 use cayenchat_runtime::{events::DisconnectWording, session::SessionEnd};
 
 use crate::conversation_log::LogSource;
-use cayenchat_runtime::events::received_kind;
 
 #[cfg(test)]
 #[path = "irc_events/conversation_ids_tests.rs"]
@@ -249,11 +248,11 @@ impl ChatWindow {
                 event,
                 &self.incoming_context(cx),
             )),
-            Event::History(event) => cayenchat_runtime::events::translate_history_event(
+            Event::History(event) => Some(cayenchat_runtime::events::translate_history_event(
                 network,
                 event,
                 &self.incoming_context(cx),
-            ),
+            )),
             Event::Metadata(event) => self.metadata_event(network, event, cx),
             Event::Diagnostic(event) => self.diagnostic_event(network, event, cx),
             Event::Whois(cayenchat_irc_core::WhoisEvent::Whois(info)) => {
@@ -510,23 +509,6 @@ impl IncomingContext<'_> {
                 |connection| connection.is_channel(name),
             )
     }
-
-    pub(super) fn find_mentions(
-        &self,
-        network: NetworkId,
-        sender: &str,
-        kind: cayenchat_app::Kind,
-        body: &str,
-    ) -> cayenchat_runtime::mentions::Mentions {
-        cayenchat_runtime::mentions::find_mentions(
-            self.state,
-            self.notification_rules,
-            network,
-            sender,
-            kind,
-            body,
-        )
-    }
 }
 
 impl cayenchat_runtime::events::MessageContext for IncomingContext<'_> {
@@ -534,34 +516,8 @@ impl cayenchat_runtime::events::MessageContext for IncomingContext<'_> {
         self.is_channel(network, name)
     }
 
-    /// A message from someone else, with our mentions and keywords found.
-    #[allow(clippy::too_many_arguments)]
-    fn incoming(
-        &self,
-        network: NetworkId,
-        sender: String,
-        text: String,
-        notice: bool,
-        server_time: Option<std::time::SystemTime>,
-        msgid: Option<&str>,
-        account: Option<&str>,
-        replayed: bool,
-    ) -> Incoming {
-        let (kind, shown) = received_kind(&text, notice);
-        let found = self.find_mentions(network, &sender, kind, shown);
-        // Only an action's own text is a part of what arrived.
-        let action = (shown.len() != text.len()).then(|| shown.to_owned());
-        Incoming {
-            sender,
-            text: action.unwrap_or(text),
-            kind,
-            meta: MessageMeta {
-                highlights: found.ranges,
-                ..irc_message_meta(server_time, msgid, account, event_provenance(replayed))
-            },
-            mentioned: found.mentioned,
-            keyword: found.keyword,
-        }
+    fn attention(&self) -> Option<(&AppState, &NotificationRules)> {
+        Some((self.state, self.notification_rules))
     }
 
     fn queued_notice(&self, target: &str) -> String {
@@ -571,44 +527,6 @@ impl cayenchat_runtime::events::MessageContext for IncomingContext<'_> {
     fn failed_notice(&self, reason: String) -> String {
         let reason = failure_reason::localized(self.i18n, reason);
         self.i18n.event_message_failed(&reason)
-    }
-}
-
-impl cayenchat_runtime::events::HistoryContext for IncomingContext<'_> {
-    fn is_channel(&self, network: NetworkId, name: &str) -> bool {
-        self.is_channel(network, name)
-    }
-
-    fn history_line(
-        &self,
-        network: NetworkId,
-        channel: bool,
-        message: HistoryMessage,
-    ) -> Option<cayenchat_app::timeline::TimelineLine> {
-        let (kind, shown) = received_kind(&message.text, message.notice);
-        let found = self.find_mentions(network, &message.sender, kind, shown);
-        let attention = self
-            .notification_rules
-            .attention(IncomingMessage {
-                channel,
-                notice: kind.is_notice(),
-                from_self: self.state.is_own_nickname(network, &message.sender),
-                mentioned: found.mentioned,
-                keyword: found.keyword,
-                replayed: true,
-            })
-            .is_some();
-        let action = kind.is_action().then(|| shown.to_owned());
-        Some(cayenchat_runtime::events::history_timeline_line(
-            message,
-            action,
-            found.ranges,
-            attention,
-        ))
-    }
-
-    fn gap_note(&self) -> String {
-        cayenchat_runtime::events::HISTORY_GAP_NOTE.to_owned()
     }
 }
 

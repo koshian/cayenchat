@@ -3,6 +3,7 @@ use super::{ChatWindow, LogPosition, LogSelection, Selection, Worker};
 use crate::draft_input::PaneInput;
 use crate::localization::Key;
 use cayenchat_model::NetworkId;
+use cayenchat_runtime::events::MessageContext as _;
 use cayenchat_storage::Settings;
 use gpui::{EntityInputHandler as _, InputHandler as _};
 use gpui::{Focusable, TestAppContext};

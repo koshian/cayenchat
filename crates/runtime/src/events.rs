@@ -58,11 +58,29 @@ pub fn apply_session_end(
     effects
 }
 
-/// UI-dependent inputs needed while translating an IRC message into an app
-/// event. Mention rules and localized wording remain with the host.
+/// The host supplies channel recognition, optional attention rules and wording.
 pub trait MessageContext {
     fn is_channel(&self, network: NetworkId, name: &str) -> bool;
 
+    fn attention(&self) -> Option<(&AppState, &cayenchat_app::notifications::NotificationRules)> {
+        None
+    }
+
+    fn find_mentions(
+        &self,
+        network: NetworkId,
+        sender: &str,
+        kind: Kind,
+        text: &str,
+    ) -> crate::mentions::Mentions {
+        self.attention()
+            .map(|(state, rules)| {
+                crate::mentions::find_mentions(state, rules, network, sender, kind, text)
+            })
+            .unwrap_or_default()
+    }
+
+    /// A message from someone else, with our mentions and keywords found.
     #[allow(clippy::too_many_arguments)]
     fn incoming(
         &self,
@@ -74,21 +92,26 @@ pub trait MessageContext {
         msgid: Option<&str>,
         account: Option<&str>,
         replayed: bool,
-    ) -> app::Incoming;
+    ) -> app::Incoming {
+        let (kind, shown) = received_kind(&text, notice);
+        let found = self.find_mentions(network, &sender, kind, shown);
+        // Only an action's own text is a part of what arrived.
+        let action = (shown.len() != text.len()).then(|| shown.to_owned());
+        app::Incoming {
+            sender,
+            text: action.unwrap_or(text),
+            kind,
+            meta: MessageMeta {
+                highlights: found.ranges,
+                ..message_meta(server_time, msgid, account, event_provenance(replayed))
+            },
+            mentioned: found.mentioned,
+            keyword: found.keyword,
+        }
+    }
 
     fn queued_notice(&self, target: &str) -> String;
     fn failed_notice(&self, reason: String) -> String;
-}
-
-pub trait HistoryContext {
-    fn is_channel(&self, network: NetworkId, name: &str) -> bool;
-    fn history_line(
-        &self,
-        network: NetworkId,
-        channel: bool,
-        message: cayenchat_irc_core::HistoryMessage,
-    ) -> Option<cayenchat_app::timeline::TimelineLine>;
-    fn gap_note(&self) -> String;
 }
 
 pub trait ConnectionContext {
@@ -181,10 +204,10 @@ pub fn translate_connection_event(
 pub fn translate_history_event(
     network: NetworkId,
     event: cayenchat_irc_core::HistoryEvent,
-    context: &impl HistoryContext,
-) -> Option<app::Event> {
+    context: &impl MessageContext,
+) -> app::Event {
     use cayenchat_irc_core::HistoryEvent as E;
-    Some(match event {
+    match event {
         E::HistoryRequested { channel, resumed } => app::Event::HistoryRequested {
             channel: context.is_channel(network, &channel),
             name: channel,
@@ -196,7 +219,22 @@ pub fn translate_history_event(
             message,
         } => {
             let channel_kind = context.is_channel(network, &channel);
-            let line = context.history_line(network, channel_kind, message)?;
+            let (kind, shown) = received_kind(&message.text, message.notice);
+            let found = context.find_mentions(network, &message.sender, kind, shown);
+            let attention = context.attention().is_some_and(|(state, rules)| {
+                rules
+                    .attention(cayenchat_app::notifications::IncomingMessage {
+                        channel: channel_kind,
+                        notice: kind.is_notice(),
+                        from_self: state.is_own_nickname(network, &message.sender),
+                        mentioned: found.mentioned,
+                        keyword: found.keyword,
+                        replayed: true,
+                    })
+                    .is_some()
+            });
+            let action = kind.is_action().then(|| shown.to_owned());
+            let line = history_timeline_line(message, action, found.ranges, attention);
             app::Event::HistoryLine {
                 name: channel,
                 channel: channel_kind,
@@ -210,7 +248,7 @@ pub fn translate_history_event(
         } => app::Event::HistoryEnded {
             channel: context.is_channel(network, &channel),
             name: channel,
-            gap_note: incomplete.then(|| context.gap_note()),
+            gap_note: incomplete.then(|| HISTORY_GAP_NOTE.to_owned()),
         },
         E::HistoryAvailable(available) => app::Event::HistoryAvailable(available),
         E::OlderChannelHistory {
@@ -226,7 +264,7 @@ pub fn translate_history_event(
                 cayenchat_irc_core::OlderHistoryStatus::More => app::OlderHistory::More,
             },
         },
-    })
+    }
 }
 
 /// Converts IRC roster events and channel activity into shared app values.
@@ -505,28 +543,6 @@ mod tests {
     impl MessageContext for TestMessageContext {
         fn is_channel(&self, _: NetworkId, name: &str) -> bool {
             name.starts_with('#')
-        }
-
-        fn incoming(
-            &self,
-            _: NetworkId,
-            sender: String,
-            text: String,
-            notice: bool,
-            server_time: Option<std::time::SystemTime>,
-            msgid: Option<&str>,
-            account: Option<&str>,
-            replayed: bool,
-        ) -> app::Incoming {
-            let (kind, text) = received_kind(&text, notice);
-            app::Incoming {
-                sender,
-                text: text.to_owned(),
-                kind,
-                meta: message_meta(server_time, msgid, account, event_provenance(replayed)),
-                mentioned: false,
-                keyword: false,
-            }
         }
 
         fn queued_notice(&self, target: &str) -> String {
