@@ -48,7 +48,7 @@ pub fn is_sensitive(text: &str, private_peer: Option<&str>) -> bool {
         "IDENTIFY" | "ID" | "LOGIN" | "REGAIN" => true,
         // `/join #channel key`: the second word is a channel key.
         "JOIN" => words.nth(1).is_some(),
-        "MODE" if may_carry_channel_key(&words.clone().collect::<Vec<_>>()) => true,
+        "MODE" if may_carry_channel_key(words.clone()) => true,
         "MSG" | "PRIVMSG" | "NOTICE" | "SQUERY" => {
             // `/msg :text` and `/msg text` leave out the target: the
             // conversation's peer.
@@ -72,15 +72,20 @@ pub fn is_sensitive(text: &str, private_peer: Option<&str>) -> bool {
 }
 
 /// Whether the words after `/mode` set or clear a channel key (`k`) with an
-/// argument. The mode string follows the channel, if one is named, and more
-/// may follow it (`+o nick +k key`). Servers also take the first one without
-/// a sign (`#c k key`).
-fn may_carry_channel_key(words: &[&str]) -> bool {
-    let before_last = words.len().saturating_sub(1);
-    words[..before_last].iter().enumerate().any(|(i, word)| {
-        word.contains('k')
-            && (word.starts_with(['+', '-'])
-                || (i <= 1 && word.bytes().all(|byte| byte.is_ascii_alphabetic())))
+/// argument. The first mode string follows the channel, or comes first when
+/// the sender fills the channel in; it may have no sign or change signs
+/// midway (`k`, `t+k`). Later ones start with a sign (`+o nick +k key`), so
+/// other arguments, such as nicknames, are not read as modes.
+fn may_carry_channel_key<'a>(words: impl Iterator<Item = &'a str> + Clone) -> bool {
+    let first_mode = usize::from(
+        words
+            .clone()
+            .next()
+            .is_some_and(cayenchat_irc_core::valid_channel),
+    );
+    let followed = words.clone().skip(1);
+    words.zip(followed).enumerate().any(|(i, (word, _))| {
+        word.contains('k') && (i == first_mode || word.starts_with(['+', '-']))
     })
 }
 
@@ -258,6 +263,10 @@ mod tests {
             "/ mode\t#c  +k  dummykey",
             "/raw MODE #c +k dummykey",
             "/quote mode +k dummykey",
+            "/mode #other t+k dummykey",
+            "/mode t+k dummykey",
+            "/raw MODE #other t+k dummykey",
+            "/quote MODE #other t+k dummykey",
             "/msg NickServ,bob regain me pw",
             "/squery NickServ identify pw",
             "/quote IDENTIFY pw",
@@ -303,6 +312,9 @@ mod tests {
             "/mode #kitchen +nt",
             "/mode #kitchen +o alice",
             "/mode #c +o kate",
+            "/mode +ov kate bob",
+            "/mode #c +ov kate bob",
+            "/raw MODE #c +ov kate bob",
             "/mode #c +k",
             "/me waves",
             "/raw WHO #c",
