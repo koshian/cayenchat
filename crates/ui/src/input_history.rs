@@ -26,8 +26,9 @@ struct Browsing {
 /// Whether `text` carries a credential and must not be kept where an Up key
 /// (or a shared screen) could show it again: commands to the services that
 /// take passwords (`cayenchat_irc_core::is_credential_service`), `/oper`,
-/// `/pass`, `/auth`, and `/raw` forms of those, or anything typed in a
-/// private conversation with such a service (`private_peer`). Mirrors what
+/// `/pass`, `/auth`, a `/join` or `/mode` with a channel key, and `/raw`
+/// forms of those, or anything typed in a private conversation with such a
+/// service (`private_peer`). Mirrors what
 /// the core hides from the transcript, but wider: any message to those
 /// services counts.
 pub fn is_sensitive(text: &str, private_peer: Option<&str>) -> bool {
@@ -47,6 +48,7 @@ pub fn is_sensitive(text: &str, private_peer: Option<&str>) -> bool {
         "IDENTIFY" | "ID" | "LOGIN" | "REGAIN" => true,
         // `/join #channel key`: the second word is a channel key.
         "JOIN" => words.nth(1).is_some(),
+        "MODE" if may_carry_channel_key(&words.clone().collect::<Vec<_>>()) => true,
         "MSG" | "PRIVMSG" | "NOTICE" | "SQUERY" => {
             // `/msg :text` and `/msg text` leave out the target: the
             // conversation's peer.
@@ -67,6 +69,19 @@ pub fn is_sensitive(text: &str, private_peer: Option<&str>) -> bool {
             .is_some_and(|(_, raw)| is_sensitive(&format!("/{}", raw.trim_start()), None)),
         _ => false,
     }
+}
+
+/// Whether the words after `/mode` set or clear a channel key (`k`) with an
+/// argument. The mode string follows the channel, if one is named, and more
+/// may follow it (`+o nick +k key`). Servers also take the first one without
+/// a sign (`#c k key`).
+fn may_carry_channel_key(words: &[&str]) -> bool {
+    let before_last = words.len().saturating_sub(1);
+    words[..before_last].iter().enumerate().any(|(i, word)| {
+        word.contains('k')
+            && (word.starts_with(['+', '-'])
+                || (i <= 1 && word.bytes().all(|byte| byte.is_ascii_alphabetic())))
+    })
 }
 
 impl InputHistory {
@@ -231,6 +246,18 @@ mod tests {
             "/join #secret hunter2",
             "/ JOIN #a,#b k1,k2",
             "/raw JOIN #secret hunter2",
+            "/mode #other +k dummykey",
+            "/mode +k dummykey",
+            "/MODE #c +tk dummykey",
+            "/mode +kl dummykey 10",
+            "/mode #c -l+k dummykey",
+            "/mode #c +o nick +k dummykey",
+            "/mode #c -k dummykey",
+            "/mode #c k dummykey",
+            "/mode k dummykey",
+            "/ mode\t#c  +k  dummykey",
+            "/raw MODE #c +k dummykey",
+            "/quote mode +k dummykey",
             "/msg NickServ,bob regain me pw",
             "/squery NickServ identify pw",
             "/quote IDENTIFY pw",
@@ -271,6 +298,12 @@ mod tests {
             "/ msg alice identify yourself",
             "/join #nickserv",
             "/join #a,#b",
+            "/mode",
+            "/mode #kitchen",
+            "/mode #kitchen +nt",
+            "/mode #kitchen +o alice",
+            "/mode #c +o kate",
+            "/mode #c +k",
             "/me waves",
             "/raw WHO #c",
             "identify yourself",
