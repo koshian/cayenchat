@@ -1406,7 +1406,9 @@ up avatars at the message sequence. On a state notification the list compares
 `MemberData` for its `ViewId` with the last draw. It borrows the conversation
 ID, member revision, private peer's display name, network, own nickname and
 name rule, keeping an owned copy only when it draws. Selection and menu changes
-notify the list directly. A departure or session end clears the affected
+notify the list directly. The toolbar observes both the list and the window
+so WHOIS follows mouse selection even without a window notification.
+A departure or session end clears the affected
 selection synchronously, even if a nickname is reused before the next draw.
 Avatar metadata and resets affecting visible rows still invalidate the list
 directly. When an avatar load succeeds or fails, its source is

@@ -5731,7 +5731,7 @@ impl Render for ChatWindow {
             let bar = match &self.toolbar {
                 Some(bar) => bar.clone(),
                 None => {
-                    let bar = toolbar::view(self.toolbar_state(cx), cx);
+                    let bar = toolbar::view(self.toolbar_state(cx), &self.member_list, cx);
                     self.toolbar = Some(bar.clone());
                     bar
                 }

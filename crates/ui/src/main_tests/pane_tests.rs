@@ -211,10 +211,22 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
         cx.run_until_parked();
     };
 
+    let whois = |cx: &mut gpui::VisualTestContext| {
+        chat.read_with(cx, |chat, cx| {
+            crate::toolbar::displayed_state(chat.toolbar.as_ref().unwrap(), cx).can_whois
+        })
+    };
+    assert!(!whois(cx));
     click(cx, row(1), none);
     assert_eq!(chosen(&chat, cx), ["alice"]);
+    assert!(whois(cx));
+    click(cx, row(1), crate::shortcuts::secondary_modifiers());
+    assert!(!whois(cx));
+    click(cx, row(1), none);
+    assert!(whois(cx));
     click(cx, row(3), crate::shortcuts::secondary_modifiers());
     assert_eq!(chosen(&chat, cx), ["alice", "carol"]);
+    assert!(!whois(cx));
     // The range starts at the member clicked last (carol).
     click(cx, row(0), Modifiers::shift());
     assert_eq!(chosen(&chat, cx), ["op", "alice", "bob", "carol"]);
