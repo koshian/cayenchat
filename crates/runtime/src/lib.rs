@@ -14,6 +14,7 @@ pub mod mentions;
 pub mod reply_guess;
 pub mod send;
 pub mod session;
+pub mod start;
 pub use conversation_ids::ConversationIds;
 pub use session::{KeyJoin, PeerAvatarConnection, Session, stage_line};
 

@@ -144,6 +144,7 @@ use cayenchat_runtime::host::{startup_profiles, superseded_rosters};
 use cayenchat_runtime::mentions::notification_rules;
 use cayenchat_runtime::send::{self, join_command_channels};
 use cayenchat_runtime::session::AfterEnd;
+use cayenchat_runtime::start::{self, Start};
 use cayenchat_runtime::{charset_command, help_command, input_history};
 use cayenchat_storage::{
     Appearance, ChannelLook, ChannelNumberModifier, CredentialError, CredentialStore, Language,
@@ -2368,35 +2369,23 @@ impl ChatWindow {
         let Some(session) = self.sessions.get_mut(&network) else {
             return Err(self.i18n.text(Key::NotConnected));
         };
-        session.close();
-        session.lifecycle.connect_anew();
         // What the last connection asked says nothing about this one.
         self.avatar_lookups
             .update(cx, |lookups, _| lookups.clear(network));
-        // CTCP AVATAR pictures remembered by mask outlive connections of
-        // the same network (D058).
-        if let Some(previous) = &session.active_config {
-            config.peer_avatar_cache = previous.peer_avatar_cache.clone();
-            // Only a server that announced it: another one starts unknown.
-            if connect_auth::same_server(previous, &config) {
-                config.nicklen = previous.nicklen.clone();
-            }
-        }
-        // The copy reconnects start from never holds a password: the saved
-        // ones are read from the store again, and an unsaved one is asked
-        // for again (#635).
-        let mut kept = config.clone();
-        kept.forget_secrets();
-        session.active_config = Some(kept);
-        session.server_password_used = config.server_password.is_some();
-        session.sent_secrets =
-            connect_auth::unsaved_secrets(self.saved.profile(&session.profile_id), &config);
-        session.connection_starting(&config);
-        session.pending_whois.clear();
-        session.connection_started = Some(Instant::now());
-        self.state.update(cx, |state, _| {
-            state.connection_starting(network);
-            state.set_own_nickname(network, config.nickname.clone())
+        let reset = self.state.update(cx, |state, _| {
+            start::begin(
+                session,
+                state,
+                network,
+                &mut config,
+                self.saved.profile(&session.profile_id),
+                Start::Fresh {
+                    ids: &mut self.conversation_ids,
+                    // Reconnects join with them, and `start_key_tracking`
+                    // looks in them for which JOINs sent a key.
+                    keep_channel_keys: true,
+                },
+            )
         });
         if self.menus_for(network, cx) {
             self.close_member_menu(cx);
@@ -2445,48 +2434,12 @@ impl ChatWindow {
         {
             self.translate_dialog = None;
         }
-        if let Some(session) = self.sessions.get_mut(&network) {
-            session.pending_parts.clear();
-        }
         self.nick_prompts.retain(|prompt| prompt.network != network);
         self.credential_prompts
             .retain(|prompt| prompt.network != network);
-        let channels = self.conversation_ids.configured_channels(
-            self.state.read(cx),
-            network,
-            config.channels.clone(),
-        );
-        let ambiguous: Vec<_> = channels
-            .iter()
-            .filter(|(_, id)| id.is_none())
-            .map(|(name, _)| (network, name.clone()))
-            .collect();
-        let configured_ids: Vec<_> = channels.iter().filter_map(|(_, id)| *id).collect();
-        let existing: Vec<_> = self
-            .state
-            .read(cx)
-            .conversations()
-            .iter()
-            .filter(|conversation| conversation.network == network && !conversation.is_private())
-            .map(|conversation| (conversation.name.clone(), conversation.id))
-            .collect();
-        let mut reset_channels: Vec<_> = channels
-            .into_iter()
-            .filter_map(|(name, id)| id.map(|id| (name, id)))
-            .collect();
-        reset_channels.extend(
-            existing
-                .into_iter()
-                .filter(|(_, id)| !configured_ids.contains(id)),
-        );
-        let kept: Vec<_> = reset_channels.iter().map(|(_, id)| *id).collect();
-        let removed = self.state.update(cx, |state, _| {
-            state.reset_network_with_ids(network, reset_channels)
-        });
-        self.conversation_ids.forget_except(&removed, &kept);
-        self.log_ambiguous_channel_settings(&ambiguous, cx);
+        self.log_ambiguous_channel_settings(&reset.ambiguous, cx);
         // A kept conversation starts with an empty log too.
-        let emptied: Vec<_> = removed.iter().chain(&kept).copied().collect();
+        let emptied: Vec<_> = reset.removed.iter().chain(&reset.kept).copied().collect();
         self.forget_conversation_views(&emptied, cx);
         self.channel_log.update(cx, |log, _| {
             log.lists.remove(&Selection::Server(network));
@@ -2510,12 +2463,7 @@ impl ChatWindow {
                 Ok(())
             }
             Err(error) => {
-                // Nothing was sent, so nothing is left to send again.
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    session.sent_secrets = (None, None);
-                }
-                self.record_disconnect(network, error.clone(), true, cx);
-                self.schedule_retry(network, cx);
+                self.start_failed(network, error.clone(), true, cx);
                 Err(error)
             }
         };
@@ -2913,32 +2861,27 @@ impl ChatWindow {
     fn start_reconnect_with(
         &mut self,
         network: NetworkId,
-        config: ConnectionConfig,
+        mut config: ConnectionConfig,
         announce: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
-        session.server_password_used = config.server_password.is_some();
-        session.sent_secrets =
-            connect_auth::unsaved_secrets(self.saved.profile(&session.profile_id), &config);
-        if let Some(connection) = session.irc.take() {
-            let _ = connection.disconnect();
-        }
-        session.lifecycle.connecting();
-        session.own_avatar.connection_ended();
-        session.connection_starting(&config);
-        session.connection_started = Some(Instant::now());
-        self.state
-            .update(cx, |state, _| state.connection_starting(network));
+        self.state.update(cx, |state, _| {
+            start::begin(
+                session,
+                state,
+                network,
+                &mut config,
+                self.saved.profile(&session.profile_id),
+                Start::Reconnect,
+            );
+            state.append_server_message(network, self.i18n.text(Key::EventReconnecting))
+        });
         // A dialog from an earlier attempt would act on this connection.
         self.credential_prompts
             .retain(|prompt| prompt.network != network);
-        self.state.update(cx, |state, _| {
-            state.set_status(network, ConnectionStatus::Connecting);
-            state.append_server_message(network, self.i18n.text(Key::EventReconnecting))
-        });
         self.prompt_feedback = None;
         match cayenchat_runtime::connection::connect(config) {
             Ok(connection) => {
@@ -2949,16 +2892,9 @@ impl ChatWindow {
                 }
                 self.spawn_event_pump(network, cx);
             }
-            Err(error) => {
-                // Nothing was sent, so nothing is left to send again.
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    session.sent_secrets = (None, None);
-                }
-                // An automatic retry that fails is only logged; one the user
-                // asked for is announced.
-                self.record_disconnect(network, error, announce, cx);
-                self.schedule_retry(network, cx);
-            }
+            // An automatic retry that fails is only logged; one the user
+            // asked for is announced.
+            Err(error) => self.start_failed(network, error, announce, cx),
         }
         cx.notify();
     }
@@ -2980,34 +2916,37 @@ impl ChatWindow {
         Some(config)
     }
 
-    fn schedule_retry(&mut self, network: NetworkId, cx: &mut Context<Self>) {
-        let Some(session) = self.sessions.get_mut(&network) else {
-            return;
-        };
-        let retry = session.schedule_retry();
-        self.run_lifecycle(network, retry, cx);
-    }
-
     /// Records that `network`'s connection could not be started. `announce`
     /// raises it as a notice; it is set for a failed user-made connect.
-    fn record_disconnect(
+    fn start_failed(
         &mut self,
         network: NetworkId,
         reason: String,
         announce: bool,
         cx: &mut Context<Self>,
     ) {
-        if let Some(session) = self.sessions.get_mut(&network) {
-            session.ended();
-        }
         let wording = self.disconnect_wording(reason);
         let line = wording.line.clone();
-        self.apply_event(
-            network,
-            cayenchat_runtime::events::disconnected(wording),
-            cx,
-        );
+        let Some(session) = self.sessions.get_mut(&network) else {
+            return;
+        };
+        let context = cayenchat_app::events::EventContext {
+            notifications: &self.notification_rules,
+            window_active: self.window_active,
+        };
+        let failed = self.state.update(cx, |state, _| {
+            start::failed(
+                session,
+                &mut self.conversation_ids,
+                state,
+                network,
+                wording,
+                &context,
+            )
+        });
+        self.run_effects(network, failed.effects, cx);
         self.announce_disconnect(network, line, announce, cx);
+        self.run_lifecycle(network, failed.retry, cx);
     }
 
     /// Just before the machine sleeps: sends QUIT with the sleep message on
