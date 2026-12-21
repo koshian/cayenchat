@@ -2,14 +2,14 @@
 //! Web host for the shared GPUI chat screen. The loader supplies complete
 //! snapshots. Selection and pane positions stay local to this session.
 
-use cayenchat_app::{ChatState, ConnectionStatus};
+use cayenchat_app::{ChatState, ConnectionStatus, DisplayTree, Selection};
 use cayenchat_model::{ConversationId, Message, NetworkId, display, names::NameRule};
 use cayenchat_panes::log::{
     LogColors, TimeColumn, message_row, message_text, sender_prefix, styled_log_text,
 };
 use cayenchat_panes::members::{MemberSource, Participants, conversation_participants};
 use cayenchat_panes::screen::{ChatScreen, Layout, side_pane};
-use cayenchat_panes::tree;
+use cayenchat_panes::tree::{self, TreeKey};
 use cayenchat_ui_common::log_list::LogList;
 use gpui::{
     AnyElement, Context, Div, IntoElement, ParentElement, Render, SharedString, Stateful,
@@ -28,13 +28,6 @@ const SELECTED: u32 = 0x374151;
 const RIGHT_WIDTH_MIN: f32 = 80.;
 const RIGHT_WIDTH: f32 = 200.;
 const PANE_HEIGHT_MIN: f32 = 40.;
-
-/// Stable only within one ID scope. Servers and channels have separate ID spaces.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum TreeKey {
-    Server(u32),
-    Channel(u32),
-}
 
 /// The values of the host's last snapshot. What is selected, how far each
 /// pane is scrolled and how large it is belong to this browser alone; the
@@ -228,12 +221,17 @@ impl WebSession {
             self.tree = LogList::new_top();
             self.requested = None;
         }
-        let mut keys = Vec::with_capacity(next.networks().len() + next.conversations().len());
-        for (network, channels) in next.server_channels() {
-            keys.push(TreeKey::Server(network.0));
-            keys.extend(channels.into_iter().map(|id| TreeKey::Channel(id.0)));
-        }
-        self.tree.sync_unordered(0, &keys);
+        let display = DisplayTree {
+            servers: next.server_channels(),
+            ..Default::default()
+        };
+        let rows = tree::visible_rows(
+            &display,
+            selected.map_or(Selection::None, Selection::Channel),
+            false,
+            |_, _| Default::default(),
+        );
+        tree::sync(&mut self.tree, &rows);
         self.chat = next;
         self.id_space = snapshot.id_space;
         self.selected_conversation = selected;
@@ -442,7 +440,7 @@ impl WebSession {
                     }))
                     .into_any_element()
             }
-            None => div().into_any_element(),
+            Some(TreeKey::Group(_) | TreeKey::NewGroup) | None => div().into_any_element(),
         }
     }
 }

@@ -426,6 +426,7 @@ impl Host {
         match connection::connect(config) {
             Ok(mut irc) => {
                 let events = irc.take_events();
+                irc.set_detailed_version(self.settings.detailed_ctcp_version);
                 let Some(session) = self.sessions.get_mut(&network) else {
                     return;
                 };

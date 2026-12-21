@@ -999,6 +999,7 @@ dependencies = [
 name = "cayenchat-panes"
 version = "1.3.0"
 dependencies = [
+ "cayenchat-app",
  "cayenchat-model",
  "cayenchat-ui-common",
  "gpui-pre",

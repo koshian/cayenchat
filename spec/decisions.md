@@ -1694,7 +1694,8 @@ are on (`peer_avatar` sees it first):
   has no OS, architecture, host or library names, so a switch would hide
   only the version number. TIME reveals the time zone offset, which is the
   behavior users of other clients expect; a setting can be added later if
-  asked for.
+  asked for. (Amended 2026-12-21, below: an opt-in adds the OS, CPU type and
+  build.)
 
 **Amendment 2026-10-16 (issue 427): more answers, `/ctcp` and `/ping`.**
 
@@ -1756,6 +1757,28 @@ server log and is also shown in the combined subwindow as
 changed). They are still never chat rows, unread marks, highlights or
 notifications. `AppState` keeps the newest 200 such lines across networks
 for the combined log; a double-click on one opens that network's server log.
+
+**Amendment 2026-12-21 (issue 1777): opt-in detailed VERSION.** To tell
+which binary runs where (several test machines, development builds of one
+version), "Send detailed version information in CTCP VERSION replies"
+(`Settings::detailed_ctcp_version`, one application-wide switch on the
+Application tab) is off by default, also for settings saved without it, and
+the default reply stays `CayenChat <version>`. While on, the reply is
+`CayenChat 1.3.0 (macOS aarch64; release; f0f087320897; build 1234)`:
+
+- the OS name, and the CPU type the binary was built for (an x86_64 binary
+  emulated on Windows ARM says x86_64);
+- `release` or `debug`;
+- the commit, cut to 12 characters, and the CI run number
+  (`CAYENCHAT_BUILD_NUMBER`, else `GITHUB_RUN_NUMBER`, at build time), each
+  left out when the build had none.
+
+These come from `irc-core::build_info`, which the About window reads too.
+No OS version, host name or library is sent. It is an exception the user
+chooses; everything else above (private live requests only, rate limit)
+is unchanged, and the settings hint says that anyone who asks gets these.
+Switching it applies to open connections at once; the headless daemon
+follows the saved value.
 
 ## D030 — Older channel history pages on scroll
 

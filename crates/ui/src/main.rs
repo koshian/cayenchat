@@ -826,6 +826,9 @@ struct ChatWindow {
     /// Ask before the user quits (a setting), and whether that question is
     /// on screen, so a second quit request does not open another.
     confirm_quit: bool,
+    /// CTCP VERSION replies name the build (a setting), kept for
+    /// connections made later.
+    detailed_ctcp_version: bool,
     /// Which key press sends the chat draft (a setting), and the first Enter
     /// of "Enter twice" while it waits for the second.
     send_key: SendKey,
@@ -1452,6 +1455,7 @@ impl ChatWindow {
             window_handle: window.window_handle().downcast::<ChatWindow>(),
             restore_layout: saved.restore_window_layout,
             confirm_quit: saved.confirm_quit,
+            detailed_ctcp_version: saved.detailed_ctcp_version,
             send_key: saved.send_key,
             double_enter: Default::default(),
             _enter_keys: Self::watch_enter_keys(window, cx),
@@ -2670,6 +2674,7 @@ impl ChatWindow {
         let outcome = match cayenchat_runtime::connection::connect(config) {
             Ok(connection) => {
                 connection.set_transcript(self.debug_enabled);
+                connection.set_detailed_version(self.detailed_ctcp_version);
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.irc = Some(connection);
                 }
@@ -3117,6 +3122,7 @@ impl ChatWindow {
         match cayenchat_runtime::connection::connect(config) {
             Ok(connection) => {
                 connection.set_transcript(self.debug_enabled);
+                connection.set_detailed_version(self.detailed_ctcp_version);
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.irc = Some(connection);
                 }
@@ -4865,6 +4871,19 @@ impl ChatWindow {
             .filter_map(|session| session.irc.as_ref())
         {
             connection.set_transcript(on);
+        }
+    }
+
+    /// Applies the CTCP VERSION setting to open connections at once, so
+    /// switching it off stops the details without a reconnect.
+    fn set_detailed_ctcp_version(&mut self, on: bool) {
+        self.detailed_ctcp_version = on;
+        for connection in self
+            .sessions
+            .values()
+            .filter_map(|session| session.irc.as_ref())
+        {
+            connection.set_detailed_version(on);
         }
     }
 

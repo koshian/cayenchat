@@ -2599,6 +2599,7 @@ impl ChatWindow {
             owner.image_provider = provider;
             owner.upload_options = upload_options;
             owner.confirm_quit = confirm_quit;
+            owner.set_detailed_ctcp_version(saved.detailed_ctcp_version);
             owner.confirm_server_dblclick_disconnect = saved.confirm_server_dblclick_disconnect;
             owner.confirm_channel_dblclick_part = saved.confirm_channel_dblclick_part;
             owner.set_send_key(saved.send_key, cx);

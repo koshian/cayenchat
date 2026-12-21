@@ -544,6 +544,7 @@ fn closed_worker_keeps_buffered_diagnostics_readable() {
         relay_prefix: Arc::new(AtomicUsize::new(0)),
         closed: None,
         transcript: Arc::default(),
+        detailed_version: Arc::default(),
     };
     assert!(!connection.is_closed());
     assert!(matches!(
@@ -581,6 +582,7 @@ fn queueing_connection(
         relay_prefix: Arc::new(AtomicUsize::new(0)),
         closed: None,
         transcript: Arc::default(),
+        detailed_version: Arc::default(),
     };
     (connection, queued)
 }
@@ -849,6 +851,7 @@ fn member_modes_are_split_to_the_announced_limit_and_validated_first() {
         relay_prefix: Arc::new(AtomicUsize::new(0)),
         closed: None,
         transcript: Arc::default(),
+        detailed_version: Arc::default(),
     };
     let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
     connection
@@ -893,6 +896,7 @@ fn member_modes_are_not_sent_in_part_when_the_queue_is_nearly_full() {
         relay_prefix: Arc::new(AtomicUsize::new(0)),
         closed: None,
         transcript: Arc::default(),
+        detailed_version: Arc::default(),
     };
     let names = ["a", "b", "c"].map(str::to_owned).to_vec();
     assert!(
@@ -1249,6 +1253,7 @@ fn taken_events_can_be_awaited_until_the_worker_ends() {
         relay_prefix: Arc::new(AtomicUsize::new(0)),
         closed: None,
         transcript: Arc::default(),
+        detailed_version: Arc::default(),
     };
     let mut events = connection.take_events().unwrap();
     assert!(connection.take_events().is_none());

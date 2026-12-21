@@ -7,6 +7,7 @@ publish.workspace = true
 license = "GPL-3.0-only"
 
 [dependencies]
+cayenchat-app.workspace = true
 cayenchat-model.workspace = true
 cayenchat-ui-common.workspace = true
 gpui.workspace = true
