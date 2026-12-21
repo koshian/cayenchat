@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Shared chat screen. Hosts provide member data, the remaining panes,
+//! Shared chat screen. Hosts provide member and tree data, the remaining panes,
 //! size limits and persistence policy.
 
 use std::ops::RangeInclusive;
 
 use crate::members::{MemberPane, MemberSource};
+use crate::tree::{ChannelTreePane, TreeSource};
 use cayenchat_ui_common::splitter::{self, Anchor, Axis};
 use gpui::{
-    AnyElement, Context, Div, Rgba, Stateful, StyleRefinement, Window, div, prelude::*, px,
+    AnyElement, App, Context, Div, Entity, Render, Rgba, Stateful, StyleRefinement, Window, div,
+    prelude::*, px,
 };
 
 /// Sizes for one frame. Desktop may not yet know the column's height when
@@ -45,10 +47,23 @@ impl Layout {
     }
 }
 
-/// The member list and tree split the right column and clip their contents
-/// at the boundary, even in a narrow window.
-pub fn side_pane(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
-    side_frame(div(), id)
+// Keep a pane across frames without observing it from its parent: the
+// parent already routes notifications to the sources of cached panes.
+fn cached_pane<P: Render + 'static>(
+    key: (&'static str, gpui::EntityId),
+    window: &mut Window,
+    cx: &mut App,
+    new: impl FnOnce(&mut Context<P>) -> P,
+) -> AnyElement {
+    window.with_global_id(key.into(), |id, window| {
+        window.with_element_state(id, |pane: Option<Entity<P>>, _| {
+            let pane = pane.unwrap_or_else(|| cx.new(new));
+            let element = pane
+                .clone()
+                .cached(StyleRefinement::default().flex_1().min_h_0().w_full());
+            (element.into_any_element(), pane)
+        })
+    })
 }
 
 fn side_frame(frame: Div, id: impl Into<gpui::ElementId>) -> Stateful<Div> {
@@ -65,7 +80,7 @@ fn side_frame(frame: Div, id: impl Into<gpui::ElementId>) -> Stateful<Div> {
 
 /// Both columns may carry extra host listeners and measurements. The
 /// combined log is optional. Input can be an editor or a read-only notice.
-pub struct ChatScreen<S> {
+pub struct ChatScreen<S, T> {
     pub left: Div,
     pub right: Div,
     pub log: Div,
@@ -74,10 +89,11 @@ pub struct ChatScreen<S> {
     /// Host focus, key bindings and wallpaper behind the roster.
     pub member_frame: Div,
     pub members: S,
-    pub tree: Stateful<Div>,
+    pub tree_frame: Div,
+    pub tree: Entity<T>,
 }
 
-impl<S: MemberSource> ChatScreen<S> {
+impl<S: MemberSource, T: TreeSource> ChatScreen<S, T> {
     pub fn draw<V: 'static>(
         self,
         layout: Layout,
@@ -124,17 +140,8 @@ impl<S: MemberSource> ChatScreen<S> {
             .child(self.input)
             .children(self.combined);
         let members = match self.members.cache_key() {
-            // Keep the entity across frames without observing it from the parent:
-            // the parent already notifies the list when the roster changes.
-            Some(key) => window.with_global_id(("roster", key).into(), |id, window| {
-                window.with_element_state(id, |pane: Option<gpui::Entity<MemberPane<S>>>, _| {
-                    let pane =
-                        pane.unwrap_or_else(|| cx.new(|cx| MemberPane::new(self.members, cx)));
-                    let element = pane
-                        .clone()
-                        .cached(StyleRefinement::default().flex_1().min_h_0());
-                    (element.into_any_element(), pane)
-                })
+            Some(key) => cached_pane(("roster", key), window, cx, |cx| {
+                MemberPane::new(self.members, cx)
             }),
             None => MemberPane::draw(&self.members, window, cx).into_any_element(),
         };
@@ -156,7 +163,17 @@ impl<S: MemberSource> ChatScreen<S> {
                     }),
             )
             .child(members_split)
-            .child(self.tree);
+            .child(
+                side_frame(self.tree_frame, "channel-tree-pane")
+                    .debug_selector(|| "pane-tree".into())
+                    .child(if T::CACHED {
+                        cached_pane(("tree", self.tree.entity_id()), window, cx, |cx| {
+                            ChannelTreePane::new(&self.tree, cx)
+                        })
+                    } else {
+                        ChannelTreePane::draw(&self.tree.downgrade(), window, cx)
+                    }),
+            );
         div()
             .flex()
             .flex_1()
