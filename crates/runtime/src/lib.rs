@@ -11,6 +11,7 @@ pub mod host;
 pub mod input_history;
 pub mod logs;
 pub mod mentions;
+pub mod reply_guess;
 pub mod send;
 pub mod session;
 pub mod start;

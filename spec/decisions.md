@@ -598,7 +598,8 @@ and whether credentials accompany the request; confirming an unapproved
 announced endpoint records the approval scoped to that endpoint and its
 authentication identity. Metadata removal defaults on and the confirmation
 can disable it for one upload. With removal off, the original image bytes,
-format and file name go to FILEHOST. With it on, only `upload::strip`'s safe
+format and file name go to FILEHOST. `upload` itself requires this choice
+(`upload::prepare`, #1831). With it on, only `upload::strip`'s safe
 formats are accepted, with BMP/TIFF going through the existing bounded image
 conversion; unsupported and malformed formats are refused. This applies only
 to image attachments. Existing ImgBB conversion, metadata stripping, account
@@ -1945,7 +1946,7 @@ D021 that stored typed passwords with Save of the server.
   library keeps its copy of the server password in its `Config` while the
   connection lives; that remains, and is the accepted limit.
 - **Refusals.** A 464 and a SASL failure (902, 904 and the like,
-  `SASL_FAILED`) open the dialog instead of the error notice (D063); the
+  `ConnectionRefusal::SaslFailed`) open the dialog instead of the error notice (D063); the
   refusal stays in the server log and nothing reconnects by itself, so only
   the user's answer tries again. The password that was refused is not read
   from the store again: the server password for 464, the SASL password for a
@@ -2144,8 +2145,12 @@ with a Close button (`window.prompt`, `notices.rs`).
   `Event::CommandRejected` next to the `ServerLine`, so the server log keeps
   them. The window opens a dialog (server, code, command for a 400, the
   server's text without formatting codes) only as the answer to something the
-  user said from the draft: a message in a channel or query, or `/me`. That one
-  place in `send_draft` records the time per server (at most 8). A 417, or a
+  user said from the draft: a message in a channel or query, `/me`, or a
+  confirmed multi-line paste. This is a guess from the time and the command
+  name, made by the GPUI-free `runtime::reply_guess::ReplyGuess` (#1833),
+  which a client that wants it holds and feeds; it keeps the times per server
+  (at most 8). Whether to notify, the dialog and its text stay in `ui`, and
+  `cayenchatd` does not use it. A 417, or a
   400 whose command is PRIVMSG or NOTICE, within 10 seconds of it opens one
   dialog and uses that send up. Every other reply stays in the log: commands
   (`/msg`, `/raw`, `/names`, CTCP and the like), JOIN (also the one resent
@@ -3728,8 +3733,8 @@ list). The account name is the same field as for the other mechanisms.
 - **Failures.** A missing or invalid key stops the connection before it
   starts (a message pointing to the settings, no dialog, no network
   traffic); the same check in the handshake covers a key that became invalid.
-  A refusal (902, 904–907) is `Event::Refused(SASL_KEY_REFUSED)`, not
-  `SASL_FAILED`: the password dialog is not opened, the error says to check
+  A refusal (902, 904–907) is `Refused(ConnectionRefusal::SaslKey)`, not
+  `SaslFailed`: the password dialog is not opened, the error says to check
   that the key is registered for the account, and nothing reconnects.
 - **Diagnostics.** The connection diagnostics record whether the key was read,
   the account name's size, the challenge's size, that it was signed and the

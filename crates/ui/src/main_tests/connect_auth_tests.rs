@@ -3,7 +3,7 @@
 //! is saved, and what a session keeps (#635).
 use super::{ChatWindow, Worker};
 use crate::localization::Key;
-use cayenchat_irc_core::{ConnectionConfig, Event, PASSWORD_REFUSED, SaslCredentials};
+use cayenchat_irc_core::{ConnectionConfig, ConnectionRefusal, Event, SaslCredentials};
 use cayenchat_model::NetworkId;
 use cayenchat_storage::{CredentialStore, Secret};
 use gpui::TestAppContext;
@@ -462,7 +462,7 @@ fn a_464_asks_for_the_server_password_and_does_not_retry(cx: &mut TestAppContext
         chat.handle_events(
             NET,
             vec![Event::Connection(
-                cayenchat_irc_core::ConnectionEvent::Refused(PASSWORD_REFUSED.into()),
+                cayenchat_irc_core::ConnectionEvent::Refused(ConnectionRefusal::ServerPassword),
             )],
             Worker::Running,
             cx,
@@ -489,7 +489,7 @@ fn clicking_remembering_keeps_the_password_field_focused(cx: &mut TestAppContext
         chat.handle_events(
             NET,
             vec![Event::Connection(
-                cayenchat_irc_core::ConnectionEvent::Refused(PASSWORD_REFUSED.into()),
+                cayenchat_irc_core::ConnectionEvent::Refused(ConnectionRefusal::ServerPassword),
             )],
             Worker::Running,
             cx,
@@ -538,7 +538,7 @@ fn a_464_after_sending_a_password_says_it_seems_wrong(cx: &mut TestAppContext) {
         chat.handle_events(
             NET,
             vec![Event::Connection(
-                cayenchat_irc_core::ConnectionEvent::Refused(PASSWORD_REFUSED.into()),
+                cayenchat_irc_core::ConnectionEvent::Refused(ConnectionRefusal::ServerPassword),
             )],
             Worker::Running,
             cx,
@@ -566,9 +566,7 @@ fn a_sasl_failure_asks_for_the_sasl_password_without_reading_the_store(cx: &mut 
         chat.handle_events(
             NET,
             vec![Event::Connection(
-                cayenchat_irc_core::ConnectionEvent::Refused(
-                    cayenchat_irc_core::SASL_FAILED.into(),
-                ),
+                cayenchat_irc_core::ConnectionEvent::Refused(ConnectionRefusal::SaslFailed),
             )],
             Worker::Running,
             cx,
@@ -615,9 +613,7 @@ fn a_refused_sasl_key_raises_an_error_and_no_password_dialog(cx: &mut TestAppCon
         chat.handle_events(
             NET,
             vec![Event::Connection(
-                cayenchat_irc_core::ConnectionEvent::Refused(
-                    cayenchat_irc_core::SASL_KEY_REFUSED.into(),
-                ),
+                cayenchat_irc_core::ConnectionEvent::Refused(ConnectionRefusal::SaslKey),
             )],
             Worker::Running,
             cx,
@@ -644,13 +640,10 @@ fn a_refused_sasl_key_raises_an_error_and_no_password_dialog(cx: &mut TestAppCon
 fn only_a_password_failure_is_answered_by_the_dialog() {
     use crate::connect_auth::Refusal;
     assert_eq!(
-        Refusal::of(cayenchat_irc_core::SASL_FAILED, false),
+        Refusal::of(&ConnectionRefusal::SaslFailed, false),
         Some(Refusal::Sasl)
     );
-    assert_eq!(
-        Refusal::of(cayenchat_irc_core::SASL_KEY_REFUSED, false),
-        None
-    );
+    assert_eq!(Refusal::of(&ConnectionRefusal::SaslKey, false), None);
 }
 
 #[gpui::test]
@@ -752,7 +745,7 @@ fn a_464_asks_only_for_the_server_password_and_sends_the_typed_sasl_password_aga
         chat.handle_events(
             NET,
             vec![Event::Connection(
-                cayenchat_irc_core::ConnectionEvent::Refused(PASSWORD_REFUSED.into()),
+                cayenchat_irc_core::ConnectionEvent::Refused(ConnectionRefusal::ServerPassword),
             )],
             Worker::Running,
             cx,
@@ -793,9 +786,7 @@ fn a_sasl_failure_asks_for_the_account_and_password_and_sends_the_server_passwor
         chat.handle_events(
             NET,
             vec![Event::Connection(
-                cayenchat_irc_core::ConnectionEvent::Refused(
-                    cayenchat_irc_core::SASL_FAILED.into(),
-                ),
+                cayenchat_irc_core::ConnectionEvent::Refused(ConnectionRefusal::SaslFailed),
             )],
             Worker::Running,
             cx,
@@ -881,7 +872,7 @@ fn cancelling_the_dialog_drops_the_carried_password(cx: &mut TestAppContext) {
         chat.handle_events(
             NET,
             vec![Event::Connection(
-                cayenchat_irc_core::ConnectionEvent::Refused(PASSWORD_REFUSED.into()),
+                cayenchat_irc_core::ConnectionEvent::Refused(ConnectionRefusal::ServerPassword),
             )],
             Worker::Running,
             cx,
@@ -1223,7 +1214,7 @@ fn a_dialog_that_cannot_carry_the_sasl_password_to_a_changed_host_stays_open(
         chat.handle_events(
             NET,
             vec![Event::Connection(
-                cayenchat_irc_core::ConnectionEvent::Refused(PASSWORD_REFUSED.into()),
+                cayenchat_irc_core::ConnectionEvent::Refused(ConnectionRefusal::ServerPassword),
             )],
             Worker::Running,
             cx,

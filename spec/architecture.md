@@ -584,7 +584,7 @@ until the server advertises one (the UI's IRC adapter configures each network
 with it, `NetworkConfig::name_rule`), and again on each new connection. The
 worker sends `Event::NameRule` when the mapping changes;
 the IRC adapter rebuilds its channel and peer indexes from the original
-spellings on that network. `AppState::set_name_rule` updates the comparison
+spellings on that network. Applying the event updates the comparison
 rule for display and drops obsolete avatar keys. If a mapping change makes two
 existing channel rows share an index key, a PART or own KICK resolves among
 currently joined rows matching the current `NameRule`: an exact spelling wins;
@@ -707,17 +707,27 @@ It also shrinks the user's own pictures before an upload (`resize`, D111).
 IRC's external image hosting: the `ExternalUploader` trait, provider
 registry, provider implementations (ImgBB) and a fake for tests. Reply URLs
 must pass `media::policy::publishable_url` before they reach a draft
-(`checked_url`). A provider whose `ProviderInfo::public_image_host` is set
-(ImgBB) gets no metadata and no file name (#1279): `http::multipart`, which
-builds every provider's request body, strips the image and names it
-`image.<ext>` (`avatar.<ext>` for the avatar editor's own encoding,
-`Attachment::avatar`), and when the image cannot be stripped nothing is sent
-(`UploadError::NotSent`, shown to the user with the reason). Other providers
-get the bytes and the name as they are. The same function holds every provider
+(`checked_url`). `ExternalUploader::upload` takes only a `Prepared` image,
+which only `upload::prepare` makes, and `prepare` requires an
+`ImageMetadata` (`Remove` or `Keep`), so no image is sent without that choice
+having been made (#1831). `Remove` strips the image with
+`strip::strip_metadata`, gives the name the extension of the new format (a
+BMP or TIFF becomes a PNG) and makes nothing of an image it cannot strip.
+`Keep` leaves bytes, format and name as they are. A confirmation describes the
+`Prepared` it got and the upload sends that same one; `prepare` judges no size
+limit, so the confirmation can say how large an image over it is.
+A provider whose `ProviderInfo::public_image_host` is set
+(ImgBB) gets no metadata and no file name (#1279), whatever is asked:
+`prepare` strips for it, and `http::multipart`, which builds its request body,
+passes the image through `prepare` again and names it `image.<ext>`
+(`avatar.<ext>` for the avatar editor's own encoding, `Attachment::avatar`);
+when the image cannot be stripped nothing is sent (`UploadError::NotSent`,
+shown to the user with the reason). The same function holds every provider
 to `max_bytes` on the bytes about to be sent, since a PNG made from a BMP or
 TIFF can be larger than the original (`UploadError::TooLarge`, shown as the
 usual size message).
-`post_filehost` sends raw bytes with `Content-Type`, `Content-Disposition` (an
+`post_filehost` (crate-private, reached for images only through
+`ExternalUploader::upload`) sends raw bytes with `Content-Type`, `Content-Disposition` (an
 ASCII `filename` fallback and UTF-8 `filename*`, percent-encoding the original
 name so quotes, non-ASCII characters and control characters cannot split the
 header),
@@ -767,10 +777,11 @@ image bytes, format and name. `Attachment::image` keeps the name as given,
 control characters included; the dialog shows it through
 `display::shown_line` and the HTTP layer encodes it as above. A file name that
 is not valid UTF-8 is read with `to_string_lossy`, so its invalid bytes reach
-the host as U+FFFD: `filename*` carries UTF-8 only. When on, `strip::strip_metadata` is the gate: it
-removes metadata from supported formats, converts BMP/TIFF using the bounded
-`media` decoder, and refuses unsupported or malformed formats before the
-request. FILEHOST uploads do not use the ImgBB resize settings.
+the host as U+FFFD: `filename*` carries UTF-8 only. When on, `upload::prepare`
+is the gate (`ImageMetadata::Remove`): it removes metadata from supported
+formats, converts BMP/TIFF using the bounded `media` decoder, and refuses
+unsupported or malformed formats before the request. FILEHOST uploads do not
+use the ImgBB resize settings.
 A file that is not an image (#1397) goes only to FILEHOST, whenever the draft's
 connection has one, whatever the image preference: images are classified and
 read into memory under `MAX_ATTACHMENT_BYTES`; larger images are refused. A
@@ -990,6 +1001,20 @@ What a backend reports changes that state through one entry,
 - The host passes what decides effects with each call (`EventContext`: the
   notification rules and whether the window is in front of the user).
 
+A connection that the host starts has its own operations, because no backend
+reports it yet: `connection_pending` (announced, nothing to connect with yet),
+`connection_starting` (forgets the previous connection, and with `Restart`
+starts the conversations and logs again; `runtime::start::begin` calls it) and
+`connection_not_started` (given up). The first and the last do nothing to a
+connection that reached the server's sign-in, so announcing and giving up
+cannot end one without what `apply` does at its end. Hosts have no
+other way to set the connection status, and the steps a backend's events
+drive (roster, delivery results, history, avatars) are not public: they go
+through `apply`. Fixtures that need them use the `test-support` feature. A
+line that only adds to the server log or a conversation is still written
+directly (`append_server_message`, `append_conversation_activity`), as it has
+no other state to keep in step.
+
 What the user asks for goes through the other entry,
 `AppState::dispatch(Command) -> Vec<commands::Effect>` (#1505), which also runs
 nothing itself:
@@ -1012,6 +1037,10 @@ nothing itself:
   for the host to look up stored keys. `runtime::send::paste` sends literal
   lines to the original network and conversation after confirmation.
   Both use the adapter's current spelling and keep the ID for the echo.
+- `runtime::reply_guess::ReplyGuess` guesses, from the elapsed time and the
+  command name only, whether a 417 or 400 answers something the user just
+  said (D063). A host that wants this holds one, records its sends and asks
+  per reply; it is not part of `Session`.
 
 When a connection is retried, watched and given up is decided by
 `app::lifecycle::Lifecycle` (#1506), one per server, which `ui` keeps in its
@@ -1165,7 +1194,8 @@ goes through its gate; a change that cannot should say why.
 | Avatar settings status and feedback lines (server `FAIL METADATA`, upload service errors) | `ircv3_settings::feedback_line` (`shown_line`) on the failure text in `outcome_text` and where `avatar_feedback` is drawn; `upload::http::display_message` is `shown_line` with a limit | Done (#714) |
 | Theme names (`.cayentheme` files, the theme library index) drawn on the Appearance tab | `storage::theme_file::clean_theme_name` on import and in `library_list` (an empty name drops the entry); `model::display::neutralize_bidi` where the name is drawn (#962) | Done |
 | Fetched URLs (previews, avatars) | `media::policy::check_request` on every request and redirect, and the resolver's public-address filter | Done |
-| Images sent to a public image host (the user's own files: Exif location, capture time, device, file name) | `upload::http::multipart`: for `ProviderInfo::public_image_host`, `strip::strip_metadata` and the name `image.<ext>`; an image that cannot be stripped is not sent | Done (#1279) |
+| Images sent to a public image host (the user's own files: Exif location, capture time, device, file name) | `upload::http::multipart`: for `ProviderInfo::public_image_host`, `upload::prepare` (which strips whatever is asked) and the name `image.<ext>`; an image that cannot be stripped is not sent | Done (#1279) |
+| Images sent to FILEHOST (the user's own files: the same metadata) | `upload::prepare`: the only maker of the `Prepared` that `ExternalUploader::upload` takes, with a required `ImageMetadata`; with `Remove` an image that cannot be stripped is not sent, `Keep` (the confirmation's switch, this upload alone) sends the original | Done (#1831) |
 | Links opened | `app::links::find` (`http`/`https` only), opened by the OS without a shell | Done |
 | Localized text with values | `localization::fill`: one pass, values never read as placeholders | Done |
 | Translations of messages (model output, experimental) | `model::display::strip_formatting` then `shown_line(text, Some(1000))` where the row is drawn (`translation.rs`); the input is the message text with formatting removed, tokenized without special tokens (`translate::prompt`) | Done (#1162) |
@@ -1793,6 +1823,9 @@ sends QUIT and flushes it before closing. The core reports a terminal `Refused` 
 for SASL failures (902 account locked or held, 904–907), a missing offer of the chosen SASL mechanism, a bad SCRAM or ECDSA challenge or a bad SCRAM signature, UTF8ONLY with a legacy encoding,
 and 464/465 during registration; the UI does not retry those automatically,
 because repeating rejected credentials risks account lockout or a server ban.
+`Refused` carries a `ConnectionRefusal` (server password, SASL failure, SASL
+key, or other with its text), set where the core detects it. The runtime and the
+UI branch on the variant; its English `reason()` is only for logs and display.
 The link stays usable after a 432/433. Before registration the core turns it
 into `NicknameRejected`, pauses its registration timeout and keeps the link
 open. First, though, the per-server
@@ -3204,7 +3237,7 @@ top (disconnected) the row inserted below it still appears below it.
 ### Reconnect gap recovery
 
 ```text
-app::AppState::set_status(Disconnected), session had history
+app::AppState::apply(Disconnected), session had history
         |   joined channel -> ResumePoint { newest native_id/timestamp }
         v
 ui::ChatWindow::reconnect_config -> ConnectionConfig::resume_history
@@ -3726,15 +3759,16 @@ reason, and the host's gate follows as above.
 The confirmation of a chat image (`ui::upload_dialog`, drawn in the chat window,
 #1332) starts from the saved longest side and quality and lets them be changed
 for this upload only; nothing is written to the settings. For the choices shown,
-`image_upload::preview` runs the preparation and then `upload::outgoing`, the
-part of the gate that decides the bytes, in the background. The dialog shows the
+`image_upload::preview` runs the preparation, which ends in `upload::prepare`,
+the part of the gate that decides the bytes, in the background. The dialog shows the
 chosen image's dimensions and length, and those of the bytes made (unknown while
 converting). `media::resize::dimensions` reads them from the header, not held to
 the longest side a decode allows. For a PNG it reads IHDR alone, without a
 decoder, so a PNG's eXIf orientation is not reflected in the sizes shown. Upload
-is enabled only for a result within the host's limit and retains that metadata-free
-result for sending. The uploader applies the gate again; already prepared BMP
-and TIFF results are PNGs, so this does not decode them a second time. A picture
+is enabled only for a result within the host's limit and retains that `Prepared`
+for sending. FILEHOST sends it as it is; a public image host's request body is
+built through the gate again, where BMP and TIFF results are already PNGs, so
+this does not decode them a second time. A picture
 that cannot be made as chosen, or is over the
 limit, shows the reason and waits for another choice or Cancel. One conversion
 runs at a time; a choice made meanwhile is converted when it ends. Cancel or
@@ -4278,9 +4312,9 @@ closed search costs nothing per message or frame.
 
 `irc-core::echo::Echoes` (worker) tracks each sent message until its echo,
 ACK, error or expiry; `Event::OutgoingAccepted { local_id }`,
-`OutgoingConfirmed`, `OutgoingFailed` connect it to the application, which
-keeps `ServerSession::pending_sends` and calls `AppState::confirm_message` /
-`fail_message` on the optimistic line. The worker schedules expiry only while
+`OutgoingConfirmed`, `OutgoingFailed` connect it to the application, where
+`AppState::apply` keeps the pending sends and confirms or fails the
+optimistic line. The worker schedules expiry only while
 messages are pending, so an unanswered send is reported after 60 seconds even
 if no further server line arrives.
 

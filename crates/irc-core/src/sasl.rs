@@ -10,7 +10,7 @@ use zeroize::Zeroize;
 
 use crate::ecdsa;
 use crate::scram::{self, Scram};
-use crate::{SaslCredentials, SaslMechanism};
+use crate::{ConnectionRefusal, SaslCredentials, SaslMechanism};
 
 /// One `AUTHENTICATE` line carries at most this many base64 characters.
 const CHUNK: usize = 400;
@@ -134,14 +134,14 @@ impl SaslHandshake {
         Ok(out)
     }
 
-    pub(crate) fn observe(&mut self, message: &IrcMessage) -> Result<Out, String> {
+    pub(crate) fn observe(&mut self, message: &IrcMessage) -> Result<Out, ConnectionRefusal> {
         let mut out = Out::default();
         match &message.command {
             IrcCommand::AUTHENTICATE(chunk) => {
                 let stage = self.stage();
                 let payload = match self.receive(chunk) {
                     Ok(payload) => payload,
-                    Err(error) => return Err(self.client_error(stage, error)),
+                    Err(error) => return Err(self.client_error(stage, error).into()),
                 };
                 if let Some(payload) = payload
                     && let Err(error) = self.handle(&payload, &mut out)
@@ -149,16 +149,16 @@ impl SaslHandshake {
                     // Keep what this message already recorded.
                     self.failure_notes.append(&mut out.notes);
                     if error != crate::scram::REJECTED {
-                        return Err(self.client_error(stage, error));
+                        return Err(self.client_error(stage, error).into());
                     }
-                    // A refusal carries the same reason as a 904, so the
-                    // UI asks for the account and password again.
+                    // The same refusal as a 904, so the UI asks for the
+                    // account and password again.
                     let reason = server_error_value(&payload);
                     self.failure_notes.push(format!(
                         "SASL: the server rejected {} while {stage} (SCRAM error: {reason}).",
                         self.mechanism.name()
                     ));
-                    return Err(crate::SASL_FAILED.into());
+                    return Err(ConnectionRefusal::SaslFailed);
                 }
             }
             IrcCommand::Response(Response::RPL_SASLSUCCESS, _) => match self.phase {
@@ -172,7 +172,8 @@ impl SaslHandshake {
                     return Err(format!(
                         "The server reported SASL success while {}.",
                         self.stage()
-                    ));
+                    )
+                    .into());
                 }
             },
             IrcCommand::Response(Response::RPL_SASLMECHS, args) if self.phase != Phase::Idle => {
@@ -199,11 +200,10 @@ impl SaslHandshake {
                     safe_text(args.last().map_or("", String::as_str))
                 ));
                 return Err(if self.mechanism == SaslMechanism::EcdsaNist256pChallenge {
-                    crate::SASL_KEY_REFUSED
+                    ConnectionRefusal::SaslKey
                 } else {
-                    crate::SASL_FAILED
-                }
-                .into());
+                    ConnectionRefusal::SaslFailed
+                });
             }
             _ => {}
         }
@@ -473,7 +473,7 @@ mod tests {
     }
 
     /// Feeds a server message (several lines) and gathers the output.
-    fn feed(sasl: &mut SaslHandshake, lines: &[IrcMessage]) -> Result<Out, String> {
+    fn feed(sasl: &mut SaslHandshake, lines: &[IrcMessage]) -> Result<Out, ConnectionRefusal> {
         let mut all = Out::default();
         for line in lines {
             let out = sasl.observe(line)?;
@@ -528,7 +528,7 @@ mod tests {
         let error = sasl
             .observe(&server(":s 904 me :SASL authentication failed"))
             .unwrap_err();
-        assert_eq!(error, crate::SASL_FAILED);
+        assert_eq!(error, ConnectionRefusal::SaslFailed);
         let notes = sasl.take_failure_notes().join("\n");
         assert!(notes.contains("refused SCRAM-SHA-1 with 904"), "{notes}");
         assert!(notes.contains("server-first"), "{notes}");
@@ -540,7 +540,7 @@ mod tests {
     fn scram_error_attribute_is_a_server_rejection_with_its_token() {
         let (mut sasl, _, _, _) = up_to_client_final(SaslMechanism::ScramSha256, Hash::Sha256, 16);
         let error = feed(&mut sasl, &challenge(b"e=invalid-proof")).unwrap_err();
-        assert_eq!(error, crate::SASL_FAILED);
+        assert_eq!(error, ConnectionRefusal::SaslFailed);
         let notes = sasl.take_failure_notes().join("\n");
         assert!(notes.contains("server rejected"), "{notes}");
         assert!(notes.contains("invalid-proof"), "{notes}");
@@ -553,7 +553,7 @@ mod tests {
             let (mut sasl, _, _, _) =
                 up_to_client_final(SaslMechanism::ScramSha256, Hash::Sha256, 16);
             let error = feed(&mut sasl, &challenge(stage_value.as_bytes())).unwrap_err();
-            assert_eq!(error, crate::SASL_FAILED);
+            assert_eq!(error, ConnectionRefusal::SaslFailed);
             let notes = sasl.take_failure_notes().join("\n");
             assert!(!notes.contains("SECRET"), "{notes}");
             assert!(!notes.contains("c2lnbmF0dXJl"), "{notes}");
@@ -566,7 +566,7 @@ mod tests {
         let (mut sasl, _, _, _) = up_to_client_final(SaslMechanism::ScramSha256, Hash::Sha256, 16);
         let bad = format!("v={}", b64(b"not the signature"));
         let error = feed(&mut sasl, &challenge(bad.as_bytes())).unwrap_err();
-        assert_ne!(error, crate::SASL_FAILED);
+        assert_ne!(error, ConnectionRefusal::SaslFailed);
         let notes = sasl.take_failure_notes().join("\n");
         assert!(notes.contains("client-side check"), "{notes}");
         assert!(notes.contains("server-final"), "{notes}");
@@ -636,13 +636,13 @@ mod tests {
     fn a_scram_error_reply_reads_as_an_authentication_failure() {
         let (mut sasl, ..) = up_to_client_final(SaslMechanism::ScramSha256, Hash::Sha256, 16);
         let error = feed(&mut sasl, &challenge(b"e=invalid-proof")).unwrap_err();
-        assert_eq!(error, crate::SASL_FAILED);
+        assert_eq!(error, ConnectionRefusal::SaslFailed);
         let mut sasl = handshake(SaslMechanism::ScramSha256, "pencil");
         let first = sasl.begin().unwrap();
         feed(&mut sasl, &challenge(b"")).unwrap();
         let _ = first;
         let error = feed(&mut sasl, &challenge(b"e=unknown-user")).unwrap_err();
-        assert_eq!(error, crate::SASL_FAILED);
+        assert_eq!(error, ConnectionRefusal::SaslFailed);
     }
 
     #[test]
@@ -653,7 +653,7 @@ mod tests {
             let error = sasl
                 .observe(&server(&format!(":s {numeric} me :failed")))
                 .unwrap_err();
-            assert_eq!(error, crate::SASL_FAILED);
+            assert_eq!(error, ConnectionRefusal::SaslFailed);
         }
     }
 

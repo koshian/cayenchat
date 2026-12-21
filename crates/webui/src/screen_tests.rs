@@ -36,9 +36,12 @@ fn host_state() -> AppState {
         ],
     );
     state.set_status(network, ConnectionStatus::Online);
-    for (id, member, text) in [(ALPHA, "alice", "alpha log"), (BETA, "bob", "beta log")] {
-        state.joined_channel_with_id(network, id);
-        state.set_members_for(network, id, vec![Member::plain(member)]);
+    for (id, name, member, text) in [
+        (ALPHA, "#alpha", "alice", "alpha log"),
+        (BETA, "#beta", "bob", "beta log"),
+    ] {
+        state.joined_channel(network, name);
+        state.set_members(network, name, vec![Member::plain(member)]);
         state.append_conversation_message(
             id,
             member,
@@ -351,7 +354,7 @@ fn long_member_names_use_one_row_and_the_roster_stays_virtual(cx: &mut TestAppCo
     let members = (0..500)
         .map(|index| Member::plain(format!("member-{index}-{}", "long ".repeat(80))))
         .collect();
-    host.set_members_for(NetworkId(7), ALPHA, members);
+    host.set_members(NetworkId(7), "#alpha", members);
     let body = get_snapshot(&mut host);
     let (_chat, cx) = show(cx, &body);
     let pane = bounds(cx, "pane-members");
@@ -367,9 +370,9 @@ fn long_member_names_use_one_row_and_the_roster_stays_virtual(cx: &mut TestAppCo
 fn a_roster_keeps_its_scroll_only_in_the_same_id_space(cx: &mut TestAppContext) {
     fn populated() -> AppState {
         let mut host = host_state();
-        host.set_members_for(
+        host.set_members(
             NetworkId(7),
-            ALPHA,
+            "#alpha",
             (0..500)
                 .map(|i| Member::plain(format!("nick{i}")))
                 .collect(),
@@ -1176,9 +1179,9 @@ fn a_conversation_a_reconnect_left_out_is_asked_for_again(cx: &mut TestAppContex
             .map(|(id, name)| (network, name.clone(), *id))
             .collect(),
     );
-    for id in &ids {
-        host.joined_channel_with_id(network, *id);
-        host.set_members_for(network, *id, vec![Member::plain("alice")]);
+    for name in &names {
+        host.joined_channel(network, name);
+        host.set_members(network, name, vec![Member::plain("alice")]);
     }
     let (chat, cx) = show(cx, &get_snapshot(&mut host));
     let select = |cx: &mut VisualTestContext, id| {

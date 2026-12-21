@@ -615,9 +615,8 @@ struct ChatWindow {
     notices: notices::Notices,
     /// A dialog of this window is open; another one must wait for it.
     prompt_open: bool,
-    /// When the user last spoke on each server, to tell the 417
-    /// or 400 that answers it from one a background process caused.
-    sent_messages: notices::SentMessages,
+    /// The user's recent sends, to guess whether a 417 or 400 answers one.
+    reply_guess: cayenchat_runtime::reply_guess::ReplyGuess,
     /// The image file being read off the UI thread; a newer drop replaces it.
     file_read: Option<Task<()>>,
     /// What startup reported, such as where unreadable settings were kept.
@@ -1229,7 +1228,7 @@ impl ChatWindow {
                 notices
             },
             prompt_open: false,
-            sent_messages: Default::default(),
+            reply_guess: Default::default(),
             file_read: None,
             sessions,
             next_network_id,
@@ -2742,8 +2741,7 @@ impl ChatWindow {
         // selected and the server log is not.
         for network in &self.startup_connections {
             self.state.update(cx, |state, _| {
-                state.append_server_message(*network, self.i18n.text(Key::EventConnecting));
-                state.set_status(*network, ConnectionStatus::Connecting)
+                state.connection_pending(*network, self.i18n.text(Key::EventConnecting))
             });
             if let Some(session) = self.sessions.get_mut(network) {
                 session.starting = true;
@@ -2823,9 +2821,8 @@ impl ChatWindow {
                 Ok(failed) => failed,
                 Err(error) => {
                     let message = self.i18n.startup_invalid(&error);
-                    self.state.update(cx, |state, _| {
-                        state.set_status(network, ConnectionStatus::Disconnected(error))
-                    });
+                    self.state
+                        .update(cx, |state, _| state.connection_not_started(network, error));
                     self.raise_error(Some(network), message, notices::Origin::User, cx);
                     cx.notify();
                     true
@@ -5163,7 +5160,7 @@ impl ChatWindow {
             let after = self
                 .sessions
                 .get_mut(&network)
-                .map(|session| session.finish_connection(end.refused, end.password));
+                .map(|session| session.finish_connection(end.refusal.is_some(), end.password));
             self.end_key_tracking(network);
             match after {
                 Some(AfterEnd::PasswordRefused(refusal)) => {
@@ -5259,9 +5256,7 @@ impl ChatWindow {
             send::Outcome::Sent(network) => {
                 self.note_join_request(network, text, cx);
                 self.note_join_switch(network, text, window, cx);
-                if notices::is_spoken(text) {
-                    self.note_spoken(network);
-                }
+                self.reply_guess.note(network, [text], Instant::now());
             }
         }
         self.draft_input
