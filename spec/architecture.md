@@ -74,13 +74,30 @@ conversation data. It must not serialize all of `AppState` on each change
 or introduce a Ruby-specific chat model. The client runs without HTTP,
 the desktop application or `cayenchatd`.
 
-Start with one end-to-end operation. When the terminal client needs a rule
-that lives in the GPUI client, move it behind the smallest useful public
-operation and exercise it from both clients. For example, resolving a send
-target belongs in shared code. Deciding which focused editor handles Enter
-belongs in the UI. Keep the existing command, effect and stream contracts
-where they suffice. Avoid a common widget framework or an abstraction over
-all event loops.
+#### Portability roadmap
+
+Use the Ruby prototype early to try one end-to-end operation, then extend it
+as shared operations become available. Steps 2–8 cover behavior other front
+ends should be able to reuse even if the terminal lacks a particular widget
+or feature. Expose only the operations a client uses through the C ABI.
+
+| Step | Work | Evidence |
+| --- | --- | --- |
+| 1 | Define the portable core and the GPUI reference implementation. | D137 identifies which decisions belong to the core and how to verify them. |
+| 2 | Share mention and keyword detection. | Tests cover formatted text, a nickname inside a URL, excluded keywords, own messages and NOTICE. Hosts can still opt out of notifications. |
+| 3 | Share combined log generation. | Merge conversation and system lines by `ordered_at` then `sequence`. Check late history, exclusion of the selected conversation and the row limit. |
+| 4 | Share input history and local commands. | Moving past the newest entry restores the unsent draft. Credentials never enter history. `/help` and `/charset` stay local. |
+| 5 | Consolidate sending for messages, commands and confirmed pastes. | The core resolves the destination. A pasted `/command` stays literal and goes to the conversation where the paste began. |
+| 6 | Share credential and channel key decisions. | A changed connection policy cannot inherit incompatible secrets. A key is saved only after the matching JOIN succeeds. Late results cannot overwrite a newer decision. |
+| 7 | Remove duplicate connection event handling. | Desktop and headless hosts share disconnect, refusal and retry decisions. Each host schedules its timers and handles requests for user input. |
+| 8 | Separate text preparation from drawing. | URL shortening and character reference decoding preserve the mapping between display, copy and source ranges. Fonts, icon spacing and drawing stay with the UI. |
+| 9 | Verify the independent client and include its source. | The Ruby client passes the interactive checks below using the public API. |
+
+For steps 2–8, identify the shared implementation, its production callers
+and tests that run without GPUI. Reuse existing commands, effects and stream
+operations. If a part stays local, explain the toolkit-specific reason.
+For example, the focused editor decides how to handle Enter. Avoid a common
+widget framework or an abstraction over all event loops.
 
 #### Completion checks
 
@@ -97,9 +114,10 @@ all event loops.
    message. It must still reach the original conversation and appear once on
    confirmation. Compare JOIN success and refusal, unread and mention handling,
    and recovery after a disconnect using the commands sent and resulting state.
-4. **Check the boundary.** Run the shared behavior tests without a GPUI
-   window. Verify that Ruby calls the public API for command interpretation,
-   credentials and reconnection. Check that secrets stay out of input history
+4. **Check the boundary.** Review the evidence for each of steps 2–8,
+   including features outside the terminal UI. Verify that Ruby calls the
+   public API for command interpretation, credentials and reconnection.
+   Check that secrets stay out of input history
    and logs, and that remote text cannot execute terminal control sequences.
    Test repeated open and close, failed operations and release of returned
    buffers through the binding.
