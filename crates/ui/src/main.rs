@@ -110,27 +110,24 @@ mod webui;
 mod whois;
 mod window_layout;
 
-#[cfg(test)]
-use cayenchat_app::combined::newest_lines;
 use cayenchat_app::combined::{CombinedKey, CombinedOrders, CombinedRow, combined_key};
 use cayenchat_app::{
-    AppState, Command, ConnectionStatus, GroupId, HeadingMarks, LineKey, LineKind, MessageMeta,
-    MoveTo, NetworkConfig, Parent, Selection,
+    AppState, Command, ConnectionStatus, GroupId, HeadingMarks, LineKey, LineKind, MoveTo,
+    NetworkConfig, Parent, Selection,
     attachments::AttachmentFlow,
     commands::Effect as CommandEffect,
     lifecycle::{self, Sleep, Stop, Wake},
-    notifications::{self, BurstLimiter, IncomingMessage, NotificationRules, Trigger},
+    notifications::{self, BurstLimiter, NotificationRules, Trigger},
     own_avatar::OwnAvatar,
 };
 #[cfg(test)]
-use cayenchat_app::{Kind, timeline::TimelineLine};
+use cayenchat_app::{Kind, MessageMeta, timeline::TimelineLine};
 use cayenchat_irc_core::{
-    CaseMapping, ChannelActivityKind, Connection, ConnectionConfig, Event, HistoryMessage,
-    MemberCommand, MessageReference, OpRegainStatus, RealNameFailure, WhoisInfo, WireDirection,
-    valid_channel,
+    CaseMapping, ChannelActivityKind, Connection, ConnectionConfig, Event, MemberCommand,
+    MessageReference, OpRegainStatus, RealNameFailure, WhoisInfo, WireDirection, valid_channel,
 };
 use cayenchat_model::{
-    ConversationId, Member, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display, names,
+    ConversationId, Member, Network, NetworkId, TimeOfDay, Timestamp, display, names,
 };
 use cayenchat_panes::compact_urls;
 use cayenchat_panes::input::{InputPane, Upload};
@@ -144,13 +141,14 @@ use cayenchat_runtime::connection::{
     saved_connection_secrets,
 };
 use cayenchat_runtime::host::{startup_profiles, superseded_rosters};
+use cayenchat_runtime::mentions::notification_rules;
 use cayenchat_runtime::send::{self, join_command_channels};
 use cayenchat_runtime::session::AfterEnd;
 use cayenchat_runtime::{charset_command, help_command, input_history};
 use cayenchat_storage::{
     Appearance, ChannelLook, ChannelNumberModifier, CredentialError, CredentialStore, Language,
-    NoticeKey, Notifications, Secret, SecretKey, SendKey, ServerProfile, Settings, TextKeyTheme,
-    ThemeMode, TranslateSendKey, UnreadLogPosition, WallpaperRegion,
+    NoticeKey, Secret, SecretKey, SendKey, ServerProfile, Settings, TextKeyTheme, ThemeMode,
+    TranslateSendKey, UnreadLogPosition, WallpaperRegion,
 };
 use cayenchat_translate_ui::pair as translate_pair;
 use cayenchat_ui_common::input::select_unit;
@@ -555,22 +553,6 @@ fn complete_whois(
     }
 }
 
-/// What the IRC adapter knows about an incoming message besides its text:
-/// server-time, a usable `msgid`, and whether it is replayed history.
-fn irc_message_meta(
-    server_time: Option<std::time::SystemTime>,
-    msgid: Option<&str>,
-    account: Option<&str>,
-    provenance: Provenance,
-) -> MessageMeta {
-    cayenchat_runtime::events::message_meta(server_time, msgid, account, provenance)
-}
-
-/// The provenance of an event's `replayed` flag.
-fn event_provenance(replayed: bool) -> Provenance {
-    cayenchat_runtime::events::event_provenance(replayed)
-}
-
 /// One line of a copy across several log lines: the time as drawn, then what
 /// leads the text, then the selected text. A part that is not drawn on the
 /// line (`None`, empty) is left out.
@@ -651,10 +633,10 @@ struct ChatWindow {
     /// corrects them again.
     pending_notes: std::collections::BTreeSet<String>,
     /// Channel key store writes, counted in the order they were queued, and
-    /// per (profile, lowercase channel) the order of the newest one whose
-    /// success was noted. An older success arriving later does not undo it.
+    /// the note order of each (profile, lowercase channel) with a write in
+    /// flight.
     key_write_clock: u64,
-    key_notes_applied: std::collections::BTreeMap<(String, String), u64>,
+    key_note_orders: std::collections::BTreeMap<(String, String), channel_keys::KeyNoteOrder>,
     server_menu: Option<ServerMenu>,
     channel_menu: Option<ChannelMenu>,
     /// The menu of a right click on a group heading (D075).
@@ -1330,7 +1312,7 @@ impl ChatWindow {
             saved,
             pending_notes: Default::default(),
             key_write_clock: 0,
-            key_notes_applied: Default::default(),
+            key_note_orders: Default::default(),
             i18n,
             log_focus,
             tree_focus: cx.focus_handle(),
@@ -5526,18 +5508,6 @@ fn draft_placeholder(i18n: &Localizer, send_key: SendKey) -> String {
         SendKey::CtrlEnter => Key::DraftPlaceholderCtrlEnter,
         SendKey::DoubleEnter => Key::DraftPlaceholderDoubleEnter,
     })
-}
-
-fn notification_rules(settings: &Notifications) -> NotificationRules {
-    NotificationRules {
-        enabled: settings.enabled,
-        mentions: settings.mentions,
-        keyword_alerts: settings.keyword_alerts,
-        keywords: settings.keywords.clone(),
-        exclude_keywords: settings.exclude_keywords.clone(),
-        private_messages: settings.private_messages,
-        sound: settings.sound,
-    }
 }
 
 /// The toolbar's "keep on top" button exists on Windows only.

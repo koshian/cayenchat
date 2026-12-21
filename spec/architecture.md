@@ -56,7 +56,7 @@ where a message goes or when a channel key may be saved, expose that rule
 through the core API.
 
 The [shared screen](shared-chat-screen.md) demonstrates reuse of GPUI panes
-across desktop and WebUI. A Ruby terminal client will demonstrate reuse of
+across desktop and WebUI. The [Ruby terminal client](../examples/ruby/README.md) demonstrates reuse of
 the application across languages and UI toolkits. These are separate goals.
 
 | Responsibility | Owner |
@@ -66,7 +66,7 @@ the application across languages and UI toolkits. These are separate goals.
 | Calling Rust from another language | A thin C ABI over the GPUI-free core, with opaque handles and documented buffer lifetimes, errors and cleanup |
 | Keyboard input, editing, focus, layout, rendering, safe output and integration with the event loop | Each UI using its own toolkit |
 
-Ruby will load the Rust shared library in process with `ffi`. It issues
+Ruby loads the Rust shared library in process with `ffi`. It issues
 operations for its view and reads initial values and ordered changes through
 the [common stream](chat-stream.md). Selection and unread marks belong to
 the requesting view. The binding exposes these separately from shared
@@ -199,6 +199,18 @@ runtime from the profile and credential store. The desktop's GPUI driver keeps
 dialogs, wording, timers and presentation effects, and uses these runtime
 operations rather than implementing a second connection/configuration/logging
 path.
+
+### Embedded interactive host
+
+`cayenchat_headless::host::Client` drives the same IRC workers, lifecycle,
+credential loading and log writer as the daemon. Each client owns its
+in-process host and one primary view. It never calls `start_webui`.
+`poll` handles bounded batches. `ChatStateSync` consumes the shared stream
+for the conversation list and selected detail, replacing the subscription
+when selection changes or the stream falls behind. Unread and attention
+flags come from the view. The desktop and interactive host provide the
+same notification rules to `runtime::events::MessageContext`. The daemon
+opts out. The C ABI is a Cargo example, so the daemon needs no Ruby.
 
 ### Headless host (#1721)
 

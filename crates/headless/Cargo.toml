@@ -10,6 +10,10 @@ license = "MPL-2.0"
 name = "cayenchatd"
 path = "src/main.rs"
 
+[[example]]
+name = "cayenchat_ffi"
+crate-type = ["cdylib"]
+
 [dependencies]
 cayenchat-app.workspace = true
 cayenchat-irc-core.workspace = true

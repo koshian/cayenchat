@@ -2149,6 +2149,8 @@ fn slash_commands_infer_selected_channel_and_reject_injection() {
         "TOPIC #test :New topic"
     );
     assert_eq!(wire("/mode +o bob", Some("#test")), "MODE #test +o bob");
+    assert_eq!(wire("/mode #other k dummy", None), "MODE #other k dummy");
+    assert_eq!(wire("/raw MODE alice +s +cF", None), "MODE alice +s +cF");
     assert_eq!(
         wire("/kick bob goodbye", Some("#test")),
         "KICK #test bob goodbye"
@@ -7635,7 +7637,25 @@ fn channel_keys_stay_out_of_the_transcript_and_mode_activity() {
             ":srv 324 me #chan +nk [redacted]",
         ),
         (":op!u@h MODE #chan +o bob", ":op!u@h MODE #chan +o bob"),
+        // A forgotten channel: the key follows a "nickname".
+        ("MODE alice +k review-key", "MODE alice +k [redacted]"),
+        ("MODE alice k review-key", "MODE alice k [redacted]"),
+        (
+            "MODE alice +s +k review-key",
+            "MODE alice +s [redacted] [redacted]",
+        ),
+        (
+            "MODE alice o k review-key",
+            "MODE alice o [redacted] [redacted]",
+        ),
+        (
+            ":srv MODE alice o k review-key",
+            ":srv MODE alice o [redacted] [redacted]",
+        ),
+        ("MODE alice +s +cF", "MODE alice +s +cF"),
     ] {
+        let server_log = without_channel_key(&parse(line)).map(|message| message.to_string());
+        assert!(!server_log.is_some_and(|log| log.contains("review-key")));
         let shown = redacted_wire_line(&parse(line), false);
         assert_eq!(redacted_wire_line(&parse(line), true), shown, "{line}");
         assert_eq!(shown, expected, "{line}");
@@ -7687,10 +7707,11 @@ fn mode_lines_keep_the_received_structure() {
         ),
         (
             ":a!u@h MODE #c o kate +k key",
-            "MODE #c o [redacted] [redacted]",
+            "MODE #c o [redacted] [redacted] [redacted]",
         ),
-        // Unsigned, the parser drops the `+k` it pairs with `o`.
-        (":a!u@h MODE #c o +k key", "MODE #c o [redacted]"),
+        (":a!u@h MODE #c o +k key", "MODE #c o [redacted] [redacted]"),
+        (":a!u@h MODE #c k key", "MODE #c k [redacted]"),
+        (":a!u@h MODE #c o k key", "MODE #c o [redacted] [redacted]"),
         (
             ":a!u@h MODE #c +o kate t+k key",
             "MODE #c +o [redacted] [redacted] [redacted]",

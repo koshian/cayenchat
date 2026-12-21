@@ -800,19 +800,50 @@ fn an_older_success_arriving_late_does_not_undo_a_newer_note(cx: &mut TestAppCon
     let (chat, _store, cx) = open_chat(None, cx);
     chat.update(cx, |chat, cx| {
         chat.saved.servers[0].keyed_channels = Some(Vec::new());
-        // Save (1) then forget (2) were queued; the forget is reported first.
-        let forget = written(chat, 2, None, 1);
+        // A save then a forget were queued; the forget is reported first.
+        let save = queued(chat);
+        let forget = queued(chat);
+        let forget = written(chat, forget, None, 1);
         chat.key_store_written(NET, forget, Ok(()), cx);
-        let save = written(chat, 1, Some("k"), 1);
+        let save = written(chat, save, Some("k"), 1);
         chat.key_store_written(NET, save, Ok(()), cx);
         assert!(!chat.saved.servers[0].channel_key_noted("#Secret"));
+        assert!(chat.key_note_orders.is_empty());
         // The other way round, the later one wins as well.
-        let save = written(chat, 3, Some("k"), 1);
+        let forget = queued(chat);
+        let save = queued(chat);
+        let save = written(chat, save, Some("k"), 1);
         chat.key_store_written(NET, save, Ok(()), cx);
-        let forget = written(chat, 2, None, 1);
+        let forget = written(chat, forget, None, 1);
         chat.key_store_written(NET, forget, Ok(()), cx);
         assert!(chat.saved.servers[0].channel_key_noted("#Secret"));
+        assert!(chat.key_note_orders.is_empty());
     });
+}
+
+/// #1813: the order of a channel's writes is kept only while one is in
+/// flight, so saving and forgetting keys of many channels leaves nothing.
+#[gpui::test]
+fn finished_key_writes_leave_no_note_order(cx: &mut TestAppContext) {
+    let (chat, _store, cx) = open_chat(None, cx);
+    chat.update(cx, |chat, cx| {
+        let profile = chat.sessions[&NET].profile_id.clone();
+        for channel in ["#a", "#b", "#c"] {
+            for (key, result) in [(Some("k"), Ok(())), (None, Ok(())), (None, store_refused())] {
+                let order = chat.queue_key_note(&profile, channel);
+                let mut write = written(chat, order, key, 0);
+                write.channel = channel.into();
+                chat.key_store_written(NET, write, result, cx);
+                assert!(chat.key_note_orders.is_empty());
+            }
+        }
+    });
+}
+
+/// Queues a write of `#Secret` and gives its order.
+fn queued(chat: &mut ChatWindow) -> u64 {
+    let profile = chat.sessions[&NET].profile_id.clone();
+    chat.queue_key_note(&profile, "#Secret")
 }
 
 /// A forget that failed leaves the key in the store, so the note stays.
