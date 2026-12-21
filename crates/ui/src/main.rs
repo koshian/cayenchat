@@ -6219,7 +6219,6 @@ impl ChatWindow {
             .panes
             .get_or_insert_with(|| {
                 ChatPanes::new(
-                    self.channel_log.clone().into(),
                     self.combined_log.clone().into(),
                     self.previews.rows.spinners.clone(),
                     cx,
@@ -6256,10 +6255,6 @@ impl ChatWindow {
             )
             .relative()
             .overflow_hidden()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
             .map(|d| log_surface(d, channel_log_bg))
             .when(!fonts.channel_log_font.is_empty(), |d| {
                 d.font_family(fonts.channel_log_font.clone())
@@ -6274,10 +6269,7 @@ impl ChatWindow {
             .when_some(look.text, |d, color| d.text_color(color))
             .children(wallpaper)
             .children(log_frame(channel_log_bg, frame_slice.as_ref()))
-            .child(DraftInput::forward_from(&self.draft_input, &self.log_focus))
-            .child(panes.channel_log.clone().cached(pane_style()))
-            // After the log: it draws where the log's rows asked.
-            .child(panes.preview_spinners.clone());
+            .child(DraftInput::forward_from(&self.draft_input, &self.log_focus));
 
         let combined_log = div()
             .id("combined-log")
@@ -6325,13 +6317,6 @@ impl ChatWindow {
                 &self.members_focus,
             ));
 
-        let mut channel_log_pane = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(channel_log);
-        channel_log_pane.style().flex_grow = Some(self.log_split * 2.);
         // The bottom edge of the draft row is the handle between the logs;
         // a double click restores the even split.
         let split_handle = div()
@@ -6477,7 +6462,12 @@ impl ChatWindow {
         let screen = ChatScreen {
             left,
             right,
-            log: channel_log_pane,
+            log_frame: cayenchat_panes::log_pane::LogFrame {
+                surface: channel_log,
+                grow: self.log_split * 2.,
+                overlay: Some(panes.preview_spinners.clone().into_any_element()),
+            },
+            log: log_view::DesktopLog(self.channel_log.clone()),
             input: editor.into_any_element(),
             combined: Some(combined_pane),
             member_frame,
@@ -7143,12 +7133,11 @@ impl ChatWindow {
 
 /// The views of the window's panes. GPUI redraws the whole window whenever
 /// the draft input changes; used with [`AnyView::cached`], a pane instead
-/// reuses its previous layout and paint unless it was notified. The logs
-/// ([`log_view`]) and channel tree ([`tree_view`]) live here. ChatScreen
-/// manages the cached member pane.
+/// reuses its previous layout and paint unless it was notified. ChatScreen
+/// manages the cached channel log, member list and tree. The optional
+/// combined log, tree controller and preview overlay live here.
 #[derive(Clone)]
 struct ChatPanes {
-    channel_log: AnyView,
     combined_log: AnyView,
     channel_tree: Entity<tree_view::ChannelTree>,
     preview_spinners: AnyView,
@@ -7156,14 +7145,12 @@ struct ChatPanes {
 
 impl ChatPanes {
     fn new(
-        channel_log: AnyView,
         combined_log: AnyView,
         spinners: previews::SpinnerSlots,
         cx: &mut Context<ChatWindow>,
     ) -> Self {
         let chat = cx.entity();
         Self {
-            channel_log,
             combined_log,
             channel_tree: cx.new(|cx| tree_view::ChannelTree::new(&chat, cx)),
             preview_spinners: cx

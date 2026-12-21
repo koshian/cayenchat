@@ -4,15 +4,18 @@
 
 use cayenchat_app::stream::MAX_DETAIL_CONVERSATIONS;
 use cayenchat_app::{ChatState, ConnectionStatus, DisplayTree, Selection};
-use cayenchat_model::{ConversationId, Message, NetworkId, display, names::NameRule};
-use cayenchat_panes::log::{LogColors, TimeColumn, bounded_message_row, history_gap_notice};
+use cayenchat_model::{ConversationId, NetworkId, display, names::NameRule};
+use cayenchat_panes::log::{LogColors, TimeColumn};
+use cayenchat_panes::log_pane::{BoundedLog, LogFrame, details_unavailable, sync_snapshot};
+#[cfg(test)]
+use cayenchat_panes::log_pane::{drawn_alike, lines_of};
 use cayenchat_panes::members::{MemberSource, Participants, conversation_participants};
 use cayenchat_panes::screen::{ChatScreen, Layout};
 use cayenchat_panes::tree::{self, TreeKey};
 use cayenchat_ui_common::log_list::LogList;
 use gpui::{
-    Context, Div, IntoElement, ParentElement, Render, SharedString, Styled, Window, div, list,
-    prelude::*, px, rgb,
+    Context, IntoElement, ParentElement, Render, SharedString, Styled, Window, div, prelude::*, px,
+    rgb,
 };
 use std::rc::Rc;
 
@@ -51,39 +54,6 @@ pub struct WebSession {
     /// The dragged sizes of the right column and of the member list in it.
     right_width: Option<f32>,
     members_height: Option<f32>,
-}
-
-/// The sync left this conversation's members or lines out; neither is shown
-/// then.
-fn details_unavailable(chat: &ChatState, id: ConversationId) -> bool {
-    chat.members(id).is_none() || chat.lines(id).is_none()
-}
-
-/// The lines the log shows.
-fn lines_of(chat: &ChatState, id: ConversationId) -> &[Message] {
-    chat.lines(id)
-        .filter(|_| !details_unavailable(chat, id))
-        .unwrap_or_default()
-}
-
-fn sequences(lines: &[Message]) -> Vec<u64> {
-    lines.iter().map(|line| line.sequence).collect()
-}
-
-fn conversation_log(lines: &[Message]) -> LogList {
-    let mut log = LogList::new_top();
-    log.sync(0, &sequences(lines));
-    log
-}
-
-/// A correction can change the width of the prefix or make words bold.
-fn drawn_alike(a: &Message, b: &Message) -> bool {
-    a.time == b.time
-        && a.activity == b.activity
-        && a.action == b.action
-        && a.sender == b.sender
-        && a.text == b.text
-        && a.highlights == b.highlights
 }
 
 impl WebSession {
@@ -127,7 +97,7 @@ impl WebSession {
         if self.selected_conversation != Some(id) {
             self.selected_conversation = Some(id);
             // A different log starts at its top, as on the first load.
-            self.log = conversation_log(lines_of(&self.chat, id));
+            sync_snapshot(&mut self.log, None, &self.chat, Some(id));
             self.request_selected();
         }
         true
@@ -190,15 +160,12 @@ impl WebSession {
             .selected_conversation
             .filter(|id| same_scope && next.conversation(*id).is_some());
         let selected = kept.or_else(|| next.conversations().first().map(|c| c.id));
-        let lines = selected.map_or(&[][..], |id| lines_of(&next, id));
-        // A log whose lines only now arrive starts like one just selected.
-        if let Some(id) = kept.filter(|id| !details_unavailable(&self.chat, *id)) {
-            let old = lines_of(&self.chat, id);
-            self.log
-                .sync_snapshot(&sequences(lines), |i, j| !drawn_alike(&old[i], &lines[j]));
-        } else {
-            self.log = conversation_log(lines);
-        }
+        sync_snapshot(
+            &mut self.log,
+            kept.map(|_| self.chat.as_ref()),
+            &next,
+            selected,
+        );
         if !same_scope {
             self.tree = None;
             self.requested = None;
@@ -293,60 +260,6 @@ impl WebSession {
                     omitted.networks, omitted.conversations, omitted.detail
                 )))
             })
-    }
-
-    fn log_pane(&self, width: f32) -> Div {
-        let selected = self.selected_conversation;
-        let unavailable = selected.is_some_and(|id| details_unavailable(&self.chat, id));
-        let history_gap = selected.is_some_and(|id| self.chat.history_gap(id));
-        let chat = self.chat.clone();
-        let time = TimeColumn {
-            font: None,
-            size: Some(px(13.)),
-            color: rgb(MUTED),
-        };
-        let colors = LogColors {
-            nickname: rgb(0x93c5fd),
-            log_link: rgb(0x93c5fd),
-            log_link_background: None,
-            highlight: rgb(0xfde68a),
-            selected: rgb(SELECTED),
-            event: rgb(0x86efac),
-            warning: rgb(0xfca5a5),
-            notice: rgb(MUTED),
-        };
-        // The list lays its items out without a width of its own to wrap at.
-        let line_width = px((width - 16.).max(0.));
-        div()
-            .debug_selector(|| "pane-log".into())
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .px_2()
-            .when(unavailable, |view| {
-                view.child(
-                    div().text_sm().text_color(rgb(MUTED)).child(
-                        "Members and log details were not included in the initial snapshot.",
-                    ),
-                )
-            })
-            .when(history_gap, |view| {
-                view.child(history_gap_notice(rgb(0xfca5a5)))
-            })
-            .child(
-                list(self.log.state.clone(), move |index, _, _| {
-                    let line = selected.and_then(|id| lines_of(&chat, id).get(index));
-                    line.map(|message| {
-                        bounded_message_row(index, message, &colors, &time, line_width)
-                    })
-                    .unwrap_or_else(div)
-                    .into_any_element()
-                })
-                .w_full()
-                .flex_1()
-                .min_h_0(),
-            )
     }
 
     /// Where the desktop has its input field. Nothing can be typed or sent.
@@ -499,6 +412,26 @@ impl WebSelection {
     }
 }
 
+fn log_style() -> (TimeColumn, LogColors) {
+    (
+        TimeColumn {
+            font: None,
+            size: Some(px(13.)),
+            color: rgb(MUTED),
+        },
+        LogColors {
+            nickname: rgb(0x93c5fd),
+            log_link: rgb(0x93c5fd),
+            log_link_background: None,
+            highlight: rgb(0xfde68a),
+            selected: rgb(SELECTED),
+            event: rgb(0x86efac),
+            warning: rgb(0xfca5a5),
+            notice: rgb(MUTED),
+        },
+    )
+}
+
 impl Render for WebSession {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
@@ -512,10 +445,23 @@ impl Render for WebSession {
         );
         let data = self.screen_selection();
         let tree = self.tree_source(&data, cx);
+        let (time, colors) = log_style();
         ChatScreen {
             left: div().child(self.header(height / 3.)),
             right: div(),
-            log: self.log_pane(layout.left_width(width)),
+            log_frame: LogFrame {
+                surface: div().id("channel-log").px_2(),
+                grow: 1.,
+                overlay: None,
+            },
+            log: BoundedLog {
+                chat: data.chat.clone(),
+                selected: data.selected,
+                state: self.log.state.clone(),
+                line_width: px((layout.left_width(width) - 16.).max(0.)),
+                time,
+                colors,
+            },
             input: self.input_pane().into_any_element(),
             combined: None,
             member_frame: div(),

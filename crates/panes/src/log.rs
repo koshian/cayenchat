@@ -24,6 +24,7 @@ pub struct LogColors {
     pub notice: Rgba,
 }
 
+#[derive(Clone)]
 pub struct TimeColumn {
     pub font: Option<SharedString>,
     pub size: Option<Pixels>,

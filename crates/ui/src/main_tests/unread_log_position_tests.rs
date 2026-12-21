@@ -88,6 +88,40 @@ fn select_b_follows_bottom(
 }
 
 #[gpui::test]
+fn a_correction_wraps_in_place_while_reading(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(UnreadLogPosition::Previous, cx);
+    assert!(!select_b_follows_bottom(&chat, false, cx));
+    cx.run_until_parked();
+    let before = cx.debug_bounds("message-text-0").unwrap();
+    let key = chat.update(cx, |chat, cx| {
+        let channel = chat.state.read(cx).selected_channel().unwrap();
+        let id = channel.id;
+        let sequence = channel.messages[0].sequence;
+        assert!(chat.state.as_mut(cx).confirm_message(
+            id,
+            sequence,
+            Some("a corrected sentence ".repeat(18)),
+            Kind::Message,
+            cayenchat_app::MessageMeta::live(),
+        ));
+        chat.sync_log_lists(cx);
+        chat.redraw_channel_log(cx);
+        (id, sequence)
+    });
+    cx.run_until_parked();
+    let after = cx.debug_bounds("message-text-0").unwrap();
+    assert!(after.size.height > before.size.height);
+    assert_eq!(after.top(), before.top());
+    chat.read_with(cx, |chat, cx| {
+        let list = &chat.channel_log.read(cx).lists[&Selection::Channel(key.0)];
+        assert_eq!(
+            list.key_at(list.state.logical_scroll_top().item_ix),
+            Some(key.1)
+        );
+    });
+}
+
+#[gpui::test]
 fn latest_scrolls_an_unread_channel_to_its_end(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(UnreadLogPosition::Latest, cx);
     assert!(select_b_follows_bottom(&chat, true, cx));

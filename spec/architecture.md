@@ -389,8 +389,13 @@ selection as the member list, plus a selection callback. It draws the new
 data in the same frame as the rest of the snapshot. Neither common pane
 has a reference to the window or session.
 
-Desktop and WebUI use `ui-common::log_list::LogList` to reconcile virtual
-rows by sequence and keep their measured heights. A new browser log starts
+For both hosts `ChatScreen` builds `panes::log_pane::LogPane`. The pane
+lays out a virtual list and its notices and overlays. A desktop controller
+supplies the visible row callbacks, scroll controls and decorations. The
+browser supplies `BoundedLog` with the same selected ID and shared chat
+values as the roster. It does not construct the list or draw individual rows.
+The pane uses `ui-common::log_list::LogList` to reconcile rows by sequence
+and keep their measured heights. A new browser log starts
 at the top. On subsequent snapshots `sync_snapshot` follows the end if it
 was already visible, and remeasures corrected lines whose display changed.
 In the same `id_space` the selected conversation stays selected and the line
@@ -401,8 +406,8 @@ lists each server with its status and then its conversations (the host's
 channel groups are not in the snapshot), and the pane boundaries are
 `ui-common::splitter`. The member list is a virtual list of all members, under
 their count; a conversation whose details were not sent gets no count, so it
-does not read as having no members. The
-desktop's pane views stay in `ui`, which depends on GPUI Kit and cannot be
+does not read as having no members. The desktop controllers and optional
+combined log stay in `ui`, which depends on GPUI Kit and cannot be
 built for wasm32.
 
 The selected conversation, scroll positions and pane sizes live only in the
@@ -1058,7 +1063,7 @@ window and these specifications all use them:
 | Name | Meaning | Code |
 |---|---|---|
 | channel tree | The list of servers and channels (queries included); where the selection is made | `ChannelTree`, `channel-tree-pane` |
-| channel log | The conversation log of the selected channel; the server log of the selected server when a server is selected, in the same place | `ChannelLog`, `channel-log` |
+| channel log | The conversation log of the selected channel; the server log of the selected server when a server is selected, in the same place | `LogPane`, `ChannelLog`, `channel-log` |
 | server log | The communication and system log of the selected server (network) | the channel log pane while a server is selected |
 | combined log | New lines of every conversation except the selected one, mixed in time order with the system lines of all networks (LimeChat's all-log; like it, it leaves out the active channel by default) | `CombinedLog`, `combined-log` |
 | member list | The participants of the selected channel | `MemberList`, `member-list-pane` |
@@ -1161,7 +1166,8 @@ content revision matches. Subsequent edits follow the live marked range or
 caret. A field that lost focus accepts late commits and ignores late
 preedit draws. XIM retains the target and protocol state without copying
 the draft.
-The two logs are views with their own state (#1507, `ui` `log_view.rs`):
+The two logs have independent state (#1507, `ui` `log_view.rs`).
+The common cached `LogPane` observes the desktop channel log controller.
 `ChannelLog` keeps the scroll positions, the text selection, the URL hover, the
 jump emphasis and the row caches, `CombinedLog` its list and rows. A change of
 that state (a selection drag, a hover, the emphasis fading, a finished preview,
