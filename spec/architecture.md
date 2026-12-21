@@ -177,8 +177,10 @@ settings, stores each profile's connection and lifecycle state, maps server
 profiles to IRC connection configuration, reads only credentials marked as
 saved, starts connections and drains their events in bounded batches,
 translates IRC connection, roster, message and history events into shared app
-events (with localization and mention policy supplied by the host), and applies
-IRC conversation identity updates and those events to `AppState`. A host
+events (with wording supplied by the host), and applies
+IRC conversation identity updates and those events to `AppState`. Hosts that
+highlight IRC messages use `runtime::mentions::find_mentions` with their
+notification rules for both live and historical lines. A host
 passes every resulting `app::Effect` to `logs::ConversationLogs::persist`, which
 alone decides what is written, held for the server's confirmation or dropped,
 and then acts on the effects that concern its frontend. An ended connection is
@@ -482,8 +484,9 @@ lists each server with its status and then its conversations (the host's
 channel groups are not in the stream), and the pane boundaries are
 `ui-common::splitter`. The member list is a virtual list of all members, under
 their count; a conversation whose details were not sent gets no count, so it
-does not read as having no members. The desktop controllers, including the
-combined log's merge and row formatting, stay in `ui`, which depends on GPUI Kit and cannot be
+does not read as having no members. `app::combined::CombinedOrders::rows`
+merges conversation and system lines for a view. The desktop controller
+and row formatting stay in `ui`, which depends on GPUI Kit and cannot be
 built for wasm32.
 
 The selected conversation, scroll positions and pane sizes live only in the
@@ -942,10 +945,10 @@ nothing itself:
   window is the adapter that carries them out (`ChatWindow::carry_out`, and
   the callers that hold the draft or the window); focus, the title and menus
   are its own.
-- Requests that depend on no application state stay in the adapter: the
-  backend's own commands (IRC: what starts with `/`, WHOIS, modes, kick,
-  topic, nickname, CTCP, JOIN and PART), and local ones (`/help`,
-  `/charset`). So do the connection checks before anything is sent.
+- `runtime::input_history` keeps the sent drafts of one editor and filters
+  credentials. The host passes the private peer at send time. The local
+  `/help` and `/charset` parsers live in `runtime`. The host displays the
+  result and persists changes. The IRC adapter handles protocol commands.
 
 When a connection is retried, watched and given up is decided by
 `app::lifecycle::Lifecycle` (#1506), one per server, which `ui` keeps in its

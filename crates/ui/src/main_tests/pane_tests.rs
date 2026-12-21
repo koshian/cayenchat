@@ -3841,9 +3841,12 @@ fn a_nickname_inside_a_link_is_not_a_mention(cx: &mut TestAppContext) {
             cx,
         );
         let found = |text: &str| {
-            let found = chat
-                .incoming_context(cx)
-                .find_mentions(NetworkId(1), "bob", text);
+            let found = chat.incoming_context(cx).find_mentions(
+                NetworkId(1),
+                "bob",
+                cayenchat_app::Kind::Message,
+                text,
+            );
             let shown: Vec<_> = found
                 .ranges
                 .iter()
@@ -3901,9 +3904,12 @@ fn excluded_text_cancels_overlapping_mentions_and_keywords(cx: &mut TestAppConte
             cx,
         );
         let found = |text: &str| {
-            let found = chat
-                .incoming_context(cx)
-                .find_mentions(NetworkId(1), "bob", text);
+            let found = chat.incoming_context(cx).find_mentions(
+                NetworkId(1),
+                "bob",
+                cayenchat_app::Kind::Message,
+                text,
+            );
             let shown: Vec<_> = found
                 .ranges
                 .iter()
@@ -5519,7 +5525,7 @@ fn nicknames_are_compared_under_the_networks_casemapping(cx: &mut TestAppContext
         assert!(
             !chat
                 .incoming_context(cx)
-                .find_mentions(net, "bob", "hi me{m}")
+                .find_mentions(net, "bob", cayenchat_app::Kind::Message, "hi me{m}")
                 .ranges
                 .is_empty()
         );
@@ -5537,14 +5543,14 @@ fn nicknames_are_compared_under_the_networks_casemapping(cx: &mut TestAppContext
         assert!(!chat.state.read(cx).is_own_nickname(net, "me{m}"));
         assert!(
             chat.incoming_context(cx)
-                .find_mentions(net, "bob", "hi me{m}")
+                .find_mentions(net, "bob", cayenchat_app::Kind::Message, "hi me{m}")
                 .ranges
                 .is_empty()
         );
         assert!(
             !chat
                 .incoming_context(cx)
-                .find_mentions(net, "me{m}", "hi me[m]")
+                .find_mentions(net, "me{m}", cayenchat_app::Kind::Message, "hi me[m]")
                 .ranges
                 .is_empty()
         );
