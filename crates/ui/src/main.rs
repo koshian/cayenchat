@@ -138,7 +138,7 @@ use cayenchat_model::{
 use cayenchat_panes::log::{
     LogColors, TimeColumn, message_row, message_text, sender_prefix, styled_log_text,
 };
-use cayenchat_panes::screen::{ChatScreen, Layout, side_pane};
+use cayenchat_panes::screen::{ChatScreen, Layout};
 use cayenchat_runtime::connection::{
     channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options, nick_collision,
     sasl_mechanism, saved_connection_secrets,
@@ -6447,7 +6447,7 @@ impl ChatWindow {
             .absolute()
             .size_full(),
         );
-        let tree = side_pane("channel-tree-pane")
+        let tree_frame = div()
             .key_context("ChannelTree")
             .track_focus(&self.tree_focus)
             .on_key_down(cx.listener(Self::tree_key_down))
@@ -6460,8 +6460,7 @@ impl ChatWindow {
             .child(DraftInput::forward_from(
                 &self.draft_input,
                 &self.tree_focus,
-            ))
-            .child(AnyView::from(panes.channel_tree.clone()).cached(pane_style().w_full()));
+            ));
 
         let column_height = self
             .right_column_bounds
@@ -6484,7 +6483,8 @@ impl ChatWindow {
             combined: Some(combined_pane),
             member_frame,
             members: member_list::DesktopMembers(self.member_list.clone()),
-            tree,
+            tree_frame,
+            tree: panes.channel_tree.clone(),
         }
         .draw(
             layout,

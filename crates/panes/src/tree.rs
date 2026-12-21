@@ -4,7 +4,10 @@
 use cayenchat_app::{DisplayTree, GroupId, HeadingMarks, Parent, Selection};
 use cayenchat_model::{ConversationId, NetworkId, display};
 use cayenchat_ui_common::log_list::LogList;
-use gpui::{Div, FontWeight, Rgba, Stateful, div, prelude::*, px};
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Div, Entity, FontWeight, Render, Rgba, SharedString,
+    Stateful, Subscription, WeakEntity, Window, div, list, prelude::*, px,
+};
 
 /// A row of the channel tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +90,138 @@ pub fn sync(list: &mut LogList<TreeKey>, rows: &[TreeRow]) {
     list.sync_unordered(0, &keys);
 }
 
-pub fn server_row(id: NetworkId) -> Stateful<Div> {
+/// Values for a visible row. Hosts can add controls around the common label.
+pub enum Item<'a> {
+    Server {
+        id: NetworkId,
+        label: &'a str,
+        status: Option<(&'a str, Rgba)>,
+    },
+    Channel {
+        id: ConversationId,
+        name: &'a str,
+        unread: bool,
+        dragging: bool,
+        selection: Option<Rgba>,
+    },
+    /// Local group headings and the group name editor.
+    Extra(AnyElement),
+}
+
+pub trait TreeSource: Sized + 'static {
+    /// Only sources updated independently of the parent's draw can be cached.
+    const CACHED: bool = false;
+    fn tree(&self) -> &LogList<TreeKey>;
+    fn item(&self, index: usize, cx: &mut Context<Self>) -> Option<Item<'_>>;
+    fn on_channel(
+        &self,
+        id: ConversationId,
+        cx: &Context<Self>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static;
+
+    /// GPUI keeps presses by element ID path. Separate different hosts' IDs.
+    fn scope(&self) -> &str {
+        ""
+    }
+    fn name_limit(&self) -> Option<usize> {
+        None
+    }
+    fn prepare(&mut self, _: &mut Window, _: &mut Context<Self>) -> (Div, Option<AnyElement>) {
+        (div(), None)
+    }
+    fn decorate(
+        &self,
+        _: usize,
+        row: Stateful<Div>,
+        label: Div,
+        _: &mut Context<Self>,
+    ) -> AnyElement {
+        row.child(label).into_any_element()
+    }
+}
+
+pub struct ChannelTreePane<T> {
+    source: WeakEntity<T>,
+    _changes: Subscription,
+}
+
+impl<T: TreeSource> ChannelTreePane<T> {
+    pub fn new(source: &Entity<T>, cx: &mut Context<Self>) -> Self {
+        Self {
+            source: source.downgrade(),
+            _changes: cx.observe(source, |_, _, cx| cx.notify()),
+        }
+    }
+
+    fn row(source: &mut T, index: usize, _: &mut Window, cx: &mut Context<T>) -> AnyElement {
+        let (row, label) = match source.item(index, cx) {
+            Some(Item::Server { id, label, status }) => {
+                let label = server_name(display::shown_line(label, source.name_limit()));
+                let row = server_row(id);
+                if let Some((text, color)) = status {
+                    return row
+                        .flex_col()
+                        .child(label)
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(color)
+                                .child(text.to_owned()),
+                        )
+                        .into_any_element();
+                }
+                (row, label)
+            }
+            Some(Item::Channel {
+                id,
+                name,
+                unread,
+                dragging,
+                selection,
+            }) => (
+                channel_row(id, dragging, selection).on_click(source.on_channel(id, cx)),
+                channel_name(name, unread, source.name_limit()),
+            ),
+            Some(Item::Extra(element)) => return element,
+            None => return div().into_any_element(),
+        };
+        source.decorate(index, row, label, cx)
+    }
+}
+
+impl<T: TreeSource> Render for ChannelTreePane<T> {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Self::draw(&self.source, window, cx)
+    }
+}
+
+impl<T: TreeSource> ChannelTreePane<T> {
+    pub(crate) fn draw(source: &WeakEntity<T>, window: &mut Window, cx: &mut App) -> AnyElement {
+        source
+            .update(cx, |source, cx| {
+                let (frame, bar) = source.prepare(window, cx);
+                let state = source.tree().state.clone();
+                frame
+                    .id(SharedString::from(format!("tree-{}", source.scope())))
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .child(list(state, cx.processor(Self::row)).size_full())
+                            .children(bar),
+                    )
+                    .into_any_element()
+            })
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
+fn server_row(id: NetworkId) -> Stateful<Div> {
     div()
         .id(("server", id.0))
         .w_full()
@@ -97,11 +231,11 @@ pub fn server_row(id: NetworkId) -> Stateful<Div> {
         .flex()
 }
 
-pub fn server_name(label: String) -> Div {
+fn server_name(label: String) -> Div {
     div().min_w_0().truncate().child(label)
 }
 
-pub fn channel_row(id: ConversationId, dragging: bool, selection: Option<Rgba>) -> Stateful<Div> {
+fn channel_row(id: ConversationId, dragging: bool, selection: Option<Rgba>) -> Stateful<Div> {
     div()
         .id(("channel", id.0))
         .debug_selector(move || format!("conversation-{}", id.0))
@@ -118,7 +252,7 @@ pub fn channel_row(id: ConversationId, dragging: bool, selection: Option<Rgba>) 
         .when_some(selection, |d, color| d.bg(color))
 }
 
-pub fn channel_name(name: &str, unread: bool, limit: Option<usize>) -> Div {
+fn channel_name(name: &str, unread: bool, limit: Option<usize>) -> Div {
     // Only the name is bold when unread. The browser uses a single line.
     div()
         .min_w_0()
@@ -127,9 +261,69 @@ pub fn channel_name(name: &str, unread: bool, limit: Option<usize>) -> Div {
         .child(display::shown_line(name, limit))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    struct Channels {
+        list: LogList<TreeKey>,
+        picked: Option<ConversationId>,
+    }
+
+    impl TreeSource for Channels {
+        fn tree(&self) -> &LogList<TreeKey> {
+            &self.list
+        }
+
+        fn item(&self, index: usize, _: &mut Context<Self>) -> Option<Item<'_>> {
+            let TreeKey::Channel(id) = self.list.key_at(index)? else {
+                return None;
+            };
+            Some(Item::Channel {
+                id: ConversationId(id),
+                name: "#room",
+                unread: false,
+                dragging: false,
+                selection: None,
+            })
+        }
+
+        fn on_channel(
+            &self,
+            id: ConversationId,
+            cx: &Context<Self>,
+        ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+            cx.listener(move |tree, _, _, _| tree.picked = Some(id))
+        }
+    }
+
+    #[gpui::test]
+    fn a_standalone_tree_selects_the_channel_after_a_move(cx: &mut gpui::TestAppContext) {
+        let source = cx.new(|_| Channels {
+            list: LogList::new_top(),
+            picked: None,
+        });
+        let mut rows = [
+            TreeRow::Channel(ConversationId(1), 0),
+            TreeRow::Channel(ConversationId(2), 1),
+        ];
+        source.update(cx, |tree, _| sync(&mut tree.list, &rows));
+        let (_, cx) = cx.add_window_view(|_, cx| ChannelTreePane::new(&source, cx));
+        cx.run_until_parked();
+        let first = cx.debug_bounds("conversation-1").unwrap().center();
+        rows.swap(0, 1);
+        source.update(cx, |tree, cx| {
+            sync(&mut tree.list, &rows);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_click(first, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            source.read_with(cx, |tree, _| tree.picked),
+            Some(ConversationId(2))
+        );
+    }
 
     #[test]
     fn folding_keeps_the_selected_channel_and_its_position() {

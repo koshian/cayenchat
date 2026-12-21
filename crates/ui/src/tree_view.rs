@@ -433,25 +433,74 @@ impl ChannelTree {
             }
         }
     }
+}
 
-    fn row(&mut self, row: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let (Some(&shape), Some(look)) = (self.data.rows.get(row), self.data.looks.get(row)) else {
-            return div().into_any_element();
-        };
-        match (shape, look.clone()) {
+impl tree::TreeSource for ChannelTree {
+    const CACHED: bool = true;
+    fn tree(&self) -> &LogList<tree::TreeKey> {
+        &self.list
+    }
+
+    fn item(&self, index: usize, cx: &mut Context<Self>) -> Option<tree::Item<'_>> {
+        Some(
+            match (*self.data.rows.get(index)?, self.data.looks.get(index)?) {
+                (TreeRow::Server(id, _), RowLook::Server { label, .. }) => tree::Item::Server {
+                    id,
+                    label,
+                    status: None,
+                },
+                (TreeRow::Channel(id, _), RowLook::Channel { name, unread, .. }) => {
+                    tree::Item::Channel {
+                        id,
+                        name,
+                        unread: *unread,
+                        dragging: self.dragging_channel.is_some(),
+                        selection: (self.data.selection == Some(Selection::Channel(id)))
+                            .then(|| theme::current(cx).selected),
+                    }
+                }
+                (TreeRow::Group(id, marks), RowLook::Group { name, collapsed }) => {
+                    tree::Item::Extra(self.group_row(id, marks, name, *collapsed, cx))
+                }
+                (TreeRow::NewGroup, _) => tree::Item::Extra(self.new_group_row(cx)),
+                _ => return None,
+            },
+        )
+    }
+
+    fn on_channel(
+        &self,
+        id: ConversationId,
+        _: &Context<Self>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let chat = self.chat.clone();
+        move |event, window, cx| {
+            let _ = chat.update(cx, |chat, cx| {
+                chat.dispatch_keeping_focus(Command::SelectChannel(id), window, cx);
+                if event.click_count() == 2 {
+                    chat.activate_channel_row(id, window, cx);
+                }
+            });
+        }
+    }
+
+    fn decorate(
+        &self,
+        index: usize,
+        row: Stateful<Div>,
+        label: Div,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match (self.data.rows[index], self.data.looks[index].clone()) {
             (
                 TreeRow::Server(id, marks),
                 RowLook::Server {
-                    label,
                     status,
                     status_tip,
                     collapsed,
+                    ..
                 },
-            ) => self.server_row(id, marks, label, status, status_tip, collapsed, cx),
-            (TreeRow::Group(id, marks), RowLook::Group { name, collapsed }) => {
-                self.group_row(id, marks, &name, collapsed, cx)
-            }
-            (TreeRow::NewGroup, _) => self.new_group_row(cx),
+            ) => self.server_row(row, id, marks, label, status, status_tip, collapsed, cx),
             (
                 TreeRow::Channel(id, index),
                 RowLook::Channel {
@@ -459,7 +508,7 @@ impl ChannelTree {
                     network,
                     private,
                     server_label,
-                    unread,
+                    unread: _,
                     highlighted,
                     joined,
                 },
@@ -467,7 +516,6 @@ impl ChannelTree {
                 let theme = theme::current(cx);
                 let parent = self.data.parents.get(&id).copied();
                 let grouped = matches!(parent, Some(Parent::Group(_)));
-                let selected = self.data.selection == Some(Selection::Channel(id));
                 // While a channel is dragged, every row shows the digit that
                 // reaches it, and the row under the pointer shows where the
                 // drop would put the dragged channel.
@@ -489,7 +537,7 @@ impl ChannelTree {
                     id,
                     network,
                     private,
-                    name: name.clone(),
+                    name,
                 };
                 // Into a group from anywhere, but a server row takes only
                 // channels of that server.
@@ -501,10 +549,8 @@ impl ChannelTree {
                     }
                 };
                 let tree = cx.weak_entity();
-                let (drop_chat, menu_chat, click_chat) =
-                    (self.chat.clone(), self.chat.clone(), self.chat.clone());
-                tree::channel_row(id, dragging, selected.then_some(theme.selected))
-                    .when(!joined, |d| d.text_color(theme.text_muted))
+                let (drop_chat, menu_chat) = (self.chat.clone(), self.chat.clone());
+                row.when(!joined, |d| d.text_color(theme.text_muted))
                     .when(highlighted, |d| d.text_color(theme.panes.highlight))
                     .hover(|d| d.bg(theme.hover_strong))
                     .when(dragging, |d| {
@@ -519,7 +565,7 @@ impl ChannelTree {
                     .when(highlighted, |d| {
                         d.child(highlight_icon(theme.panes.highlight))
                     })
-                    .child(tree::channel_name(&name, unread, None))
+                    .child(label)
                     .when_some(server_label, |d, label| {
                         d.child(
                             div()
@@ -622,28 +668,59 @@ impl ChannelTree {
                             cx.notify();
                         });
                     })
-                    .on_click(move |event, window, cx| {
-                        let _ = click_chat.update(cx, |chat, cx| {
-                            chat.dispatch_keeping_focus(Command::SelectChannel(id), window, cx);
-                            // Only the second click of a double click acts, on
-                            // the row clicked, whichever channel was selected.
-                            if event.click_count() == 2 {
-                                chat.activate_channel_row(id, window, cx);
-                            }
-                        });
-                    })
                     .into_any_element()
             }
             _ => div().into_any_element(),
         }
     }
 
+    fn prepare(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Div, Option<AnyElement>) {
+        let Some(chat) = self.chat.upgrade() else {
+            return (div(), None);
+        };
+        #[cfg(test)]
+        chat.update(cx, |chat, _| chat.pane_renders += 1);
+        let theme = theme::current(cx);
+        if !cx.has_active_drag() {
+            self.dragging_channel = None;
+            self.drop_target = None;
+            self.drop_heading = None;
+        }
+        // The tree is virtualized like the logs: it builds only the rows near
+        // the viewport. Stable row keys preserve the scroll anchor across
+        // moves, even when a server's position changes.
+        self.data = TreeData::of(chat.read(cx), self.naming_new_group(), cx);
+        tree::sync(&mut self.list, &self.data.rows);
+        self.reveal(window, cx);
+        // The background is the pane's own (see `ChatWindow::render_chat`),
+        // so the wallpaper behind this view shows.
+        let frame = div()
+            .when(!self.data.font.is_empty(), |d| {
+                d.font_family(self.data.font.clone())
+            })
+            .when_some(
+                pane_text_size(self.data.font_size, Some(LIST_PANE_TEXT_SIZE)),
+                |d, size| d.text_size(size),
+            )
+            .border_t_1()
+            .border_color(theme.border);
+        let bar = scrollbar::scrollbar("scrollbar-channels", &self.list.state, theme.text_muted);
+        (frame, Some(bar.into_any_element()))
+    }
+}
+
+impl ChannelTree {
     #[allow(clippy::too_many_arguments)] // What the row shows.
     fn server_row(
         &self,
+        row: Stateful<Div>,
         server_id: NetworkId,
         marks: HeadingMarks,
-        label: String,
+        label: Div,
         status: Option<ConnectionStatus>,
         status_tip: SharedString,
         collapsed: bool,
@@ -664,8 +741,7 @@ impl ChannelTree {
             self.chat.clone(),
         );
         let tree = cx.weak_entity();
-        tree::server_row(server_id)
-            .when(marks.unread, |d| d.font_weight(FontWeight::BOLD))
+        row.when(marks.unread, |d| d.font_weight(FontWeight::BOLD))
             .cursor_pointer()
             .when(
                 self.data.selection == Some(Selection::Server(server_id)),
@@ -722,7 +798,7 @@ impl ChannelTree {
             .when(marks.highlighted, |d| {
                 d.child(highlight_icon(theme.panes.highlight))
             })
-            .child(tree::server_name(label))
+            .child(label)
             .on_drag_move(
                 cx.listener(move |tree, event: &DragMoveEvent<DraggedChannel>, _, cx| {
                     let dragged = event.drag(cx);
@@ -886,56 +962,6 @@ impl ChannelTree {
                     cx.stop_propagation();
                 }
             })
-            .into_any_element()
-    }
-}
-
-impl Render for ChannelTree {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(chat) = self.chat.upgrade() else {
-            return div().into_any_element();
-        };
-        #[cfg(test)]
-        chat.update(cx, |chat, _| chat.pane_renders += 1);
-        let theme = theme::current(cx);
-        if !cx.has_active_drag() {
-            self.dragging_channel = None;
-            self.drop_target = None;
-            self.drop_heading = None;
-        }
-        // The tree is virtualized like the logs: it builds only the rows near
-        // the viewport. Stable row keys preserve the scroll anchor across
-        // moves, even when a server's position changes.
-        self.data = TreeData::of(chat.read(cx), self.naming_new_group(), cx);
-        tree::sync(&mut self.list, &self.data.rows);
-        self.reveal(window, cx);
-        // The background is the pane's own (see `ChatWindow::render_chat`),
-        // so the wallpaper behind this view shows.
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .when(!self.data.font.is_empty(), |d| {
-                d.font_family(self.data.font.clone())
-            })
-            .when_some(
-                pane_text_size(self.data.font_size, Some(LIST_PANE_TEXT_SIZE)),
-                |d, size| d.text_size(size),
-            )
-            .border_t_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(list(self.list.state.clone(), cx.processor(Self::row)).size_full())
-                    .child(scrollbar::scrollbar(
-                        "scrollbar-channels",
-                        &self.list.state,
-                        theme.text_muted,
-                    )),
-            )
             .into_any_element()
     }
 }
