@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 //! GPUI-free runtime state shared by CayenChat hosts.
 
+pub mod charset_command;
 pub mod connection;
 pub mod conversation_ids;
 pub mod events;
+pub mod help_command;
 pub mod host;
+pub mod input_history;
 pub mod logs;
+pub mod mentions;
 pub mod session;
 pub use conversation_ids::ConversationIds;
 pub use session::{KeyJoin, PeerAvatarConnection, Session, stage_line};

@@ -1442,13 +1442,7 @@ impl CombinedLog {
             return;
         }
         self.source = Some(source);
-        let lines = newest_lines(
-            state.conversations(),
-            source.selected,
-            COMBINED_LOG_LIMIT,
-            &mut self.orders,
-        );
-        let rows = combined_rows(lines, state.system_messages(), COMBINED_LOG_LIMIT);
+        let rows = self.orders.rows(state, source.selected, COMBINED_LOG_LIMIT);
         let keys: Vec<CombinedKey> = rows.iter().map(|(key, _)| *key).collect();
         self.list.sync(0, &keys);
         self.rows = rows.into_iter().map(|(_, row)| row).collect();

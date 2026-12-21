@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MPL-2.0
 //! Sent-draft history for the chat input: in memory only and bounded.
 
 /// Most recent sent drafts kept.
