@@ -447,6 +447,7 @@ impl AppState {
                     let order = self.merged_channel_order(network);
                     self.store_channel_order(network, order);
                 }
+                self.publish_order(network);
                 true
             }
         }

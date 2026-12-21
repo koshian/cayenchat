@@ -253,6 +253,26 @@ impl ChatState {
                     self.changed_conversation(index).messages = lines;
                 }
             }
+            Value::Order {
+                network,
+                conversations,
+            } => {
+                let ranks: HashMap<_, _> = conversations.into_iter().zip(0..).collect();
+                // Stable: other networks keep the order they have.
+                self.conversations.sort_by_cached_key(|c| {
+                    let rank = if c.network == network {
+                        ranks.get(&c.id).copied().unwrap_or(usize::MAX)
+                    } else {
+                        0
+                    };
+                    (received.positions.get(&c.network).copied(), rank)
+                });
+                for (index, c) in self.conversations.iter().enumerate() {
+                    if let Some(detail) = received.conversations.get_mut(&c.id) {
+                        detail.index = index;
+                    }
+                }
+            }
         }
     }
 

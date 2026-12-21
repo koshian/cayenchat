@@ -691,6 +691,7 @@ impl AppState {
             let order = self.merged_channel_order(network);
             self.store_channel_order(network, order);
         }
+        self.publish_order(network);
         Some(network)
     }
 
@@ -734,6 +735,7 @@ impl AppState {
     pub fn set_channel_order(&mut self, network: NetworkId, order: Vec<String>) {
         self.store_channel_order(network, order);
         self.apply_channel_order(network);
+        self.publish_order(network);
     }
 
     /// Remembers `order` for `network` (bounded) with a rank table, so a
