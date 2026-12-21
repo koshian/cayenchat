@@ -280,7 +280,7 @@ impl Host {
                 });
             }
             Message::Subscribe(request) => {
-                let opened = subscribe(&mut self.state)
+                let opened = subscribe(&mut self.state, request.selected())
                     .filter(|id| self.state.watch_subscription(*id, request.feed().waker()))
                     .and_then(|id| self.poll(id).map(|items| (id, items)));
                 match opened {

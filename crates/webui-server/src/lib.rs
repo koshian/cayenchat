@@ -32,7 +32,7 @@ use deadline::WriteDeadline;
 pub use assets::Assets;
 pub use events::{Batch, EventClient, EventFeed, EventOpen, EventRequests, event_channel};
 pub use origin::{Origin, parse_proxy_origins};
-pub use snapshot::{Capture, capture, poll, subscribe};
+pub use snapshot::{Capture, Selected, capture, poll, subscribe};
 
 const SNAPSHOT_PATH: &str = "/api/snapshot";
 const EVENTS_PATH: &str = "/api/events";
@@ -355,12 +355,12 @@ async fn handle_request<B>(
             .headers_mut()
             .insert(header::CONNECTION, http::HeaderValue::from_static("close"));
         return response;
-    } else if ![SNAPSHOT_PATH, EVENTS_PATH].contains(&request.uri().path())
-        || request.uri().query().is_some()
+    } else if request.uri().path() == EVENTS_PATH
+        // Only the live stream takes a query, and only a well-formed one.
+        && let selected = request.uri().query().map(Selected::from_query)
+        && selected != Some(None)
     {
-        (StatusCode::NOT_FOUND, b"not found".to_vec())
-    } else if request.uri().path() == EVENTS_PATH {
-        return match events.open().await {
+        return match events.open(selected.flatten()).await {
             Some(stream) => finish(
                 StatusCode::OK,
                 Some(events::CONTENT_TYPE),
@@ -372,7 +372,7 @@ async fn handle_request<B>(
                 full(b"live updates unavailable".to_vec()),
             ),
         };
-    } else {
+    } else if request.uri().path() == SNAPSHOT_PATH && request.uri().query().is_none() {
         match snapshots.get().await {
             Some(snapshot) => (StatusCode::OK, snapshot.to_vec()),
             None => (
@@ -380,6 +380,8 @@ async fn handle_request<B>(
                 b"snapshot unavailable".to_vec(),
             ),
         }
+    } else {
+        (StatusCode::NOT_FOUND, b"not found".to_vec())
     };
 
     let content_type = (status == StatusCode::OK).then_some("application/json; charset=utf-8");

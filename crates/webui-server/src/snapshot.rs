@@ -22,7 +22,7 @@ use cayenchat_app::{
         SubscriptionId, Value,
     },
 };
-use cayenchat_model::{ConversationKind, Member, Message, NetworkId};
+use cayenchat_model::{ConversationId, ConversationKind, Member, Message, NetworkId};
 use serde::Serialize;
 
 const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
@@ -35,16 +35,57 @@ pub struct Capture {
     items: Vec<Item>,
 }
 
+/// The conversation one browser screen has selected, as the query of
+/// `GET /api/events` names it. It only orders that subscription's details.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Selected {
+    /// The scope `conversation` was read in ([`cayenchat_app::stream::IdSpace`]).
+    id_space: String,
+    conversation: ConversationId,
+}
+
+impl Selected {
+    /// Exactly `id_space=<16 lower-case hex>&conversation=<decimal u32>`;
+    /// anything else is `None`.
+    pub(crate) fn from_query(query: &str) -> Option<Self> {
+        let (id_space, conversation) = query
+            .strip_prefix("id_space=")?
+            .split_once("&conversation=")?;
+        let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+        if id_space.len() != 16
+            || !id_space.bytes().all(hex)
+            || !conversation.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(Self {
+            id_space: id_space.to_owned(),
+            conversation: ConversationId(conversation.parse().ok()?),
+        })
+    }
+}
+
 /// Opens the subscription both the body of `GET /api/snapshot` and the live
-/// stream start from: the members and newest lines of the first
-/// conversations (a read-only body has no selection to prefer).
-pub fn subscribe(state: &mut AppState) -> Option<SubscriptionId> {
+/// stream start from: the members and newest lines of the `selected`
+/// conversation, then of the first ones, up to the detail limit. A selection
+/// of another ID scope (the host restarted) or of a conversation that is gone
+/// is ignored, as the same number may name something else.
+pub fn subscribe(state: &mut AppState, selected: Option<&Selected>) -> Option<SubscriptionId> {
+    let id_space = state.id_space().to_string();
+    let selected = selected
+        .filter(|selected| selected.id_space == id_space)
+        .map(|selected| selected.conversation)
+        .filter(|id| state.conversation(*id).is_some());
+    let others = state
+        .conversations()
+        .iter()
+        .map(|conversation| conversation.id)
+        .filter(|id| Some(*id) != selected);
     let scope = Scope {
-        detail: state
-            .conversations()
-            .iter()
+        detail: selected
+            .into_iter()
+            .chain(others)
             .take(MAX_DETAIL_CONVERSATIONS)
-            .map(|conversation| conversation.id)
             .collect(),
         lines: MAX_SYNC_LINES,
         ..Scope::default()
@@ -82,7 +123,7 @@ pub fn poll(
 /// Takes the current values from `state` through one short subscription.
 /// `None` when no subscription could be opened.
 pub fn capture(state: &mut AppState, label: impl Fn(NetworkId) -> String) -> Option<Capture> {
-    let subscription = subscribe(state)?;
+    let subscription = subscribe(state, None)?;
     let items = poll(state, subscription, label);
     state.unsubscribe(subscription);
     Some(Capture {
@@ -99,20 +140,70 @@ impl Capture {
         for item in self.items {
             sync.feed(&mut chat, self.subscription, item);
         }
-        encode(&chat, &sync)
+        encode(&chat, &sync, None)
     }
 }
 
 /// The JSON of the values a replica holds, within the response size cap.
 /// The same text is the body of `GET /api/snapshot` and each `snapshot`
-/// event of the live stream.
-pub(crate) fn encode(chat: &ChatState, sync: &ChatStateSync) -> Result<Arc<[u8]>, io::Error> {
+/// event of the live stream. A stream with a selection in this ID scope
+/// leaves members and lines out rather than fail ([`Snapshot::fit`]).
+pub(crate) fn encode(
+    chat: &ChatState,
+    sync: &ChatStateSync,
+    selected: Option<&Selected>,
+) -> Result<Arc<[u8]>, io::Error> {
     if !sync.is_ready() {
         return Err(io::Error::other("the sync did not finish"));
     }
+    let mut snapshot = Snapshot::of(chat, sync);
+    let json = write_bounded(&snapshot).or_else(|error| {
+        let Some(selected) = selected.filter(|selected| selected.id_space == snapshot.id_space)
+        else {
+            return Err(error);
+        };
+        snapshot.fit(selected.conversation)?;
+        write_bounded(&snapshot)
+    })?;
+    Ok(json.into())
+}
+
+fn write_bounded(value: &impl Serialize) -> Result<Vec<u8>, io::Error> {
     let mut writer = BoundedWriter(Vec::new());
-    serde_json::to_writer(&mut writer, &Snapshot::of(chat, sync))?;
-    Ok(writer.0.into())
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(writer.0)
+}
+
+impl Snapshot {
+    /// Keeps the members and lines that fit the size cap, those of `first`
+    /// before the others in their order, and counts the rest as omitted.
+    fn fit(&mut self, first: ConversationId) -> Result<(), io::Error> {
+        let mut details: Vec<_> = self
+            .conversations
+            .iter_mut()
+            .map(|c| c.members.take().zip(c.messages.take()))
+            .collect();
+        // Measured with the largest count it can end up with.
+        self.omitted.detail += details.iter().flatten().count();
+        let mut room = MAX_SNAPSHOT_BYTES - write_bounded(self)?.len();
+        let mut order: Vec<usize> = (0..details.len()).collect();
+        order.sort_by_key(|&index| self.conversations[index].id != first.0);
+        for index in order {
+            let Some(detail) = details[index].take() else {
+                continue;
+            };
+            // A little more than the two values add in place of their `null`s.
+            if let Ok(json) = write_bounded(&detail)
+                && json.len() <= room
+            {
+                room -= json.len();
+                let conversation = &mut self.conversations[index];
+                (conversation.members, conversation.messages) = (Some(detail.0), Some(detail.1));
+                self.omitted.detail -= 1;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize)]
@@ -355,17 +446,17 @@ impl Write for BoundedWriter {
 #[test]
 fn only_a_completed_sync_can_publish_an_empty_snapshot() {
     let mut state = AppState::with_networks(Vec::new());
-    let sub = subscribe(&mut state).unwrap();
+    let sub = subscribe(&mut state, None).unwrap();
     let mut chat = ChatState::default();
     let mut sync = ChatStateSync::default();
-    assert!(encode(&chat, &sync).is_err());
+    assert!(encode(&chat, &sync, None).is_err());
     for item in poll(&mut state, sub, |_| String::new()).unwrap() {
-        assert!(encode(&chat, &sync).is_err());
+        assert!(encode(&chat, &sync, None).is_err());
         sync.feed(&mut chat, sub, item);
     }
-    assert!(encode(&chat, &sync).is_ok());
+    assert!(encode(&chat, &sync, None).is_ok());
     sync.disconnected();
-    assert!(encode(&chat, &sync).is_err());
+    assert!(encode(&chat, &sync, None).is_err());
 }
 
 #[cfg(test)]
@@ -415,7 +506,7 @@ mod tests {
 
     impl Replica {
         fn new(members: Vec<Member>, lines: Vec<Message>, omitted_before: Option<u64>) -> Self {
-            let subscription = subscribe(&mut AppState::with_networks(Vec::new())).unwrap();
+            let subscription = subscribe(&mut AppState::with_networks(Vec::new()), None).unwrap();
             let mut replica = Self {
                 chat: ChatState::default(),
                 sync: ChatStateSync::default(),
@@ -462,7 +553,7 @@ mod tests {
         }
 
         fn room(&self) -> serde_json::Value {
-            let body = encode(&self.chat, &self.sync).unwrap();
+            let body = encode(&self.chat, &self.sync, None).unwrap();
             let text = std::str::from_utf8(&body).unwrap();
             for secret in ["secret", "account", "peer_key", "native"] {
                 assert!(!text.contains(secret), "{secret}");
@@ -559,6 +650,6 @@ mod tests {
         let text = "\u{1}".repeat(MAX_FIELD_BYTES);
         let lines = (0..1_500).map(|index| line(index, &text)).collect();
         let replica = Replica::new(Vec::new(), lines, None);
-        assert!(encode(&replica.chat, &replica.sync).is_err());
+        assert!(encode(&replica.chat, &replica.sync, None).is_err());
     }
 }

@@ -222,9 +222,10 @@ Host/Origin rules as the snapshot, GET only, `no-store`, no CORS grant. One
 connection is one subscription of the [common stream](chat-stream.md) (D128),
 the stream the snapshot is the first sync of. Its parts:
 
-- **Host** (`ui::webui::serve_events`, on the UI thread): subscribes with the
-  snapshot's scope (`webui_server::subscribe`: members and lines of the first 16
-  conversations), registers `AppState::watch_subscription` and answers. The wake
+- **Host** (`ui::webui::serve_events`, on the UI thread; `cayenchatd` does the
+  same): subscribes through `webui_server::subscribe` (members and lines of
+  the conversation the request selects, if any, then of the first ones, 16 in
+  all; the snapshot's scope without a selection), registers `AppState::watch_subscription` and answers. The wake
   hook only signals (`tokio::sync::Notify`), so the host waits for news rather
   than polling on a timer. After a signal it waits 250 ms so a burst becomes one
   update, drains the queue (`poll`, which also replaces the network name as the
@@ -235,11 +236,24 @@ the stream the snapshot is the first sync of. Its parts:
   wakes it) to each conversation that appears after the sync, so a joined
   channel or a new private chat carries members and lines like the first 16;
   past that limit it is listed without them.
+- **Selection** (#1785): only `/api/events` takes a query, exactly
+  `id_space=<16 lower-case hex>&conversation=<decimal u32>`; anything else is
+  404, as is any query on `/api/snapshot`. `id_space` is the one of the values
+  the browser read the ID from. When it is not the host's (a restart), or no
+  such conversation exists, the selection is ignored. It changes nothing but
+  which details that one subscription carries: not the host's selection or
+  order, nor another connection. Changing it takes a new connection, so it is
+  under the same Host/Origin checks and stream limit.
 - **Connection** (HTTP thread): each connection applies items in order to its
   own `ChatState` with `ChatStateSync`. When the public values change it writes
   one `snapshot` event whose `data` is the same JSON as `GET /api/snapshot`
-  (the one `snapshot::encode`, capped at 8 MiB). An unchanged value is not sent
-  again; `: keep-alive` comments are sent every 20 s; the first line sets
+  (the one `snapshot::encode`, capped at 8 MiB). A connection with a selection
+  of this ID scope does not end at that cap (#1785): the event keeps the members
+  and lines that fit, the selected conversation's first, then in the host's
+  order, sends `null` for the others and counts them in `omitted.detail`. So a
+  selection never turns a working stream into one that reconnects for ever, also
+  when the selected conversation alone does not fit. An unchanged value is not
+  sent again; `: keep-alive` comments are sent every 20 s; the first line sets
   `retry: 3000`. The format is "all current values", not deltas, so a browser
   that replaces its values with each event cannot miss or repeat a change, and
   there is nothing to reconcile after a reconnect.
@@ -249,6 +263,14 @@ the stream the snapshot is the first sync of. Its parts:
   the view shows a notice while the stream is down. The log is spliced by
   `sequence`, not rebuilt: unchanged rows keep their measured height. A log
   that fits the view, or is at its end, keeps following the end.
+  When the selected conversation has no members and lines, the session asks
+  the loader (`window.cayenchatFollow`) to close its `EventSource` and open one
+  with the selection; a closed one delivers nothing more, so an older stream
+  cannot overwrite a newer one. It asks only when the selection differs from
+  the one it last asked for, so a conversation the host has to leave out (a
+  size limit) does not make it reconnect for ever. A log whose lines arrive
+  this way starts at its top, like one just selected. The loader keeps the
+  query for later reconnects.
 
 Resynchronization is a new subscription. When the host falls behind
 (D128 §5: 4,096 changes or 4 MiB queued) the subscription is cut off, the host

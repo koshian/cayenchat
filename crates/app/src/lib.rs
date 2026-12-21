@@ -2532,6 +2532,11 @@ impl AppState {
         &self.avatars
     }
 
+    /// The scope of the IDs this state holds, as every sync of it names it.
+    pub fn id_space(&self) -> stream::IdSpace {
+        self.id_space
+    }
+
     /// The host's current values. Borrowing them opens no subscription.
     pub fn chat(&self) -> &ChatState {
         &self.chat
