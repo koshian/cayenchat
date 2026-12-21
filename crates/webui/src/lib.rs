@@ -442,13 +442,24 @@ impl BrowserChat {
                 };
                 let selected = self.selected_conversation == Some(id);
                 let scope = self.id_space.clone();
-                tree::channel_row(id, false, selected.then(|| rgb(SELECTED)))
-                    .child(tree::channel_name(&conversation.name, false, Some(1024)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.id_space == scope && this.select_conversation(id) {
-                            cx.notify();
-                        }
-                    }))
+                // GPUI keeps the pressed state by element ID path. The ID
+                // space in a parent ID keeps a press begun on another host's
+                // row from finishing on this one's.
+                div()
+                    .id(SharedString::from(format!("scope-{scope}")))
+                    .w_full()
+                    .child(
+                        tree::channel_row(id, false, selected.then(|| rgb(SELECTED)))
+                            .child(tree::channel_name(&conversation.name, false, Some(1024)))
+                            // Between a snapshot and the next frame GPUI still
+                            // dispatches to this listener; ignore it once the
+                            // host's ID space has changed.
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.id_space == scope && this.select_conversation(id) {
+                                    cx.notify();
+                                }
+                            })),
+                    )
                     .into_any_element()
             }
             None => div().into_any_element(),

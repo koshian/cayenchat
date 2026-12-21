@@ -453,6 +453,54 @@ fn the_line_being_read_is_followed_by_its_sequence(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_press_begun_before_a_restart_selects_nothing_after_it(cx: &mut TestAppContext) {
+    let (chat, cx) = show(cx, &get_snapshot(&mut host_state()));
+    let beta = bounds(cx, "conversation-2").center();
+    cx.simulate_mouse_down(beta, gpui::MouseButton::Left, Modifiers::none());
+    // Another host puts other conversations under the same numbers.
+    update(&chat, cx, &get_snapshot(&mut host_state()));
+    chat.read_with(cx, |chat, _| {
+        assert_eq!(chat.selected_conversation, Some(ALPHA));
+    });
+    cx.simulate_mouse_up(beta, gpui::MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    chat.read_with(cx, |chat, _| {
+        assert_eq!(chat.selected_conversation, Some(ALPHA));
+    });
+}
+
+#[gpui::test]
+fn a_release_before_the_next_frame_selects_nothing_after_a_restart(cx: &mut TestAppContext) {
+    let (chat, cx) = show(cx, &get_snapshot(&mut host_state()));
+    let beta = bounds(cx, "conversation-2").center();
+    cx.simulate_mouse_down(beta, gpui::MouseButton::Left, Modifiers::none());
+    // The new state is applied, but the old frame's listeners still receive
+    // the release.
+    chat.update(cx, |chat, _| {
+        assert!(chat.update_from_json(&get_snapshot(&mut host_state())));
+    });
+    cx.simulate_mouse_up(beta, gpui::MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    chat.read_with(cx, |chat, _| {
+        assert_eq!(chat.selected_conversation, Some(ALPHA));
+    });
+}
+
+#[gpui::test]
+fn a_click_across_an_update_in_the_same_host_still_selects(cx: &mut TestAppContext) {
+    let mut host = host_state();
+    let (chat, cx) = show(cx, &get_snapshot(&mut host));
+    let beta = bounds(cx, "conversation-2").center();
+    cx.simulate_mouse_down(beta, gpui::MouseButton::Left, Modifiers::none());
+    update(&chat, cx, &get_snapshot(&mut host));
+    cx.simulate_mouse_up(beta, gpui::MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    chat.read_with(cx, |chat, _| {
+        assert_eq!(chat.selected_conversation, Some(BETA));
+    });
+}
+
+#[gpui::test]
 fn a_restarted_host_inherits_nothing_by_number(cx: &mut TestAppContext) {
     let busy = || {
         let mut host = host_state();
