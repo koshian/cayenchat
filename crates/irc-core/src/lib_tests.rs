@@ -7633,6 +7633,21 @@ fn mode_lines_keep_the_received_structure() {
             "MODE #c +kov [redacted] [redacted] [redacted]",
         ),
         (":a!u@h MODE #c -l+k key", "MODE #c -l+k [redacted]"),
+        // A later mode string reaches the parser as an argument.
+        (
+            ":a!u@h MODE #c +o kate +k key",
+            "MODE #c +o [redacted] [redacted] [redacted]",
+        ),
+        (
+            ":a!u@h MODE #c +o +k key",
+            "MODE #c +o [redacted] [redacted]",
+        ),
+        (
+            ":a!u@h MODE #c o kate +k key",
+            "MODE #c o [redacted] [redacted]",
+        ),
+        // Unsigned, the parser drops the `+k` it pairs with `o`.
+        (":a!u@h MODE #c o +k key", "MODE #c o [redacted]"),
     ] {
         let message: IrcMessage = line.parse().unwrap();
         let shown = redacted_wire_line(&message, false);

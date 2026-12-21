@@ -69,7 +69,7 @@ pub use irc_proto::charsets::{is_credential_service, is_credential_target};
 use irc_proto::{
     Command as IrcCommand, Message as IrcMessage, Prefix, Response,
     charsets::{BodyCharsets, Charset, Fixed, as_received, encode_line},
-    mode::{ChannelMode, Mode},
+    mode::{ChannelMode, Mode, ModeType},
 };
 use isupport::{ChanTypes, Isupport, ModeChange, SharedChanTypes};
 use tokio::sync::{Notify, mpsc};
@@ -1571,6 +1571,12 @@ async fn diagnostic(events: &EventSender, started: Instant, message: impl Into<S
 
 const REDACTED_KEY: &str = "[redacted]";
 
+/// A signed mode string naming a key. The parser only reads the first mode
+/// string of a `MODE`, so a later `+k` arrives as an argument.
+fn names_key(word: &str) -> bool {
+    word.starts_with(['+', '-']) && word.contains('k')
+}
+
 /// The words of a `MODE` after the channel, as received: `+ooo a b c`, not
 /// the parser's `+o+o+o a b c`. When a mode sets or clears a channel key every
 /// argument is hidden: which one is the key depends on the server's
@@ -1578,11 +1584,12 @@ const REDACTED_KEY: &str = "[redacted]";
 /// lands on the limit), so hiding only the key's own argument cannot be
 /// trusted. Transcript and display share this, so neither shows a key.
 fn mode_words(modes: &[Mode<ChannelMode>]) -> Vec<String> {
-    let hide = modes.iter().any(|mode| {
-        matches!(
-            mode,
-            Mode::Plus(ChannelMode::Key, _) | Mode::Minus(ChannelMode::Key, _)
-        )
+    let hide = modes.iter().any(|mode| match mode {
+        Mode::Plus(ChannelMode::Key, _) | Mode::Minus(ChannelMode::Key, _) => true,
+        // Without a sign the parser drops the argument it pairs, which may
+        // have been the `+k` (`o +k key`).
+        Mode::NoPrefix(mode) if mode.takes_arg() => true,
+        _ => mode.arg().is_some_and(names_key),
     });
     let mut letters = String::new();
     let mut sign = None;
@@ -1650,7 +1657,8 @@ fn privilege_changes(changes: Option<Vec<ModeChange>>) -> Vec<PrivilegeChange> {
 /// modes, so every argument is hidden.
 fn redact_mode_words(words: &[String]) -> Option<Vec<String>> {
     let modes = words.first()?;
-    (modes.starts_with(['+', '-']) && modes.contains('k') && words.len() > 1).then(|| {
+    let hide = names_key(modes) || words[1..].iter().any(|word| names_key(word));
+    (hide && words.len() > 1).then(|| {
         let mut redacted = vec![modes.clone()];
         redacted.extend(words[1..].iter().map(|_| REDACTED_KEY.to_owned()));
         redacted
