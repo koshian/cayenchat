@@ -7,7 +7,7 @@
 use std::{collections::HashMap, path::Path, sync::Arc};
 
 use cayenchat_app::{
-    AppState, ConnectionStatus,
+    AppState,
     events::{self as app, EventContext},
     lifecycle,
     notifications::NotificationRules,
@@ -357,8 +357,7 @@ impl Host {
                 }
                 Err(error) => {
                     self.report_server(network, &format!("not connected: {error}"));
-                    self.state
-                        .set_status(network, ConnectionStatus::Disconnected(error));
+                    self.state.connection_not_started(network, error);
                 }
             }
         }
