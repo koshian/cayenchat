@@ -11,16 +11,16 @@
   </head>
   <body>
     <script type="module">
-      import init, { start, update, set_live } from "./pkg/cayenchat_webui.js";
+      import init, { start, update, set_live, stream_query } from "./pkg/cayenchat_webui.js";
       await init();
 
-      // Live updates: every event carries all current values. The browser
-      // reconnects by itself after a lost connection; one the server refused
-      // (EventSource gives up) is retried here.
+      // Live updates: every event carries all current values. The query names
+      // the selected conversation and where the held logs end, so every
+      // connection is opened here with a fresh one: the browser's own
+      // reconnect would repeat the old address.
       let events;
       let retry;
-      let query = "";
-      function follow() {
+      function follow(query = stream_query()) {
         clearTimeout(retry);
         // A closed EventSource delivers nothing more, so an older stream
         // cannot overwrite the values of a newer one.
@@ -30,16 +30,14 @@
         events.onopen = () => set_live(true);
         events.onerror = () => {
           set_live(false);
-          if (events.readyState === EventSource.CLOSED) {
-            retry = setTimeout(follow, 3000);
-          }
+          events.close();
+          clearTimeout(retry);
+          retry = setTimeout(() => follow(), 3000);
         };
       }
       // Called when the selected conversation came without members and lines.
-      window.cayenchatFollow = (idSpace, conversation) => {
-        query = "?" + new URLSearchParams({ id_space: idSpace, conversation });
-        follow();
-      };
+      // The query is passed in: the caller cannot be asked for it meanwhile.
+      window.cayenchatFollow = follow;
 
       try {
         const response = await fetch("/api/snapshot", { cache: "no-store" });
