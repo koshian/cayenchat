@@ -102,6 +102,13 @@ Dir.mktmpdir("cayenchat-") do |root|
       check(C.cc_submit(h, "/join #literal test-key", one) == -1, "pasted key accepted")
       C.check(h, C.cc_submit(h, "/join #literal", one))
       check(read_until(peer, /^(JOIN #literal|PRIVMSG )/) == "PRIVMSG #one :/join #literal", "paste executed")
+      check(C.cc_sensitive(h, "/raw MODE #two t+k test-key"), "raw mode key visible")
+      check(!C.cc_sensitive(h, "/mode +ov kate bob"), "ordinary mode hidden")
+      keyed = "/mode #two +k test-key"
+      check(C.cc_sensitive(h, keyed), "mode key visible")
+      check(C.cc_submit(h, keyed, one) == -1, "pasted mode key accepted")
+      C.check(h, C.cc_submit(h, keyed, 0))
+      read_until(peer, /^MODE #two \+k test-key/)
       check(C.cc_sensitive(h, "/join #locked test-key"), "key visible")
       C.check(h, C.cc_submit(h, "/join #locked test-key", 0))
       read_until(peer, /^JOIN #locked /)
