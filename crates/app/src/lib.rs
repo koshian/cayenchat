@@ -5,6 +5,7 @@ pub mod amazon;
 pub mod attachments;
 pub mod avatars;
 mod chat_state;
+pub mod combined;
 pub mod commands;
 pub mod events;
 pub mod groups;
