@@ -1692,7 +1692,10 @@ fn without_channel_key(message: &IrcMessage) -> Option<IrcMessage> {
                 .skip(1)
                 .map(str::to_owned)
                 .collect();
-            let has_key = params.get(1).is_some_and(|modes| modes.contains('k'));
+            // Any later word may be read as the mode string (`o k key`).
+            let has_key = params
+                .split_last()
+                .is_some_and(|(_, followed)| followed.iter().skip(1).any(|w| w.contains('k')));
             let (words, hidden) = hide_key_words(&params, 1, has_key);
             if !hidden {
                 return None;

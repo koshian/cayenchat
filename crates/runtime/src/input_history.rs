@@ -101,13 +101,14 @@ fn irc_params(args: &str) -> impl Iterator<Item = &str> + Clone {
 /// Whether the parameters of a `MODE`, target first, set or clear a channel
 /// key (`k`) with an argument. The first mode string follows the target; it
 /// may have no sign or change signs midway (`k`, `t+k`). Other words count
-/// when they start with a sign (`+o nick +k key`, or a forgotten target), so
-/// other arguments, such as nicknames, are not read as modes.
+/// when they start with a sign (`+o nick +k key`, or a forgotten target) or
+/// are a lone `k` (`o k key`), so other arguments, such as nicknames, are not
+/// read as modes.
 fn may_carry_channel_key<'a>(params: impl Iterator<Item = &'a str> + Clone) -> bool {
     let followed = params.clone().skip(1);
     params.zip(followed).enumerate().any(|(i, (word, _))| {
         let word = word.trim_start_matches(':');
-        word.contains('k') && (i == 1 || word.starts_with(['+', '-']))
+        word == "k" || (word.contains('k') && (i == 1 || word.starts_with(['+', '-'])))
     })
 }
 
@@ -282,6 +283,8 @@ mod tests {
             "/mode #c -k dummykey",
             "/mode #c k dummykey",
             "/mode k dummykey",
+            "/mode #c o k dummykey",
+            "/raw MODE alice o k dummykey",
             "/ mode\t#c  +k  dummykey",
             "/raw MODE #c +k dummykey",
             "/quote mode +k dummykey",

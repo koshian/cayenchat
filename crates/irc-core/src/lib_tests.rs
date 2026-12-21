@@ -7601,8 +7601,18 @@ fn channel_keys_stay_out_of_the_transcript_and_mode_activity() {
             "MODE alice +s +k review-key",
             "MODE alice +s [redacted] [redacted]",
         ),
+        (
+            "MODE alice o k review-key",
+            "MODE alice o [redacted] [redacted]",
+        ),
+        (
+            ":srv MODE alice o k review-key",
+            ":srv MODE alice o [redacted] [redacted]",
+        ),
         ("MODE alice +s +cF", "MODE alice +s +cF"),
     ] {
+        let server_log = without_channel_key(&parse(line)).map(|message| message.to_string());
+        assert!(!server_log.is_some_and(|log| log.contains("review-key")));
         let shown = redacted_wire_line(&parse(line), false);
         assert_eq!(redacted_wire_line(&parse(line), true), shown, "{line}");
         assert_eq!(shown, expected, "{line}");
