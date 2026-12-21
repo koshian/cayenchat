@@ -7186,7 +7186,7 @@ watching while Cayenslate is not running, only when the user turns it on.
 
 ## D137 — A Ruby terminal client to verify core portability
 
-**Status:** Design goal. Implementation pending.
+**Status:** Implemented as a [source example](../examples/ruby/README.md).
 
 D042 permits other front ends and D134 shares session operations. A second
 GPUI screen can still depend on GPUI-specific behavior, and the headless

@@ -25,8 +25,17 @@ For example, a release build on Linux uses
 **Starting the client connects to the servers marked for startup.** It
 loads existing CayenChat settings, reads saved credentials and writes logs
 when enabled. Close other clients using the same nickname first. Errors
-and connection notices go to standard error. To test with a different
-trusted settings file, pass its path as the only argument. That mode uses
+and connection notices go to standard error. A screen refresh can erase
+them. To keep them for troubleshooting, redirect standard error to a
+private file. It can contain network and channel names.
+
+```sh
+mkdir -p target/tmp
+(umask 077 && bundle exec ruby examples/ruby/terminal.rb 2>target/tmp/cayenchat-terminal.log)
+```
+
+To test with a different trusted settings file, pass its path as the
+only argument. That mode uses
 an empty in-memory credential store. See the
 [settings example](../../HEADLESS.md) for the file format.
 
@@ -38,6 +47,11 @@ an empty in-memory credential store. See the
 | Up / Down or Ctrl+P / Ctrl+N | Browse history and return to the draft. |
 | Backspace / Ctrl+U | Delete the last character or clear the draft. |
 | Ctrl+D / Ctrl+C | Send QUIT, flush logs and restore the terminal. |
+
+After `/join #room` succeeds, use Tab to select the new conversation.
+The terminal keeps the current selection while you type. It can reuse
+only channel keys loaded at startup for auto-join channels. It cannot
+look up additional keys or save a new key from the terminal.
 
 The editor keeps one draft. Send it or clear it before switching. Use a
 terminal with bracketed paste enabled. It folds pasted lines into one draft

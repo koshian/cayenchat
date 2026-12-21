@@ -1,4 +1,5 @@
 /target/
+/examples/ruby/Gemfile.lock
 .DS_Store
 __pycache__/
 /THIRD_PARTY_LICENSES.html
