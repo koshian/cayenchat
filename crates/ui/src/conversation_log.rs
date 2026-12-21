@@ -30,9 +30,9 @@ impl ChatWindow {
         };
         let networks: Vec<_> = self.sessions.keys().copied().collect();
         for network in networks {
-            self.state.update(cx, |state, _| {
-                state.append_server_message(network, line.clone())
-            });
+            self.state
+                .as_mut(cx)
+                .append_server_message(network, line.clone());
         }
     }
 

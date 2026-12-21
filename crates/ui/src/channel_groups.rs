@@ -58,7 +58,7 @@ impl ChatWindow {
                     .collect(),
             })
             .collect();
-        self.state.update(cx, |state, _| state.set_groups(specs));
+        self.state.as_mut(cx).set_groups(specs);
     }
 
     /// Saves the channel order of `network` (when it changed) and the groups.
