@@ -1292,3 +1292,47 @@ fn a_start_given_up_leaves_a_signed_in_connection_alone() {
     state.connection_not_started(NET, "late".into());
     assert_eq!(state.status(NET), Some(&ConnectionStatus::Online));
 }
+
+#[test]
+fn announcing_and_giving_up_a_start_changes_nothing_after_sign_in() {
+    let announce_and_give_up = |state: &mut AppState| {
+        let status = state.status(NET).cloned();
+        let server_log = state.server_messages(NET).len();
+        state.connection_pending(NET, "Connecting…".into());
+        state.connection_not_started(NET, "cancelled".into());
+        assert_eq!(state.status(NET).cloned(), status);
+        assert_eq!(state.server_messages(NET).len(), server_log);
+    };
+
+    let mut state = state();
+    apply(
+        &mut state,
+        None,
+        Event::SigningIn {
+            name_rule: test_rules::ASCII,
+            line: "connected".into(),
+        },
+    );
+    announce_and_give_up(&mut state);
+
+    online(&mut state);
+    apply(&mut state, A, joined("#a"));
+    apply(
+        &mut state,
+        A,
+        Event::OutgoingAccepted {
+            local_id: Some(1),
+            conversation: None,
+            target: "#a".into(),
+            place: Place::Channel,
+            text: "waiting".into(),
+            notice: false,
+            action: None,
+        },
+    );
+    announce_and_give_up(&mut state);
+    assert!(state.is_online(NET));
+    assert!(state.is_active_channel(id(&state, "#a")));
+    assert!(state.session(NET).unwrap().pending_sends.contains_key(&1));
+    assert!(!messages(&state, "#a")[0].delivery_failed);
+}

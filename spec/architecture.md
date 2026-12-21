@@ -985,7 +985,9 @@ A connection that the host starts has its own operations, because no backend
 reports it yet: `connection_pending` (announced, nothing to connect with yet),
 `connection_starting` (forgets the previous connection, and with `Restart`
 starts the conversations and logs again; `runtime::start::begin` calls it) and
-`connection_not_started` (given up before the server's sign-in). Hosts have no
+`connection_not_started` (given up). The first and the last do nothing to a
+connection that reached the server's sign-in, so announcing and giving up
+cannot end one without what `apply` does at its end. Hosts have no
 other way to set the connection status, and the steps a backend's events
 drive (roster, delivery results, history, avatars) are not public: they go
 through `apply`. Fixtures that need them use the `test-support` feature. A

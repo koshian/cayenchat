@@ -422,11 +422,25 @@ impl AppState {
         self.sessions.entry(network).or_default()
     }
 
+    /// Whether `network`'s connection reached the server's sign-in. Such a
+    /// connection ends through [`Self::apply`], so announcing or giving up a
+    /// start leaves it alone.
+    fn reached_sign_in(&self, network: NetworkId) -> bool {
+        matches!(
+            self.status(network),
+            Some(ConnectionStatus::SigningIn | ConnectionStatus::Online)
+        )
+    }
+
     /// A connection to `network` was announced, before there is anything to
     /// connect with: `line` says so in its server log and it shows as
     /// connecting. [`Self::connection_starting`] or
-    /// [`Self::connection_not_started`] follows.
+    /// [`Self::connection_not_started`] follows. Does nothing to a connection
+    /// that reached the server's sign-in.
     pub fn connection_pending(&mut self, network: NetworkId, line: String) {
+        if self.reached_sign_in(network) {
+            return;
+        }
         self.append_server_message(network, line);
         self.change_status(network, ConnectionStatus::Connecting);
     }
@@ -452,14 +466,10 @@ impl AppState {
     }
 
     /// A start that was announced or tried did not become a connection:
-    /// `network` shows as disconnected with `reason`. A connection that
-    /// reached the server's sign-in ends through [`Self::apply`] instead, and
-    /// is left alone here.
+    /// `network` shows as disconnected with `reason`. Does nothing to a
+    /// connection that reached the server's sign-in.
     pub fn connection_not_started(&mut self, network: NetworkId, reason: String) {
-        if matches!(
-            self.status(network),
-            Some(ConnectionStatus::Connecting | ConnectionStatus::Disconnected(_))
-        ) {
+        if !self.reached_sign_in(network) {
             self.change_status(network, ConnectionStatus::Disconnected(reason));
         }
     }
