@@ -140,6 +140,17 @@ The host coordinates effects, groups and history requests. On desktop,
 The host finishes each state update before running effects or calling back
 into a pane. Pane invalidation still compares the inputs each pane draws.
 GPUI ownership stays in `ui`.
+
+During the [pane migration](decisions.md#d138--separate-pane-redraws-from-ordered-state-changes-1843),
+test each source with two independent selections on the same state. A host
+supplies appearance and capabilities. A source reads the selected data for
+its `ViewId` and owns the redraw decision. GPUI's `Entity::update` requires
+explicit notification for observers, whereas dropping an `as_mut` borrow
+notifies automatically. Keep stream polling silent. Exercise production
+event and command paths in tests, including updates with no window redraw.
+The browser can draw directly from a synchronized snapshot. Cache lifetimes
+and notification mechanisms are local to each host.
+
 Frontend interaction state (selection, unread and
 highlight marks, notified lines to visit, the channel a typed join waits to
 select) is not a shared display value. `AppState` keeps it in one

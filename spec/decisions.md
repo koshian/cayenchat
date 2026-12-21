@@ -7205,3 +7205,14 @@ daemon does not exercise interactive input. Verify both boundaries with a
 working Ruby terminal client, included as source. The `ffi` gem calls a
 small language-neutral C ABI exported by a Rust `cdylib`. Grow that API from
 actual client operations. See the [completion checks](architecture.md#portable-chat-core-d137).
+
+## D138 — Separate pane redraws from ordered state changes (#1843)
+
+**Status:** Accepted for incremental migration. Start with the member list.
+
+GPUI can coalesce notifications. A redraw can read the latest state, but a
+selection must forget a departing nickname before another person takes it,
+even within one batch. Keep ordered updates synchronous. Let each pane's
+source decide when its displayed inputs changed. Reuse the existing GPUI
+subscriptions and the [shared screen](shared-chat-screen.md). Keep the core
+independent of GPUI and avoid a second desktop copy of the chat.
