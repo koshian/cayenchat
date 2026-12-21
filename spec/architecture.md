@@ -278,7 +278,10 @@ the stream the snapshot is the first sync of. Its parts:
   Every connection's query is built when it is opened (`stream_query`), from
   the selection and `ChatState::resume_points` of that moment. So the loader
   does not leave reconnecting to the `EventSource`, which would repeat the old
-  address: on an error it closes it and opens a new one 3 s later.
+  address: on an error it closes it and opens a new one 3 s later. Building a
+  query also records its selection as the one last asked for: the new stream
+  may leave out what an earlier one carried, which can then be asked for
+  again.
 
 Resynchronization is a new subscription. When the host falls behind
 (D128 §5: 4,096 changes or 4 MiB queued) the subscription is cut off, the host

@@ -2,7 +2,6 @@
 //! Web host for the shared GPUI chat screen. The loader supplies complete
 //! snapshots. Selection and pane positions stay local to this session.
 
-#[cfg(any(test, target_arch = "wasm32"))]
 use cayenchat_app::stream::MAX_DETAIL_CONVERSATIONS;
 use cayenchat_app::{ChatState, ConnectionStatus, DisplayTree, Selection};
 use cayenchat_model::{ConversationId, Message, NetworkId, display, names::NameRule};
@@ -41,7 +40,7 @@ pub struct WebSession {
     /// restart, the same number names something else.
     id_space: String,
     selected_conversation: Option<ConversationId>,
-    /// The conversation the live stream was last asked to carry first.
+    /// The conversation the last stream query asked to carry first.
     requested: Option<ConversationId>,
     /// How many streams were asked for.
     #[cfg(test)]
@@ -186,27 +185,30 @@ impl WebSession {
     /// conversation in a row, so one the host has to leave out (a size limit)
     /// does not reconnect for ever.
     fn request_selected(&mut self) {
-        let Some(id) = self
+        if self
             .selected_conversation
-            .filter(|id| details_unavailable(&self.chat, *id) && self.requested != Some(*id))
-        else {
+            .is_none_or(|id| !details_unavailable(&self.chat, id) || self.requested == Some(id))
+        {
             return;
-        };
-        self.requested = Some(id);
+        }
         #[cfg(test)]
         {
             self.requests += 1;
         }
+        let query = self.stream_query();
         #[cfg(target_arch = "wasm32")]
-        web::follow_conversation(&self.stream_query());
+        web::follow_conversation(&query);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = query;
     }
 
     /// The query of the next live stream, of a new selection or of a
     /// reconnect: the selected conversation, and where each held log ends so
     /// the host can tell whether lines were lost in between. The host ignores
-    /// both after a restart, by the ID scope.
-    #[cfg(any(test, target_arch = "wasm32"))]
-    fn stream_query(&self) -> String {
+    /// both after a restart, by the ID scope. A reconnect can leave out what
+    /// an earlier stream carried, so every query notes what it asks for.
+    fn stream_query(&mut self) -> String {
+        self.requested = self.selected_conversation;
         let Some(selected) = self.selected_conversation else {
             return String::new();
         };
@@ -598,7 +600,7 @@ mod web {
         };
         APP_HANDLE.with(|slot| {
             slot.borrow().as_ref().map_or_else(String::new, |handle| {
-                handle.update(|cx| chat.read(cx).stream_query())
+                handle.update(|cx| chat.update(cx, |chat, _| chat.stream_query()))
             })
         })
     }

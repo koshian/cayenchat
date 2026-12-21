@@ -675,7 +675,7 @@ fn reconnect(
     cx: &mut VisualTestContext,
     host: &mut AppState,
 ) -> Live {
-    let query = chat.read_with(cx, |chat, _| chat.stream_query());
+    let query = chat.update(cx, |chat, _| chat.stream_query());
     let mut live = Live::open(host, &query);
     update(chat, cx, &live.event());
     live
@@ -765,4 +765,55 @@ fn a_restarted_host_ignores_the_resume_points_of_the_old_one(cx: &mut TestAppCon
     }
     drop(reconnect(&chat, cx, &mut restarted));
     assert!(!gap(&chat, cx));
+}
+
+#[gpui::test]
+fn a_conversation_a_reconnect_left_out_is_asked_for_again(cx: &mut TestAppContext) {
+    let network = NetworkId(7);
+    // One more conversation than a stream carries with members and lines.
+    let ids: Vec<_> = (1..=MAX_DETAIL_CONVERSATIONS as u32 + 1)
+        .map(ConversationId)
+        .collect();
+    let last = *ids.last().unwrap();
+    let names: Vec<_> = ids.iter().map(|id| format!("#c{}", id.0)).collect();
+    let mut host = AppState::with_networks_and_ids(
+        vec![NetworkConfig {
+            id: network,
+            name: "irc.example".into(),
+            channels: names.clone(),
+            name_rule: Default::default(),
+        }],
+        ids.iter()
+            .zip(&names)
+            .map(|(id, name)| (network, name.clone(), *id))
+            .collect(),
+    );
+    for id in &ids {
+        host.joined_channel_with_id(network, *id);
+        host.set_members_for(network, *id, vec![Member::plain("alice")]);
+    }
+    let (chat, cx) = show(cx, &get_snapshot(&mut host));
+    let select = |cx: &mut VisualTestContext, id| {
+        chat.update(cx, |chat, cx| {
+            assert!(chat.select_conversation(id));
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    let available = |cx: &mut VisualTestContext| {
+        chat.read_with(cx, |chat, _| !details_unavailable(&chat.chat, last))
+    };
+
+    select(cx, last);
+    drop(reconnect(&chat, cx, &mut host));
+    assert!(available(cx));
+    select(cx, ALPHA);
+    drop(reconnect(&chat, cx, &mut host));
+    assert!(!available(cx));
+
+    let asked = chat.read_with(cx, |chat, _| chat.requests);
+    select(cx, last);
+    assert_eq!(chat.read_with(cx, |chat, _| chat.requests), asked + 1);
+    drop(reconnect(&chat, cx, &mut host));
+    assert!(available(cx));
 }
