@@ -4,7 +4,7 @@
 use crate::header::{ConversationHeader, InlineHeader, Notice};
 use crate::input::InputPane;
 use crate::log::{LogColors, TimeColumn};
-use crate::log_pane::{BoundedLog, LogFrame, details_unavailable};
+use crate::log_pane::{BoundedLog, LogFrame, ReadLog, details_unavailable};
 use crate::members::{MemberSource, Participants, conversation_participants};
 use crate::screen::ChatScreen;
 use crate::tree::{self, TreeKey};
@@ -23,7 +23,6 @@ pub struct ConversationTree {
     chat: std::rc::Weak<ChatState>,
     selected: Option<ConversationId>,
     scope: String,
-    muted: gpui::Rgba,
     highlight: gpui::Rgba,
     tree: LogList<TreeKey>,
     select: SelectChannel,
@@ -49,7 +48,6 @@ impl ConversationTree {
                 source.chat = Rc::downgrade(&data.chat);
                 source.scope.clone_from(&data.scope);
                 source.selected = data.selected;
-                source.muted = data.muted;
                 source.highlight = data.highlight;
             });
             return source.clone();
@@ -60,7 +58,6 @@ impl ConversationTree {
                 chat: Rc::downgrade(&data.chat),
                 scope: data.scope.clone(),
                 selected: data.selected,
-                muted: data.muted,
                 highlight: data.highlight,
                 tree: LogList::new_top(),
                 select: Rc::new(move |id, scope, cx| {
@@ -109,7 +106,7 @@ impl tree::TreeSource for ConversationTree {
                 Some(tree::Item::Server {
                     id,
                     label: info.network_name().to_owned().into(),
-                    status: Some((info.status_text(), self.muted)),
+                    status: None,
                 })
             }
             TreeKey::Channel(id) => {
@@ -154,9 +151,6 @@ impl MemberSource for ChatSelection {
         let id = self.selected.map_or(0, |id| id.0);
         SharedString::from(format!("members-{}-{id}", self.scope)).into()
     }
-    fn heading(&self) -> Option<(&'static str, gpui::Rgba)> {
-        Some(("Members", self.muted))
-    }
     fn participants<'a>(&'a self, _: &'a gpui::App) -> Participants<'a> {
         self.members()
     }
@@ -189,9 +183,10 @@ impl ChatSelection {
     }
 }
 
-impl<'a> ChatScreen<'a, ChatSelection, ConversationTree, BoundedLog> {
+impl<'a> ChatScreen<'a, ChatSelection, ConversationTree, ReadLog> {
     /// Populate all four panes from one selection. Hosts with additional
-    /// actions can supply their own sources to the same screen.
+    /// actions can supply their own sources to the same screen, or add the
+    /// combined log.
     pub fn from_selection(
         data: &'a ChatSelection,
         tree: Entity<ConversationTree>,
@@ -216,14 +211,14 @@ impl<'a> ChatScreen<'a, ChatSelection, ConversationTree, BoundedLog> {
                 grow: 1.,
                 overlay: None,
             },
-            log: BoundedLog {
+            log: ReadLog::Channel(BoundedLog {
                 chat: data.chat.clone(),
                 selected: data.selected,
                 state: log.state.clone(),
                 line_width: (column.width - padding * 2.).max(px(0.)),
                 time,
                 colors,
-            },
+            }),
             input,
             combined: None,
             member_frame: div(),

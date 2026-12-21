@@ -182,7 +182,7 @@ fn two_screens_share_chat_values_but_not_selection_or_input(cx: &mut TestAppCont
                 &self.data,
                 tree,
                 &self.log,
-                log_style(),
+                log_style(&LIGHT),
                 size(
                     px(layout.left_width(viewport.width.into())),
                     viewport.height,
@@ -190,7 +190,14 @@ fn two_screens_share_chat_values_but_not_selection_or_input(cx: &mut TestAppCont
                 vec![],
                 input,
             )
-            .draw(layout, rgb(LINE), window, cx, |_, _, _| {}, |_, _, _| {})
+            .draw(
+                layout,
+                rgb(LIGHT.border),
+                window,
+                cx,
+                |_, _, _| {},
+                |_, _, _| {},
+            )
             .size_full()
         }
     }
@@ -223,8 +230,8 @@ fn two_screens_share_chat_values_but_not_selection_or_input(cx: &mut TestAppCont
         chat: Rc::new(chat),
         scope: sync.id_space().to_string(),
         selected: Some(ALPHA),
-        muted: rgb(MUTED),
-        highlight: rgb(SELECTED),
+        muted: rgb(LIGHT.text_muted),
+        highlight: rgb(LIGHT.selected),
     };
     let screen = |editor| {
         let mut log = LogList::new_top();
@@ -483,7 +490,7 @@ fn a_private_conversation_shows_the_known_peer(cx: &mut TestAppContext) {
     let (chat, cx) = cx.add_window_view(|_, _| WebSession::from_json(&body));
     chat.update(cx, |chat, cx| {
         assert!(chat.select_conversation(id));
-        let source = chat.screen_selection();
+        let source = chat.screen_selection(&LIGHT);
         assert_eq!(source.members().get(0).unwrap().nickname, "Bob");
         assert_eq!(source.members().heading("Members"), "Members");
         cx.notify();
@@ -521,7 +528,7 @@ fn members_that_were_not_sent_are_not_counted_as_none(cx: &mut TestAppContext) {
         cx.run_until_parked();
         chat.read_with(cx, |chat, _| {
             assert_eq!(
-                chat.screen_selection().members().heading("Members"),
+                chat.screen_selection(&LIGHT).members().heading("Members"),
                 heading
             )
         });
@@ -826,7 +833,11 @@ fn live_reordering_moves_rows_without_changing_the_selected_conversation(cx: &mu
     chat.read_with(cx, |chat, _| {
         assert_eq!(chat.selected_conversation, Some(BETA));
         assert_eq!(
-            chat.screen_selection().members().get(0).unwrap().nickname,
+            chat.screen_selection(&LIGHT)
+                .members()
+                .get(0)
+                .unwrap()
+                .nickname,
             "bob"
         );
         assert_eq!(lines_of(&chat.chat, BETA)[0].text, "beta log");
@@ -844,7 +855,7 @@ fn a_replacement_remeasures_only_the_corrected_line(cx: &mut TestAppContext) {
     }
     let body = get_snapshot(&mut host);
     let (chat, cx) = show(cx, &body);
-    assert_eq!(top(&chat, cx).0, 0);
+    read_at(&chat, cx, 0);
     chat.update(cx, |chat, _| {
         assert!(chat.log.state.bounds_for_item(1).is_some());
         assert!(chat.log.state.bounds_for_item(2).is_some());
@@ -872,7 +883,7 @@ fn an_open_log_follows_new_lines_only_at_the_end(cx: &mut TestAppContext) {
     }
     update(&chat, cx, &get_snapshot(&mut host));
     assert!(!chat.read_with(cx, |chat, _| chat.log.is_behind_latest()));
-    assert!(top(&chat, cx).0 > 0);
+    assert!(chat.read_with(cx, |chat, _| chat.log.state.logical_scroll_top().item_ix) > 0);
     read_at(&chat, cx, 10);
     say(&mut host, "next");
     update(&chat, cx, &get_snapshot(&mut host));
@@ -988,7 +999,7 @@ fn a_restarted_host_inherits_nothing_by_number(cx: &mut TestAppContext) {
     // The same IDs and sequences in another host are other things.
     let mut restarted = busy();
     update(&chat, cx, &get_snapshot(&mut restarted));
-    assert_eq!(top(&chat, cx).0, 0);
+    assert!(!chat.read_with(cx, |chat, _| chat.log.is_behind_latest()));
     chat.update(cx, |chat, _| assert!(chat.select_conversation(BETA)));
     update(&chat, cx, &get_snapshot(&mut busy()));
     chat.read_with(cx, |chat, _| {
@@ -1009,7 +1020,7 @@ fn a_standalone_log_and_the_snapshot_wrap_at_the_same_width(cx: &mut TestAppCont
             let width = self.1;
             let mut log = LogList::new_top();
             sync_messages(&mut log, lines_of(host.chat(), ALPHA), false, &[]);
-            let (time, colors) = log_style();
+            let (time, colors) = log_style(&LIGHT);
             Some(LogRows::new(log.state, move |index, _, _| {
                 let message = &lines_of(host.chat(), ALPHA)[index];
                 bounded_message_row(index, message, &colors, &time, width).into_any_element()
@@ -1193,4 +1204,72 @@ fn a_conversation_a_reconnect_left_out_is_asked_for_again(cx: &mut TestAppContex
     assert_eq!(chat.read_with(cx, |chat, _| chat.requests), asked + 1);
     drop(reconnect(&chat, cx, &mut host));
     assert!(available(cx));
+}
+
+#[gpui::test]
+fn the_combined_log_shows_the_other_conversations_and_opens_a_line(cx: &mut TestAppContext) {
+    let mut host = host_state();
+    for index in 0..100 {
+        say(&mut host, &format!("line {index}"));
+    }
+    let body = get_snapshot(&mut host);
+    let (chat, cx) = cx.add_window_view(|_, _| WebSession::from_json(&body));
+    cx.run_until_parked();
+
+    // Under the input, as on the desktop.
+    assert!(bounds(cx, "pane-input").bottom() <= bounds(cx, "pane-combined").top());
+    let sequences = |chat: &gpui::Entity<WebSession>, cx: &mut VisualTestContext, id| {
+        chat.read_with(cx, |chat, _| {
+            chat.combined_rows
+                .iter()
+                .filter(|(_, other, _)| *other == id)
+                .count()
+        })
+    };
+    assert_eq!(sequences(&chat, cx, ALPHA), 0);
+    assert_eq!(sequences(&chat, cx, BETA), 1);
+
+    chat.update(cx, |chat, cx| {
+        assert!(chat.select_conversation(BETA));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(sequences(&chat, cx, BETA), 0);
+    assert_eq!(sequences(&chat, cx, ALPHA), 101);
+    // It follows its newest line.
+    assert!(!chat.read_with(cx, |chat, _| chat.combined.is_behind_latest()));
+    let row = bounds(cx, "sub-text-100");
+    assert!(row.bottom() <= bounds(cx, "pane-combined").bottom());
+
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: row.center(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+        ..Default::default()
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: row.center(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    chat.read_with(cx, |chat, _| {
+        assert_eq!(chat.selected_conversation, Some(ALPHA));
+    });
+    let log = bounds(cx, "pane-log");
+    let line = bounds(cx, "message-text-100");
+    assert!(line.top() >= log.top() && line.bottom() <= log.bottom());
+
+    // A new line of another conversation arrives at the bottom.
+    host.append_conversation_message(
+        BETA,
+        "bob",
+        "later",
+        Kind::Message,
+        MessageMeta::live(),
+        Unread::Leave,
+    );
+    update(&chat, cx, &get_snapshot(&mut host));
+    assert_eq!(sequences(&chat, cx, BETA), 2);
 }

@@ -1576,59 +1576,29 @@ fn combined_layers(appearance: &Appearance, theme: &Theme) -> channel_look::Laye
 }
 
 fn combined_message_text(name: &str, network: &str, message: &Message, style: &LogStyle) -> Div {
-    // Same flow as the channel log's default layout: channel, network and
-    // nickname lead the text, so wrapped lines return to the text column.
-    let prefix = if message.activity {
-        format!("{} [{network}] ", display::neutralize_bidi(name))
-    } else {
-        format!(
-            "{} [{network}] {}",
-            display::neutralize_bidi(name),
-            sender_prefix(&message.sender, message.action)
-        )
-    };
-    // Long URLs and character references are drawn as in the channel
-    // log, but stay plain text.
-    let compact = compact_urls::prepare(
-        &message.text,
-        message.links.as_slice(),
-        style.compact_urls,
-        style.decode_char_refs,
+    // Long URLs and character references are drawn as in the channel log.
+    let line = MessageLine::combined(
+        message,
+        MessageFormat::Full {
+            reiwa_mode: false,
+            compact_urls: style.compact_urls,
+            decode_char_refs: style.decode_char_refs,
+        },
+        name,
+        network,
     );
-    let highlights: Vec<_> = message
-        .highlights
-        .as_slice()
-        .iter()
-        .map(|range| compact.shown_range(range.clone()))
-        .collect();
-    // Drawn like the channel log's links, but never clickable.
-    let chips: Vec<_> = compact.linked().collect();
-    let urls = compact.shown_urls(message.links.as_slice());
-    let urls = if style.compact_urls { urls } else { Vec::new() };
-    let styled = styled_log_text(
-        &prefix,
-        compact.text(),
-        &urls,
-        &chips,
-        &highlights,
-        &[],
-        false,
-        None,
-        &style.colors,
-    );
-    let icons = (!chips.is_empty()).then(|| {
+    let styled = line.styled(&style.colors, &[], false, None, None);
+    let icons = (!line.chips.is_empty()).then(|| {
         link_icons(
             styled.layout().clone(),
-            chips.iter().map(|chip| chip.start + prefix.len()).collect(),
+            line.chips
+                .iter()
+                .map(|chip| chip.start + line.prefix.len())
+                .collect(),
             style.theme.panes.log_link,
         )
     });
-    div()
-        .when(message.activity, |d| d.text_color(style.colors.event))
-        .when(message.alert, |d| d.text_color(style.theme.warning))
-        .when(message.notice, |d| d.text_color(style.colors.notice))
-        .child(styled)
-        .children(icons)
+    combined_text(message, styled, &style.colors).children(icons)
 }
 
 /// On a translucent log pane the rows paint themselves and the pane paints

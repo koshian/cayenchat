@@ -110,7 +110,9 @@ mod webui;
 mod whois;
 mod window_layout;
 
-use cayenchat_app::combined::{CombinedKey, CombinedOrders, CombinedRow, combined_key};
+use cayenchat_app::combined::{
+    COMBINED_LOG_LIMIT, CombinedKey, CombinedOrders, CombinedRow, combined_key,
+};
 use cayenchat_app::{
     AppState, Command, ConnectionStatus, GroupId, HeadingMarks, LineKey, LineKind, MoveTo,
     NetworkConfig, Parent, Selection,
@@ -132,8 +134,8 @@ use cayenchat_model::{
 use cayenchat_panes::compact_urls;
 use cayenchat_panes::input::{InputPane, Upload};
 use cayenchat_panes::log::{
-    LogColors, MessageFormat, MessageLine, PhraseJoins, TimeColumn, message_row, message_text,
-    sender_prefix, styled_log_text,
+    LogColors, MessageFormat, MessageLine, PhraseJoins, TimeColumn, combined_text, message_row,
+    message_text, sender_prefix, styled_log_text,
 };
 use cayenchat_panes::screen::{ChatScreen, Layout};
 use cayenchat_runtime::connection::{
@@ -246,8 +248,6 @@ const WAKE_GRACE: Duration = Duration::from_secs(3);
 /// The longest the UI waits, in total, for the servers to take the QUIT sent
 /// before sleep; the system waits for us only briefly.
 const SLEEP_WAIT: Duration = cayenchat_irc_core::SLEEP_FLUSH_LIMIT;
-/// Most lines the combined other-channel log keeps on screen.
-const COMBINED_LOG_LIMIT: usize = 1_000;
 /// Whether the IRC worker is still delivering events to
 /// [`ChatWindow::handle_events`].
 #[derive(Clone, Copy, PartialEq, Eq)]
