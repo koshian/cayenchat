@@ -99,3 +99,37 @@ impl InputPane {
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use gpui::{Context, Modifiers, TestAppContext, px, rgb};
+
+    struct Standalone(Entity<TextInput>);
+
+    impl Render for Standalone {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            InputPane::Editor {
+                input: self.0.clone(),
+                height: px(36.),
+                background: rgb(0xffffff),
+                font: None,
+                size: None,
+                drop_files: None,
+                upload: None,
+            }
+            .draw(rgb(0))
+        }
+    }
+
+    #[gpui::test]
+    fn the_pane_edits_the_supplied_input_without_a_chat_window(cx: &mut TestAppContext) {
+        let input = cx.new(|cx| TextInput::new_live("Draft", cx));
+        let (_, view) = cx.add_window_view(|_, _| Standalone(input.clone()));
+        view.run_until_parked();
+        let center = view.debug_bounds("pane-input").unwrap().center();
+        view.simulate_click(center, Modifiers::none());
+        view.simulate_input("hello");
+        input.read_with(view, |editor, _| assert_eq!(editor.text(), "hello"));
+    }
+}
