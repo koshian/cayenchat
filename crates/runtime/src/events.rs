@@ -594,6 +594,7 @@ mod tests {
     }
 
     const NETWORK: NetworkId = NetworkId(1);
+    const OFFLINE: NetworkId = NetworkId(2);
 
     /// A session with a configuration to reconnect with, joined to `#room`.
     struct Host {
@@ -615,12 +616,15 @@ mod tests {
             let mut host = Self {
                 session,
                 state: AppState::with_networks_and_ids(
-                    vec![NetworkConfig {
-                        id: NETWORK,
-                        name: "test".into(),
-                        channels: Vec::new(),
-                        name_rule: NameRule::ascii_caseless(&[]),
-                    }],
+                    [NETWORK, OFFLINE]
+                        .into_iter()
+                        .map(|id| NetworkConfig {
+                            id,
+                            name: format!("test-{}", id.0),
+                            channels: Vec::new(),
+                            name_rule: NameRule::ascii_caseless(&[]),
+                        })
+                        .collect(),
                     Vec::new(),
                 ),
                 ids: ConversationIds::empty(),
@@ -731,7 +735,14 @@ mod tests {
             .ids
             .joined_channel(&host.state, NETWORK, "#other")
             .unwrap();
-        host.state.dispatch(Command::SelectChannel(other));
+        // Only the second view has a usable network and an implicit target.
+        host.state.dispatch(Command::SelectServer(OFFLINE));
+        let view = host.state.open_view();
+        host.state.dispatch_in(view, Command::SelectChannel(other));
+        assert_eq!(
+            host.state.selected_network_in(ViewId::PRIMARY).unwrap().id,
+            OFFLINE
+        );
         send::typed(
             &mut host.state,
             view,

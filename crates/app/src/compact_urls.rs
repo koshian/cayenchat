@@ -30,7 +30,7 @@ pub struct Compact {
     spans: Vec<Span>,
 }
 
-/// The label for `url`, a URL as written in the text, and whether it is cut.
+/// The display label for `url` with the requested padding.
 /// A long URL loses its scheme and shows the whole host, then as much of the
 /// rest as fits, ended with an ellipsis; a short one is kept as written.
 fn label(url: &str, (before, after): (&str, &str)) -> String {
@@ -192,7 +192,7 @@ impl Compact {
             .collect()
     }
 
-    /// Where every URL is drawn with its icon, shortened or not.
+    /// Display ranges of replaced URLs, including any requested padding.
     pub fn linked(&self) -> impl Iterator<Item = Range<usize>> + '_ {
         self.spans
             .iter()
