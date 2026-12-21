@@ -4823,13 +4823,8 @@ impl ChatWindow {
                         range.start == 0 && range.end == message.text.len() && !range.is_empty();
                     let body = if decode {
                         // Decoded references are copied as the characters shown.
-                        compact_urls::Compact::new(
-                            &message.text,
-                            message.links.as_slice(),
-                            false,
-                            true,
-                        )
-                        .copy_text(&message.text, range)
+                        compact_urls::prepare(&message.text, message.links.as_slice(), false, true)
+                            .copy_text(&message.text, range)
                     } else {
                         message.text[range].to_owned()
                     };

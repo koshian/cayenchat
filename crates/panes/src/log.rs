@@ -95,7 +95,12 @@ impl<'a> MessageLine<'a> {
                 compact_urls,
                 decode_char_refs,
             } => {
-                let body = Compact::new(&message.text, urls, compact_urls, decode_char_refs);
+                let body = crate::compact_urls::prepare(
+                    &message.text,
+                    urls,
+                    compact_urls,
+                    decode_char_refs,
+                );
                 let urls = Cow::Owned(body.shown_urls(urls));
                 let highlights = Cow::Owned(
                     highlights
