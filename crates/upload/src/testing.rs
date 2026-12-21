@@ -11,7 +11,7 @@ use std::{
 
 use cayenchat_model::attachment::{Attachment, FileAttachment};
 
-use crate::{ExternalUploader, ProviderInfo, UploadError, UploadedImage, http};
+use crate::{ExternalUploader, Prepared, ProviderInfo, UploadError, UploadedImage, http};
 
 pub const FAKE_PROVIDER: ProviderInfo = ProviderInfo {
     id: "fake",
@@ -119,7 +119,8 @@ impl ExternalUploader for FakeUploader {
         self.provider
     }
 
-    fn upload(&self, attachment: &Attachment) -> Result<UploadedImage, UploadError> {
+    fn upload(&self, image: &Prepared) -> Result<UploadedImage, UploadError> {
+        let attachment = &image.0;
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.received.lock().unwrap().push(attachment.clone());
         if self.provider.public_image_host {

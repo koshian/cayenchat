@@ -5,6 +5,7 @@ use std::{
     fs,
     io::{self, Write},
     path::Path,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// Whether [`write`] waits for the data to reach the disk before it renames.
@@ -27,14 +28,13 @@ pub(crate) enum Flush {
 /// not have happened yet; [`Flush::Disk`] makes the rename durable too (the
 /// directory on Unix, write-through on Windows) and fails if it cannot. The
 /// contents are never in a file with broader permissions. Missing
-/// directories are created user-only (`0700`).
+/// directories are created user-only (`0700`). Every call writes a temporary
+/// file of its own, so two writes of one path cannot mix their contents.
 pub(crate) fn write(path: &Path, bytes: &[u8], flush: Flush) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the path has no directory"))?;
     create_dir(parent)?;
-    let temporary = path.with_extension(format!("tmp{}", std::process::id()));
-    let _ = fs::remove_file(&temporary);
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -42,8 +42,18 @@ pub(crate) fn write(path: &Path, bytes: &[u8], flush: Flush) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // A name already taken (left by an earlier run with the same process id)
+    // is passed over: the file is not this call's to remove.
+    let (temporary, mut file) = loop {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temporary = path.with_extension(format!("tmp{}-{number}", std::process::id()));
+        match options.open(&temporary) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            opened => break (temporary, opened?),
+        }
+    };
     let result = (|| {
-        let mut file = options.open(&temporary)?;
         file.write_all(bytes)?;
         if flush == Flush::Disk {
             file.sync_all()?;
@@ -152,6 +162,26 @@ mod tests {
         write(&path, b"first", Flush::Disk).unwrap();
         write(&path, b"second", Flush::Disk).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"second");
+    }
+
+    // Unix only: Windows may refuse one of two simultaneous renames.
+    #[cfg(unix)]
+    #[test]
+    fn writes_of_one_path_at_once_each_leave_it_whole() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file.png");
+        let bytes = vec![7; 1 << 20];
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..25 {
+                        write(&path, &bytes, Flush::Skip).unwrap();
+                        assert!(fs::read(&path).unwrap() == bytes);
+                    }
+                });
+            }
+        });
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]

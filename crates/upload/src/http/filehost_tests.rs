@@ -224,6 +224,40 @@ fn requests(server: thread::JoinHandle<Vec<Result<Request, String>>>) -> Vec<Req
         .collect()
 }
 
+/// What a confirmation measured is what the host receives, without another
+/// conversion.
+#[test]
+fn a_prepared_image_is_sent_with_the_length_it_was_described_with() {
+    let jpeg = b"\xff\xd8\xff\xe1\x00\x0bExif\0\0GPS\xff\xda\x00\x02\x01\xff\xd9";
+    let attachment = Attachment::image(
+        Some("photo.jpg"),
+        jpeg.to_vec(),
+        cayenchat_model::attachment::AttachmentSource::Drop,
+    )
+    .unwrap();
+    let image = crate::prepare(
+        &crate::FILEHOST_INFO,
+        attachment,
+        crate::ImageMetadata::Remove,
+    )
+    .unwrap();
+    let described = image.bytes().len();
+    let (fixture, server) = serve(&[created("/f/1")]);
+    post_filehost_request(
+        &trusted_agent(fixture),
+        &url::Url::parse(ENDPOINT).unwrap(),
+        Body::new(&mut image.bytes(), described as u64, None),
+        image.format().media_type(),
+        image.name(),
+        false,
+        None,
+    )
+    .unwrap();
+    let request = &requests(server)[0];
+    assert_eq!(request.body.len(), described);
+    assert_eq!(request.body, image.bytes());
+}
+
 #[test]
 fn filehost_requires_a_public_https_endpoint_before_network_access() {
     for endpoint in [

@@ -598,7 +598,8 @@ and whether credentials accompany the request; confirming an unapproved
 announced endpoint records the approval scoped to that endpoint and its
 authentication identity. Metadata removal defaults on and the confirmation
 can disable it for one upload. With removal off, the original image bytes,
-format and file name go to FILEHOST. With it on, only `upload::strip`'s safe
+format and file name go to FILEHOST. `upload` itself requires this choice
+(`upload::prepare`, #1831). With it on, only `upload::strip`'s safe
 formats are accepted, with BMP/TIFF going through the existing bounded image
 conversion; unsupported and malformed formats are refused. This applies only
 to image attachments. Existing ImgBB conversion, metadata stripping, account
