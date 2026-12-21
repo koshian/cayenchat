@@ -139,7 +139,7 @@ fn serve_events(mut requests: EventRequests, cx: &mut Context<ChatWindow>) -> Ta
         while let Some(request) = requests.recv().await {
             let opened = chat.update(cx, |chat, cx| {
                 chat.state.update(cx, |state, _| {
-                    let id = subscribe(state)?;
+                    let id = subscribe(state, request.selected())?;
                     state
                         .watch_subscription(id, request.feed().waker())
                         .then_some(id)?;

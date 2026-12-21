@@ -19,7 +19,7 @@ use cayenchat_app::{
 use hyper::body::{Body, Bytes, Frame};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
-use crate::snapshot::encode;
+use crate::snapshot::{Selected, encode};
 
 /// Live streams open at once. The state allows eight subscriptions in all;
 /// the rest stay free for `GET /api/snapshot`.
@@ -76,6 +76,7 @@ impl EventFeed {
 
 /// A request to open a subscription: the host answers whether it did.
 pub struct EventOpen {
+    selected: Option<Selected>,
     feed: EventFeed,
     reply: oneshot::Sender<bool>,
 }
@@ -83,6 +84,11 @@ pub struct EventOpen {
 impl EventOpen {
     pub fn feed(&self) -> &EventFeed {
         &self.feed
+    }
+
+    /// For [`subscribe`](crate::subscribe).
+    pub fn selected(&self) -> Option<&Selected> {
+        self.selected.as_ref()
     }
 
     /// Accepts the connection (its first batch is already in the feed) or
@@ -122,11 +128,12 @@ pub fn event_channel() -> (EventClient, EventRequests) {
 impl EventClient {
     /// The body of a new stream, or `None` when all slots are taken or the
     /// host did not open a subscription in time.
-    pub(crate) async fn open(&self) -> Option<EventBody> {
+    pub(crate) async fn open(&self, selected: Option<Selected>) -> Option<EventBody> {
         let slot = self.slots.clone().try_acquire_owned().ok()?;
         let (batches, feed) = mpsc::channel(FEED_BATCHES);
         let (reply, response) = oneshot::channel();
         let open = EventOpen {
+            selected,
             feed: EventFeed {
                 batches,
                 news: Arc::new(Notify::new()),
@@ -306,7 +313,7 @@ mod tests {
         let label = |_| LABEL.to_owned();
         let subscription = {
             let mut state = state.borrow_mut();
-            let Some(id) = subscribe(&mut state) else {
+            let Some(id) = subscribe(&mut state, request.selected()) else {
                 request.respond(false);
                 return;
             };
@@ -368,6 +375,10 @@ mod tests {
 
     impl Stream {
         fn connect(server: &Server) -> Self {
+            Self::get(server, "/api/events")
+        }
+
+        fn get(server: &Server, target: &str) -> Self {
             let stream = TcpStream::connect(server.address()).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -375,7 +386,7 @@ mod tests {
             let mut stream = Self(BufReader::new(stream));
             write!(
                 stream.0.get_mut(),
-                "GET /api/events HTTP/1.1\r\nHost: {}\r\n\r\n",
+                "GET {target} HTTP/1.1\r\nHost: {}\r\n\r\n",
                 server.address()
             )
             .unwrap();
@@ -688,7 +699,7 @@ mod tests {
 
     #[test]
     fn the_host_needs_no_tokio_runtime_to_hand_over_items() {
-        let id = subscribe(&mut state()).unwrap();
+        let id = subscribe(&mut state(), None).unwrap();
         let (batches, mut received) = mpsc::channel(1);
         let feed = EventFeed {
             batches,
@@ -840,16 +851,117 @@ mod tests {
     #[test]
     fn other_paths_and_a_missing_host_do_not_open_a_subscription() {
         let (host, server) = server(state());
-        let mut stream = TcpStream::connect(server.address()).unwrap();
-        write!(
-            stream,
-            "GET /api/events?x=1 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            server.address()
-        )
-        .unwrap();
-        let mut response = String::new();
-        std::io::Read::read_to_string(&mut stream, &mut response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 404"));
+        for target in [
+            "/api/events?x=1",
+            "/api/events?",
+            "/api/events?conversation=1&id_space=0123456789abcdef",
+            "/api/events?id_space=0123456789abcdef",
+            "/api/events?id_space=0123456789ABCDEF&conversation=1",
+            "/api/events?id_space=0123456789abcde&conversation=1",
+            "/api/events?id_space=0123456789abcdef&conversation=",
+            "/api/events?id_space=0123456789abcdef&conversation=+1",
+            "/api/events?id_space=0123456789abcdef&conversation=4294967296",
+            "/api/events?id_space=0123456789abcdef&conversation=1&x=1",
+            "/api/snapshot?id_space=0123456789abcdef&conversation=1",
+        ] {
+            assert!(
+                Stream::get(&server, target).status().contains("404"),
+                "{target}"
+            );
+        }
         assert_eq!(host.open.load(Ordering::SeqCst), 0);
+    }
+
+    /// The public conversations of `json` that carry members and lines.
+    fn detailed(json: &serde_json::Value) -> Vec<String> {
+        json["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| !c["members"].is_null() && !c["messages"].is_null())
+            .map(|c| c["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn names(json: &serde_json::Value) -> Vec<String> {
+        json["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_selection_past_the_detail_limit_changes_only_its_own_subscription() {
+        let mut state = state();
+        for number in 2..=18 {
+            let name = format!("#room{number}");
+            state.joined_channel(NETWORK, &name);
+            state.set_members(NETWORK, &name, vec![cayenchat_model::Member::plain("bob")]);
+            state.append_channel_message(
+                NETWORK,
+                &name,
+                "bob",
+                &format!("log {number}"),
+                Kind::Message,
+                Provenance::Live,
+            );
+        }
+        let chosen = state.conversations()[16].id;
+        let selection = state.selection();
+        let (host, server) = server(state);
+        let mut other = Stream::connect(&server);
+        let before = other.next().unwrap();
+        assert_eq!(detailed(&before).len(), 16);
+        assert!(!detailed(&before).contains(&"#room17".to_owned()));
+        let id_space = before["id_space"].as_str().unwrap();
+
+        let mut screen = Stream::get(
+            &server,
+            &format!("/api/events?id_space={id_space}&conversation={}", chosen.0),
+        );
+        let json = screen.next().unwrap();
+        assert_eq!(detailed(&json).len(), 16);
+        assert!(detailed(&json).contains(&"#room17".to_owned()));
+        assert!(!detailed(&json).contains(&"#room16".to_owned()));
+        // The host's order stays.
+        assert_eq!(names(&json), names(&before));
+        let room = &json["conversations"][16];
+        assert_eq!(room["members"][0]["nickname"], "bob");
+        assert_eq!(room["messages"][0]["text"], "log 17");
+
+        // A live line reaches the screen that chose it; the other one keeps
+        // its own conversations.
+        host.run(|state| {
+            for name in ["#room17", "#test"] {
+                state.append_channel_message(
+                    NETWORK,
+                    name,
+                    "bob",
+                    "later",
+                    Kind::Message,
+                    Provenance::Live,
+                );
+            }
+        });
+        let json = screen.next().unwrap();
+        assert_eq!(json["conversations"][16]["messages"][1]["text"], "later");
+        let after = other.next().unwrap();
+        assert_eq!(detailed(&after), detailed(&before));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        host.run(move |state| sender.send(state.selection()).unwrap());
+        assert_eq!(receiver.recv().unwrap(), selection);
+
+        // Numbers of another scope, such as before a host restart, and of no
+        // conversation choose nothing.
+        drop(screen);
+        for query in [
+            format!("id_space=0000000000000000&conversation={}", chosen.0),
+            format!("id_space={id_space}&conversation=4000000000"),
+        ] {
+            let mut stale = Stream::get(&server, &format!("/api/events?{query}"));
+            assert_eq!(detailed(&stale.next().unwrap()), detailed(&before));
+        }
     }
 }

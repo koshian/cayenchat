@@ -362,7 +362,7 @@ impl Live {
             .build()
             .unwrap();
         let request = runtime.block_on(requests.recv()).unwrap();
-        let subscription = subscribe(state).unwrap();
+        let subscription = subscribe(state, None).unwrap();
         let items = poll(state, subscription, |_| "Example".into()).unwrap();
         assert!(runtime.block_on(request.feed().send(Batch {
             subscription,

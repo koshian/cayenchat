@@ -22,7 +22,7 @@ use cayenchat_app::{
         SubscriptionId, Value,
     },
 };
-use cayenchat_model::{ConversationKind, Member, Message, NetworkId};
+use cayenchat_model::{ConversationId, ConversationKind, Member, Message, NetworkId};
 use serde::Serialize;
 
 const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
@@ -35,16 +35,57 @@ pub struct Capture {
     items: Vec<Item>,
 }
 
+/// The conversation one browser screen has selected, as the query of
+/// `GET /api/events` names it. It only orders that subscription's details.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Selected {
+    /// The scope `conversation` was read in ([`cayenchat_app::stream::IdSpace`]).
+    id_space: String,
+    conversation: ConversationId,
+}
+
+impl Selected {
+    /// Exactly `id_space=<16 lower-case hex>&conversation=<decimal u32>`;
+    /// anything else is `None`.
+    pub(crate) fn from_query(query: &str) -> Option<Self> {
+        let (id_space, conversation) = query
+            .strip_prefix("id_space=")?
+            .split_once("&conversation=")?;
+        let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+        if id_space.len() != 16
+            || !id_space.bytes().all(hex)
+            || !conversation.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(Self {
+            id_space: id_space.to_owned(),
+            conversation: ConversationId(conversation.parse().ok()?),
+        })
+    }
+}
+
 /// Opens the subscription both the body of `GET /api/snapshot` and the live
-/// stream start from: the members and newest lines of the first
-/// conversations (a read-only body has no selection to prefer).
-pub fn subscribe(state: &mut AppState) -> Option<SubscriptionId> {
+/// stream start from: the members and newest lines of the `selected`
+/// conversation, then of the first ones, up to the detail limit. A selection
+/// of another ID scope (the host restarted) or of a conversation that is gone
+/// is ignored, as the same number may name something else.
+pub fn subscribe(state: &mut AppState, selected: Option<&Selected>) -> Option<SubscriptionId> {
+    let id_space = state.id_space().to_string();
+    let selected = selected
+        .filter(|selected| selected.id_space == id_space)
+        .map(|selected| selected.conversation)
+        .filter(|id| state.conversation(*id).is_some());
+    let others = state
+        .conversations()
+        .iter()
+        .map(|conversation| conversation.id)
+        .filter(|id| Some(*id) != selected);
     let scope = Scope {
-        detail: state
-            .conversations()
-            .iter()
+        detail: selected
+            .into_iter()
+            .chain(others)
             .take(MAX_DETAIL_CONVERSATIONS)
-            .map(|conversation| conversation.id)
             .collect(),
         lines: MAX_SYNC_LINES,
         ..Scope::default()
@@ -82,7 +123,7 @@ pub fn poll(
 /// Takes the current values from `state` through one short subscription.
 /// `None` when no subscription could be opened.
 pub fn capture(state: &mut AppState, label: impl Fn(NetworkId) -> String) -> Option<Capture> {
-    let subscription = subscribe(state)?;
+    let subscription = subscribe(state, None)?;
     let items = poll(state, subscription, label);
     state.unsubscribe(subscription);
     Some(Capture {
@@ -355,7 +396,7 @@ impl Write for BoundedWriter {
 #[test]
 fn only_a_completed_sync_can_publish_an_empty_snapshot() {
     let mut state = AppState::with_networks(Vec::new());
-    let sub = subscribe(&mut state).unwrap();
+    let sub = subscribe(&mut state, None).unwrap();
     let mut chat = ChatState::default();
     let mut sync = ChatStateSync::default();
     assert!(encode(&chat, &sync).is_err());
@@ -415,7 +456,7 @@ mod tests {
 
     impl Replica {
         fn new(members: Vec<Member>, lines: Vec<Message>, omitted_before: Option<u64>) -> Self {
-            let subscription = subscribe(&mut AppState::with_networks(Vec::new())).unwrap();
+            let subscription = subscribe(&mut AppState::with_networks(Vec::new()), None).unwrap();
             let mut replica = Self {
                 chat: ChatState::default(),
                 sync: ChatStateSync::default(),
