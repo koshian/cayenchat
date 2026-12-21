@@ -29,7 +29,6 @@ mod channel_groups;
 mod channel_keys;
 mod channel_look;
 mod channel_settings_dialog;
-mod charset_command;
 mod cli;
 #[cfg(unix)]
 mod cli_link;
@@ -50,10 +49,8 @@ mod failure_reason;
 mod file_dialog;
 mod focus_reveal;
 mod heic;
-mod help_command;
 mod image_upload;
 mod input;
-mod input_history;
 mod irc_events;
 mod ircv3_settings;
 mod localization;
@@ -113,6 +110,9 @@ mod webui;
 mod whois;
 mod window_layout;
 
+#[cfg(test)]
+use cayenchat_app::combined::newest_lines;
+use cayenchat_app::combined::{CombinedKey, CombinedOrders, CombinedRow, combined_key};
 use cayenchat_app::{
     AppState, Command, ConnectionStatus, GroupId, HeadingMarks, LineKey, LineKind, MessageMeta,
     MoveTo, NetworkConfig, Parent, Selection,
@@ -145,6 +145,7 @@ use cayenchat_runtime::connection::{
 };
 use cayenchat_runtime::host::{startup_profiles, superseded_rosters};
 use cayenchat_runtime::session::AfterEnd;
+use cayenchat_runtime::{charset_command, help_command, input_history};
 use cayenchat_storage::{
     Appearance, ChannelLook, ChannelNumberModifier, CredentialError, CredentialStore, Language,
     NoticeKey, Notifications, Secret, SecretKey, SendKey, ServerProfile, Settings, TextKeyTheme,
@@ -593,140 +594,6 @@ fn copied_log_line(time: Option<TimeOfDay>, prefix: &str, body: &str) -> String 
     }
 }
 
-/// What a row of the combined log shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CombinedRow {
-    /// A conversation line: conversation and message index.
-    Line(ConversationId, usize),
-    /// A system line: index into `AppState::system_messages`.
-    System(usize),
-}
-
-/// The order of the combined log's rows: [`Message::ordered_at`], then the
-/// sequence.
-///
-/// [`Message::ordered_at`]: cayenchat_model::Message::ordered_at
-type CombinedKey = (cayenchat_model::Timestamp, u64);
-
-fn combined_key(message: &cayenchat_model::Message) -> CombinedKey {
-    (message.ordered_at, message.sequence)
-}
-
-/// Merges `lines` (oldest first, from [`newest_lines`]) with the system
-/// lines by [`CombinedKey`], keeping the newest `limit`.
-fn combined_rows(
-    lines: Vec<(CombinedKey, ConversationId, usize)>,
-    system: &std::collections::VecDeque<(NetworkId, cayenchat_model::Message)>,
-    limit: usize,
-) -> Vec<(CombinedKey, CombinedRow)> {
-    let mut rows: Vec<(CombinedKey, CombinedRow)> = lines
-        .into_iter()
-        .map(|(key, id, index)| (key, CombinedRow::Line(id, index)))
-        .chain(
-            system
-                .iter()
-                .enumerate()
-                .map(|(index, (_, message))| (combined_key(message), CombinedRow::System(index))),
-        )
-        .collect();
-    // Two runs that are nearly in order, so this is close to a merge.
-    rows.sort_by_key(|(key, _)| *key);
-    rows.drain(..rows.len().saturating_sub(limit));
-    rows
-}
-
-/// A log's message indexes in [`CombinedKey`] order, or `None` when the log
-/// itself is in that order.
-type KeyOrder = Option<Box<[u32]>>;
-
-/// A conversation log is in sequence order, which is not always
-/// [`CombinedKey`] order (requested history is appended after newer lines).
-/// Holds each conversation's [`KeyOrder`] at the revision it was looked at.
-#[derive(Default)]
-struct CombinedOrders(HashMap<ConversationId, (u64, KeyOrder)>);
-
-impl CombinedOrders {
-    /// Looks at the conversations that changed since the last call.
-    fn update(
-        &mut self,
-        conversations: &[cayenchat_model::Conversation],
-        excluded: Option<ConversationId>,
-    ) {
-        let order = |messages: &[cayenchat_model::Message]| {
-            if messages.is_sorted_by_key(combined_key) {
-                return None;
-            }
-            let mut order: Vec<u32> = (0..messages.len() as u32).collect();
-            order.sort_by_key(|&index| combined_key(&messages[index as usize]));
-            Some(order.into_boxed_slice())
-        };
-        for conversation in conversations {
-            if Some(conversation.id) == excluded {
-                continue;
-            }
-            let known = self.0.get(&conversation.id);
-            if known.is_none_or(|(revision, _)| *revision != conversation.revision) {
-                let entry = (conversation.revision, order(&conversation.messages));
-                self.0.insert(conversation.id, entry);
-            }
-        }
-        if self.0.len() > conversations.len() {
-            self.0
-                .retain(|id, _| conversations.iter().any(|c| c.id == *id));
-        }
-    }
-}
-
-/// The newest `limit` lines, by [`CombinedKey`], held by every conversation
-/// except `excluded` (whatever their activity flag or provenance), oldest
-/// first, as (key, conversation, message index). Merges the conversations'
-/// newest ends, so beyond the logs that changed (see [`CombinedOrders`]) the
-/// cost grows with `limit` and the number of conversations, not with every
-/// retained line (with several servers there are many conversations).
-fn newest_lines(
-    conversations: &[cayenchat_model::Conversation],
-    excluded: Option<ConversationId>,
-    limit: usize,
-    orders: &mut CombinedOrders,
-) -> Vec<(CombinedKey, ConversationId, usize)> {
-    use std::collections::BinaryHeap;
-
-    orders.update(conversations, excluded);
-    let order_of = |position: usize| {
-        orders
-            .0
-            .get(&conversations[position].id)
-            .and_then(|(_, order)| order.as_deref())
-    };
-    // The message at `rank` in key order, as a heap entry.
-    let head = |position: usize, rank: usize| {
-        let index = order_of(position).map_or(rank, |order| order[rank] as usize);
-        let key = combined_key(&conversations[position].messages[index]);
-        (key, position, rank, index)
-    };
-    // Newest on top.
-    let mut heads: BinaryHeap<(CombinedKey, usize, usize, usize)> = conversations
-        .iter()
-        .enumerate()
-        .filter(|(_, conversation)| Some(conversation.id) != excluded)
-        .filter_map(|(position, conversation)| {
-            let rank = conversation.messages.len().checked_sub(1)?;
-            Some(head(position, rank))
-        })
-        .collect();
-    let mut rows = Vec::with_capacity(limit.min(1024));
-    while rows.len() < limit
-        && let Some((key, position, rank, index)) = heads.pop()
-    {
-        rows.push((key, conversations[position].id, index));
-        if let Some(previous) = rank.checked_sub(1) {
-            heads.push(head(position, previous));
-        }
-    }
-    rows.reverse();
-    rows
-}
-
 /// Returns to the executor once, so other queued work runs before continuing.
 async fn yield_now() {
     let mut yielded = false;
@@ -963,16 +830,6 @@ struct ChatWindow {
     window_active: bool,
     #[cfg(test)]
     pane_renders: usize,
-}
-
-/// What an incoming message's text mentions: found once when it arrives, and
-/// shared by the log, the channel tree and notifications.
-#[derive(Default)]
-struct Found {
-    mentioned: bool,
-    keyword: bool,
-    /// Byte ranges of the text as received ([`Message::highlights`]).
-    ranges: Vec<std::ops::Range<usize>>,
 }
 
 struct ServerMenu {
@@ -4979,13 +4836,8 @@ impl ChatWindow {
                         range.start == 0 && range.end == message.text.len() && !range.is_empty();
                     let body = if decode {
                         // Decoded references are copied as the characters shown.
-                        compact_urls::Compact::new(
-                            &message.text,
-                            message.links.as_slice(),
-                            false,
-                            true,
-                        )
-                        .copy_text(&message.text, range)
+                        compact_urls::prepare(&message.text, message.links.as_slice(), false, true)
+                            .copy_text(&message.text, range)
                     } else {
                         message.text[range].to_owned()
                     };
@@ -8186,10 +8038,6 @@ mod selected_peer_command_tests {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "main_tests/combined_log_tests.rs"]
-mod combined_log_tests;
 
 #[cfg(test)]
 #[path = "main_tests/combined_jump_tests.rs"]
