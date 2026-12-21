@@ -268,10 +268,10 @@ the selection and runs in the same job. Platform-specific code under `crates/` i
 and runs everywhere.
 
 The separate `wasm32 model and app` job runs whenever the Linux build job
-runs, including `crates/model/`, `crates/app/` and workspace Cargo manifest /
-lockfile changes. It checks only those two crates with
-`wasm32-unknown-unknown`; it does not claim that the GPUI UI builds or runs in a
-browser. `scripts/test-ci-jobs.sh` checks this selection too.
+runs, including changes to the shared panes and WebUI. It checks `model` and
+`app` separately, then the `cayenchat-webui` library with its GPUI web backend
+for `wasm32-unknown-unknown`. Running the UI in a browser requires a separate
+test. `scripts/test-ci-jobs.sh` checks the job selection.
 
 UI tests enable GPUI's `test-support` through a dev dependency. The menu regression
 test renders the Linux/Windows in-window menu on every test host, including macOS,

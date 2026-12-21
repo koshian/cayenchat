@@ -447,7 +447,8 @@ jobs:
           toolchain: stable
           targets: wasm32-unknown-unknown
 
-      - name: Check model and app
+      - name: Check model, app and WebUI
         run: |
           cargo check --target wasm32-unknown-unknown -p cayenchat-model --locked
           cargo check --target wasm32-unknown-unknown -p cayenchat-app --locked
+          cargo check --target wasm32-unknown-unknown -p cayenchat-webui --lib --locked
