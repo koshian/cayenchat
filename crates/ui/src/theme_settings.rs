@@ -87,22 +87,6 @@ const FIT_CHOICES: [(WallpaperFit, Key); 4] = [
     (WallpaperFit::Center, Key::ChannelLookFitCenter),
 ];
 
-/// Keeps `bytes` (already checked) as a file named by its content in
-/// `directory` and returns its path, so the wallpaper no longer depends on
-/// the original file or a temporary drop. The prefix keeps theme pruning off
-/// it, and equal images share one file.
-fn keep_image(directory: &Path, bytes: &[u8], extension: &str) -> Result<String, String> {
-    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-    let path = directory.join(format!(
-        "wallpaper-{}.{extension}",
-        crate::wallpaper_crop::content_hex(bytes)
-    ));
-    if !path.is_file() {
-        std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
-    }
-    Ok(path.to_string_lossy().into_owned())
-}
-
 /// What the theme section holds besides the form's values.
 pub(crate) struct ThemeUi {
     pub(crate) wallpaper: WallpaperUi,
@@ -634,7 +618,13 @@ impl SettingsWindow {
                             .spawn(async move {
                                 let extension = wallpaper::validate(&attachment.bytes)
                                     .map_err(|error| i18n.text(wallpaper_refusal_key(&error)))?;
-                                keep_image(&directory?, &attachment.bytes, extension)
+                                theme_file::keep_wallpaper(
+                                    &directory?,
+                                    &attachment.bytes,
+                                    extension,
+                                )
+                                .map(|path| path.to_string_lossy().into_owned())
+                                .map_err(|error| error.to_string())
                             })
                             .await
                     }
