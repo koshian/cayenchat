@@ -350,6 +350,11 @@ struct Live {
 
 impl Live {
     fn connect(state: &mut AppState) -> Self {
+        Self::open(state, "")
+    }
+
+    /// As the loader opens it: with the query the session gives.
+    fn open(state: &mut AppState, query: &str) -> Self {
         let (events, mut requests) = event_channel();
         let server = Server::bind(0, snapshot_channel().0, events, Vec::new()).unwrap();
         let address = server.address();
@@ -359,14 +364,14 @@ impl Live {
             .unwrap();
         write!(
             socket,
-            "GET /api/events HTTP/1.1\r\nHost: {address}\r\n\r\n"
+            "GET /api/events{query} HTTP/1.1\r\nHost: {address}\r\n\r\n"
         )
         .unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         let request = runtime.block_on(requests.recv()).unwrap();
-        let subscription = subscribe(state, None).unwrap();
+        let subscription = subscribe(state, request.selected()).unwrap();
         let items = poll(state, subscription, |_| "Example".into()).unwrap();
         assert!(runtime.block_on(request.feed().send(Batch {
             subscription,
@@ -665,4 +670,154 @@ fn short_lines_keep_the_time_on_one_line(cx: &mut TestAppContext) {
     let first = bounds(cx, "message-text-0");
     let second = bounds(cx, "message-text-1");
     assert_eq!(second.top() - first.top(), first.size.height + px(2.));
+}
+
+/// What the loader does after a lost connection: a new stream with the
+/// session's query of that moment, and its first event applied.
+fn reconnect(
+    chat: &gpui::Entity<WebSession>,
+    cx: &mut VisualTestContext,
+    host: &mut AppState,
+) -> Live {
+    let query = chat.update(cx, |chat, _| chat.stream_query());
+    let mut live = Live::open(host, &query);
+    update(chat, cx, &live.event());
+    live
+}
+
+fn gap(chat: &gpui::Entity<WebSession>, cx: &mut VisualTestContext) -> bool {
+    let held = chat.read_with(cx, |chat, _| {
+        chat.selected_conversation
+            .is_some_and(|id| chat.chat.history_gap(id))
+    });
+    assert_eq!(cx.debug_bounds("history-gap").is_some(), held);
+    held
+}
+
+#[gpui::test]
+fn a_reconnect_reports_lines_lost_after_the_last_one_received(cx: &mut TestAppContext) {
+    let mut host = host_state();
+    // Older lines the first sync leaves out are not lost ones.
+    for n in 0..600 {
+        say(&mut host, &format!("old {n}"));
+    }
+    let (chat, cx) = show(cx, &get_snapshot(&mut host));
+    chat.read_with(cx, |chat, _| {
+        assert!(chat.chat.omitted_before(ALPHA).is_some())
+    });
+    assert!(!gap(&chat, cx));
+
+    // The live stream's lines move the resume point on.
+    let mut live = reconnect(&chat, cx, &mut host);
+    assert!(!gap(&chat, cx));
+    for n in 0..10 {
+        say(&mut host, &format!("live {n}"));
+    }
+    update(&chat, cx, &live.next(&mut host));
+    drop(live);
+
+    // As many new lines as a sync holds: none is lost.
+    for n in 0..500 {
+        say(&mut host, &format!("away {n}"));
+    }
+    drop(reconnect(&chat, cx, &mut host));
+    assert!(!gap(&chat, cx));
+
+    // One more, and one is.
+    for n in 0..501 {
+        say(&mut host, &format!("gone {n}"));
+    }
+    drop(reconnect(&chat, cx, &mut host));
+    assert!(gap(&chat, cx));
+    // The other conversation lost nothing.
+    chat.update(cx, |chat, cx| {
+        assert!(chat.select_conversation(BETA));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(!gap(&chat, cx));
+}
+
+#[gpui::test]
+fn a_reconnect_keeps_the_selection_and_the_row_being_read(cx: &mut TestAppContext) {
+    let mut host = host_state();
+    for n in 0..100 {
+        say(&mut host, &format!("line {n}"));
+    }
+    let (chat, cx) = show(cx, &get_snapshot(&mut host));
+    read_at(&chat, cx, 40);
+    let before = top(&chat, cx);
+    for n in 0..5 {
+        say(&mut host, &format!("away {n}"));
+    }
+    drop(reconnect(&chat, cx, &mut host));
+    assert_eq!(top(&chat, cx), before);
+    chat.read_with(cx, |chat, _| {
+        assert_eq!(chat.selected_conversation, Some(ALPHA));
+        assert_eq!(lines_of(&chat.chat, ALPHA).len(), 106);
+    });
+}
+
+#[gpui::test]
+fn a_restarted_host_ignores_the_resume_points_of_the_old_one(cx: &mut TestAppContext) {
+    let mut host = host_state();
+    let (chat, cx) = show(cx, &get_snapshot(&mut host));
+    // The same numbers, with more lines than a sync holds.
+    let mut restarted = host_state();
+    for n in 0..600 {
+        say(&mut restarted, &format!("new {n}"));
+    }
+    drop(reconnect(&chat, cx, &mut restarted));
+    assert!(!gap(&chat, cx));
+}
+
+#[gpui::test]
+fn a_conversation_a_reconnect_left_out_is_asked_for_again(cx: &mut TestAppContext) {
+    let network = NetworkId(7);
+    // One more conversation than a stream carries with members and lines.
+    let ids: Vec<_> = (1..=MAX_DETAIL_CONVERSATIONS as u32 + 1)
+        .map(ConversationId)
+        .collect();
+    let last = *ids.last().unwrap();
+    let names: Vec<_> = ids.iter().map(|id| format!("#c{}", id.0)).collect();
+    let mut host = AppState::with_networks_and_ids(
+        vec![NetworkConfig {
+            id: network,
+            name: "irc.example".into(),
+            channels: names.clone(),
+            name_rule: Default::default(),
+        }],
+        ids.iter()
+            .zip(&names)
+            .map(|(id, name)| (network, name.clone(), *id))
+            .collect(),
+    );
+    for id in &ids {
+        host.joined_channel_with_id(network, *id);
+        host.set_members_for(network, *id, vec![Member::plain("alice")]);
+    }
+    let (chat, cx) = show(cx, &get_snapshot(&mut host));
+    let select = |cx: &mut VisualTestContext, id| {
+        chat.update(cx, |chat, cx| {
+            assert!(chat.select_conversation(id));
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    let available = |cx: &mut VisualTestContext| {
+        chat.read_with(cx, |chat, _| !details_unavailable(&chat.chat, last))
+    };
+
+    select(cx, last);
+    drop(reconnect(&chat, cx, &mut host));
+    assert!(available(cx));
+    select(cx, ALPHA);
+    drop(reconnect(&chat, cx, &mut host));
+    assert!(!available(cx));
+
+    let asked = chat.read_with(cx, |chat, _| chat.requests);
+    select(cx, last);
+    assert_eq!(chat.read_with(cx, |chat, _| chat.requests), asked + 1);
+    drop(reconnect(&chat, cx, &mut host));
+    assert!(available(cx));
 }

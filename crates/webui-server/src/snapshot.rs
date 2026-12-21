@@ -10,6 +10,7 @@
 //! applies that sync to a [`ChatState`] and writes its values as JSON.
 
 use std::{
+    collections::HashMap,
     io::{self, Write},
     ops::Range,
     sync::Arc,
@@ -35,32 +36,57 @@ pub struct Capture {
     items: Vec<Item>,
 }
 
-/// The conversation one browser screen has selected, as the query of
-/// `GET /api/events` names it. It only orders that subscription's details.
+/// The conversation one browser screen has selected and where the logs it
+/// holds end, as the query of `GET /api/events` names them. They only shape
+/// that subscription's sync.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selected {
-    /// The scope `conversation` was read in ([`cayenchat_app::stream::IdSpace`]).
+    /// The scope of the IDs below ([`cayenchat_app::stream::IdSpace`]).
     id_space: String,
     conversation: ConversationId,
+    /// [`Scope::resume_after`], at most [`MAX_DETAIL_CONVERSATIONS`] of them.
+    resume: HashMap<ConversationId, u64>,
+}
+
+/// A number of digits only: `parse` alone would also take a sign.
+fn decimal<T: std::str::FromStr>(text: &str) -> Option<T> {
+    text.bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| text.parse().ok())?
 }
 
 impl Selected {
-    /// Exactly `id_space=<16 lower-case hex>&conversation=<decimal u32>`;
-    /// anything else is `None`.
+    /// Exactly `id_space=<16 lower-case hex>&conversation=<decimal u32>`,
+    /// then optionally `&resume=<u32>.<u64>,…` with each conversation once
+    /// and no more of them than a subscription has details of; anything else
+    /// is `None`.
     pub(crate) fn from_query(query: &str) -> Option<Self> {
-        let (id_space, conversation) = query
+        let (id_space, rest) = query
             .strip_prefix("id_space=")?
             .split_once("&conversation=")?;
+        let (conversation, points) = match rest.split_once("&resume=") {
+            Some((conversation, points)) => (conversation, Some(points)),
+            None => (rest, None),
+        };
         let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
-        if id_space.len() != 16
-            || !id_space.bytes().all(hex)
-            || !conversation.bytes().all(|byte| byte.is_ascii_digit())
-        {
+        if id_space.len() != 16 || !id_space.bytes().all(hex) {
             return None;
+        }
+        let mut resume = HashMap::new();
+        for point in points.into_iter().flat_map(|points| points.split(',')) {
+            let (id, sequence) = point.split_once('.')?;
+            if resume.len() == MAX_DETAIL_CONVERSATIONS
+                || resume
+                    .insert(ConversationId(decimal(id)?), decimal(sequence)?)
+                    .is_some()
+            {
+                return None;
+            }
         }
         Some(Self {
             id_space: id_space.to_owned(),
-            conversation: ConversationId(conversation.parse().ok()?),
+            conversation: ConversationId(decimal(conversation)?),
+            resume,
         })
     }
 }
@@ -69,11 +95,12 @@ impl Selected {
 /// stream start from: the members and newest lines of the `selected`
 /// conversation, then of the first ones, up to the detail limit. A selection
 /// of another ID scope (the host restarted) or of a conversation that is gone
-/// is ignored, as the same number may name something else.
+/// is ignored, as the same number may name something else; so are the resume
+/// points of another scope.
 pub fn subscribe(state: &mut AppState, selected: Option<&Selected>) -> Option<SubscriptionId> {
     let id_space = state.id_space().to_string();
-    let selected = selected
-        .filter(|selected| selected.id_space == id_space)
+    let same_scope = selected.filter(|selected| selected.id_space == id_space);
+    let selected = same_scope
         .map(|selected| selected.conversation)
         .filter(|id| state.conversation(*id).is_some());
     let others = state
@@ -88,7 +115,7 @@ pub fn subscribe(state: &mut AppState, selected: Option<&Selected>) -> Option<Su
             .take(MAX_DETAIL_CONVERSATIONS)
             .collect(),
         lines: MAX_SYNC_LINES,
-        ..Scope::default()
+        resume_after: same_scope.map_or_else(HashMap::new, |selected| selected.resume.clone()),
     };
     state.subscribe(&scope)
 }

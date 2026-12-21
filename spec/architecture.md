@@ -188,8 +188,8 @@ The body and each live `snapshot` event are written by the one
   `sender`, `text` and, left out when false or empty, `activity`, `alert`,
   `notice`, `action`, `delivery_failed`, `highlights` and `links`;
 - `omitted_before` (older lines the sync did not include) apart from
-  `history_gap` (lines lost across a resumed sync, which no web connection
-  asks for yet), and the whole view's `omitted` counts.
+  `history_gap` (lines lost across a resumed sync, which only a live stream
+  asks for), and the whole view's `omitted` counts.
 
 `members` and `messages` are `null` outside the detail scope and empty when
 there are none. 64-bit values (`sequence`, `ordered_at`, `omitted_before`)
@@ -236,14 +236,19 @@ the stream the snapshot is the first sync of. Its parts:
   wakes it) to each conversation that appears after the sync, so a joined
   channel or a new private chat carries members and lines like the first 16;
   past that limit it is listed without them.
-- **Selection** (#1785): only `/api/events` takes a query, exactly
-  `id_space=<16 lower-case hex>&conversation=<decimal u32>`; anything else is
-  404, as is any query on `/api/snapshot`. `id_space` is the one of the values
-  the browser read the ID from. When it is not the host's (a restart), or no
-  such conversation exists, the selection is ignored. It changes nothing but
-  which details that one subscription carries: not the host's selection or
-  order, nor another connection. Changing it takes a new connection, so it is
-  under the same Host/Origin checks and stream limit.
+- **Selection** (#1785) and **resume points** (#1788): only `/api/events` takes
+  a query, exactly `id_space=<16 lower-case hex>&conversation=<decimal u32>`,
+  optionally followed by `&resume=<u32>.<u64>,…` (a conversation and the
+  sequence its held log ends at, each conversation once, at most 16); anything
+  else is 404, as is any query on `/api/snapshot`. `id_space` is the one of the
+  values the browser read the IDs from. When it is not the host's (a restart),
+  the selection and the resume points are ignored; a selected conversation
+  that does not exist is ignored too. The resume points become
+  `Scope::resume_after`, from which the sync sets each conversation's
+  `history_gap`. The query changes nothing but that one subscription's sync:
+  not the host's selection or order, nor another connection. Changing it takes
+  a new connection, so it is under the same Host/Origin checks and stream
+  limit.
 - **Connection** (HTTP thread): each connection applies items in order to its
   own `ChatState` with `ChatStateSync`. When the public values change it writes
   one `snapshot` event whose `data` is the same JSON as `GET /api/snapshot`
@@ -269,15 +274,23 @@ the stream the snapshot is the first sync of. Its parts:
   cannot overwrite a newer one. It asks only when the selection differs from
   the one it last asked for, so a conversation the host has to leave out (a
   size limit) does not make it reconnect for ever. A log whose lines arrive
-  this way starts at its top, like one just selected. The loader keeps the
-  query for later reconnects.
+  this way starts at its top, like one just selected.
+  Every connection's query is built when it is opened (`stream_query`), from
+  the selection and `ChatState::resume_points` of that moment. So the loader
+  does not leave reconnecting to the `EventSource`, which would repeat the old
+  address: on an error it closes it and opens a new one 3 s later. Building a
+  query also records its selection as the one last asked for: the new stream
+  may leave out what an earlier one carried, which can then be asked for
+  again.
 
 Resynchronization is a new subscription. When the host falls behind
 (D128 §5: 4,096 changes or 4 MiB queued) the subscription is cut off, the host
-ends the feed, the response ends, and the browser's `EventSource` reconnects
-and receives a fresh first event with the newest 500 lines per detail
-conversation. A line outside that window is not shown, and the WebUI does not
-show a gap marker for it.
+ends the feed, the response ends, and the loader reconnects and receives a
+fresh first event with the newest 500 lines per detail conversation. When
+lines after the resume point fell outside that window, the log of the selected
+conversation shows a notice (the common stream's `history_gap`); older lines a
+first sync leaves out (`omitted_before`) show none. The lost lines are not
+fetched.
 
 Bounds and release: at most 4 live streams (the state allows 8
 subscriptions; the rest remain for snapshots), 4 batches and 2 frames queued

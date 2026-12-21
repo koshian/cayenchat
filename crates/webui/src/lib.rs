@@ -2,10 +2,12 @@
 //! Web host for the shared GPUI chat screen. The loader supplies complete
 //! snapshots. Selection and pane positions stay local to this session.
 
+use cayenchat_app::stream::MAX_DETAIL_CONVERSATIONS;
 use cayenchat_app::{ChatState, ConnectionStatus, DisplayTree, Selection};
 use cayenchat_model::{ConversationId, Message, NetworkId, display, names::NameRule};
 use cayenchat_panes::log::{
-    LogColors, TimeColumn, message_row, message_text, sender_prefix, styled_log_text,
+    LogColors, TimeColumn, history_gap_notice, message_row, message_text, sender_prefix,
+    styled_log_text,
 };
 use cayenchat_panes::members::{MemberSource, Participants, conversation_participants};
 use cayenchat_panes::screen::{ChatScreen, Layout};
@@ -38,7 +40,7 @@ pub struct WebSession {
     /// restart, the same number names something else.
     id_space: String,
     selected_conversation: Option<ConversationId>,
-    /// The conversation the live stream was last asked to carry first.
+    /// The conversation the last stream query asked to carry first.
     requested: Option<ConversationId>,
     /// How many streams were asked for.
     #[cfg(test)]
@@ -183,19 +185,46 @@ impl WebSession {
     /// conversation in a row, so one the host has to leave out (a size limit)
     /// does not reconnect for ever.
     fn request_selected(&mut self) {
-        let Some(id) = self
+        if self
             .selected_conversation
-            .filter(|id| details_unavailable(&self.chat, *id) && self.requested != Some(*id))
-        else {
+            .is_none_or(|id| !details_unavailable(&self.chat, id) || self.requested == Some(id))
+        {
             return;
-        };
-        self.requested = Some(id);
+        }
         #[cfg(test)]
         {
             self.requests += 1;
         }
+        let query = self.stream_query();
         #[cfg(target_arch = "wasm32")]
-        web::follow_conversation(&self.id_space, id.0);
+        web::follow_conversation(&query);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = query;
+    }
+
+    /// The query of the next live stream, of a new selection or of a
+    /// reconnect: the selected conversation, and where each held log ends so
+    /// the host can tell whether lines were lost in between. The host ignores
+    /// both after a restart, by the ID scope. A reconnect can leave out what
+    /// an earlier stream carried, so every query notes what it asks for.
+    fn stream_query(&mut self) -> String {
+        self.requested = self.selected_conversation;
+        let Some(selected) = self.selected_conversation else {
+            return String::new();
+        };
+        let mut points: Vec<_> = self.chat.resume_points().into_iter().collect();
+        points.sort_unstable_by_key(|(id, _)| id.0);
+        let points: Vec<_> = points
+            .into_iter()
+            .take(MAX_DETAIL_CONVERSATIONS)
+            .map(|(id, sequence)| format!("{}.{sequence}", id.0))
+            .collect();
+        let mut query = format!("?id_space={}&conversation={}", self.id_space, selected.0);
+        if !points.is_empty() {
+            query.push_str("&resume=");
+            query.push_str(&points.join(","));
+        }
+        query
     }
 
     /// Replaces every value with the ones of a newer snapshot. In the same ID
@@ -316,6 +345,7 @@ impl WebSession {
     fn log_pane(&self, width: f32) -> Div {
         let selected = self.selected_conversation;
         let unavailable = selected.is_some_and(|id| details_unavailable(&self.chat, id));
+        let history_gap = selected.is_some_and(|id| self.chat.history_gap(id));
         let chat = self.chat.clone();
         let time = TimeColumn {
             font: None,
@@ -347,6 +377,9 @@ impl WebSession {
                         "Members and log details were not included in the initial snapshot.",
                     ),
                 )
+            })
+            .when(history_gap, |view| {
+                view.child(history_gap_notice(rgb(0xfca5a5)))
             })
             .child(
                 list(self.log.state.clone(), move |index, _, _| {
@@ -560,10 +593,9 @@ mod web {
 
     #[wasm_bindgen]
     extern "C" {
-        /// The loader's: replaces the live stream with one that carries this
-        /// conversation's details.
+        /// The loader's: replaces the live stream with one of this query.
         #[wasm_bindgen(js_namespace = window, js_name = cayenchatFollow)]
-        pub(super) fn follow_conversation(id_space: &str, conversation: u32);
+        pub(super) fn follow_conversation(query: &str);
     }
 
     thread_local! {
@@ -596,6 +628,19 @@ mod web {
         with_chat(|chat, _| {
             chat.update_from_json(&snapshot_json);
         });
+    }
+
+    /// The query of a stream the loader opens ([`WebSession::stream_query`]).
+    #[wasm_bindgen]
+    pub fn stream_query() -> String {
+        let Some(chat) = CHAT.with(|slot| slot.borrow().clone()) else {
+            return String::new();
+        };
+        APP_HANDLE.with(|slot| {
+            slot.borrow().as_ref().map_or_else(String::new, |handle| {
+                handle.update(|cx| chat.update(cx, |chat, _| chat.stream_query()))
+            })
+        })
     }
 
     /// Whether the live update stream is connected.

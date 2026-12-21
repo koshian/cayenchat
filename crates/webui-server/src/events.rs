@@ -243,7 +243,7 @@ mod tests {
 
     use cayenchat_app::{
         AppState, ConnectionStatus, Kind, MessageMeta, NetworkConfig, Unread,
-        stream::MAX_QUEUED_CHANGES,
+        stream::{MAX_DETAIL_CONVERSATIONS, MAX_QUEUED_CHANGES},
     };
     use cayenchat_model::{
         ConversationId, NativeMessageId, NetworkId, Provenance, ServicesAccount,
@@ -918,13 +918,44 @@ mod tests {
             "/api/events?id_space=0123456789abcdef&conversation=4294967296",
             "/api/events?id_space=0123456789abcdef&conversation=1&x=1",
             "/api/snapshot?id_space=0123456789abcdef&conversation=1",
-        ] {
+        ]
+        .map(String::from)
+        .into_iter()
+        .chain(
+            [
+                "",
+                "1",
+                "1.",
+                ".1",
+                "1.+1",
+                "1.1,",
+                "1.1,1.2",
+                "1.18446744073709551616",
+                &resume_points(MAX_DETAIL_CONVERSATIONS + 1),
+            ]
+            .map(|resume| {
+                format!("/api/events?id_space=0123456789abcdef&conversation=1&resume={resume}")
+            }),
+        ) {
             assert!(
-                Stream::get(&server, target).status().contains("404"),
+                Stream::get(&server, &target).status().contains("404"),
                 "{target}"
             );
         }
         assert_eq!(host.open.load(Ordering::SeqCst), 0);
+        // As many points as there are detail conversations, at full width.
+        let most = format!(
+            "/api/events?id_space=0123456789abcdef&conversation=1&resume={}",
+            resume_points(MAX_DETAIL_CONVERSATIONS)
+        );
+        assert!(Stream::get(&server, &most).status().contains("200"));
+    }
+
+    fn resume_points(count: usize) -> String {
+        (1..=count)
+            .map(|id| format!("{id}.{}", u64::MAX))
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     /// The public conversations of `json` that carry members and lines.

@@ -50,6 +50,19 @@ pub fn message_row() -> Div {
     div().w_full().flex().items_start().gap_1().py(px(1.))
 }
 
+/// Shown above a log whose values say that lines were lost between it and
+/// what was held before ([`ChatState::history_gap`](cayenchat_app::ChatState::history_gap)).
+/// Older lines left out of a first sync are not such a loss.
+pub fn history_gap_notice(color: Rgba) -> Div {
+    div()
+        .debug_selector(|| "history-gap".into())
+        .flex_none()
+        .text_sm()
+        .whitespace_normal()
+        .text_color(color)
+        .child("Some messages that arrived while disconnected are missing from this log.")
+}
+
 pub fn message_text(
     index: usize,
     message: &Message,
