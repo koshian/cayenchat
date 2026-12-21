@@ -818,9 +818,10 @@ fn a_failed_write_leaves_no_new_wallpaper_under_its_name() {
     let dir = tempfile::tempdir().unwrap();
     let path = keep_wallpaper(dir.path(), b"IMG", "png").unwrap();
     std::fs::remove_file(&path).unwrap();
-    // A directory with something in it where the temporary file goes.
-    let temporary = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::create_dir_all(temporary.join("in-the-way")).unwrap();
+    // A directory in the way of the rename, after the bytes were written.
+    std::fs::create_dir_all(path.join("in-the-way")).unwrap();
     assert!(keep_wallpaper(dir.path(), b"IMG", "png").is_err());
-    assert!(!path.exists());
+    assert!(!path.is_file());
+    // The temporary file is gone too.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
