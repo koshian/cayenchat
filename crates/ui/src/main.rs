@@ -651,10 +651,10 @@ struct ChatWindow {
     /// corrects them again.
     pending_notes: std::collections::BTreeSet<String>,
     /// Channel key store writes, counted in the order they were queued, and
-    /// per (profile, lowercase channel) the order of the newest one whose
-    /// success was noted. An older success arriving later does not undo it.
+    /// the note order of each (profile, lowercase channel) with a write in
+    /// flight.
     key_write_clock: u64,
-    key_notes_applied: std::collections::BTreeMap<(String, String), u64>,
+    key_note_orders: std::collections::BTreeMap<(String, String), channel_keys::KeyNoteOrder>,
     server_menu: Option<ServerMenu>,
     channel_menu: Option<ChannelMenu>,
     /// The menu of a right click on a group heading (D075).
@@ -1330,7 +1330,7 @@ impl ChatWindow {
             saved,
             pending_notes: Default::default(),
             key_write_clock: 0,
-            key_notes_applied: Default::default(),
+            key_note_orders: Default::default(),
             i18n,
             log_focus,
             tree_focus: cx.focus_handle(),
