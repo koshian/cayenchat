@@ -3116,12 +3116,15 @@ The maintainer approved this specification on the issue (2026-10-13).
 
 **Status:** Accepted
 
-The GPUI-free crates `model`, `irc-core`, `storage`, `media`, `upload` and
-`app` are licensed under MPL-2.0. The `ui` crate (the GPUI front end) stays
-GPL-3.0-only, with `crates/ui/src/input.rs` under Apache-2.0. Everything
-else in the repository that no crate's own license covers (scripts,
-specifications, assets, CI) also stays GPL-3.0-only. Vendored crates keep
-their upstream licenses.
+The [GPUI-free core crates](architecture.md#license-boundary-d042) use
+MPL-2.0. This includes the Rust FFI example in `crates/headless`. The
+[Ruby example](../examples/ruby/) also uses MPL-2.0 for its binding,
+terminal client and tests (`*.rb`) so other front ends can reuse them.
+
+The GPUI applications and components, including the WebUI, stay
+GPL-3.0-only. The GPUI code adapted in `crates/ui-common/src/input/text_input.rs`
+retains its Apache-2.0 notice. Other files without a separate license
+stay GPL-3.0-only. Vendored crates keep their upstream licenses.
 
 Rationale: other people must be able to build and publish their own user
 interfaces on the core, including through app stores whose terms conflict

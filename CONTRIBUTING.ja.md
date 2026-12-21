@@ -6,10 +6,7 @@
 
 ## 貢献のライセンス
 
-このリポジトリには 2 つのライセンスがあります（[README](README.ja.md#ライセンス) と [`spec/decisions.md`](spec/decisions.md) の D042 を参照）。
-
-- コアのクレート `crates/model`、`irc-core`、`storage`、`media`、`upload`、`app` は Mozilla Public License 2.0 です。
-- GPUI のアプリ `crates/ui` と、それ以外のものはすべて GPL バージョン 3 のみです。
+[コアのクレート](spec/architecture.md#license-boundary-d042) と [Ruby サンプル](examples/ruby/) の `.rb` ファイルには MPL-2.0 が適用されます。GPUI アプリと共通部品は GPL-3.0-only です。適用範囲と例外は [README](README.ja.md#ライセンス) と [D042](spec/decisions.md#d042--mpl-20-core-gpl-30-user-interface-275) を参照してください。
 
 貢献を送ることで、次のことに同意したものとします。
 
