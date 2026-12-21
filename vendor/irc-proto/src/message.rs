@@ -212,7 +212,17 @@ impl FromStr for Message {
             }
         };
 
-        let mut args: Vec<_> = state.splitn(14, ' ').filter(|s| !s.is_empty()).collect();
+        // Every `MODE` word stays an argument of its own: the limit would
+        // join the last words, which writing back cannot tell from a `:` one.
+        let limit = if command.eq_ignore_ascii_case("MODE") {
+            usize::MAX
+        } else {
+            14
+        };
+        let mut args: Vec<_> = state
+            .splitn(limit, ' ')
+            .filter(|s| !s.is_empty())
+            .collect();
         if let Some(suffix) = suffix {
             args.push(suffix);
         }

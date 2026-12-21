@@ -2109,6 +2109,23 @@ fn slash_commands_infer_selected_channel_and_reject_injection() {
     assert_eq!(wire("/mode #other k dummy", None), "MODE #other k dummy");
     assert_eq!(wire("/raw MODE alice +s +cF", None), "MODE alice +s +cF");
     assert_eq!(
+        wire("/mode #other +k ::dummy", None),
+        "MODE #other +k ::dummy"
+    );
+    // Spaces or many arguments must not join the last ones into one.
+    assert_eq!(
+        wire("/mode #other +ov            bob eve", None),
+        "MODE #other +o+v bob eve"
+    );
+    let flags = "+o".repeat(13);
+    assert_eq!(
+        wire(
+            "/mode #other +ooooooooooooo a b c d e f g h i j k l m",
+            None
+        ),
+        format!("MODE #other {flags} a b c d e f g h i j k l m")
+    );
+    assert_eq!(
         wire("/kick bob goodbye", Some("#test")),
         "KICK #test bob goodbye"
     );
@@ -7771,6 +7788,15 @@ fn privilege_changes_pair_arguments_with_their_modes() {
         ["+o alice", "+v bob"]
     );
     assert_eq!(privileges_of("MODE #c +lo 5 alice"), ["+o alice"]);
+}
+
+#[test]
+fn a_long_mode_line_yields_no_privilege_changes() {
+    let line = |count: usize| format!("MODE #c +{}{}", "o".repeat(count), " a".repeat(count));
+    assert_eq!(privileges_of(&line(13)).len(), 13);
+    assert_eq!(privileges_of(&line(14)), Vec::<String>::new());
+    // About the longest line the codec accepts.
+    assert_eq!(privileges_of(&line(5000)), Vec::<String>::new());
 }
 
 #[test]

@@ -223,18 +223,12 @@ fn stringify(cmd: &str, args: &[&str]) -> String {
 /// A `MODE` line: every flag in one word, then every argument in order.
 /// User modes too keep arguments (`+s +cF` is a server notice mask).
 fn mode_line<T: ModeType>(target: &str, modes: &[Mode<T>]) -> String {
-    let line = modes.iter().fold(format!("MODE {target} "), |mut acc, m| {
+    let cmd = modes.iter().fold(format!("MODE {target} "), |mut acc, m| {
         acc.push_str(&m.flag());
         acc
     });
-    modes
-        .iter()
-        .filter_map(|m| m.arg())
-        .fold(line, |mut acc, arg| {
-            acc.push(' ');
-            acc.push_str(arg);
-            acc
-        })
+    let args: Vec<&str> = modes.iter().filter_map(|m| m.arg()).collect();
+    stringify(&cmd, &args)
 }
 
 impl<'a> From<&'a Command> for String {

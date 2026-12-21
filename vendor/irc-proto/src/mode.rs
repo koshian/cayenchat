@@ -385,6 +385,22 @@ mod test {
     }
 
     #[test]
+    fn trailing_argument_keeps_its_colon() {
+        for line in [
+            "MODE #foo +k ::dummy",
+            "MODE #foo +o+k nick ::dummy",
+            "MODE #foo +k :two words",
+            "MODE #foo +k :",
+            "MODE alice +s ::dummy",
+            // Past the parameter limit, the last words stay separate.
+            "MODE #foo +o+o+o+o+o+o+o+o+o+o+o+o+o a b c d e f g h i j k l m",
+        ] {
+            let message = line.parse::<Message>().unwrap();
+            assert_eq!(message.to_string(), format!("{line}\r\n"));
+        }
+    }
+
+    #[test]
     fn arguments_survive_writing_back() {
         for line in [
             "MODE #foo k dummy",
