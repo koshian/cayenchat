@@ -1641,7 +1641,11 @@ is not offered reads as 2048 and a quality moves to the nearest step (#1330;
 uploads do not apply them yet, #1329). The light and dark halves of `Appearance` also hold standard
 wallpapers for four areas and the origin of their values (a theme name and a
 fingerprint); `storage::theme_file` reads and writes `.cayentheme` files and
-keeps the library of imported themes (D089). The UI keeps the
+keeps the library of imported themes (D089). Every wallpaper file the
+application writes (applying a theme, a file chosen on the Appearance tab, a
+cut-out range) goes through `theme_file`: named by its content, written whole
+or not at all, user-only; a file of the right length is reused and any other
+is replaced (#1828). The UI keeps the
 effective colors in a GPUI global `Theme`: System follows the appearance GPUI
 reports (macOS/Windows appearance, or the XDG desktop portal color scheme on
 Linux) and switches live when it changes. Native title bars on macOS and Windows
