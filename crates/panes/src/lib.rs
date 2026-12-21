@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! GPUI components for the chat screen shared by desktop and WebUI.
 
-mod char_refs;
 pub mod compact_urls;
 pub mod header;
 pub mod input;

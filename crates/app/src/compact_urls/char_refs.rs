@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: MPL-2.0
 //! HTML numeric character references (`&#x1F352;`, `&#127826;`) in received
 //! text, found for display only. Named references (`&amp;`) and tags are not
 //! HTML-rendered; the text itself is never rewritten.
@@ -80,7 +80,7 @@ mod tests {
     use super::*;
 
     fn found(text: &str) -> Vec<(Range<usize>, String)> {
-        let links = cayenchat_app::links::find(text);
+        let links = crate::links::find(text);
         find(text, &links)
     }
 

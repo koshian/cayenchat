@@ -1595,7 +1595,7 @@ fn combined_message_text(name: &str, network: &str, message: &Message, style: &L
     };
     // Long URLs and character references are drawn as in the channel
     // log, but stay plain text.
-    let compact = compact_urls::Compact::new(
+    let compact = compact_urls::prepare(
         &message.text,
         message.links.as_slice(),
         style.compact_urls,

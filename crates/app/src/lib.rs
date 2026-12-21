@@ -6,6 +6,7 @@ pub mod attachments;
 pub mod avatars;
 mod chat_state;
 pub mod commands;
+pub mod compact_urls;
 pub mod events;
 pub mod groups;
 pub mod lifecycle;
