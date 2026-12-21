@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Shared chat screen. Hosts provide member and tree data, the remaining panes,
+//! Shared chat screen. Hosts provide log, member and tree data, the remaining panes,
 //! size limits and persistence policy.
 
 use std::ops::RangeInclusive;
 
+use crate::log_pane::{LogFrame, LogPane, LogSource};
 use crate::members::{MemberPane, MemberSource};
 use crate::tree::{ChannelTreePane, TreeSource};
 use cayenchat_ui_common::splitter::{self, Anchor, Axis};
@@ -80,10 +81,11 @@ fn side_frame(frame: Div, id: impl Into<gpui::ElementId>) -> Stateful<Div> {
 
 /// Both columns may carry extra host listeners and measurements. The
 /// combined log is optional. Input can be an editor or a read-only notice.
-pub struct ChatScreen<S, T> {
+pub struct ChatScreen<S, T, L> {
     pub left: Div,
     pub right: Div,
-    pub log: Div,
+    pub log_frame: LogFrame,
+    pub log: L,
     pub input: AnyElement,
     pub combined: Option<Div>,
     /// Host focus, key bindings and wallpaper behind the roster.
@@ -93,7 +95,7 @@ pub struct ChatScreen<S, T> {
     pub tree: Entity<T>,
 }
 
-impl<S: MemberSource, T: TreeSource> ChatScreen<S, T> {
+impl<S: MemberSource, T: TreeSource, L: LogSource> ChatScreen<S, T, L> {
     pub fn draw<V: 'static>(
         self,
         layout: Layout,
@@ -128,6 +130,27 @@ impl<S: MemberSource, T: TreeSource> ChatScreen<S, T> {
             move |host, height, _, cx| resize_members(host, height, cx),
         );
 
+        let log = match self.log.cache_key() {
+            Some(key) => cached_pane(("log", key), window, cx, |cx| LogPane::new(self.log, cx)),
+            None => LogPane::draw(&self.log, window, cx).into_any_element(),
+        };
+        let mut log_frame = div()
+            .debug_selector(|| "pane-log".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                self.log_frame
+                    .surface
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(log)
+                    .children(self.log_frame.overlay),
+            );
+        log_frame.style().flex_grow = Some(self.log_frame.grow);
         let left = self
             .left
             .relative()
@@ -136,7 +159,7 @@ impl<S: MemberSource, T: TreeSource> ChatScreen<S, T> {
             .flex_1()
             .min_w_0()
             .h_full()
-            .child(self.log)
+            .child(log_frame)
             .child(self.input)
             .children(self.combined);
         let members = match self.members.cache_key() {

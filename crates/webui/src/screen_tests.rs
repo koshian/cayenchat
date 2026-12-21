@@ -572,6 +572,14 @@ fn a_replacement_remeasures_only_the_corrected_line(cx: &mut TestAppContext) {
         assert!(chat.log.state.bounds_for_item(1).is_none());
         assert!(chat.log.state.bounds_for_item(2).is_some());
     });
+    read_at(&chat, cx, 1);
+    let first = top(&chat, cx);
+    let before = bounds(cx, "message-text-1");
+    update(&chat, cx, &body);
+    assert_eq!(top(&chat, cx), first);
+    let after = bounds(cx, "message-text-1");
+    assert_eq!(after.top(), before.top());
+    assert!(after.size.height < before.size.height);
 }
 
 #[gpui::test]
@@ -705,6 +713,41 @@ fn a_restarted_host_inherits_nothing_by_number(cx: &mut TestAppContext) {
     chat.read_with(cx, |chat, _| {
         assert_eq!(chat.selected_conversation, Some(ALPHA));
     });
+}
+
+#[gpui::test]
+fn a_standalone_log_and_the_snapshot_wrap_at_the_same_width(cx: &mut TestAppContext) {
+    use cayenchat_panes::log::bounded_message_row;
+    use cayenchat_panes::log_pane::{LogPane, LogRows, LogSource, sync_messages};
+
+    // Read the host directly, without a ChatWindow or WebSession.
+    struct Direct(Rc<AppState>, Pixels);
+    impl LogSource for Direct {
+        fn prepare(&self, _: &mut Window, _: &mut gpui::App) -> Option<LogRows> {
+            let host = self.0.clone();
+            let width = self.1;
+            let mut log = LogList::new_top();
+            sync_messages(&mut log, lines_of(host.chat(), ALPHA), false, &[]);
+            let (time, colors) = log_style();
+            Some(LogRows::new(log.state, move |index, _, _| {
+                let message = &lines_of(host.chat(), ALPHA)[index];
+                bounded_message_row(index, message, &colors, &time, width).into_any_element()
+            }))
+        }
+    }
+
+    let mut host = host_state();
+    say(&mut host, &"a longer message to wrap ".repeat(18));
+    let (width, wrapped) = {
+        let (_, view) = show(cx, &get_snapshot(&mut host));
+        let short = bounds(view, "message-text-0");
+        let long = bounds(view, "message-text-1");
+        assert!(long.size.height > short.size.height);
+        (bounds(view, "pane-log").size.width - px(16.), long.size)
+    };
+    let (_, view) = cx.add_window_view(|_, cx| LogPane::new(Direct(Rc::new(host), width), cx));
+    view.run_until_parked();
+    assert_eq!(bounds(view, "message-text-1").size, wrapped);
 }
 
 #[gpui::test]

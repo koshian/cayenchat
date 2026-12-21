@@ -4,6 +4,7 @@
 mod char_refs;
 pub mod compact_urls;
 pub mod log;
+pub mod log_pane;
 pub mod members;
 mod phrase_wrap;
 pub mod screen;

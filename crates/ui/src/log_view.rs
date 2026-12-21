@@ -26,6 +26,7 @@
 use super::*;
 use cayenchat_app::ChatState;
 use cayenchat_model::Message;
+use cayenchat_panes::log_pane::{LogPane, LogRows, LogSource, sync_messages};
 
 /// Keys of the list whose virtual rows are being laid out. A delayed
 /// callback must never interpret an old index in a different conversation.
@@ -405,7 +406,7 @@ impl ChannelLog {
         let mut shapes: Vec<u8> = Vec::new();
         let channel = state.selected_channel();
         let status = channel.is_none_or(|c| ChannelRows::show_status(state.chat(), c.network));
-        let sequences: Vec<u64> = match channel {
+        let lines = match channel {
             Some(channel) => {
                 // A Reiwa mode line's height follows the line above it. The
                 // leads are derived again only when the lines, the case
@@ -428,14 +429,16 @@ impl ChannelLog {
                         shapes.extend_from_slice(cached);
                     }
                 }
-                channel.messages.iter().map(|m| m.sequence).collect()
+                channel.messages.as_slice()
             }
-            None => server_lines(state).iter().map(|m| m.sequence).collect(),
+            None => server_lines(state),
         };
-        self.lists
-            .entry(state.selection())
-            .or_default()
-            .sync_shaped(usize::from(status), &sequences, &shapes);
+        sync_messages(
+            self.lists.entry(state.selection()).or_default(),
+            lines,
+            status,
+            &shapes,
+        );
     }
 
     /// Scrolls `source`'s log to its newest line and follows new lines again.
@@ -1261,11 +1264,25 @@ impl ChannelLog {
     }
 }
 
-impl Render for ChannelLog {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(chat) = self.chat.upgrade() else {
-            return div().into_any_element();
-        };
+pub(crate) struct DesktopLog(pub Entity<ChannelLog>);
+
+impl LogSource for DesktopLog {
+    fn cache_key(&self) -> Option<gpui::EntityId> {
+        Some(self.0.entity_id())
+    }
+
+    fn observe(&self, cx: &mut Context<LogPane<Self>>) -> Option<gpui::Subscription> {
+        Some(cx.observe(&self.0, |_, _, cx| cx.notify()))
+    }
+
+    fn prepare(&self, window: &mut Window, cx: &mut App) -> Option<LogRows> {
+        self.0.update(cx, |log, cx| log.prepare(window, cx))
+    }
+}
+
+impl ChannelLog {
+    fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<LogRows> {
+        let chat = self.chat.upgrade()?;
         let theme = theme::current(cx);
         #[cfg(test)]
         {
@@ -1333,20 +1350,18 @@ impl Render for ChannelLog {
             move |log: &Self| log.lists.get(&selection),
             cx,
         );
-        div()
-            .relative()
-            .size_full()
-            .child(
-                list(
-                    state,
-                    cx.processor(move |log, row, window, cx| log.row(&draw, row, window, cx)),
-                )
-                .size_full(),
-            )
-            .children(filler)
-            .child(bar)
-            .children(latest_button)
-            .into_any_element()
+        let mut rows = LogRows::new(
+            state,
+            cx.processor(move |log, row, window, cx| log.row(&draw, row, window, cx)),
+        );
+        if let Some(filler) = filler {
+            rows.overlay(filler);
+        }
+        rows.overlay(bar);
+        if let Some(button) = latest_button {
+            rows.overlay(button);
+        }
+        Some(rows)
     }
 }
 
