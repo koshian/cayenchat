@@ -2357,12 +2357,7 @@ fn requested_history_is_inserted_quietly_before_newer_lines(cx: &mut TestAppCont
         let b = &chat.state.read(cx).conversations()[1];
         // The combined log shows every line the conversation holds, history
         // included, in time order.
-        let rows = super::newest_lines(
-            chat.state.read(cx).conversations(),
-            None,
-            10,
-            &mut Default::default(),
-        );
+        let rows = super::CombinedOrders::default().rows(chat.state.read(cx), None, 10);
         let mut expected: Vec<_> = b.messages.iter().map(super::combined_key).collect();
         expected.sort_unstable();
         assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), expected);
@@ -2475,15 +2470,13 @@ fn the_combined_log_orders_late_history_by_its_time(cx: &mut TestAppContext) {
             };
             // The newest lines are chosen in this order too: late history
             // does not push recent lines out.
-            let newest = super::newest_lines(
-                chat.state.read(cx).conversations(),
-                Some(d),
-                2,
-                &mut Default::default(),
-            );
+            let newest = super::CombinedOrders::default().rows(chat.state.read(cx), Some(d), 2);
             let newest: Vec<_> = newest
-                .iter()
-                .map(|&(_, id, index)| text(id, index))
+                .into_iter()
+                .filter_map(|(_, row)| match row {
+                    super::CombinedRow::Line(id, index) => Some(text(id, index)),
+                    super::CombinedRow::System(_) => None,
+                })
                 .collect();
             assert_eq!(newest, wanted[5..]);
             chat.sync_log_lists(cx);
