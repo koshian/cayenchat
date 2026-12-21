@@ -258,7 +258,11 @@ the stream the snapshot is the first sync of. Its parts:
   changes. The loader reassembles frames across HTTP chunks and hands
   bytes to `WebSession::receive`. Rust applies the subscription through
   `ChatStateSync`. The old view stays visible until `SyncEnd`. A malformed
-  frame or invalid length shows an error and stops retries. Deploy the
+  frame or invalid length shows an error and stops retries. `feed_frame`
+  accepts a record only in the exact bytes `wire::append` writes, a sync only
+  when each network, conversation and detail comes once and after what it
+  belongs to with members and lines paired, and a replacement only when its
+  lines are inside the replaced range. Deploy the
   server and browser assets together. Earlier SSE clients are incompatible.
   When the selection needs details, the loader aborts the old request and
   ignores its remaining bytes. It asks once per missing selection. After

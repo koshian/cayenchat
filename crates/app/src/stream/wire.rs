@@ -363,12 +363,18 @@ impl Record {
             Self::Leave(id, nickname) => member(id, M::Left { nickname }),
             Self::Rename(id, from, to) => member(id, M::Renamed { from, to }),
             Self::Role(id, m) => member(id, M::Role(m.into())),
-            Self::Replace(id, from, to, lines) if from <= to => Item::Change(Change::Lines {
-                conversation: ConversationId(id),
-                from,
-                to,
-                lines: messages(lines)?,
-            }),
+            Self::Replace(id, from, to, lines) if from <= to => {
+                let lines = messages(lines)?;
+                if !lines.iter().all(|line| (from..to).contains(&line.sequence)) {
+                    return None;
+                }
+                Item::Change(Change::Lines {
+                    conversation: ConversationId(id),
+                    from,
+                    to,
+                    lines,
+                })
+            }
             Self::Replace(..) => return None,
             Self::Trim(id, before) => Item::Change(Change::Trimmed {
                 conversation: ConversationId(id),
@@ -393,6 +399,17 @@ fn messages(lines: Vec<MessageView>) -> Option<Vec<Message>> {
 /// replacing the connection, including when the remote host restarted.
 const REMOTE: SubscriptionId = SubscriptionId(1);
 
+/// The next record, only in the exact form [`append`] writes. The CBOR
+/// decoder alone accepts others, such as an array that declares more
+/// elements than it holds.
+fn decode(bytes: &mut &[u8], encoded: &mut Vec<u8>) -> Option<Record> {
+    let start = *bytes;
+    let record: Record = ciborium::from_reader(&mut *bytes).ok()?;
+    encoded.clear();
+    ciborium::into_writer(&record, &mut *encoded).ok()?;
+    (start[..start.len() - bytes.len()] == encoded[..]).then_some(record)
+}
+
 /// Append one CBOR record. The host has already replaced network names
 /// with their public labels before crossing the transport boundary.
 pub fn append(item: &Item, bytes: &mut Vec<u8>) -> std::io::Result<()> {
@@ -401,8 +418,10 @@ pub fn append(item: &Item, bytes: &mut Vec<u8>) -> std::io::Result<()> {
 
 impl ChatStateSync {
     /// Accept only complete frames in order. A malformed frame cannot
-    /// publish half a batch. The caller discards this connection on error.
-    /// Report possibly corrected lines to consumers that cache their layout.
+    /// publish half a batch, nor can a sync that does not describe
+    /// consistent values replace the view. The caller discards this
+    /// connection on error. Report possibly corrected lines to consumers
+    /// that cache their layout.
     pub fn feed_frame(
         &mut self,
         chat: &mut ChatState,
@@ -414,9 +433,9 @@ impl ChatStateSync {
         let mut items = Vec::new();
         let mut syncing = self.is_syncing();
         let mut started = syncing || self.is_ready();
+        let mut encoded = Vec::new();
         while !bytes.is_empty() {
-            let record: Record = ciborium::from_reader(&mut bytes).ok()?;
-            let item = record.item()?;
+            let item = decode(&mut bytes, &mut encoded)?.item()?;
             match &item {
                 Item::SyncBegin(_) if !started => {
                     started = true;
@@ -431,6 +450,15 @@ impl ChatStateSync {
         }
         let mut changed = HashSet::new();
         for item in items {
+            // ChatState ignores what it cannot place, which would turn a
+            // broken sync into a smaller view.
+            if let Some(staging) = &self.staging {
+                match &item {
+                    Item::Value(value) if !staging.admits_in_sync(value) => return None,
+                    Item::SyncEnd(..) if !staging.details_are_paired() => return None,
+                    _ => {}
+                }
+            }
             if self.is_ready() {
                 match &item {
                     Item::Change(Change::Lines {

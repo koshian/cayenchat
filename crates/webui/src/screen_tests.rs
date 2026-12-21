@@ -4,7 +4,8 @@
 
 use super::*;
 use cayenchat_app::{
-    AppState, Kind, MessageMeta, NetworkConfig, Selection, Unread, stream::SubscriptionId,
+    AppState, Kind, MessageMeta, NetworkConfig, Selection, Unread,
+    stream::{Change, Item, SubscriptionId, Value, wire},
 };
 use cayenchat_model::Member;
 use cayenchat_panes::header::ConversationHeader;
@@ -677,7 +678,6 @@ fn top(chat: &gpui::Entity<WebSession>, cx: &mut VisualTestContext) -> (usize, u
 
 #[test]
 fn a_partial_sync_and_a_corrupt_change_never_replace_the_visible_log() {
-    use cayenchat_app::stream::wire;
     let mut host = host_state();
     let mut view = WebSession::from_json(&get_snapshot(&mut host));
     say(&mut host, "after reconnect");
@@ -704,6 +704,80 @@ fn a_partial_sync_and_a_corrupt_change_never_replace_the_visible_log() {
     bytes.push(0xff);
     assert!(!view.receive(&bytes));
     assert_eq!(lines_of(&view.chat, ALPHA).len(), 2);
+}
+
+fn frame<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for item in items {
+        wire::append(item, &mut bytes).unwrap();
+    }
+    bytes
+}
+
+#[test]
+fn a_broken_sync_or_replacement_changes_nothing() {
+    let mut host = host_state();
+    let mut view = WebSession::from_json("");
+    let id = subscribe(&mut host, None).unwrap();
+    let sync = poll(&mut host, id, |_| "Example".into()).unwrap();
+    assert!(view.receive(&frame(&sync)));
+    assert!(view.select_conversation(BETA));
+    let query = view.stream_query();
+    assert!(query.contains("&resume="), "{query}");
+
+    let find = |wanted: fn(&Value) -> bool| {
+        sync.iter()
+            .position(|item| matches!(item, Item::Value(value) if wanted(value)))
+            .unwrap()
+    };
+    let network = find(|value| matches!(value, Value::Network(_)));
+    let conversation = find(|value| matches!(value, Value::Conversation(_)));
+    let members = find(|value| matches!(value, Value::Members { .. }));
+    let lines = find(|value| matches!(value, Value::Lines { .. }));
+    let mut broken = Vec::new();
+    // No network for the conversations; a detail without the other.
+    for missing in [network, conversation, members, lines] {
+        let mut items = sync.clone();
+        items.remove(missing);
+        broken.push(frame(&items));
+    }
+    for repeated in [network, conversation, members, lines] {
+        let mut items = sync.clone();
+        items.insert(repeated, items[repeated].clone());
+        broken.push(frame(&items));
+    }
+    // `End` declares five elements and holds four.
+    let mut short = frame(&sync[..1]);
+    short.extend_from_slice(b"\xa1\x63End\x85\x00\x00\x00\x01");
+    broken.push(short);
+
+    for (case, bytes) in broken.iter().enumerate() {
+        // As a reconnect does: the sync may also arrive in parts.
+        view.sync = ChatStateSync::default();
+        assert!(!view.receive(bytes), "case {case}");
+        assert_eq!(view.selected_conversation, Some(BETA), "case {case}");
+        assert_eq!(view.chat.conversations().len(), 2, "case {case}");
+        assert_eq!(view.stream_query(), query, "case {case}");
+    }
+
+    // A replacement holding a line outside the range it replaces.
+    view.sync = ChatStateSync::default();
+    let id = subscribe(&mut host, None).unwrap();
+    let sync = poll(&mut host, id, |_| "Example".into()).unwrap();
+    assert!(view.receive(&frame(&sync)));
+    say(&mut host, "outside");
+    let mut changes = poll(&mut host, id, |_| "Example".into()).unwrap();
+    let replaced = changes
+        .iter_mut()
+        .find_map(|item| match item {
+            Item::Change(Change::Lines { from, to, .. }) => Some((from, to)),
+            _ => None,
+        })
+        .unwrap();
+    *replaced.1 = *replaced.0;
+    let before = lines_of(&view.chat, ALPHA).len();
+    assert!(!view.receive(&frame(&changes)));
+    assert_eq!(lines_of(&view.chat, ALPHA).len(), before);
 }
 
 #[gpui::test]
