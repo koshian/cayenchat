@@ -69,7 +69,7 @@ pub use irc_proto::charsets::{is_credential_service, is_credential_target};
 use irc_proto::{
     Command as IrcCommand, Message as IrcMessage, Prefix, Response,
     charsets::{BodyCharsets, Charset, Fixed, as_received, encode_line},
-    mode::{ChannelMode, Mode},
+    mode::{ChannelMode, Mode, ModeType},
 };
 use isupport::{ChanTypes, Isupport, ModeChange, SharedChanTypes};
 use tokio::sync::{Notify, mpsc};
@@ -1571,56 +1571,81 @@ async fn diagnostic(events: &EventSender, started: Instant, message: impl Into<S
 
 const REDACTED_KEY: &str = "[redacted]";
 
+/// A signed mode string naming a key, such as `+k` or `t+k`. The parser only
+/// reads the first mode string of a `MODE`, so a later one is an argument.
+fn names_key(word: &str) -> bool {
+    word.contains(['+', '-']) && word.contains('k')
+}
+
+/// The words of the parameters of a `MODE` or `324`, and whether the key was
+/// hidden in them. The first `targets` words name what the line is about and
+/// the next is the mode string. When that sets or clears a channel key
+/// (`has_key`, or a word names one) every later word is hidden: which one is
+/// the key depends on the server's `CHANMODES`, and the parser pairs by its
+/// own table (in `-l+k key` the key lands on the limit), so hiding only the
+/// key's own argument cannot be trusted.
+///
+/// Parameters are split at spaces first: the parser keeps the rest of a line
+/// with many spaces together, which would carry a key inside one parameter,
+/// even inside the mode string.
+fn hide_key_words<'a>(
+    params: impl IntoIterator<Item = &'a String>,
+    targets: usize,
+    has_key: bool,
+) -> (Vec<String>, bool) {
+    let mut words: Vec<String> = params
+        .into_iter()
+        .flat_map(|param| param.split(' '))
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let hide = has_key || words.iter().skip(targets).any(|word| names_key(word));
+    if hide {
+        for word in words.iter_mut().skip(targets + 1) {
+            *word = REDACTED_KEY.to_owned();
+        }
+    }
+    (words, hide)
+}
+
 /// The words of a `MODE` after the channel, as received: `+ooo a b c`, not
-/// the parser's `+o+o+o a b c`. When a mode sets or clears a channel key every
-/// argument is hidden: which one is the key depends on the server's
-/// `CHANMODES`, and the parser pairs by its own table (in `-l+k key` the key
-/// lands on the limit), so hiding only the key's own argument cannot be
-/// trusted. Transcript and display share this, so neither shows a key.
+/// the parser's `+o+o+o a b c`, with a channel key hidden as
+/// [`hide_key_words`] does. Transcript and display share this, so neither
+/// shows a key.
 fn mode_words(modes: &[Mode<ChannelMode>]) -> Vec<String> {
-    let hide = modes.iter().any(|mode| {
-        matches!(
-            mode,
-            Mode::Plus(ChannelMode::Key, _) | Mode::Minus(ChannelMode::Key, _)
-        )
+    let has_key = modes.iter().any(|mode| match mode {
+        Mode::Plus(ChannelMode::Key, _) | Mode::Minus(ChannelMode::Key, _) => true,
+        // Without a sign the parser drops the argument it pairs, which may
+        // have been the `+k` (`o +k key`).
+        Mode::NoPrefix(mode) => mode.takes_arg(),
+        _ => false,
     });
     let mut letters = String::new();
     let mut sign = None;
     let mut arguments = Vec::new();
     for mode in modes {
-        if let Mode::Extra(argument) = mode {
-            arguments.push(if hide {
-                REDACTED_KEY.to_owned()
-            } else {
-                argument.clone()
-            });
-            continue;
-        }
         let (new_sign, mode, argument) = match mode {
             Mode::Plus(mode, argument) => (Some('+'), mode, argument),
             Mode::Minus(mode, argument) => (Some('-'), mode, argument),
             Mode::NoPrefix(mode) => (None, mode, &None),
-            Mode::Extra(_) => continue,
+            Mode::Extra(argument) => {
+                arguments.push(argument.clone());
+                continue;
+            }
         };
         if new_sign != sign || new_sign.is_none() {
             letters.extend(new_sign);
             sign = new_sign;
         }
         letters.push_str(&mode.to_string());
-        arguments.extend(argument.as_ref().map(|argument| {
-            if hide {
-                REDACTED_KEY.to_owned()
-            } else {
-                argument.clone()
-            }
-        }));
+        arguments.extend(argument.clone());
     }
     if letters.is_empty() {
         return Vec::new();
     }
     let mut words = vec![letters];
     words.extend(arguments);
-    words
+    hide_key_words(&words, 0, has_key).0
 }
 
 /// The operator and voice changes of a `MODE`, for the conversation log.
@@ -1634,48 +1659,52 @@ fn privilege_changes(changes: Option<Vec<ModeChange>>) -> Vec<PrivilegeChange> {
         .into_iter()
         .flatten()
         .filter_map(|change| match (change.letter, change.argument) {
-            (mode @ ('o' | 'v'), Some(target)) if !target.is_empty() => Some(PrivilegeChange {
-                granted: change.granted,
-                mode,
-                target,
-            }),
+            // No nickname has a space; the words the parser kept together may
+            // hold a key.
+            (mode @ ('o' | 'v'), Some(target)) if !target.is_empty() && !target.contains(' ') => {
+                Some(PrivilegeChange {
+                    granted: change.granted,
+                    mode,
+                    target,
+                })
+            }
             _ => None,
         })
         .collect()
-}
-
-/// Mode arguments as separate words (`MODE` after the target, or
-/// `RPL_CHANNELMODEIS` after the nickname and channel): when the mode string
-/// sets or clears a key, which argument is the key depends on the other
-/// modes, so every argument is hidden.
-fn redact_mode_words(words: &[String]) -> Option<Vec<String>> {
-    let modes = words.first()?;
-    (modes.starts_with(['+', '-']) && modes.contains('k') && words.len() > 1).then(|| {
-        let mut redacted = vec![modes.clone()];
-        redacted.extend(words[1..].iter().map(|_| REDACTED_KEY.to_owned()));
-        redacted
-    })
 }
 
 /// `message` with a channel key in a `MODE` or `324` hidden, if it has one.
 fn without_channel_key(message: &IrcMessage) -> Option<IrcMessage> {
     let command = match &message.command {
         IrcCommand::ChannelMODE(channel, modes) => {
-            let mut words = vec![channel.clone()];
-            words.extend(mode_words(modes));
+            // The channel too may hold the whole line, with no modes.
+            let modes = mode_words(modes);
+            let (words, _) = hide_key_words(std::iter::once(channel).chain(&modes), 1, false);
+            IrcCommand::Raw("MODE".into(), words)
+        }
+        // Spaces before the channel leave the whole line as a "nickname".
+        IrcCommand::UserMODE(target, _) if target.contains(' ') => {
+            let (words, hidden) = hide_key_words([target], 1, false);
+            if !hidden {
+                return None;
+            }
             IrcCommand::Raw("MODE".into(), words)
         }
         // Whatever the target, so a `CHANTYPES` the server announces cannot
         // narrow what is hidden.
-        IrcCommand::Raw(verb, args) if verb.eq_ignore_ascii_case("MODE") && args.len() > 1 => {
-            let mut redacted = vec![args[0].clone()];
-            redacted.extend(redact_mode_words(&args[1..])?);
-            IrcCommand::Raw(verb.clone(), redacted)
+        IrcCommand::Raw(verb, args) if verb.eq_ignore_ascii_case("MODE") => {
+            let (words, hidden) = hide_key_words(args, 1, false);
+            if !hidden {
+                return None;
+            }
+            IrcCommand::Raw(verb.clone(), words)
         }
-        IrcCommand::Response(Response::RPL_CHANNELMODEIS, args) if args.len() > 2 => {
-            let mut redacted = args[..2].to_vec();
-            redacted.extend(redact_mode_words(&args[2..])?);
-            IrcCommand::Response(Response::RPL_CHANNELMODEIS, redacted)
+        IrcCommand::Response(Response::RPL_CHANNELMODEIS, args) => {
+            let (words, hidden) = hide_key_words(args, 2, false);
+            if !hidden {
+                return None;
+            }
+            IrcCommand::Response(Response::RPL_CHANNELMODEIS, words)
         }
         _ => return None,
     };

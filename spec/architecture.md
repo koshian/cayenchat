@@ -180,13 +180,20 @@ translates IRC connection, roster, message and history events into shared app
 events (with wording supplied by the host), and applies
 IRC conversation identity updates and those events to `AppState`. Hosts that
 highlight IRC messages use `runtime::mentions::find_mentions` with their
-notification rules for both live and historical lines. A host
+notification rules for both live and historical lines.
+`runtime::connection::rebuild_config` checks the current profile before
+reusing credentials. `Session::confirm_key_join` decides when to save or
+forget a channel key. Hosts perform the store operation and call
+`Session::finish_key_write` to check whether the connection may still
+use that result. A host
 passes every resulting `app::Effect` to `logs::ConversationLogs::persist`, which
 alone decides what is written, held for the server's confirmation or dropped,
 and then acts on the effects that concern its frontend. An ended connection is
 given to `Session::observe_connection_event` (records a close of ours and
-classifies a refusal), `events::apply_session_end` (state) and, once the batch
-is applied, `Session::finish_connection` (retry, give up, or ask for a
+classifies a refusal) and `events::apply_session_end` (state). Both hosts use
+`session::BatchEnd` to preserve a refusal across a trailing disconnect and
+supply a missing disconnect when the worker stops. Once the batch
+is applied, `Session::finish_connection` decides the next step (retry, give up, or ask for a
 password). Saved channel keys and password completeness are prepared by the
 runtime from the profile and credential store. The desktop's GPUI driver keeps
 dialogs, wording, timers and presentation effects, and uses these runtime
@@ -950,7 +957,11 @@ nothing itself:
 - `runtime::input_history` keeps the sent drafts of one editor and filters
   credentials. The host passes the private peer at send time. The local
   `/help` and `/charset` parsers live in `runtime`. The host displays the
-  result and persists changes. The IRC adapter handles protocol commands.
+  result and persists changes. `runtime::send::typed` resolves the view's
+  network and the IRC destination at submission. It returns a plain JOIN
+  for the host to look up stored keys. `runtime::send::paste` sends literal
+  lines to the original network and conversation after confirmation.
+  Both use the adapter's current spelling and keep the ID for the echo.
 
 When a connection is retried, watched and given up is decided by
 `app::lifecycle::Lifecycle` (#1506), one per server, which `ui` keeps in its
@@ -1837,9 +1848,11 @@ in the member prompt, which sends `/mode <channel> <text>` or
 `/topic <channel> :<text>` only on submit; the topic prompt starts from the
 current topic; the typed text is never echoed, as a mode may carry a key,
 and when a `MODE` (sent or received), a `324` reply or the mode activity
-line sets or clears a key, every argument of it is shown as `[redacted]` in
-the server log, the activity line and the wire transcript, as the parser may
-pair the key with another mode such as `-l+k`; the prompt covers the
+line sets or clears a key (in the first mode string or a later one, such as
+`t+k`), every argument of it is shown as `[redacted]` in the server log, the
+activity line and the wire transcript, as the parser may pair the key with
+another mode such as `-l+k`; the line is judged word by word, as the parser
+keeps the words of a line with many spaces together; the prompt covers the
 background so clicks do not reach the message input);
 Change my nickname… (the Nick prompt); and, on a message row whose sender is
 a valid nickname other than ours, Open private conversation with <sender>

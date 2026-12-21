@@ -330,36 +330,20 @@ impl ChatWindow {
             cx.notify();
             return;
         }
-        let Some(conversation) = self.state.read(cx).conversation(id) else {
+        if self.state.read(cx).conversation(id).is_none() {
             self.close_paste_prompt(window, cx);
             return;
-        };
-        let private = conversation.is_private();
-        let name = if private {
-            self.conversation_ids
-                .peer_name(network, id)
-                .map(str::to_owned)
-        } else {
-            self.conversation_ids
-                .send_channel_name(network, id)
-                .map(str::to_owned)
-        };
-        let Some(name) = name else {
-            if let Some(prompt) = self.paste_prompt.as_mut() {
-                prompt.error = Some(self.i18n.text(Key::SelectChannel));
-            }
-            cx.notify();
-            return;
-        };
-        let result = self
-            .registered_connection(network, cx)
-            .and_then(|connection| {
-                if !self.state.read(cx).is_active_channel(id) {
-                    Err(self.i18n.text(Key::WaitJoin))
-                } else {
-                    connection.send_lines_for(&name, &lines, notice, private, Some(id))
-                }
-            });
+        }
+        let result = cayenchat_runtime::send::paste(
+            self.state.read(cx),
+            &self.conversation_ids,
+            |network| self.sessions.get(&network)?.irc.as_ref(),
+            network,
+            id,
+            &lines,
+            notice,
+        )
+        .map_err(|error| self.send_error(error));
         match result {
             Ok(()) => {
                 if lines.iter().any(|line| notices::is_spoken(line)) {
