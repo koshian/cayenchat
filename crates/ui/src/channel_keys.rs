@@ -222,12 +222,11 @@ impl ChatWindow {
         keyed: Vec<(String, Option<Secret>)>,
         cx: &mut Context<Self>,
     ) {
-        if self.sessions.get(&network).is_none_or(|session| {
-            session.profile_id != profile
-                || session.channel_key_revision != revision
-                || session.channel_key_writes_pending != 0
-                || session.lifecycle.generation() != generation
-        }) {
+        if self
+            .sessions
+            .get(&network)
+            .is_none_or(|session| !session.key_refresh_current(profile, generation, revision))
+        {
             return;
         }
         for (channel, saved) in keyed {
@@ -638,11 +637,7 @@ impl ChatWindow {
                 let Some(session) = this.sessions.get_mut(&network) else {
                     return;
                 };
-                if session.profile_id != profile_id
-                    || session.lifecycle.generation() != generation
-                    || session.channel_key_revision != revision
-                    || session.channel_key_writes_pending != 0
-                {
+                if !session.key_refresh_current(&profile_id, generation, revision) {
                     return;
                 }
                 let mut found = found;
