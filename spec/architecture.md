@@ -1558,6 +1558,13 @@ a connection may name any of the four types. Only the parameters of a 005
 between our nickname and the trailing description are tokens, and their `\xHH`
 escapes are read (ASCII only).
 
+A typed raw line (`/mode`, `/names`, `/raw` and unknown commands) is split at
+runs of ASCII spaces before `irc-proto` reads it, as the parser keeps the rest
+of a line with many spaces as one parameter; a trailing `:` parameter is kept
+as typed. A `MODE` is written back from the parsed modes, so one whose mode
+string holds a tab, a full-width space or another character that is not
+printable ASCII is refused before sending.
+
 `PREFIX` pairs role letters with `NAMES` symbols and gives their order; without
 it `NAMES` symbols are read as `~&@%+` but only `o` and `v` are paired in a
 `MODE`. A changed or withdrawn `PREFIX` publishes the member lists again and
