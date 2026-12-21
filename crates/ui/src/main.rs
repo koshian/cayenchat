@@ -6203,7 +6203,6 @@ impl ChatWindow {
                 ChatPanes::new(
                     self.channel_log.clone().into(),
                     self.combined_log.clone().into(),
-                    self.member_list.clone().into(),
                     self.previews.rows.spinners.clone(),
                     cx,
                 )
@@ -6286,7 +6285,7 @@ impl ChatWindow {
             )
             .child(panes.combined_log.clone().cached(pane_style()));
 
-        let members = side_pane("member-list-pane")
+        let member_frame = div()
             .key_context("MemberList")
             .track_focus(&self.members_focus)
             .on_key_down(cx.listener(Self::members_key_down))
@@ -6306,8 +6305,7 @@ impl ChatWindow {
             .child(DraftInput::forward_from(
                 &self.draft_input,
                 &self.members_focus,
-            ))
-            .child(panes.member_list.clone().cached(pane_style()));
+            ));
 
         let mut channel_log_pane = div()
             .flex()
@@ -6465,12 +6463,14 @@ impl ChatWindow {
             log: channel_log_pane,
             input: editor.into_any_element(),
             combined: Some(combined_pane),
-            members,
+            member_frame,
+            members: member_list::DesktopMembers(self.member_list.clone()),
             tree,
         }
         .draw(
             layout,
             border,
+            window,
             cx,
             |this, width, cx| {
                 this.right_width = width;
@@ -7126,13 +7126,12 @@ impl ChatWindow {
 /// The views of the window's panes. GPUI redraws the whole window whenever
 /// the draft input changes; used with [`AnyView::cached`], a pane instead
 /// reuses its previous layout and paint unless it was notified. The logs
-/// ([`log_view`]), the member list ([`member_list`]) and the channel tree
-/// ([`tree_view`]) are views with their own state.
+/// ([`log_view`]) and channel tree ([`tree_view`]) live here. ChatScreen
+/// manages the cached member pane.
 #[derive(Clone)]
 struct ChatPanes {
     channel_log: AnyView,
     combined_log: AnyView,
-    member_list: AnyView,
     channel_tree: Entity<tree_view::ChannelTree>,
     preview_spinners: AnyView,
 }
@@ -7141,7 +7140,6 @@ impl ChatPanes {
     fn new(
         channel_log: AnyView,
         combined_log: AnyView,
-        member_list: AnyView,
         spinners: previews::SpinnerSlots,
         cx: &mut Context<ChatWindow>,
     ) -> Self {
@@ -7149,7 +7147,6 @@ impl ChatPanes {
         Self {
             channel_log,
             combined_log,
-            member_list,
             channel_tree: cx.new(|cx| tree_view::ChannelTree::new(&chat, cx)),
             preview_spinners: cx
                 .new(|_| previews::SpinnerOverlay { slots: spinners })

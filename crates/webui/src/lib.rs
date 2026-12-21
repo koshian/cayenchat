@@ -7,7 +7,7 @@ use cayenchat_model::{ConversationId, Message, NetworkId, display, names::NameRu
 use cayenchat_panes::log::{
     LogColors, TimeColumn, message_row, message_text, sender_prefix, styled_log_text,
 };
-use cayenchat_panes::members::{MemberPane, Participants, conversation_participants};
+use cayenchat_panes::members::{MemberSource, Participants, conversation_participants};
 use cayenchat_panes::screen::{ChatScreen, Layout, side_pane};
 use cayenchat_panes::tree;
 use cayenchat_ui_common::log_list::LogList;
@@ -354,13 +354,12 @@ impl WebSession {
             .child("Read-only: messages cannot be sent from this page.")
     }
 
-    fn members(&self) -> Participants<'_> {
-        self.selected_conversation
-            .filter(|id| !details_unavailable(&self.chat, *id))
-            .and_then(|id| self.chat.conversation(id))
-            // The snapshot has the peer's name but no local nickname.
-            .map(|conversation| conversation_participants(NameRule::EXACT, conversation, None))
-            .unwrap_or_default()
+    fn member_source(&self) -> WebMembers {
+        WebMembers {
+            chat: self.chat.clone(),
+            selected: self.selected_conversation,
+            scope: self.id_space.clone(),
+        }
     }
 
     fn tree_pane(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -414,6 +413,39 @@ impl WebSession {
     }
 }
 
+#[derive(Clone)]
+struct WebMembers {
+    chat: Rc<ChatState>,
+    selected: Option<ConversationId>,
+    scope: String,
+}
+
+impl MemberSource for WebMembers {
+    fn id(&self) -> gpui::ElementId {
+        let id = self.selected.map_or(0, |id| id.0);
+        SharedString::from(format!("members-{}-{id}", self.scope)).into()
+    }
+    fn heading(&self) -> Option<(&'static str, gpui::Rgba)> {
+        Some(("Members", rgb(MUTED)))
+    }
+    fn participants<'a>(&'a self, _: &'a gpui::App) -> Participants<'a> {
+        self.members()
+    }
+    fn name_limit(&self) -> Option<usize> {
+        Some(256)
+    }
+}
+
+impl WebMembers {
+    fn members(&self) -> Participants<'_> {
+        self.selected
+            .filter(|id| !details_unavailable(&self.chat, *id))
+            .and_then(|id| self.chat.conversation(id))
+            .map(|c| conversation_participants(NameRule::EXACT, c, None))
+            .unwrap_or_default()
+    }
+}
+
 impl Render for WebSession {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
@@ -425,31 +457,20 @@ impl Render for WebSession {
             Some(height),
             PANE_HEIGHT_MIN,
         );
-        // A scroll position belongs to one conversation in one host ID space.
-        let id = self.selected_conversation.map_or(0, |id| id.0);
-        let members = MemberPane {
-            id: SharedString::from(format!("members-{}-{id}", self.id_space)).into(),
-            heading: Some(("Members", rgb(MUTED))),
-            scroll: None,
-        }
-        .draw(
-            &self.members(),
-            cx.processor(|this, range, _, _| this.members().draw(range, Some(256))),
-        );
         ChatScreen {
             left: div().child(self.header(height / 3.)),
             right: div(),
             log: self.log_pane(layout.left_width(width)),
             input: self.input_pane().into_any_element(),
             combined: None,
-            members: side_pane("member-list-pane")
-                .debug_selector(|| "pane-members".into())
-                .child(members),
+            member_frame: div(),
+            members: self.member_source(),
             tree: self.tree_pane(cx),
         }
         .draw(
             layout,
             rgb(LINE),
+            window,
             cx,
             |this, width, _| this.right_width = Some(width),
             |this, height, _| this.members_height = Some(height),
@@ -613,7 +634,7 @@ mod tests {
         ));
         assert_eq!(chat.selected_conversation, Some(ALPHA));
         assert!(details_unavailable(&chat.chat, ALPHA));
-        assert_eq!(chat.members().heading("Members"), "Members");
+        assert_eq!(chat.member_source().members().heading("Members"), "Members");
     }
 
     #[test]

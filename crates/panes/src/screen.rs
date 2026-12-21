@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Chat screen layout. Hosts provide the pane contents, size limits and
-//! persistence policy. Neither the screen nor its handles own the chat data.
+//! Shared chat screen. Hosts provide member data, the remaining panes,
+//! size limits and persistence policy.
 
 use std::ops::RangeInclusive;
 
+use crate::members::{MemberPane, MemberSource};
 use cayenchat_ui_common::splitter::{self, Anchor, Axis};
-use gpui::{AnyElement, Context, Div, Rgba, Stateful, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, Div, Rgba, Stateful, StyleRefinement, Window, div, prelude::*, px,
+};
 
 /// Sizes for one frame. Desktop may not yet know the column's height when
 /// it first renders. Until the user drags, equal flex panes split it evenly.
@@ -45,7 +48,11 @@ impl Layout {
 /// The member list and tree split the right column and clip their contents
 /// at the boundary, even in a narrow window.
 pub fn side_pane(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
-    div()
+    side_frame(div(), id)
+}
+
+fn side_frame(frame: Div, id: impl Into<gpui::ElementId>) -> Stateful<Div> {
+    frame
         .id(id)
         .relative()
         .overflow_hidden()
@@ -58,21 +65,24 @@ pub fn side_pane(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
 
 /// Both columns may carry extra host listeners and measurements. The
 /// combined log is optional. Input can be an editor or a read-only notice.
-pub struct ChatScreen {
+pub struct ChatScreen<S> {
     pub left: Div,
     pub right: Div,
     pub log: Div,
     pub input: AnyElement,
     pub combined: Option<Div>,
-    pub members: Stateful<Div>,
+    /// Host focus, key bindings and wallpaper behind the roster.
+    pub member_frame: Div,
+    pub members: S,
     pub tree: Stateful<Div>,
 }
 
-impl ChatScreen {
+impl<S: MemberSource> ChatScreen<S> {
     pub fn draw<V: 'static>(
         self,
         layout: Layout,
         border: Rgba,
+        window: &mut Window,
         cx: &mut Context<V>,
         resize_right: fn(&mut V, f32, &mut Context<V>),
         resize_members: fn(&mut V, f32, &mut Context<V>),
@@ -113,6 +123,21 @@ impl ChatScreen {
             .child(self.log)
             .child(self.input)
             .children(self.combined);
+        let members = match self.members.cache_key() {
+            // Keep the entity across frames without observing it from the parent:
+            // the parent already notifies the list when the roster changes.
+            Some(key) => window.with_global_id(("roster", key).into(), |id, window| {
+                window.with_element_state(id, |pane: Option<gpui::Entity<MemberPane<S>>>, _| {
+                    let pane =
+                        pane.unwrap_or_else(|| cx.new(|cx| MemberPane::new(self.members, cx)));
+                    let element = pane
+                        .clone()
+                        .cached(StyleRefinement::default().flex_1().min_h_0());
+                    (element.into_any_element(), pane)
+                })
+            }),
+            None => MemberPane::draw(&self.members, window, cx).into_any_element(),
+        };
         let right = self
             .right
             .relative()
@@ -122,9 +147,14 @@ impl ChatScreen {
             .flex_shrink_0()
             .h_full()
             // A plain height would lose to the list's zero flex basis.
-            .child(self.members.when_some(layout.members_height, |d, height| {
-                d.flex_none().flex_basis(px(height)).h(px(height))
-            }))
+            .child(
+                side_frame(self.member_frame, "member-list-pane")
+                    .debug_selector(|| "pane-members".into())
+                    .child(members)
+                    .when_some(layout.members_height, |d, height| {
+                        d.flex_none().flex_basis(px(height)).h(px(height))
+                    }),
+            )
             .child(members_split)
             .child(self.tree);
         div()

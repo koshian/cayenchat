@@ -158,6 +158,38 @@ fn long_member_names_use_one_row_and_the_roster_stays_virtual(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn a_roster_keeps_its_scroll_only_in_the_same_id_space(cx: &mut TestAppContext) {
+    fn populated() -> AppState {
+        let mut host = host_state();
+        host.set_members_for(
+            NetworkId(7),
+            ALPHA,
+            (0..500)
+                .map(|i| Member::plain(format!("nick{i}")))
+                .collect(),
+        );
+        host
+    }
+    let mut host = populated();
+    let (chat, cx) = show(cx, &get_snapshot(&mut host));
+    let first = bounds(cx, "member-row-0");
+    let pane = bounds(cx, "pane-members");
+    cx.simulate_event(gpui::ScrollEvent {
+        position: pane.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), first.size.height * -40.)),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let before = bounds(cx, "member-row-41");
+    assert!(before.top() >= first.top() && before.bottom() <= pane.bottom());
+    say(&mut host, "new line");
+    update(&chat, cx, &get_snapshot(&mut host));
+    assert_eq!(bounds(cx, "member-row-41"), before);
+    update(&chat, cx, &get_snapshot(&mut populated()));
+    assert_eq!(bounds(cx, "member-row-0"), first);
+}
+
+#[gpui::test]
 fn the_virtual_tree_follows_a_channel_only_in_its_id_scope(cx: &mut TestAppContext) {
     let body = |scope: &str, first: u32| {
         let channels: Vec<_> = (first..=500)
@@ -251,8 +283,9 @@ fn a_private_conversation_shows_the_known_peer(cx: &mut TestAppContext) {
     let (chat, cx) = cx.add_window_view(|_, _| WebSession::from_json(&body));
     chat.update(cx, |chat, cx| {
         assert!(chat.select_conversation(id));
-        assert_eq!(chat.members().get(0).unwrap().nickname, "Bob");
-        assert_eq!(chat.members().heading("Members"), "Members");
+        let source = chat.member_source();
+        assert_eq!(source.members().get(0).unwrap().nickname, "Bob");
+        assert_eq!(source.members().heading("Members"), "Members");
         cx.notify();
     });
     cx.run_until_parked();
@@ -287,7 +320,7 @@ fn members_that_were_not_sent_are_not_counted_as_none(cx: &mut TestAppContext) {
         });
         cx.run_until_parked();
         chat.read_with(cx, |chat, _| {
-            assert_eq!(chat.members().heading("Members"), heading)
+            assert_eq!(chat.member_source().members().heading("Members"), heading)
         });
     }
 }

@@ -286,16 +286,17 @@ desktop UI.
 
 ### Browser screen (#1386)
 
-Desktop `ChatWindow::render_chat` and `webui::WebSession::render` supply panes
-to the same `panes::screen::ChatScreen`. It lays out the columns, the panes
-within them and the two shared splitters. The host chooses the size limits
+Desktop `ChatWindow::render_chat` and `webui::WebSession::render` supply member
+data, a frame for host listeners and backgrounds, and the remaining panes to
+`panes::screen::ChatScreen`. It builds the member pane and lays out the columns,
+the panes within them and the two shared splitters. The host chooses the size limits
 and handles resize callbacks. Desktop also supplies its combined log and
 persists its layout. The web session owns snapshot application, connection
 notices and local interaction state. Its layout stays in memory. The tree's
 element ID includes the session's ID scope so a press cannot cross a restart.
 The click listener also checks the scope before a new frame has been drawn.
 
-The browser supplies four panes to the screen: the selected
+The browser shows four panes on the screen: the selected
 conversation's log (with its server, status and topic) over an input pane on
 the left, and the member list over the channel tree on the right. It is
 read-only: the input pane only says that nothing can be sent. It holds a
@@ -318,7 +319,13 @@ and translation controls. Browser links have no click handler. The browser
 uses the supplied byte ranges for links and highlights only if display
 sanitization left the text unchanged.
 
-Both hosts use `panes::members::MemberPane` and `conversation_participants`.
+Both hosts provide a `MemberSource` to the screen. Its `MemberPane` uses
+the same drawing code for a live desktop roster and a browser snapshot.
+Desktop keeps the pane cached by the member controller's entity ID. The pane
+observes the controller. Its own notifications must not notify the parent
+window again because that window already invalidates the controller.
+The browser draws directly from the current snapshot and scopes the scroll
+position to the conversation and the host's ID space.
 The pane draws the visible range of a borrowed channel roster in a GPUI
 `UniformList`. When the host knows our nickname, our row comes first.
 A private conversation shows the peer and, when known and distinct, ourselves.
