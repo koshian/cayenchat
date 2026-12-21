@@ -16,6 +16,9 @@ use irc_proto::mode::{ChannelMode, Mode};
 
 /// Most ranks kept of one `PREFIX`; a server cannot grow the table.
 const MAX_RANKS: usize = 16;
+/// Most `MODE` arguments read from one line: the protocol's 15 parameters
+/// less the channel and the mode string.
+const MAX_MODE_ARGUMENTS: usize = 13;
 /// The ranks assumed until the server sends `PREFIX`, highest first: what
 /// NAMES shows on common servers.
 const DEFAULT_RANKS: [(char, char); 5] =
@@ -356,9 +359,13 @@ impl Isupport {
     /// The changes of a `MODE` line with each argument paired once, by sign,
     /// `CHANMODES` and `PREFIX`; the parser's own pairing is not trusted (a
     /// `-l` takes none). `None` when the line cannot be understood: an
-    /// unknown letter, a missing or a surplus argument, or no sign.
+    /// unknown letter, a missing or a surplus argument, no sign, or more than
+    /// [`MAX_MODE_ARGUMENTS`], so one line cannot fill the log with changes.
     pub(crate) fn mode_changes(&self, modes: &[Mode<ChannelMode>]) -> Option<Vec<ModeChange>> {
         let mut arguments = modes.iter().filter_map(Mode::arg);
+        if arguments.clone().count() > MAX_MODE_ARGUMENTS {
+            return None;
+        }
         let mut changes = Vec::new();
         for mode in modes {
             let (granted, mode) = match mode {

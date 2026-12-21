@@ -1586,7 +1586,8 @@ fn names_key(word: &str) -> bool {
 /// key's own argument cannot be trusted.
 ///
 /// Parameters are split at spaces first: the parser keeps the rest of a line
-/// with many spaces together, which would carry a key inside one parameter,
+/// with many spaces together (of a `324`, not of a `MODE`), and a `:`
+/// parameter may hold spaces; either could carry a key inside one parameter,
 /// even inside the mode string.
 fn hide_key_words<'a>(
     params: impl IntoIterator<Item = &'a String>,

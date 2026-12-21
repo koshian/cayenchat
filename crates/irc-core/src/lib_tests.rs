@@ -7791,6 +7791,15 @@ fn privilege_changes_pair_arguments_with_their_modes() {
 }
 
 #[test]
+fn a_long_mode_line_yields_no_privilege_changes() {
+    let line = |count: usize| format!("MODE #c +{}{}", "o".repeat(count), " a".repeat(count));
+    assert_eq!(privileges_of(&line(13)).len(), 13);
+    assert_eq!(privileges_of(&line(14)), Vec::<String>::new());
+    // About the longest line the codec accepts.
+    assert_eq!(privileges_of(&line(5000)), Vec::<String>::new());
+}
+
+#[test]
 fn privilege_changes_are_dropped_when_pairing_is_uncertain() {
     // Unknown letters have an unknown argument count.
     assert_eq!(
