@@ -322,8 +322,8 @@ desktop UI.
 ### Browser screen (#1386)
 
 Desktop `ChatWindow::render_chat` and `webui::WebSession::render` supply member
-data, a frame for host listeners and backgrounds, and the remaining panes to
-`panes::screen::ChatScreen`. It builds the member pane and lays out the columns,
+and tree data, frames for host listeners and backgrounds, and the remaining panes to
+`panes::screen::ChatScreen`. It builds both side panes and lays out the columns,
 the panes within them and the two shared splitters. The host chooses the size limits
 and handles resize callbacks. Desktop also supplies its combined log and
 persists its layout. The web session owns snapshot application, connection
@@ -377,7 +377,13 @@ pass a `DisplayTree` to `panes::tree::visible_rows`, which keeps the selected
 channel under a folded heading and counts its position before folding.
 `tree::sync` anchors the virtual list by row kind and ID, independent of
 server position. The browser resets the anchor when the ID scope changes.
-The hosts still supply row content, click actions and the list containers.
+`panes::tree::ChannelTreePane` builds the virtual list and the server and
+conversation rows. It binds clicks to the displayed conversation ID.
+Desktop supplies a cached source with group editing, drag targets, menus
+and a scrollbar. The browser supplies the same `Rc<ChatState>`, ID scope and
+selection as the member list, plus a selection callback. It draws the new
+data in the same frame as the rest of the snapshot. Neither common pane
+has a reference to the window or session.
 
 Desktop and WebUI use `ui-common::log_list::LogList` to reconcile virtual
 rows by sequence and keep their measured heights. A new browser log starts

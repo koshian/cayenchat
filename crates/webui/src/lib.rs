@@ -10,12 +10,12 @@ use cayenchat_panes::log::{
     styled_log_text,
 };
 use cayenchat_panes::members::{MemberSource, Participants, conversation_participants};
-use cayenchat_panes::screen::{ChatScreen, Layout, side_pane};
+use cayenchat_panes::screen::{ChatScreen, Layout};
 use cayenchat_panes::tree::{self, TreeKey};
 use cayenchat_ui_common::log_list::LogList;
 use gpui::{
-    AnyElement, Context, Div, IntoElement, ParentElement, Render, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled, Window, div, list, prelude::*, px, rgb,
+    Context, Div, IntoElement, ParentElement, Render, SharedString, Styled, Window, div, list,
+    prelude::*, px, rgb,
 };
 use std::rc::Rc;
 
@@ -50,7 +50,7 @@ pub struct WebSession {
     /// The live update stream is connected (it reconnects by itself).
     live: bool,
     log: LogList,
-    tree: LogList<TreeKey>,
+    tree: Option<gpui::Entity<WebTree>>,
     /// The dragged sizes of the right column and of the member list in it.
     right_width: Option<f32>,
     members_height: Option<f32>,
@@ -148,7 +148,7 @@ impl WebSession {
             load_error: false,
             live: true,
             log: LogList::new_top(),
-            tree: LogList::new_top(),
+            tree: None,
             right_width: None,
             members_height: None,
         };
@@ -247,20 +247,9 @@ impl WebSession {
             self.log = conversation_log(lines);
         }
         if !same_scope {
-            self.tree = LogList::new_top();
+            self.tree = None;
             self.requested = None;
         }
-        let display = DisplayTree {
-            servers: next.server_channels(),
-            ..Default::default()
-        };
-        let rows = tree::visible_rows(
-            &display,
-            selected.map_or(Selection::None, Selection::Channel),
-            false,
-            |_, _| Default::default(),
-        );
-        tree::sync(&mut self.tree, &rows);
         self.chat = next;
         self.id_space = snapshot.id_space;
         self.selected_conversation = selected;
@@ -271,22 +260,27 @@ impl WebSession {
         self.request_selected();
     }
 
-    fn network_name(&self, id: NetworkId) -> &str {
-        self.chat
-            .networks()
-            .iter()
-            .find(|network| network.id == id)
-            .map_or("Network", |network| network.name.as_str())
-    }
-
-    fn status_text(&self, id: NetworkId) -> &'static str {
-        match self.chat.status(id) {
-            Some(ConnectionStatus::Connecting) => "Connecting",
-            Some(ConnectionStatus::SigningIn) => "Signing in",
-            Some(ConnectionStatus::Online) => "Connected",
-            Some(ConnectionStatus::Disconnected(_)) => "Disconnected",
-            None => "Unavailable",
-        }
+    fn tree_source(
+        &mut self,
+        data: &WebSelection,
+        cx: &mut Context<Self>,
+    ) -> gpui::Entity<WebTree> {
+        let source = self.tree.get_or_insert_with(|| {
+            let session = cx.weak_entity();
+            cx.new(|_| WebTree {
+                data: WebSelection::default(),
+                tree: LogList::new_top(),
+                select: Rc::new(move |id, scope, cx| {
+                    let _ = session.update(cx, |this, cx| {
+                        if this.id_space == scope && this.select_conversation(id) {
+                            cx.notify();
+                        }
+                    });
+                }),
+            })
+        });
+        source.update(cx, |source, _| source.update_selection(data));
+        source.clone()
     }
 
     /// The selected conversation's server, name, connection status and topic,
@@ -303,12 +297,12 @@ impl WebSession {
             |conversation| {
                 format!(
                     "{} / {}",
-                    display::shown_line(self.network_name(conversation.network), Some(1024)),
+                    display::shown_line(network_name(&self.chat, conversation.network), Some(1024)),
                     display::shown_line(&conversation.name, Some(1024))
                 )
             },
         );
-        let status = network.map_or("Unavailable", |id| self.status_text(id));
+        let status = network.map_or("Unavailable", |id| status_text(&self.chat, id));
         let topic = selected
             .filter(|conversation| !conversation.topic.is_empty())
             .map(|conversation| {
@@ -419,73 +413,114 @@ impl WebSession {
             .child("Read-only: messages cannot be sent from this page.")
     }
 
-    fn member_source(&self) -> WebMembers {
-        WebMembers {
+    fn screen_selection(&self) -> WebSelection {
+        WebSelection {
             chat: self.chat.clone(),
             selected: self.selected_conversation,
             scope: self.id_space.clone(),
         }
     }
+}
 
-    fn tree_pane(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        // GPUI keeps presses by element ID path. Scope the whole tree so a
-        // release on a row after a restart cannot complete an earlier press.
-        side_pane(SharedString::from(format!("tree-{}", self.id_space)))
-            .debug_selector(|| "pane-tree".into())
-            .child(list(self.tree.state.clone(), cx.processor(Self::tree_row)).size_full())
-    }
+fn network_name(chat: &ChatState, id: NetworkId) -> &str {
+    chat.networks()
+        .iter()
+        .find(|network| network.id == id)
+        .map_or("Network", |network| network.name.as_str())
+}
 
-    fn tree_row(&mut self, index: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        match self.tree.key_at(index) {
-            Some(TreeKey::Server(id)) => {
-                let network = NetworkId(id);
-                tree::server_row(network)
-                    .flex_col()
-                    .child(tree::server_name(display::shown_line(
-                        self.network_name(network),
-                        Some(1024),
-                    )))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(self.status_text(network)),
-                    )
-                    .into_any_element()
-            }
-            Some(TreeKey::Channel(id)) => {
-                let id = ConversationId(id);
-                let Some(conversation) = self.chat.conversation(id) else {
-                    return div().into_any_element();
-                };
-                let selected = self.selected_conversation == Some(id);
-                let scope = self.id_space.clone();
-                tree::channel_row(id, false, selected.then(|| rgb(SELECTED)))
-                    .child(tree::channel_name(&conversation.name, false, Some(1024)))
-                    // Between a snapshot and the next frame GPUI still
-                    // dispatches to this listener; ignore it once the
-                    // host's ID space has changed.
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.id_space == scope && this.select_conversation(id) {
-                            cx.notify();
-                        }
-                    }))
-                    .into_any_element()
-            }
-            Some(TreeKey::Group(_) | TreeKey::NewGroup) | None => div().into_any_element(),
-        }
+fn status_text(chat: &ChatState, id: NetworkId) -> &'static str {
+    match chat.status(id) {
+        Some(ConnectionStatus::Connecting) => "Connecting",
+        Some(ConnectionStatus::SigningIn) => "Signing in",
+        Some(ConnectionStatus::Online) => "Connected",
+        Some(ConnectionStatus::Disconnected(_)) => "Disconnected",
+        None => "Unavailable",
     }
 }
 
-#[derive(Clone)]
-struct WebMembers {
+type SelectChannel = Rc<dyn Fn(ConversationId, &str, &mut gpui::App)>;
+
+struct WebTree {
+    data: WebSelection,
+    tree: LogList<TreeKey>,
+    select: SelectChannel,
+}
+
+impl WebTree {
+    fn update_selection(&mut self, data: &WebSelection) {
+        if !Rc::ptr_eq(&self.data.chat, &data.chat) {
+            let display = DisplayTree {
+                servers: data.chat.server_channels(),
+                ..Default::default()
+            };
+            let rows = tree::visible_rows(
+                &display,
+                data.selected.map_or(Selection::None, Selection::Channel),
+                false,
+                |_, _| Default::default(),
+            );
+            tree::sync(&mut self.tree, &rows);
+        }
+        self.data = data.clone();
+    }
+}
+
+impl tree::TreeSource for WebTree {
+    fn tree(&self) -> &LogList<TreeKey> {
+        &self.tree
+    }
+    fn scope(&self) -> &str {
+        &self.data.scope
+    }
+    fn name_limit(&self) -> Option<usize> {
+        Some(1024)
+    }
+
+    fn item(&self, index: usize, _: &mut Context<Self>) -> Option<tree::Item<'_>> {
+        match self.tree.key_at(index)? {
+            TreeKey::Server(id) => {
+                let id = NetworkId(id);
+                Some(tree::Item::Server {
+                    id,
+                    label: network_name(&self.data.chat, id),
+                    status: Some((status_text(&self.data.chat, id), rgb(MUTED))),
+                })
+            }
+            TreeKey::Channel(id) => {
+                let id = ConversationId(id);
+                Some(tree::Item::Channel {
+                    id,
+                    name: &self.data.chat.conversation(id)?.name,
+                    unread: false,
+                    dragging: false,
+                    selection: (self.data.selected == Some(id)).then(|| rgb(SELECTED)),
+                })
+            }
+            TreeKey::Group(_) | TreeKey::NewGroup => None,
+        }
+    }
+
+    fn on_channel(
+        &self,
+        id: ConversationId,
+        _: &Context<Self>,
+    ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static {
+        // A new snapshot may already have arrived before the next frame.
+        let scope = self.data.scope.clone();
+        let select = self.select.clone();
+        move |_, _, cx| select(id, &scope, cx)
+    }
+}
+
+#[derive(Clone, Default)]
+struct WebSelection {
     chat: Rc<ChatState>,
     selected: Option<ConversationId>,
     scope: String,
 }
 
-impl MemberSource for WebMembers {
+impl MemberSource for WebSelection {
     fn id(&self) -> gpui::ElementId {
         let id = self.selected.map_or(0, |id| id.0);
         SharedString::from(format!("members-{}-{id}", self.scope)).into()
@@ -501,7 +536,7 @@ impl MemberSource for WebMembers {
     }
 }
 
-impl WebMembers {
+impl WebSelection {
     fn members(&self) -> Participants<'_> {
         self.selected
             .filter(|id| !details_unavailable(&self.chat, *id))
@@ -522,6 +557,8 @@ impl Render for WebSession {
             Some(height),
             PANE_HEIGHT_MIN,
         );
+        let data = self.screen_selection();
+        let tree = self.tree_source(&data, cx);
         ChatScreen {
             left: div().child(self.header(height / 3.)),
             right: div(),
@@ -529,8 +566,9 @@ impl Render for WebSession {
             input: self.input_pane().into_any_element(),
             combined: None,
             member_frame: div(),
-            members: self.member_source(),
-            tree: self.tree_pane(cx),
+            members: data,
+            tree_frame: div(),
+            tree,
         }
         .draw(
             layout,
@@ -719,7 +757,10 @@ mod tests {
         ));
         assert_eq!(chat.selected_conversation, Some(ALPHA));
         assert!(details_unavailable(&chat.chat, ALPHA));
-        assert_eq!(chat.member_source().members().heading("Members"), "Members");
+        assert_eq!(
+            chat.screen_selection().members().heading("Members"),
+            "Members"
+        );
     }
 
     #[test]

@@ -105,8 +105,8 @@ fn the_snapshot_fills_four_panes_and_selection_stays_in_the_browser(cx: &mut Tes
 
     chat.read_with(cx, |chat, _| {
         assert_eq!(chat.selected_conversation, Some(ALPHA));
-        assert_eq!(chat.network_name(NetworkId(7)), "Example");
-        assert_eq!(chat.status_text(NetworkId(7)), "Connected");
+        assert_eq!(network_name(&chat.chat, NetworkId(7)), "Example");
+        assert_eq!(status_text(&chat.chat, NetworkId(7)), "Connected");
         assert_eq!(
             displayed_line(&lines_of(&chat.chat, ALPHA)[0]),
             ("alice: ".into(), "alpha log".into())
@@ -201,11 +201,12 @@ fn the_virtual_tree_follows_a_channel_only_in_its_id_scope(cx: &mut TestAppConte
     bounds(cx, "conversation-1");
     assert!(cx.debug_bounds("conversation-500").is_none());
     chat.update(cx, |chat, cx| {
-        assert_eq!(chat.tree.state.item_count(), 501);
+        let tree = &chat.tree.as_ref().unwrap().read(cx).tree;
+        assert_eq!(tree.state.item_count(), 501);
         // A server and a conversation can have the same number.
-        assert!(matches!(chat.tree.key_at(0), Some(TreeKey::Server(7))));
-        assert!(matches!(chat.tree.key_at(7), Some(TreeKey::Channel(7))));
-        chat.tree.state.scroll_to(ListOffset {
+        assert!(matches!(tree.key_at(0), Some(TreeKey::Server(7))));
+        assert!(matches!(tree.key_at(7), Some(TreeKey::Channel(7))));
+        tree.state.scroll_to(ListOffset {
             item_ix: 200,
             offset_in_item: px(0.),
         });
@@ -283,7 +284,7 @@ fn a_private_conversation_shows_the_known_peer(cx: &mut TestAppContext) {
     let (chat, cx) = cx.add_window_view(|_, _| WebSession::from_json(&body));
     chat.update(cx, |chat, cx| {
         assert!(chat.select_conversation(id));
-        let source = chat.member_source();
+        let source = chat.screen_selection();
         assert_eq!(source.members().get(0).unwrap().nickname, "Bob");
         assert_eq!(source.members().heading("Members"), "Members");
         cx.notify();
@@ -320,7 +321,10 @@ fn members_that_were_not_sent_are_not_counted_as_none(cx: &mut TestAppContext) {
         });
         cx.run_until_parked();
         chat.read_with(cx, |chat, _| {
-            assert_eq!(chat.member_source().members().heading("Members"), heading)
+            assert_eq!(
+                chat.screen_selection().members().heading("Members"),
+                heading
+            )
         });
     }
 }
@@ -492,7 +496,7 @@ fn live_reordering_moves_rows_without_changing_the_selected_conversation(cx: &mu
     chat.read_with(cx, |chat, _| {
         assert_eq!(chat.selected_conversation, Some(BETA));
         assert_eq!(
-            chat.member_source().members().get(0).unwrap().nickname,
+            chat.screen_selection().members().get(0).unwrap().nickname,
             "bob"
         );
         assert_eq!(lines_of(&chat.chat, BETA)[0].text, "beta log");
