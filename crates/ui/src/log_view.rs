@@ -3,11 +3,11 @@
 //!
 //! Each owns what only its log needs: the scroll positions, the rows, the
 //! text selection, the hover and the jump emphasis. A change of that state
-//! redraws that log alone. [`ChannelLog`] borrows messages directly from the
-//! shared [`AppState`]. It reads [`ChatWindow`] once per draw for settings
-//! and search highlights. Its row renderers share the preview and
+//! redraws that log alone. Both logs borrow messages directly from the
+//! shared [`AppState`]. They read [`ChatWindow`] once per draw for settings
+//! and search highlights. Channel row renderers share the preview and
 //! avatar caches with the host and emit events for loads and user actions.
-//! The host resolves the channel log's appearance and wallpaper once per draw
+//! The host resolves each log's appearance and wallpaper once per draw
 //! ([`LogStyle`]); its rows do not read them from the window.
 //!
 //! The window is notified for much that no log shows (menus, member selection,
@@ -1264,19 +1264,31 @@ impl ChannelLog {
     }
 }
 
-pub(crate) struct DesktopLog(pub Entity<ChannelLog>);
+pub(crate) enum DesktopLog {
+    Channel(Entity<ChannelLog>),
+    Combined(Entity<CombinedLog>),
+}
 
 impl LogSource for DesktopLog {
     fn cache_key(&self) -> Option<gpui::EntityId> {
-        Some(self.0.entity_id())
+        Some(match self {
+            Self::Channel(log) => log.entity_id(),
+            Self::Combined(log) => log.entity_id(),
+        })
     }
 
     fn observe(&self, cx: &mut Context<LogPane<Self>>) -> Option<gpui::Subscription> {
-        Some(cx.observe(&self.0, |_, _, cx| cx.notify()))
+        Some(match self {
+            Self::Channel(log) => cx.observe(log, |_, _, cx| cx.notify()),
+            Self::Combined(log) => cx.observe(log, |_, _, cx| cx.notify()),
+        })
     }
 
     fn prepare(&self, window: &mut Window, cx: &mut App) -> Option<LogRows> {
-        self.0.update(cx, |log, cx| log.prepare(window, cx))
+        match self {
+            Self::Channel(log) => log.update(cx, |log, cx| log.prepare(window, cx)),
+            Self::Combined(log) => log.update(cx, |log, cx| log.prepare(cx)),
+        }
     }
 }
 
@@ -1365,6 +1377,20 @@ impl ChannelLog {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CombinedTarget {
+    Message(ConversationId, u64),
+    Server(NetworkId),
+}
+
+impl EventEmitter<CombinedTarget> for CombinedLog {}
+
+struct CombinedDraw {
+    state: Entity<AppState>,
+    labels: HashMap<NetworkId, String>,
+    style: LogStyle,
+}
+
 /// The newest lines of every conversation but the selected one.
 pub(crate) struct CombinedLog {
     chat: WeakEntity<ChatWindow>,
@@ -1428,68 +1454,120 @@ impl CombinedLog {
         self.rows = rows.into_iter().map(|(_, row)| row).collect();
     }
 
-    fn row(&mut self, row: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let (Some(chat), Some(&line)) = (self.chat.upgrade(), self.rows.get(row)) else {
-            return div().into_any_element();
-        };
-        chat.update(cx, |chat, cx| {
-            let theme = theme::current(cx);
-            let mut style = LogStyle::new(&chat.appearance, theme);
-            // The picture shows through the rows at the pane's opacities.
-            style.slice = chat
-                .wallpapers
-                .combined_log
-                .slice(combined_layers(&chat.appearance, &theme));
-            match line {
-                CombinedRow::Line(id, index) => {
-                    combined_message_row(chat, row, id, index, &style, cx)
-                }
-                CombinedRow::System(index) => combined_system_row(chat, row, index, &style, cx),
-            }
-        })
-    }
-}
-
-impl Render for CombinedLog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(chat) = self.chat.upgrade() else {
-            return div().into_any_element();
-        };
+    fn prepare(&mut self, cx: &mut Context<Self>) -> Option<LogRows> {
+        let chat = self.chat.upgrade()?;
         let theme = theme::current(cx);
         #[cfg(test)]
         {
             self.renders += 1;
+            chat.update(cx, |chat, _| chat.pane_renders += 1);
         }
-        let (data, slice) = chat.update(cx, |chat, cx| {
-            #[cfg(test)]
-            {
-                chat.pane_renders += 1;
-            }
-            (
-                CombinedData::of(chat, chat.state.read(cx)),
-                chat.wallpapers
-                    .combined_log
-                    .slice(combined_layers(&chat.appearance, &theme)),
-            )
-        });
-        self.drawn = Some(data);
+        let chat = chat.read(cx);
+        let state = chat.state.read(cx);
+        self.drawn = Some(CombinedData::of(chat, state));
+        let mut style = LogStyle::new(&chat.appearance, theme);
+        style.slice = chat
+            .wallpapers
+            .combined_log
+            .slice(combined_layers(&chat.appearance, &theme));
+        let draw = CombinedDraw {
+            state: chat.state.clone(),
+            labels: state
+                .networks()
+                .iter()
+                .map(|n| (n.id, chat.network_label(n)))
+                .collect(),
+            style,
+        };
         let filler = log_tail_filler(
             self.list.unfilled_from(),
             theme.panes.combined_log,
-            slice.as_ref(),
+            draw.style.slice.as_ref(),
             |log: &Self| Some(&log.list),
             cx,
         );
-        div()
-            .relative()
-            .size_full()
-            .child(list(self.list.state.clone(), cx.processor(Self::row)).size_full())
-            .children(filler)
-            .child(log_scrollbar(
-                "scrollbar-sub",
-                scrollbar::scrollbar("scrollbar-sub", &self.list.state, theme.text_muted),
-            ))
-            .into_any_element()
+        let mut rows = LogRows::new(
+            self.list.state.clone(),
+            cx.processor(move |log, row, _, cx| {
+                log.row(&draw, row, cx)
+                    .unwrap_or_else(|| div().into_any_element())
+            }),
+        );
+        if let Some(filler) = filler {
+            rows.overlay(filler);
+        }
+        rows.overlay(log_scrollbar(
+            "scrollbar-sub",
+            scrollbar::scrollbar("scrollbar-sub", &self.list.state, theme.text_muted),
+        ));
+        Some(rows)
+    }
+
+    fn row(&self, draw: &CombinedDraw, row: usize, cx: &Context<Self>) -> Option<AnyElement> {
+        let state = draw.state.read(cx);
+        let style = &draw.style;
+        let label = |id| draw.labels.get(&id).map_or("", String::as_str);
+        let (message, target, text) = match *self.rows.get(row)? {
+            CombinedRow::Line(id, index) => {
+                let conversation = state.conversation(id)?;
+                let message = conversation.messages.get(index)?;
+                let text = combined_message_text(
+                    &conversation.name,
+                    label(conversation.network),
+                    message,
+                    style,
+                );
+                (message, CombinedTarget::Message(id, message.sequence), text)
+            }
+            CombinedRow::System(index) => {
+                let (id, message) = state.system_messages().get(index)?;
+                let prefix = format!("[{}] ", label(*id));
+                let text = styled_log_text(
+                    &prefix,
+                    &message.text,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    false,
+                    None,
+                    &style.colors,
+                );
+                (
+                    message,
+                    CombinedTarget::Server(*id),
+                    div().text_color(style.colors.event).child(text),
+                )
+            }
+        };
+        // A history insertion or trim can move a line before the next sync.
+        if self.list.key_at(row)? != combined_key(message) {
+            return None;
+        }
+        Some(
+            div()
+                .id(("sub-message", row))
+                .w_full()
+                .flex()
+                .items_start()
+                .gap_1()
+                .py(px(1.))
+                .map(|d| style.combined_row(d, row))
+                .cursor_pointer()
+                .hover(|d| d.bg(style.theme.hover))
+                .child(style.time.draw(message.time))
+                .child(
+                    text.debug_selector(move || format!("sub-text-{row}"))
+                        .flex_1()
+                        .min_w_0(),
+                )
+                .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                    if event.click_count() == 2 {
+                        cx.emit(target);
+                    }
+                }))
+                .into_any_element(),
+        )
     }
 }
 
@@ -1503,41 +1581,15 @@ fn combined_layers(appearance: &Appearance, theme: &Theme) -> channel_look::Laye
     .1
 }
 
-fn combined_message_row(
-    chat: &ChatWindow,
-    row: usize,
-    id: ConversationId,
-    index: usize,
-    style: &LogStyle,
-    cx: &mut Context<ChatWindow>,
-) -> AnyElement {
-    let theme = theme::current(cx);
-    let Some(conversation) = chat.state.read(cx).conversation(id) else {
-        return div().into_any_element();
-    };
-    let Some(message) = conversation.messages.get(index) else {
-        return div().into_any_element();
-    };
-    let sequence = message.sequence;
-    let network = chat
-        .state
-        .read(cx)
-        .networks()
-        .iter()
-        .find(|network| network.id == conversation.network)
-        .map(|network| chat.network_label(network))
-        .unwrap_or_default();
+fn combined_message_text(name: &str, network: &str, message: &Message, style: &LogStyle) -> Div {
     // Same flow as the channel log's default layout: channel, network and
     // nickname lead the text, so wrapped lines return to the text column.
     let prefix = if message.activity {
-        format!(
-            "{} [{network}] ",
-            display::neutralize_bidi(&conversation.name)
-        )
+        format!("{} [{network}] ", display::neutralize_bidi(name))
     } else {
         format!(
             "{} [{network}] {}",
-            display::neutralize_bidi(&conversation.name),
+            display::neutralize_bidi(name),
             sender_prefix(&message.sender, message.action)
         )
     };
@@ -1578,116 +1630,11 @@ fn combined_message_row(
         )
     });
     div()
-        .id(("sub-message", row))
-        .w_full()
-        .flex()
-        .items_start()
-        .gap_1()
-        .py(px(1.))
-        .map(|d| style.combined_row(d, row))
-        .cursor_pointer()
-        .hover(|d| d.bg(theme.hover))
-        .child(style.time.draw(message.time))
-        .child(
-            div()
-                .debug_selector(move || format!("sub-text-{row}"))
-                .flex_1()
-                .min_w_0()
-                .when(message.activity, |d| d.text_color(style.colors.event))
-                .when(message.alert, |d| d.text_color(theme.warning))
-                .when(message.notice, |d| d.text_color(style.colors.notice))
-                .child(styled)
-                .children(icons),
-        )
-        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-            // A single click is too easy to hit while reading the combined log.
-            if event.click_count() == 2 {
-                this.dispatch(Command::SelectChannel(id), window, cx);
-                // The line is found by its sequence, not by the row's
-                // index, which may have moved since this row was drawn.
-                if this
-                    .state
-                    .read(cx)
-                    .selected_channel()
-                    .map(|channel| channel.id)
-                    == Some(id)
-                    && this
-                        .state
-                        .read(cx)
-                        .conversation(id)
-                        .is_some_and(|conversation| {
-                            conversation
-                                .messages
-                                .binary_search_by_key(&sequence, |message| message.sequence)
-                                .is_ok()
-                        })
-                {
-                    this.reveal_message(id, sequence, cx);
-                }
-            }
-        }))
-        .into_any_element()
-}
-
-/// A system line (CTCP) in the combined log: `[network] text` in the
-/// system message color; a double-click opens the server log.
-fn combined_system_row(
-    chat: &ChatWindow,
-    row: usize,
-    index: usize,
-    style: &LogStyle,
-    cx: &mut Context<ChatWindow>,
-) -> AnyElement {
-    let theme = theme::current(cx);
-    let Some((network_id, message)) = chat.state.read(cx).system_messages().get(index) else {
-        return div().into_any_element();
-    };
-    let network_id = *network_id;
-    let network = chat
-        .state
-        .read(cx)
-        .networks()
-        .iter()
-        .find(|network| network.id == network_id)
-        .map(|network| chat.network_label(network))
-        .unwrap_or_default();
-    let prefix = format!("[{network}] ");
-    let styled = styled_log_text(
-        &prefix,
-        &message.text,
-        &[],
-        &[],
-        &[],
-        &[],
-        false,
-        None,
-        &style.colors,
-    );
-    div()
-        .id(("sub-message", row))
-        .w_full()
-        .flex()
-        .items_start()
-        .gap_1()
-        .py(px(1.))
-        .map(|d| style.combined_row(d, row))
-        .cursor_pointer()
-        .hover(|d| d.bg(theme.hover))
-        .child(style.time.draw(message.time))
-        .child(
-            div()
-                .debug_selector(move || format!("sub-text-{row}"))
-                .flex_1()
-                .min_w_0()
-                .text_color(style.colors.event)
-                .child(styled),
-        )
-        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-            if event.click_count() == 2 {
-                this.dispatch(Command::SelectServer(network_id), window, cx);
-            }
-        }))
-        .into_any_element()
+        .when(message.activity, |d| d.text_color(style.colors.event))
+        .when(message.alert, |d| d.text_color(style.theme.warning))
+        .when(message.notice, |d| d.text_color(style.colors.notice))
+        .child(styled)
+        .children(icons)
 }
 
 /// On a translucent log pane the rows paint themselves and the pane paints

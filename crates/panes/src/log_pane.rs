@@ -73,6 +73,8 @@ pub struct LogFrame {
 
 pub trait LogSource: Sized + 'static {
     fn prepare(&self, window: &mut Window, cx: &mut App) -> Option<LogRows>;
+    /// A cached pane keeps the original source for the lifetime of the key.
+    /// Return a key only for a live source that notifies the pane of changes.
     fn cache_key(&self) -> Option<gpui::EntityId> {
         None
     }

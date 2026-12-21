@@ -326,7 +326,8 @@ features and frames for host listeners and backgrounds to
 `panes::screen::ChatScreen`. It builds the conversation log, input, member
 list and tree, then lays out the columns,
 the panes within them and the two shared splitters. The host chooses the size limits
-and handles resize callbacks. Desktop also supplies its combined log and
+and handles resize callbacks. Desktop also supplies a source for the optional
+second `LogPane` (the combined log), a handle for resizing the logs, and
 persists its layout. The web session owns snapshot application, connection
 notices and local interaction state. Its layout stays in memory. The tree's
 element ID includes the session's ID scope so a press cannot cross a restart.
@@ -414,8 +415,8 @@ lists each server with its status and then its conversations (the host's
 channel groups are not in the snapshot), and the pane boundaries are
 `ui-common::splitter`. The member list is a virtual list of all members, under
 their count; a conversation whose details were not sent gets no count, so it
-does not read as having no members. The desktop controllers and optional
-combined log stay in `ui`, which depends on GPUI Kit and cannot be
+does not read as having no members. The desktop controllers, including the
+combined log's merge and row formatting, stay in `ui`, which depends on GPUI Kit and cannot be
 built for wasm32.
 
 The selected conversation, scroll positions and pane sizes live only in the
@@ -1177,7 +1178,7 @@ caret. A field that lost focus accepts late commits and ignores late
 preedit draws. XIM retains the target and protocol state without copying
 the draft.
 The two logs have independent state (#1507, `ui` `log_view.rs`).
-The common cached `LogPane` observes the desktop channel log controller.
+Each cached `LogPane` observes its own desktop controller.
 `ChannelLog` keeps the scroll positions, the text selection, the URL hover, the
 jump emphasis and the row caches, `CombinedLog` its list and rows. A change of
 that state (a selection drag, a hover, the emphasis fading, a finished preview,
@@ -1189,13 +1190,16 @@ search highlights and avatar preferences from the window. The search bar
 shares its compiled query and reveal target. Each virtual row computes only
 its own matches. The channel log owns the bounded `ReceivedTranslations`
 and reads results by conversation and sequence. The window coordinates
-translation settings, requests and cancellation. The combined log still
-gets its messages through the window.
+translation settings, requests and cancellation. The combined log borrows
+conversation and system lines directly from the same state. It checks the
+row key before displaying a line. Double clicks report the server or the
+conversation and sequence to the window, which handles navigation.
 The window resolves the channel log's appearance (the channel's own colors
 over the theme, fonts, row options) and its wallpaper once per draw of the log
 (`channel_log_style`); the rows, the background and the filler below a short
-log share that one `LogStyle`, and no row reads them from the window. The
-combined log still builds its style per row.
+log share that one `LogStyle`, and no row reads them from the window.
+`CombinedDraw` likewise resolves style, wallpaper and network labels once
+per draw of the combined log.
 The channel log prepares inputs for one visible row at a time. A list callback
 checks its selection, log revision and leading status row before borrowing a
 message and its predecessor from `ChatState`. Server logs stay local and use

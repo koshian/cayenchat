@@ -1551,6 +1551,32 @@ impl ChatWindow {
             },
         )
         .detach();
+        cx.subscribe_in(&this.combined_log, window, |this, _, target, window, cx| {
+            match *target {
+                log_view::CombinedTarget::Server(id) => {
+                    this.dispatch(Command::SelectServer(id), window, cx)
+                }
+                log_view::CombinedTarget::Message(id, sequence) => {
+                    this.dispatch(Command::SelectChannel(id), window, cx);
+                    // Resolve the drawn line by sequence even if history moved it.
+                    if this
+                        .state
+                        .read(cx)
+                        .selected_channel()
+                        .is_some_and(|channel| {
+                            channel.id == id
+                                && channel
+                                    .messages
+                                    .binary_search_by_key(&sequence, |m| m.sequence)
+                                    .is_ok()
+                        })
+                    {
+                        this.reveal_message(id, sequence, cx);
+                    }
+                }
+            }
+        })
+        .detach();
         cx.subscribe(&this.channel_log, |this, _, _: &avatars::Queued, cx| {
             this.pump_avatars(cx)
         })
@@ -6189,13 +6215,7 @@ impl ChatWindow {
         // and paint until the chat state they show is notified.
         let panes = self
             .panes
-            .get_or_insert_with(|| {
-                ChatPanes::new(
-                    self.combined_log.clone().into(),
-                    self.previews.rows.spinners.clone(),
-                    cx,
-                )
-            })
+            .get_or_insert_with(|| ChatPanes::new(self.previews.rows.spinners.clone(), cx))
             .clone();
         let channel_log = div()
             .id(("channel-log", log_id))
@@ -6264,8 +6284,7 @@ impl ChatWindow {
             .when_some(
                 pane_line_height(appearance.combined_log_line_height),
                 |d, ratio| d.line_height(relative(ratio)),
-            )
-            .child(panes.combined_log.clone().cached(pane_style()));
+            );
 
         let member_frame = div()
             .key_context("MemberList")
@@ -6311,17 +6330,6 @@ impl ChatWindow {
                     cx.notify();
                 }),
             );
-        let mut combined_pane = div()
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .border_t_1()
-            .border_color(border)
-            .child(combined_log)
-            .child(split_handle);
-        combined_pane.style().flex_grow = Some((1. - self.log_split) * 2.);
         let editor = InputPane::Editor {
             input: draft,
             height: px(draft_row_height),
@@ -6414,9 +6422,14 @@ impl ChatWindow {
                 grow: self.log_split * 2.,
                 overlay: Some(panes.preview_spinners.clone().into_any_element()),
             },
-            log: log_view::DesktopLog(self.channel_log.clone()),
+            log: log_view::DesktopLog::Channel(self.channel_log.clone()),
             input: editor,
-            combined: Some(combined_pane),
+            combined: Some(cayenchat_panes::screen::Combined {
+                log: log_view::DesktopLog::Combined(self.combined_log.clone()),
+                surface: combined_log,
+                grow: (1. - self.log_split) * 2.,
+                split_handle: split_handle.into_any_element(),
+            }),
             member_frame,
             members: member_list::DesktopMembers(self.member_list.clone()),
             tree_frame,
@@ -7078,27 +7091,18 @@ impl ChatWindow {
     }
 }
 
-/// The views of the window's panes. GPUI redraws the whole window whenever
-/// the draft input changes; used with [`AnyView::cached`], a pane instead
-/// reuses its previous layout and paint unless it was notified. ChatScreen
-/// manages the cached channel log, member list and tree. The optional
-/// combined log, tree controller and preview overlay live here.
+/// ChatScreen caches the panes. Keep the tree controller and preview
+/// overlay alive across window redraws.
 #[derive(Clone)]
 struct ChatPanes {
-    combined_log: AnyView,
     channel_tree: Entity<tree_view::ChannelTree>,
     preview_spinners: AnyView,
 }
 
 impl ChatPanes {
-    fn new(
-        combined_log: AnyView,
-        spinners: previews::SpinnerSlots,
-        cx: &mut Context<ChatWindow>,
-    ) -> Self {
+    fn new(spinners: previews::SpinnerSlots, cx: &mut Context<ChatWindow>) -> Self {
         let chat = cx.entity();
         Self {
-            combined_log,
             channel_tree: cx.new(|cx| tree_view::ChannelTree::new(&chat, cx)),
             preview_spinners: cx
                 .new(|_| previews::SpinnerOverlay { slots: spinners })
@@ -7164,11 +7168,6 @@ fn row_background(alternate: bool, alt: Rgba, plain: Rgba) -> Option<Rgba> {
     } else {
         (plain.a < 1.).then_some(plain)
     }
-}
-
-/// Layout of a cached pane inside its column.
-fn pane_style() -> StyleRefinement {
-    StyleRefinement::default().flex_1().min_h_0()
 }
 
 /// Colors and fonts shared by log rows, derived from the appearance settings.

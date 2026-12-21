@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Shared chat screen. Hosts provide log, member and tree data, the remaining panes,
-//! size limits and persistence policy.
+//! Shared chat screen. Hosts provide data, capabilities and layout preferences.
 
 use std::ops::RangeInclusive;
 
@@ -81,6 +80,22 @@ fn side_frame(frame: Div, id: impl Into<gpui::ElementId>) -> Stateful<Div> {
         .w_full()
 }
 
+fn log_view<L: LogSource>(source: L, window: &mut Window, cx: &mut App) -> AnyElement {
+    match source.cache_key() {
+        Some(key) => cached_pane(("log", key), window, cx, |cx| LogPane::new(source, cx)),
+        None => LogPane::draw(&source, window, cx).into_any_element(),
+    }
+}
+
+/// An optional second log below the editor. The drag handle straddles the
+/// border, outside the log's clipped surface.
+pub struct Combined<L> {
+    pub log: L,
+    pub surface: Stateful<Div>,
+    pub grow: f32,
+    pub split_handle: AnyElement,
+}
+
 /// Both columns may carry extra host listeners and measurements. The
 /// combined log is optional. Input can be an editor or a read-only notice.
 pub struct ChatScreen<'a, S, T, L> {
@@ -90,7 +105,7 @@ pub struct ChatScreen<'a, S, T, L> {
     pub log_frame: LogFrame,
     pub log: L,
     pub input: InputPane,
-    pub combined: Option<Div>,
+    pub combined: Option<Combined<L>>,
     /// Host focus, key bindings and wallpaper behind the roster.
     pub member_frame: Div,
     pub members: S,
@@ -133,10 +148,21 @@ impl<S: MemberSource, T: TreeSource, L: LogSource> ChatScreen<'_, S, T, L> {
             move |host, height, _, cx| resize_members(host, height, cx),
         );
 
-        let log = match self.log.cache_key() {
-            Some(key) => cached_pane(("log", key), window, cx, |cx| LogPane::new(self.log, cx)),
-            None => LogPane::draw(&self.log, window, cx).into_any_element(),
-        };
+        let log = log_view(self.log, window, cx);
+        let combined = self.combined.map(|combined| {
+            let mut frame = div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .border_t_1()
+                .border_color(border)
+                .child(combined.surface.child(log_view(combined.log, window, cx)))
+                .child(combined.split_handle);
+            frame.style().flex_grow = Some(combined.grow);
+            frame
+        });
         let mut log_frame = div()
             .debug_selector(|| "pane-log".into())
             .flex()
@@ -165,7 +191,7 @@ impl<S: MemberSource, T: TreeSource, L: LogSource> ChatScreen<'_, S, T, L> {
             .children(self.header.map(|h| h.draw(border)))
             .child(log_frame)
             .child(self.input.draw(border))
-            .children(self.combined);
+            .children(combined);
         let members = match self.members.cache_key() {
             Some(key) => cached_pane(("roster", key), window, cx, |cx| {
                 MemberPane::new(self.members, cx)
