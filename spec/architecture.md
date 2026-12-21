@@ -49,6 +49,9 @@ crates gets the identifier of its new crate.
 
 ### Shared presentation state and host boundary (D126)
 
+The [shared chat screen goal for 1.3.0](shared-chat-screen.md) defines the
+release criteria. The sections below describe the current implementation.
+
 `model` owns the protocol-independent values that describe networks,
 conversations, members and retained messages. `app::AppState` owns one `app::ChatState`
 with networks, connection status, conversations, membership and bounded

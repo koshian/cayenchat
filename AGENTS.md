@@ -2,6 +2,8 @@ Reply to the user in Japanese.
 
 Read relevant files under `spec/` before working, and update them when necessary.
 
+For chat UI or stream changes, read [the shared screen goal for 1.3.0](spec/shared-chat-screen.md) before implementation and use its checklist during review.
+
 Do not overwrite or commit unrelated user changes. Keep PR diffs minimal and avoid unnecessary changes outside the task scope.
 
 Create a new worktree under `./.worktrees/` for each task. Do not reuse existing worktrees or branches without permission.
