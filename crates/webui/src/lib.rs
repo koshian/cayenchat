@@ -262,23 +262,6 @@ impl WebSession {
             })
     }
 
-    /// Where the desktop has its input field. Nothing can be typed or sent.
-    fn input_pane(&self) -> impl IntoElement + use<> {
-        div()
-            .debug_selector(|| "pane-input".into())
-            .flex_none()
-            .m_1()
-            .px_2()
-            .py_1()
-            .border_1()
-            .border_color(rgb(LINE))
-            .rounded_md()
-            .text_sm()
-            .text_color(rgb(MUTED))
-            .truncate()
-            .child("Read-only: messages cannot be sent from this page.")
-    }
-
     fn screen_selection(&self) -> WebSelection {
         WebSelection {
             chat: self.chat.clone(),
@@ -462,7 +445,7 @@ impl Render for WebSession {
                 time,
                 colors,
             },
-            input: self.input_pane().into_any_element(),
+            input: cayenchat_panes::input::InputPane::ReadOnly { muted: rgb(MUTED) },
             combined: None,
             member_frame: div(),
             members: data,

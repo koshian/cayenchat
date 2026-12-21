@@ -4,6 +4,7 @@
 
 use std::ops::RangeInclusive;
 
+use crate::input::InputPane;
 use crate::log_pane::{LogFrame, LogPane, LogSource};
 use crate::members::{MemberPane, MemberSource};
 use crate::tree::{ChannelTreePane, TreeSource};
@@ -86,7 +87,7 @@ pub struct ChatScreen<S, T, L> {
     pub right: Div,
     pub log_frame: LogFrame,
     pub log: L,
-    pub input: AnyElement,
+    pub input: InputPane,
     pub combined: Option<Div>,
     /// Host focus, key bindings and wallpaper behind the roster.
     pub member_frame: Div,
@@ -160,7 +161,7 @@ impl<S: MemberSource, T: TreeSource, L: LogSource> ChatScreen<S, T, L> {
             .min_w_0()
             .h_full()
             .child(log_frame)
-            .child(self.input)
+            .child(self.input.draw(border))
             .children(self.combined);
         let members = match self.members.cache_key() {
             Some(key) => cached_pane(("roster", key), window, cx, |cx| {
