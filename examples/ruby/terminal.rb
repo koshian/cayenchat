@@ -22,7 +22,9 @@ class Terminal
       draw
       loop do
         input = IO.select([STDIN], nil, nil, 0)
-        changed = C.check(@h, C.cc_poll(@h, input ? 0 : 40)).positive?
+        status = C.check(@h, C.cc_poll(@h, input ? 0 : 40))
+        @note = C.cc_result(@h) if status == 2 && !@overflow
+        changed = status.positive?
         if input
           char = STDIN.getc
           break if !char || ["\u0003", "\u0004"].include?(char)

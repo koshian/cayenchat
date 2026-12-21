@@ -101,6 +101,11 @@ impl Client {
         Err("Could not synchronize the chat view".into())
     }
 
+    /// Most recent asynchronous error in the batch, for the status line.
+    pub fn take_failure(&mut self) -> Option<&'static str> {
+        self.host.last_failure.take()
+    }
+
     pub fn chat(&self) -> &ChatState {
         &self.chat
     }

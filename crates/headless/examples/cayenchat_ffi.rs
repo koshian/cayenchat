@@ -103,6 +103,10 @@ unsafe extern "C" fn cc_close(handle: *mut Handle) {
 extern "C" fn cc_poll(h: &mut Handle, millis: u32) -> i32 {
     let wait = Duration::from_millis(millis.min(1000).into());
     let result = h.runtime.block_on(h.client.poll(wait));
+    if let Some(failure) = h.client.take_failure() {
+        h.output = safe(failure);
+        return h.result(result.map(|_| 2));
+    }
     h.result(result.map(i32::from))
 }
 

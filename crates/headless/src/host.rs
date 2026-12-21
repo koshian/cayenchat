@@ -78,6 +78,7 @@ struct Host {
     configs: HashMap<NetworkId, ConnectionConfig>,
     logs: ConversationLogs,
     interactive: bool,
+    last_failure: Option<&'static str>,
     notifications: NotificationRules,
     messages: mpsc::Sender<Message>,
 }
@@ -237,6 +238,7 @@ impl Host {
             configs: HashMap::new(),
             logs,
             interactive: false,
+            last_failure: None,
             notifications: NotificationRules::default(),
             messages,
         }
@@ -593,6 +595,9 @@ impl Host {
                 } = &event
                 {
                     self.report_server(network, &format!("could not join {channel}"));
+                    if self.interactive {
+                        self.last_failure = Some("Could not join the channel.");
+                    }
                 }
                 Some(events::translate_roster_event(event))
             }
@@ -612,10 +617,18 @@ impl Host {
                 } => Some(app::Event::Diagnostic(stage_line(Some(elapsed), &message))),
                 DiagnosticEvent::ServerLine(line) => Some(app::Event::ServerNotice(line)),
                 DiagnosticEvent::CtcpLine(line) => Some(app::Event::SystemNotice(line)),
-                // The raw lines are never asked for, and nothing is sent.
-                DiagnosticEvent::Wire { .. }
-                | DiagnosticEvent::SendFailed { .. }
-                | DiagnosticEvent::CommandRejected { .. } => None,
+                // A rejection can be unsolicited. Do not repeat a command or
+                // arbitrary server text in the input area.
+                DiagnosticEvent::CommandRejected { .. } | DiagnosticEvent::SendFailed { .. } => {
+                    if self.interactive {
+                        self.last_failure = Some(match event {
+                            DiagnosticEvent::SendFailed { .. } => "Could not send the line.",
+                            _ => "The server reported a command error.",
+                        });
+                    }
+                    None
+                }
+                DiagnosticEvent::Wire { .. } => None,
             },
             // Avatars and WHOIS are only drawn by the desktop.
             Event::Metadata(_) | Event::Whois(_) => None,

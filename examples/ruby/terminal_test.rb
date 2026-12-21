@@ -55,6 +55,9 @@ Timeout.timeout(25) do
         input.write("\u0015ok\r")
         next_line = peer.each_line.find { |line| line.start_with?("PRIVMSG ") }
         raise "truncated paste sent" unless next_line&.chomp == "PRIVMSG #room ok"
+        peer.write(":irc 417 me :Do not repeat this reason\r\n")
+        feedback = screen_until(out, "The server reported a command error.")
+        raise "server text in status" if feedback.include?("Do not repeat this reason")
         input.write("\u0004")
         raise "missing QUIT" unless peer.each_line.any? { |line| line.start_with?("QUIT") }
         _, status = Process.wait2(pid)

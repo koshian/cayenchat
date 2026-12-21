@@ -91,7 +91,8 @@ ABI can change with the source. Build both from the same revision.
   free that pointer. Missing names, members and lines return NULL.
 - `cc_poll` pumps the host for at most the supplied wait in milliseconds
   (capped at 1,000) before processing a bounded batch. It returns 1 for an
-  update and 0 for a timeout. Continue polling during editing. Shared data
+  update, 2 for an update with an asynchronous error in `cc_result`,
+  and 0 for a timeout. Continue polling during editing. Shared data
   comes from a bounded stream subscription for the selected conversation.
 - `cc_conversation(index)` and `cc_selected` return an ID or 0. IDs last
   for this instance. `cc_name` and `cc_network` take an ID. `cc_flags` bits
