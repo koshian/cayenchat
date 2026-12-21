@@ -4,7 +4,7 @@
 //! work is `cayenchat-runtime`'s, as for the desktop; here there is nobody to
 //! ask and nothing to draw, so what needs a person is only reported.
 
-use std::{collections::HashMap, path::Path, sync::Arc, time::Instant};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 use cayenchat_app::{
     AppState, ConnectionStatus,
@@ -25,6 +25,7 @@ use cayenchat_runtime::{
     logs::{ConversationLogs, LogSource, Notice},
     session::{AfterEnd, BatchEnd},
     stage_line,
+    start::{self, Start},
 };
 use cayenchat_storage::{CredentialStore, Settings};
 use cayenchat_webui_server::{
@@ -352,7 +353,7 @@ impl Host {
             match self.prepare(&profile_id, store) {
                 Ok(config) => {
                     self.configs.insert(network, config);
-                    self.connect(network);
+                    self.connect(network, true);
                 }
                 Err(error) => {
                     self.report_server(network, &format!("not connected: {error}"));
@@ -401,7 +402,7 @@ impl Host {
     }
 
     /// Connects `network` with its configuration, the first time or again.
-    fn connect(&mut self, network: NetworkId) {
+    fn connect(&mut self, network: NetworkId, first: bool) {
         let (Some(config), Some(session)) =
             (self.configs.get(&network), self.sessions.get_mut(&network))
         else {
@@ -409,23 +410,18 @@ impl Host {
         };
         let mut config = config.clone();
         host::resume_history(&mut config, session, &self.state, &self.ids, network);
-        session.server_password_used = config.server_password.is_some();
-        if let Some(connection) = session.irc.take() {
-            let _ = connection.disconnect();
-        }
-        session.lifecycle.connecting();
-        session.connection_starting(&config);
-        session.connection_started = Some(Instant::now());
-        // What the session keeps holds no passwords.
-        let mut kept = config.clone();
-        kept.server_password = None;
-        kept.channel_keys.clear();
-        if let Some(sasl) = kept.sasl.as_mut() {
-            sasl.password.clear();
-        }
-        session.active_config = Some(kept);
-        self.state.connection_starting(network);
-        self.state.set_status(network, ConnectionStatus::Connecting);
+        let kind = if first {
+            Start::Fresh {
+                ids: &mut self.ids,
+                // Reconnects and `/join` take them from `configs`.
+                keep_channel_keys: false,
+            }
+        } else {
+            Start::Reconnect
+        };
+        let saved = self.settings.profile(&session.profile_id);
+        // Nothing here shows the conversations the reset reports.
+        start::begin(session, &mut self.state, network, &mut config, saved, kind);
         self.state
             .append_server_message(network, "Connecting…".into());
         self.report_server(network, "connecting");
@@ -461,15 +457,22 @@ impl Host {
             }
             Err(error) => {
                 self.report_server(network, &format!("could not connect: {error}"));
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    session.ended();
-                }
-                self.apply(network, events::disconnected(disconnect_wording(error)));
-                let retry = self
-                    .sessions
-                    .get_mut(&network)
-                    .and_then(Session::schedule_retry);
-                self.run_lifecycle(network, retry);
+                let Some(session) = self.sessions.get_mut(&network) else {
+                    return;
+                };
+                let failed = start::failed(
+                    session,
+                    &mut self.ids,
+                    &mut self.state,
+                    network,
+                    disconnect_wording(error),
+                    &EventContext {
+                        notifications: &self.notifications,
+                        window_active: self.interactive,
+                    },
+                );
+                self.persist(network, &failed.effects);
+                self.run_lifecycle(network, failed.retry);
             }
         }
     }
@@ -501,7 +504,7 @@ impl Host {
                         );
                     }
                 }
-                lifecycle::Effect::Reconnect => self.connect(network),
+                lifecycle::Effect::Reconnect => self.connect(network, false),
                 lifecycle::Effect::ReportStall => {
                     self.report_server(network, "the server has not answered yet");
                 }
@@ -804,7 +807,7 @@ mod tests {
         let mut host = Host::new(settings, messages);
         let network = NetworkId(1);
         host.configs.insert(network, config);
-        host.connect(network);
+        host.connect(network, true);
         let generation = host.sessions[&network].lifecycle.generation();
         let irc = |events, closed| Message::Irc {
             network,

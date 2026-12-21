@@ -232,6 +232,24 @@ startup profiles, a network's public name, the history a reconnect resumes,
 rosters superseded within a batch and quitting. The WebUI settings start the
 listener through `webui_server::Server::start`.
 
+Both hosts also start connections through `runtime::start` (#1829). With the
+complete configuration a host calls `begin`, then `connection::connect`; on
+success it puts the connection in the session and watches it, on failure it
+calls `failed`, which returns what to log and the retry to run. A reconnect
+first adds `host::resume_history`. `begin` takes which start this is:
+
+- `Fresh` closes what the session had, carries over what the last connection
+  learned, restarts the network's conversations from the configured channels,
+  and keeps the configuration reconnects start from, without passwords
+  (`forget_secrets`). The desktop keeps the channel keys in it: reconnects
+  join with them, and key tracking reads which JOINs sent one. The daemon
+  does not keep them there, since it reconnects from its own configuration.
+- `Reconnect` replaces the connection and starts a new generation, leaving the
+  logs and the kept configuration, which may have changed since the
+  configuration in use was made.
+
+Wording, dialogs, focus and timers stay with the host.
+
 Both packages supply the same browser files to `webui-server`. Only the fixed
 paths for `index.html` at `/` and the wasm-bindgen output under `/pkg/` exist,
 under the same Host/Origin and GET-only rules as the API. Connections for
