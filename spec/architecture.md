@@ -180,7 +180,12 @@ translates IRC connection, roster, message and history events into shared app
 events (with wording supplied by the host), and applies
 IRC conversation identity updates and those events to `AppState`. Hosts that
 highlight IRC messages use `runtime::mentions::find_mentions` with their
-notification rules for both live and historical lines. A host
+notification rules for both live and historical lines.
+`runtime::connection::rebuild_config` checks the current profile before
+reusing credentials. `Session::confirm_key_join` decides when to save or
+forget a channel key. Hosts perform the store operation and call
+`Session::finish_key_write` to check whether the connection may still
+use that result. A host
 passes every resulting `app::Effect` to `logs::ConversationLogs::persist`, which
 alone decides what is written, held for the server's confirmation or dropped,
 and then acts on the effects that concern its frontend. An ended connection is

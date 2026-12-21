@@ -2,7 +2,7 @@
 //! Channel keys (`+k`): asking for one when a JOIN is refused with 475, and
 //! keeping it in the credential store once the JOIN worked.
 //!
-//! A JOIN we sent is tracked in [`ServerSession::key_joins`] until the
+//! A JOIN we sent is tracked in [`cayenchat_runtime::Session::key_joins`] until the
 //! server answers it. Only a 475 for a tracked JOIN opens the key dialog, so
 //! another server's or another channel's refusal never does. The key typed
 //! in the dialog is saved only when our own JOIN is reported back, never
@@ -20,14 +20,9 @@ pub(crate) use cayenchat_runtime::connection::StoredKeys;
 use cayenchat_storage::{CredentialStore, Secret, SecretKey, ServerProfile};
 use gpui::{prelude::*, *};
 
-use crate::{
-    ChatWindow, button_order, dialog, input::TextInput, secrets, session::ServerSession,
-    settings_theme, theme,
-};
+use crate::{ChatWindow, button_order, dialog, input::TextInput, secrets, settings_theme, theme};
 
-/// JOINs tracked per server, so a long auto-join list does not grow it
-/// without bound.
-const MAX_TRACKED: usize = 256;
+use cayenchat_runtime::channel_keys::StoreChange;
 
 // The `generation` captured by the structs below is the connection an
 // asynchronous key operation started on. A profile can reconnect to a
@@ -91,24 +86,7 @@ pub fn read_stored_keys(
     }
 }
 
-/// Gives a running connection's keys the `stored` ones, unless the result
-/// does not validate: then the keys it had stay. A complete read replaces
-/// the keys; an incomplete one only adds what it found, so a store that
-/// could not be read does not take the keys away. A running connection's
-/// copy has no SASL password, so it is validated as if it had one.
-pub(crate) fn update_keys_if_valid(config: &mut ConnectionConfig, stored: StoredKeys) {
-    let new = if stored.complete {
-        stored.keys
-    } else {
-        let mut merged = config.channel_keys.clone();
-        merged.extend(stored.keys);
-        merged
-    };
-    let before = std::mem::replace(&mut config.channel_keys, new);
-    if crate::connect_auth::while_incomplete(config, |config| config.validate()).is_err() {
-        config.channel_keys = before;
-    }
-}
+pub(crate) use cayenchat_runtime::connection::update_keys_if_valid;
 
 /// Gives the keys `config` holds the spelling the auto-join list now has, so
 /// that renaming `#a` to `#A` keeps the key without reading the store: the
@@ -284,7 +262,7 @@ impl ChatWindow {
         };
         self.state
             .update(cx, |state, _| state.expect_join(network, channel));
-        track(session, KeyJoin::untyped(channel, stale));
+        session.track_key_join(KeyJoin::untyped(channel, stale));
     }
 
     /// A new connection registered: its auto-join JOINs (with the saved keys
@@ -305,7 +283,7 @@ impl ChatWindow {
             .collect();
         let (read, found) = (config.channels.clone(), config.channel_keys.clone());
         for join in joins {
-            track(session, join);
+            session.track_key_join(join);
         }
         // What the connection was configured with is what the store held for
         // the channels it was read for: correct the notes to it, and finish
@@ -319,18 +297,6 @@ impl ChatWindow {
         if let Some(session) = self.sessions.get_mut(&network) {
             session.key_joins.clear();
         }
-    }
-
-    /// Takes the tracked JOIN of `channel`, if there is one.
-    fn take_key_join(&mut self, network: NetworkId, channel: &str, cx: &App) -> Option<KeyJoin> {
-        let casemapping = self.state.read(cx).name_rule(network);
-        let folded = casemapping.fold(channel);
-        let session = self.sessions.get_mut(&network)?;
-        let index = session
-            .key_joins
-            .iter()
-            .position(|join| casemapping.fold(&join.channel) == folded)?;
-        Some(session.key_joins.remove(index))
     }
 
     fn key_prompt_index(&self, network: NetworkId, channel: &str, cx: &App) -> Option<usize> {
@@ -352,7 +318,12 @@ impl ChatWindow {
         bad_key: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(join) = self.take_key_join(network, channel, cx) else {
+        let rule = self.state.read(cx).name_rule(network);
+        let Some(join) = self
+            .sessions
+            .get_mut(&network)
+            .and_then(|s| s.take_key_join(rule, channel))
+        else {
             return false;
         };
         if !bad_key {
@@ -396,35 +367,17 @@ impl ChatWindow {
         channel: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some(profile) = self
-            .sessions
-            .get(&network)
-            .map(|session| session.profile_id.clone())
-        else {
+        let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
-        let Some(join) = self.take_key_join(network, channel, cx) else {
+        let rule = self.state.read(cx).name_rule(network);
+        let Some((change, revision)) = session.confirm_key_join(rule, channel) else {
             return;
         };
-        let change = match (join.typed, join.remember) {
-            (Some(typed), true) => StoreChange::Save(typed),
-            (Some(_), false) if join.stale => StoreChange::Forget,
-            _ => return,
-        };
+        let generation = session.lifecycle.generation();
+        let profile = session.profile_id.clone();
         let key = SecretKey::channel_key(&profile, channel);
         let channel = channel.to_owned();
-        let Some((generation, revision)) = self.sessions.get_mut(&network).map(|session| {
-            session.channel_key_revision = session.channel_key_revision.wrapping_add(1);
-            let revision = session.channel_key_revision;
-            session
-                .channel_key_write_revisions
-                .insert(channel.to_ascii_lowercase(), revision);
-            session.channel_key_writes_pending =
-                session.channel_key_writes_pending.saturating_add(1);
-            (session.lifecycle.generation(), revision)
-        }) else {
-            return;
-        };
         let remembered = match &change {
             StoreChange::Save(typed) => Some(typed.expose().to_owned()),
             StoreChange::Forget => None,
@@ -474,35 +427,15 @@ impl ChatWindow {
         result: Result<(), (Key, cayenchat_storage::CredentialError)>,
         cx: &mut Context<Self>,
     ) {
-        let current = self.sessions.get(&network).is_some_and(|session| {
-            session.profile_id == write.profile
-                && session
-                    .channel_key_write_revisions
-                    .get(&write.channel.to_ascii_lowercase())
-                    == Some(&write.revision)
-                && session.lifecycle.generation() == write.generation
+        let current = self.sessions.get_mut(&network).is_some_and(|session| {
+            session.finish_key_write(
+                &write.profile,
+                &write.channel,
+                write.generation,
+                write.revision,
+                result.is_ok(),
+            )
         });
-        if let Some(session) = self
-            .sessions
-            .get_mut(&network)
-            .filter(|session| session.profile_id == write.profile)
-        {
-            session.channel_key_writes_pending =
-                session.channel_key_writes_pending.saturating_sub(1);
-            if current {
-                session
-                    .channel_key_write_revisions
-                    .remove(&write.channel.to_ascii_lowercase());
-            }
-            if result.is_ok() {
-                session
-                    .key_read_failed
-                    .remove(&write.channel.to_ascii_lowercase());
-                // Invalidate refreshes that captured a snapshot before this
-                // successful store change completed, even after reconnecting.
-                session.channel_key_revision = session.channel_key_revision.wrapping_add(1);
-            }
-        }
         // A store write that succeeded is the truth about the store whatever
         // became of its connection, so the note follows it (CRED-4); only a
         // newer success that already arrived wins over it. The running
@@ -621,11 +554,7 @@ impl ChatWindow {
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
-        if session.profile_id != profile.id
-            || session.channel_key_revision != revision
-            || session.channel_key_writes_pending != 0
-            || session.lifecycle.generation() != generation
-        {
+        if !session.key_refresh_current(&profile.id, generation, revision) {
             return;
         }
         let found = stored.keys.clone();
@@ -900,15 +829,12 @@ impl ChatWindow {
                 if let Some(session) = self.sessions.get_mut(&network) {
                     self.state
                         .update(cx, |state, _| state.expect_join(network, &channel));
-                    track(
-                        session,
-                        KeyJoin {
-                            channel,
-                            typed: Some(key),
-                            remember,
-                            stale,
-                        },
-                    );
+                    session.track_key_join(KeyJoin {
+                        channel,
+                        typed: Some(key),
+                        remember,
+                        stale,
+                    });
                 }
                 self.close_key_prompt(index, window, cx);
             }
@@ -1076,30 +1002,8 @@ impl KeyPrompt {
     }
 }
 
-/// Tracks `join`, replacing an earlier one for the same channel. Only names
-/// differing in ASCII case count as the same here: `#x[` and `#x{` are one
-/// channel under the default mapping but two under `ascii`, which the server
-/// may announce later.
-fn track(session: &mut ServerSession, join: KeyJoin) {
-    let same = session
-        .key_joins
-        .iter()
-        .position(|other| other.channel.eq_ignore_ascii_case(&join.channel));
-    match same {
-        Some(index) => session.key_joins[index] = join,
-        None if session.key_joins.len() < MAX_TRACKED => session.key_joins.push(join),
-        None => {}
-    }
-}
-
 fn same_channel(casemapping: NameRule, a: &str, b: &str) -> bool {
     casemapping.fold(a) == casemapping.fold(b)
-}
-
-/// What the store is asked to do once a JOIN worked.
-enum StoreChange {
-    Save(Secret),
-    Forget,
 }
 
 #[cfg(test)]

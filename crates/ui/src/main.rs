@@ -141,7 +141,7 @@ use cayenchat_panes::log::{
 use cayenchat_panes::screen::{ChatScreen, Layout};
 use cayenchat_runtime::connection::{
     channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options, nick_collision,
-    sasl_mechanism, saved_connection_secrets,
+    saved_connection_secrets,
 };
 use cayenchat_runtime::host::{startup_profiles, superseded_rosters};
 use cayenchat_runtime::send::{self, join_command_channels};
@@ -406,17 +406,24 @@ fn connection_config(
 
 /// The configuration of `profile` before any password is added. With SASL
 /// on it holds the account and an empty password, which does not validate.
+#[cfg(test)]
 fn connection_config_without_secrets(
     profile: &ServerProfile,
     language: Language,
 ) -> Result<ConnectionConfig, String> {
-    cayenchat_runtime::connection::connection_config(profile, shared_peer_avatar(profile)).map_err(
-        |error| match error {
-            cayenchat_runtime::connection::ConfigurationError::UsernameRequired => {
-                i18n_error(language, Key::UsernameRequired)
-            }
-        },
-    )
+    cayenchat_runtime::connection::connection_config(profile, shared_peer_avatar(profile))
+        .map_err(|error| configuration_error(error, language))
+}
+
+fn configuration_error(
+    error: cayenchat_runtime::connection::ConfigurationError,
+    language: Language,
+) -> String {
+    match error {
+        cayenchat_runtime::connection::ConfigurationError::UsernameRequired => {
+            i18n_error(language, Key::UsernameRequired)
+        }
+    }
 }
 
 /// Makes `config` register with a nickname the user typed. A rejection of it

@@ -200,6 +200,76 @@ pub fn connection_config(
     Ok(config)
 }
 
+/// Whether `config` still connects the way `profile` says: same server,
+/// port, TLS and certificate policy, plaintext-password policy, and SASL
+/// account and mechanism. The profile's stored secrets belong to that
+/// configuration; a `config` that differs (the settings changed while the
+/// session kept its old connection) must not be given them, or a password or
+/// key could go to another server, into another mechanism, or under an
+/// outdated transport policy.
+pub fn matches_profile(profile: &ServerProfile, config: &ConnectionConfig) -> bool {
+    let sasl = match (&config.sasl, profile.sasl_enabled) {
+        (None, false) => true,
+        (Some(credentials), true) => {
+            credentials.username == profile.sasl_username
+                && credentials.mechanism == sasl_mechanism(profile.sasl_mechanism)
+        }
+        _ => false,
+    };
+    sasl && config.host == profile.host
+        && config.port == profile.port
+        && config.use_tls == profile.use_tls
+        && config.verify_tls_certificates == profile.verify_tls_certificates
+        && config.allow_plaintext_pass == profile.allow_plaintext_pass
+}
+
+/// Whether two configurations connect to the same server, so that what one
+/// learned about it (its `NICKLEN`) holds for the other.
+pub fn same_server(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
+    a.host == b.host && a.port == b.port && a.use_tls == b.use_tls
+}
+
+/// Rebuild from the current profile before reusing any earlier credentials.
+pub fn rebuild_config(
+    profile: &ServerProfile,
+    opened: &ConnectionConfig,
+    shared_avatar: Option<String>,
+) -> Result<ConnectionConfig, ConfigurationError> {
+    let mut config = connection_config(profile, shared_avatar)?;
+    config.peer_avatar_cache = opened.peer_avatar_cache.clone();
+    if same_server(opened, &config) {
+        config.nicklen = opened.nicklen.clone();
+    }
+    if matches_profile(profile, opened) {
+        config.resume_history.clone_from(&opened.resume_history);
+        config.history_targets_since = opened.history_targets_since;
+        config.server_password.clone_from(&opened.server_password);
+        if let (Some(new), Some(old)) = (config.sasl.as_mut(), opened.sasl.as_ref()) {
+            new.password.clone_from(&old.password);
+        }
+    }
+    Ok(config)
+}
+
+/// Gives a running connection's keys the `stored` ones, unless the result
+/// does not validate: then the keys it had stay. A complete read replaces
+/// the keys; an incomplete one only adds what it found, so a store that
+/// could not be read does not take the keys away. A running connection's
+/// copy has no SASL password, so it is validated as if it had one.
+pub fn update_keys_if_valid(config: &mut ConnectionConfig, stored: StoredKeys) {
+    let new = if stored.complete {
+        stored.keys
+    } else {
+        let mut merged = config.channel_keys.clone();
+        merged.extend(stored.keys);
+        merged
+    };
+    let before = std::mem::replace(&mut config.channel_keys, new);
+    if while_missing_sasl(config, |config| config.validate()).is_err() {
+        config.channel_keys = before;
+    }
+}
+
 pub fn sasl_mechanism(mechanism: SaslMechanism) -> cayenchat_irc_core::SaslMechanism {
     use cayenchat_irc_core::SaslMechanism as Wire;
     match mechanism {
@@ -343,6 +413,46 @@ pub fn prepare_saved_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_secrets_require_the_same_destination_policy_and_sasl_identity() {
+        let profile = ServerProfile {
+            host: "irc.example".into(),
+            username: "me".into(),
+            nickname: "me".into(),
+            sasl_enabled: true,
+            sasl_username: "user".into(),
+            ..Default::default()
+        };
+        let mut opened = connection_config(&profile, None).unwrap();
+        opened.server_password = Some("server".into());
+        opened.sasl.as_mut().unwrap().password = "account".into();
+        let same = rebuild_config(&profile, &opened, None).unwrap();
+        assert!(same.server_password.is_some());
+        assert!(!same.sasl.unwrap().password.is_empty());
+        for changed in [
+            ServerProfile {
+                host: "other.example".into(),
+                ..profile.clone()
+            },
+            ServerProfile {
+                verify_tls_certificates: !profile.verify_tls_certificates,
+                ..profile.clone()
+            },
+            ServerProfile {
+                allow_plaintext_pass: !profile.allow_plaintext_pass,
+                ..profile.clone()
+            },
+            ServerProfile {
+                sasl_username: "another".into(),
+                ..profile
+            },
+        ] {
+            let next = rebuild_config(&changed, &opened, None).unwrap();
+            assert!(next.server_password.is_none());
+            assert!(next.sasl.unwrap().password.is_empty());
+        }
+    }
 
     #[test]
     fn saved_profile_preparation_applies_credentials_and_reports_missing_values() {
