@@ -16,7 +16,7 @@ use cayenchat_model::attachment::Attachment;
 use cayenchat_storage::Secret;
 
 use crate::{
-    ExternalUploader, ProviderInfo, UploadError, UploadedImage, checked_url,
+    ExternalUploader, Prepared, ProviderInfo, UploadError, UploadedImage, checked_url,
     http::{self, display_message},
 };
 
@@ -58,8 +58,8 @@ impl ExternalUploader for ImgBb {
         &INFO
     }
 
-    fn upload(&self, attachment: &Attachment) -> Result<UploadedImage, UploadError> {
-        let (status, body) = http::post_form(&self.agent, ENDPOINT, self.form(attachment)?)?;
+    fn upload(&self, image: &Prepared) -> Result<UploadedImage, UploadError> {
+        let (status, body) = http::post_form(&self.agent, ENDPOINT, self.form(&image.0)?)?;
         interpret(status, &body)
     }
 }
@@ -105,6 +105,7 @@ fn interpret(status: u16, body: &str) -> Result<UploadedImage, UploadError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ImageMetadata;
     use cayenchat_model::attachment::AttachmentSource;
 
     fn attachment(name: &str, bytes: &[u8]) -> Attachment {
@@ -178,7 +179,7 @@ mod tests {
 
     #[test]
     fn files_that_cannot_be_cleaned_are_not_sent() {
-        // `upload` fails before the request, so this test stays offline.
+        // Neither `prepare` nor the request body is made of these.
         let uploader = ImgBb::new(Secret::new("key"));
         for (bytes, reason) in [
             (
@@ -188,10 +189,10 @@ mod tests {
             (b"II*\0\x08\0\0\0GPS", crate::NOT_SENT_FORMAT),
             (b"\0\0\0\x14ftypheic\0\0\0\0mif1", crate::NOT_SENT_FORMAT),
         ] {
-            assert_eq!(
-                uploader.upload(&attachment("a", bytes)),
-                Err(UploadError::NotSent(reason.into()))
-            );
+            let error = Err(UploadError::NotSent(reason.into()));
+            assert_eq!(uploader.form(&attachment("a", bytes)).map(drop), error);
+            let prepared = crate::prepare(&INFO, attachment("a", bytes), ImageMetadata::Keep);
+            assert_eq!(prepared.map(drop), error);
         }
     }
 

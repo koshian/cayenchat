@@ -15,13 +15,11 @@
 //! slots' do.
 
 use crate::localization::Key;
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 
 use cayenchat_media::avatar_edit::{self, AvatarSource};
 use cayenchat_model::attachment::{AttachmentError, AttachmentSource};
+use cayenchat_storage::theme_file::keep_wallpaper;
 use gpui::{prelude::*, *};
 
 use crate::{
@@ -38,9 +36,6 @@ const VIEW_HEIGHT: u32 = 240;
 /// The kept image is at most this many pixels a side; the wallpaper loader
 /// reduces it further (640 px), this leaves room for a sharper fit later.
 const OUTPUT_SIDE: u32 = 1280;
-/// Every file the application cut out starts with this. Nothing deletes
-/// them: equal cuts share one file, and saved settings may still name it.
-const FILE_PREFIX: &str = "wallpaper-";
 
 /// What a view holds of the wallpaper image being chosen.
 pub(crate) struct CropState {
@@ -176,7 +171,7 @@ impl CropState {
                         let png = source
                             .encode_region(region, OUTPUT_SIDE)
                             .map_err(|_| i18n.text(Key::Ircv3AvatarEditUnreadable))?;
-                        keep(&directory, &png)
+                        keep_wallpaper(&directory, &png, "png").map_err(|error| error.to_string())
                     }
                 })
                 .await;
@@ -281,63 +276,5 @@ impl CropState {
                 .children(status)
                 .child(buttons),
         )
-    }
-}
-
-/// The file name for the kept image: its content decides, so a different
-/// cut gets a different path and the wallpaper is loaded again.
-fn file_name(png: &[u8]) -> String {
-    format!("{FILE_PREFIX}{}.png", content_hex(png))
-}
-
-/// The SHA-256 of `bytes` in lower-case hex. Unlike `DefaultHasher` it is the
-/// same in every process, so the same content keeps the same file name after
-/// a restart, and a collision is not a practical concern.
-pub(crate) fn content_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-/// Writes `png` into `directory` and returns its path.
-pub(crate) fn keep(directory: &Path, png: &[u8]) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-    let path = directory.join(file_name(png));
-    if !path.is_file() {
-        std::fs::write(&path, png).map_err(|error| error.to_string())?;
-    }
-    Ok(path)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{content_hex, file_name, keep};
-
-    #[test]
-    fn names_follow_a_fixed_sha256_of_the_content() {
-        // SHA-256 test vectors: the name must not depend on the process.
-        assert_eq!(
-            content_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            file_name(b"abc"),
-            "wallpaper-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.png"
-        );
-        assert_ne!(file_name(b"abc"), file_name(b"abd"));
-    }
-
-    #[test]
-    fn kept_files_are_named_by_content_and_never_deleted() {
-        let dir = std::env::temp_dir().join(format!("cayenchat-crop-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let first = keep(&dir, b"one").unwrap();
-        let second = keep(&dir, b"two").unwrap();
-        assert_ne!(first, second);
-        assert_eq!(keep(&dir, b"one").unwrap(), first, "same cut, same file");
-        assert_eq!(first, dir.join(file_name(b"one")));
-        // Choosing another range leaves the earlier file: another channel
-        // (or the saved settings) may still use it.
-        assert!(first.is_file() && second.is_file());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

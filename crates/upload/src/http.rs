@@ -13,13 +13,13 @@ use std::{
 use cayenchat_storage::Secret;
 
 use cayenchat_model::{
-    attachment::{Attachment, FILE_MEDIA_TYPE, ImageFormat, MAX_ATTACHMENT_BYTES, MAX_FILE_BYTES},
+    attachment::{Attachment, FILE_MEDIA_TYPE, MAX_ATTACHMENT_BYTES, MAX_FILE_BYTES},
     display,
 };
 
 use crate::{
-    NETWORK_CONNECTION_FAILED, NETWORK_HOST_NOT_FOUND, NETWORK_OTHER, NETWORK_REPLY_TOO_LARGE,
-    NETWORK_TIMEOUT, ProviderInfo, REJECTED_TOO_LARGE, UploadError, strip::strip_metadata,
+    ImageMetadata, NETWORK_CONNECTION_FAILED, NETWORK_HOST_NOT_FOUND, NETWORK_OTHER,
+    NETWORK_REPLY_TOO_LARGE, NETWORK_TIMEOUT, ProviderInfo, REJECTED_TOO_LARGE, UploadError,
 };
 
 /// The HTTP authentication of a FILEHOST upload (#1395). Its `Debug` output
@@ -78,7 +78,7 @@ impl FileHostCredential {
 /// IRC TLS setting is. When `check_accept_post` is set, an OPTIONS request
 /// goes first, and an `Accept-Post` in its reply must admit `content_type`.
 /// `credential` goes with both requests, and no error names it.
-pub fn post_filehost(
+pub(crate) fn post_filehost(
     endpoint: &str,
     bytes: &[u8],
     content_type: &str,
@@ -114,7 +114,7 @@ pub fn post_filehost(
 /// at a slow but moving pace; a socket write blocked for
 /// [`FILE_WRITE_STALL`] ends it, which also bounds how long a cancelled
 /// upload stuck in such a write keeps its worker.
-pub fn post_filehost_file(
+pub(crate) fn post_filehost_file(
     endpoint: &str,
     body: &mut dyn Read,
     len: u64,
@@ -568,30 +568,13 @@ fn network_error(error: &ureq::Error) -> String {
     }
 }
 
-/// The format and bytes `provider` gets for `attachment`: without the
-/// metadata for a [`public_image_host`](ProviderInfo::public_image_host), or
-/// nothing when that cannot be removed. The size limit is not judged here, so
-/// a confirmation can say how large an image over it is.
-pub fn outgoing<'a>(
-    provider: &ProviderInfo,
-    attachment: &'a Attachment,
-) -> Result<(ImageFormat, Cow<'a, [u8]>), UploadError> {
-    if !provider.public_image_host {
-        return Ok((attachment.format, Cow::Borrowed(&attachment.bytes[..])));
-    }
-    let bytes = strip_metadata(&attachment.bytes)?;
-    // Of what is sent: stripping turns a BMP or TIFF into a PNG.
-    let format = ImageFormat::sniff(&bytes).unwrap_or(attachment.format);
-    Ok((format, Cow::Owned(bytes)))
-}
-
 /// Encodes text `fields` followed by the attachment as file field `file`.
 /// Returns the Content-Type header and the body. The boundary is chosen so it
 /// does not occur in the image data.
 ///
 /// This is the gate for what leaves the computer: the image is what
-/// [`outgoing`] gives, named `image.<ext>` (`avatar.<ext>` for the avatar
-/// editor's own encoding) for a
+/// [`prepare`](crate::prepare) gives, named `image.<ext>` (`avatar.<ext>`
+/// for the avatar editor's own encoding) for a
 /// [`public_image_host`](ProviderInfo::public_image_host). No provider is
 /// sent more than its `max_bytes`.
 pub(crate) fn multipart(
@@ -600,7 +583,9 @@ pub(crate) fn multipart(
     file: &str,
     attachment: &Attachment,
 ) -> Result<(String, Vec<u8>), UploadError> {
-    let (format, bytes) = outgoing(provider, attachment)?;
+    // `Keep` asks nothing of a public image host: it strips all the same.
+    let image = crate::prepare(provider, attachment.clone(), ImageMetadata::Keep)?;
+    let (format, bytes) = (image.format(), image.bytes());
     let filename = if provider.public_image_host {
         // Chosen here, never taken from the attachment's name.
         let stem = if attachment.avatar { "avatar" } else { "image" };
@@ -620,7 +605,7 @@ pub(crate) fn multipart(
         .unwrap_or_default();
     let boundary = loop {
         let candidate = format!("----CayenChatBoundary{seed:032x}");
-        if !contains(&bytes, candidate.as_bytes()) {
+        if !contains(bytes, candidate.as_bytes()) {
             break candidate;
         }
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -658,7 +643,7 @@ pub(crate) fn multipart(
         )
         .as_bytes(),
     );
-    body.extend_from_slice(&bytes);
+    body.extend_from_slice(bytes);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     Ok((format!("multipart/form-data; boundary={boundary}"), body))
 }

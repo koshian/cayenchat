@@ -765,3 +765,63 @@ fn applying_a_theme_never_changes_the_other_side_while_shared() {
     again.set_theme_wallpapers(true, picture("themed", 70));
     assert_eq!(*again.wallpapers(false), picture("shared", 10));
 }
+
+#[test]
+fn kept_wallpapers_are_named_by_content_and_never_replaced_by_another() {
+    let dir = tempfile::tempdir().unwrap();
+    // SHA-256 test vector: the name must not depend on the process.
+    let first = keep_wallpaper(dir.path(), b"abc", "png").unwrap();
+    assert_eq!(
+        first,
+        dir.path()
+            .join("wallpaper-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.png")
+    );
+    let second = keep_wallpaper(dir.path(), b"abd", "png").unwrap();
+    assert_ne!(first, second);
+    assert_eq!(keep_wallpaper(dir.path(), b"abc", "png").unwrap(), first);
+    assert!(first.is_file() && second.is_file());
+}
+
+#[test]
+fn a_wallpaper_cut_short_is_repaired_by_either_way_of_saving_it() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let kept = keep_wallpaper(dir.path(), b"IMG-tree-bytes", "png").unwrap();
+    std::fs::write(&kept, b"IMG-tr").unwrap();
+    assert_eq!(
+        keep_wallpaper(dir.path(), b"IMG-tree-bytes", "png").unwrap(),
+        kept
+    );
+    assert_eq!(std::fs::read(&kept).unwrap(), b"IMG-tree-bytes");
+
+    let theme = ThemeFile::capture(&sample(), true, "Mine", &check, read).unwrap();
+    let mut appearance = Appearance::default();
+    theme.apply(&mut appearance, dir.path(), &check).unwrap();
+    let applied = appearance
+        .dark
+        .wallpapers
+        .channel_tree
+        .path
+        .clone()
+        .unwrap();
+    std::fs::write(&applied, b"IMG-tr").unwrap();
+    theme.apply(&mut appearance, dir.path(), &check).unwrap();
+    assert_eq!(
+        appearance.dark.wallpapers.channel_tree.path.as_ref(),
+        Some(&applied)
+    );
+    assert_eq!(std::fs::read(&applied).unwrap(), b"IMG-tree-bytes");
+}
+
+#[test]
+fn a_failed_write_leaves_no_new_wallpaper_under_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = keep_wallpaper(dir.path(), b"IMG", "png").unwrap();
+    std::fs::remove_file(&path).unwrap();
+    // A directory in the way of the rename, after the bytes were written.
+    std::fs::create_dir_all(path.join("in-the-way")).unwrap();
+    assert!(keep_wallpaper(dir.path(), b"IMG", "png").is_err());
+    assert!(!path.is_file());
+    // The temporary file is gone too.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
