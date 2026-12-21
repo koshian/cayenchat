@@ -28,8 +28,6 @@ use crate::{
 /// JOINs tracked per server, so a long auto-join list does not grow it
 /// without bound.
 const MAX_TRACKED: usize = 256;
-/// Channels one `/join` may name for a stored key to be looked up for each.
-const MAX_JOIN_CHANNELS: usize = 32;
 
 // The `generation` captured by the structs below is the connection an
 // asynchronous key operation started on. A profile can reconnect to a
@@ -64,25 +62,6 @@ pub struct KeyPrompt {
     input: Entity<TextInput>,
     error: Option<String>,
     focus_pending: bool,
-}
-
-/// The channels of a plain `/join #a,#b` (no key given), or `None` for any
-/// other form of the command, which is sent as typed.
-pub fn plain_join_channels(text: &str) -> Option<Vec<String>> {
-    let mut words = text.strip_prefix('/')?.split_whitespace();
-    if !words.next()?.eq_ignore_ascii_case("join") {
-        return None;
-    }
-    let channels = words.next()?;
-    if words.next().is_some() {
-        return None;
-    }
-    let channels: Vec<String> = channels.split(',').map(str::to_owned).collect();
-    (channels.len() <= MAX_JOIN_CHANNELS
-        && channels
-            .iter()
-            .all(|name| cayenchat_irc_core::valid_channel(name)))
-    .then_some(channels)
 }
 
 /// Gives `config` the saved keys read for it (`read_stored_keys`). A saved

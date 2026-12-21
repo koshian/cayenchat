@@ -652,6 +652,110 @@ mod tests {
     }
 
     #[test]
+    fn typed_input_and_confirmed_pastes_keep_their_own_destinations() {
+        use crate::send::{self, Outcome};
+        use cayenchat_app::{Command, ViewId};
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            time::Duration,
+        };
+
+        let mut host = Host::new();
+        let view = ViewId::PRIMARY;
+        let room = host
+            .ids
+            .joined_channel(&host.state, NETWORK, "#room")
+            .unwrap();
+        host.state.dispatch(Command::SelectChannel(room));
+        // Local requests, even malformed ones, must not try a connection.
+        for text in ["/help", "/charset nonsense"] {
+            assert!(matches!(
+                send::typed(&mut host.state, view, &host.ids, |_| panic!(), text, false),
+                Ok(Outcome::Help(_) | Outcome::Charset(Err(_)))
+            ));
+        }
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config =
+            cayenchat_irc_core::ConnectionConfig::tls("127.0.0.1".into(), "me".into(), vec![]);
+        config.use_tls = false;
+        config.port = server.local_addr().unwrap().port();
+        let mut irc = cayenchat_irc_core::Connection::connect(config).unwrap();
+        let (mut stream, _) = server.accept().unwrap();
+        let timeout = Duration::from_secs(5);
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        stream
+            .write_all(b":s CAP me LS :\r\n:s 001 me :welcome\r\n:s 422 me :no motd\r\n")
+            .unwrap();
+        let start = std::time::Instant::now();
+        while !matches!(
+            irc.try_recv(),
+            Some(cayenchat_irc_core::Event::Connection(
+                ConnectionEvent::Registered { .. }
+            ))
+        ) {
+            assert!(start.elapsed() < timeout, "registration timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let connection = |id| (id == NETWORK).then_some(&irc);
+        send::typed(
+            &mut host.state,
+            view,
+            &host.ids,
+            connection,
+            "first line",
+            false,
+        )
+        .unwrap();
+        host.apply(app::Event::Joined {
+            channel: "#other".into(),
+            replayed: false,
+        });
+        let other = host
+            .ids
+            .joined_channel(&host.state, NETWORK, "#other")
+            .unwrap();
+        host.state.dispatch(Command::SelectChannel(other));
+        send::typed(
+            &mut host.state,
+            view,
+            &host.ids,
+            connection,
+            "/notice :second line",
+            false,
+        )
+        .unwrap();
+        send::paste(
+            &host.state,
+            &host.ids,
+            connection,
+            NETWORK,
+            room,
+            &["/join #literal".into()],
+            false,
+        )
+        .unwrap();
+        let lines: Vec<_> = BufReader::new(stream)
+            .lines()
+            .map(|line| line.unwrap())
+            .filter(|line| {
+                line.starts_with("PRIVMSG ")
+                    || line.starts_with("NOTICE ")
+                    || line.starts_with("JOIN ")
+            })
+            .take(3)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "PRIVMSG #room :first line",
+                "NOTICE #other :second line",
+                "PRIVMSG #room :/join #literal"
+            ]
+        );
+    }
+
+    #[test]
     fn ended_connections_update_state_and_differ_in_what_follows() {
         for (event, expected) in [
             (ConnectionEvent::Closed("bye".into()), "stopped"),

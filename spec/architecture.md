@@ -948,7 +948,11 @@ nothing itself:
 - `runtime::input_history` keeps the sent drafts of one editor and filters
   credentials. The host passes the private peer at send time. The local
   `/help` and `/charset` parsers live in `runtime`. The host displays the
-  result and persists changes. The IRC adapter handles protocol commands.
+  result and persists changes. `runtime::send::typed` resolves the view's
+  network and the IRC destination at submission. It returns a plain JOIN
+  for the host to look up stored keys. `runtime::send::paste` sends literal
+  lines to the original network and conversation after confirmation.
+  Both use the adapter's current spelling and keep the ID for the echo.
 
 When a connection is retried, watched and given up is decided by
 `app::lifecycle::Lifecycle` (#1506), one per server, which `ui` keeps in its

@@ -117,7 +117,7 @@ use cayenchat_app::{
     AppState, Command, ConnectionStatus, GroupId, HeadingMarks, LineKey, LineKind, MessageMeta,
     MoveTo, NetworkConfig, Parent, Selection,
     attachments::AttachmentFlow,
-    commands::{Effect as CommandEffect, Refusal},
+    commands::Effect as CommandEffect,
     lifecycle::{self, Sleep, Stop, Wake},
     notifications::{self, BurstLimiter, IncomingMessage, NotificationRules, Trigger},
     own_avatar::OwnAvatar,
@@ -144,6 +144,7 @@ use cayenchat_runtime::connection::{
     sasl_mechanism, saved_connection_secrets,
 };
 use cayenchat_runtime::host::{startup_profiles, superseded_rosters};
+use cayenchat_runtime::send::{self, join_command_channels};
 use cayenchat_runtime::session::AfterEnd;
 use cayenchat_runtime::{charset_command, help_command, input_history};
 use cayenchat_storage::{
@@ -255,27 +256,6 @@ enum Worker {
     Running,
     /// Its event stream ended.
     Closed,
-}
-
-/// The valid channel names a typed `/join` command lists; none for any other
-/// command.
-fn join_command_channels(command: &str) -> Vec<&str> {
-    let mut words = command.split_whitespace();
-    if !words
-        .next()
-        .is_some_and(|word| word.eq_ignore_ascii_case("/join"))
-    {
-        return Vec::new();
-    }
-    words
-        .next()
-        .map(|channels| {
-            channels
-                .split(',')
-                .filter(|name| valid_channel(name))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 actions!(
@@ -4407,7 +4387,7 @@ impl ChatWindow {
         }
         // A channel list without a key joins with the saved keys.
         let plain_join = matches!(kind, MemberPromptKind::Join)
-            .then(|| channel_keys::plain_join_channels(&format!("/join {}", value.trim())))
+            .then(|| send::plain_join_channels(&format!("/join {}", value.trim())))
             .flatten();
         let result = if let Some(channels) = &plain_join {
             self.join_channels(network, channels, cx)
@@ -5349,106 +5329,52 @@ impl ChatWindow {
                     .peer_name(channel.network, channel.id)
                     .map(str::to_owned)
             });
-        let network = self.selected_network_id(cx);
-        let connection = network
-            .and_then(|network| self.sessions.get(&network))
-            .and_then(|session| session.irc.as_ref());
-        // Local to the application: nothing of it goes to the server, so it
-        // works before registration and while disconnected too.
-        let charset = charset_command::parse(text);
-        let help = help_command::parse(text);
-        let local_command = charset.is_some() || help.is_some();
-        let result = if let Some(request) = help {
-            self.run_help(request, cx)
-        } else if let Some(parsed) = charset {
-            match parsed {
-                Ok(request) => self.run_charset(request, cx),
-                Err(problem) => Err(self.charset_problem(&problem)),
-            }
-        } else if let Some((network, channels)) = network
-            .filter(|network| {
-                connection.is_some()
-                    && self.state.read(cx).status(*network) == Some(&ConnectionStatus::Online)
+        let outcome = self
+            .state
+            .update(cx, |state, _| {
+                send::typed(
+                    state,
+                    cayenchat_app::ViewId::PRIMARY,
+                    &self.conversation_ids,
+                    |id| self.sessions.get(&id)?.irc.as_ref(),
+                    text,
+                    notice,
+                )
             })
-            .zip(channel_keys::plain_join_channels(text))
-        {
-            // Joins with the saved keys; `/join #c key` is sent as typed.
-            self.join_channels(network, &channels, cx)
-        } else if let Some(connection) = connection {
-            if network.and_then(|network| self.state.read(cx).status(network))
-                != Some(&ConnectionStatus::Online)
-            {
-                Err(self.i18n.text(Key::WaitRegistration))
-            } else if text.starts_with('/') {
-                let implicit_peer_target = selected.is_some_and(|channel| {
-                    channel.is_private()
-                        && private_peer.is_none()
-                        && command_uses_selected_peer(text)
-                });
-                if implicit_peer_target {
-                    Err(self.i18n.text(Key::SelectChannel))
-                } else {
-                    let target = private_peer.as_deref().or_else(|| {
-                        selected
-                            .and_then(|row| self.conversation_ids.joined_name(row.network, row.id))
-                    });
-                    connection.send_command_for(text, target, selected.map(|channel| channel.id))
-                }
-            } else {
-                match self
-                    .state
-                    .update(cx, |state, _| {
-                        state.dispatch(Command::SendText { text, notice })
-                    })
-                    .pop()
-                {
-                    Some(CommandEffect::SendMessage {
-                        network,
-                        conversation,
-                        text,
-                        notice,
-                    }) => {
-                        if let Some(peer) = self.conversation_ids.peer_name(network, conversation) {
-                            connection.send_private_message_for(
-                                peer,
-                                &text,
-                                notice,
-                                Some(conversation),
-                            )
-                        } else if let Some(target) =
-                            self.conversation_ids.joined_name(network, conversation)
-                        {
-                            connection.send_message_for(target, &text, notice, Some(conversation))
-                        } else {
-                            Err(self.i18n.text(Key::SelectChannel))
-                        }
-                    }
-                    Some(CommandEffect::Refused(Refusal::NotJoined)) => {
-                        Err(self.i18n.text(Key::WaitJoin))
-                    }
-                    _ => Err(self.i18n.text(Key::SelectChannel)),
-                }
+            .map_err(|err| self.send_error(err))?;
+        match outcome {
+            send::Outcome::Help(request) => self.run_help(request, cx)?,
+            send::Outcome::Charset(request) => {
+                self.run_charset(
+                    request.map_err(|problem| self.charset_problem(&problem))?,
+                    cx,
+                )?;
             }
-        } else {
-            Err(self.i18n.text(Key::NotConnected))
-        };
-        if result.is_ok() {
-            // A plain `/join` was noted when it was sent, with its keys.
-            if let Some(network) = network {
-                if channel_keys::plain_join_channels(text).is_none() {
-                    self.note_join_request(network, text, cx);
-                }
+            send::Outcome::Join(network, channels) => {
+                self.join_channels(network, &channels, cx)?;
                 self.note_join_switch(network, text, window, cx);
-                // The one place a send is remembered for a 417 or 400:
-                // what the user said, not commands and not local ones.
-                if !local_command && notices::is_spoken(text) {
+            }
+            send::Outcome::Sent(network) => {
+                self.note_join_request(network, text, cx);
+                self.note_join_switch(network, text, window, cx);
+                if notices::is_spoken(text) {
                     self.note_spoken(network);
                 }
             }
-            self.draft_input
-                .update(cx, |draft, _| draft.record(text, private_peer.as_deref()));
         }
-        result
+        self.draft_input
+            .update(cx, |draft, _| draft.record(text, private_peer.as_deref()));
+        Ok(())
+    }
+
+    fn send_error(&self, error: send::Error) -> String {
+        match error {
+            send::Error::Offline => self.i18n.text(Key::NotConnected),
+            send::Error::Registering => self.i18n.text(Key::WaitRegistration),
+            send::Error::NoTarget => self.i18n.text(Key::SelectChannel),
+            send::Error::NotJoined => self.i18n.text(Key::WaitJoin),
+            send::Error::Irc(reason) => reason,
+        }
     }
 
     /// Replaces the draft with an older (`older`) or newer sent draft.
@@ -8013,35 +7939,6 @@ fn main() {
                 }
             }
         });
-}
-
-fn command_uses_selected_peer(line: &str) -> bool {
-    let body = line.strip_prefix('/').unwrap_or_default().trim_start();
-    let mut parts = body.splitn(2, char::is_whitespace);
-    let verb = parts.next().unwrap_or_default().to_ascii_uppercase();
-    let rest = parts.next().unwrap_or_default().trim_start();
-    match verb.as_str() {
-        "ME" => true,
-        "MSG" | "PRIVMSG" | "NOTICE" => {
-            rest.starts_with(':') || rest.split_whitespace().count() < 2
-        }
-        _ => false,
-    }
-}
-
-#[cfg(test)]
-mod selected_peer_command_tests {
-    use super::command_uses_selected_peer;
-
-    #[test]
-    fn distinguishes_implicit_peer_commands_from_explicit_targets() {
-        for command in ["/me waves", "/msg :hello", "/msg hello", "/notice :hello"] {
-            assert!(command_uses_selected_peer(command), "{command}");
-        }
-        for command in ["/msg carol hello", "/notice carol hello", "/join #room"] {
-            assert!(!command_uses_selected_peer(command), "{command}");
-        }
-    }
 }
 
 #[cfg(test)]
