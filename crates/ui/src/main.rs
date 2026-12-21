@@ -965,16 +965,6 @@ struct ChatWindow {
     pane_renders: usize,
 }
 
-/// What an incoming message's text mentions: found once when it arrives, and
-/// shared by the log, the channel tree and notifications.
-#[derive(Default)]
-struct Found {
-    mentioned: bool,
-    keyword: bool,
-    /// Byte ranges of the text as received ([`Message::highlights`]).
-    ranges: Vec<std::ops::Range<usize>>,
-}
-
 struct ServerMenu {
     position: Point<Pixels>,
     network: NetworkId,

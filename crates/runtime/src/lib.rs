@@ -6,6 +6,7 @@ pub mod conversation_ids;
 pub mod events;
 pub mod host;
 pub mod logs;
+pub mod mentions;
 pub mod session;
 pub use conversation_ids::ConversationIds;
 pub use session::{KeyJoin, PeerAvatarConnection, Session, stage_line};

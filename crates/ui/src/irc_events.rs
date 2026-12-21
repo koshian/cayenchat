@@ -516,54 +516,21 @@ impl IncomingContext<'_> {
             )
     }
 
-    /// Mentions of our nickname and keywords in an incoming message, looked
-    /// for in its text (the action's own text for a `/me`) without formatting
-    /// codes. Our own lines have none; where a line came from does not matter.
-    pub(super) fn find_mentions(&self, network: NetworkId, sender: &str, body: &str) -> Found {
-        use cayenchat_irc_core::text::{mention_ranges, plain_ranges};
-
-        let mapping = self.state.name_rule(network);
-        if self.state.is_own_nickname(network, sender) {
-            return Found::default();
-        }
-        let own = self.state.own_nickname(network);
-        let keywords = &self.notification_rules.keywords;
-        let (mut mentioned, mut keyword) = (false, false);
-        let ranges = plain_ranges(body, |plain| {
-            let mut ranges = own
-                .map(|own| mention_ranges(mapping, plain, own))
-                .unwrap_or_default();
-            // A nickname inside a link is part of the address, not a mention.
-            if !ranges.is_empty() {
-                let links = cayenchat_app::links::find(plain);
-                // Both lists ascend, so one forward sweep suffices.
-                let mut next = 0;
-                ranges.retain(|range| {
-                    while next < links.len() && links[next].0.end <= range.start {
-                        next += 1;
-                    }
-                    links
-                        .get(next)
-                        .is_none_or(|(link, _)| range.end <= link.start)
-                });
-            }
-            // The excluded text is searched once for both kinds of match.
-            let excluded = &self.notification_rules.exclude_keywords;
-            let cuts = notifications::keyword_ranges(plain, excluded);
-            let ranges = notifications::ranges_outside(ranges, &cuts);
-            mentioned = !ranges.is_empty();
-            let matches = notifications::keyword_ranges_outside(plain, keywords, &cuts);
-            keyword = !matches.is_empty();
-            let mut ranges = ranges;
-            ranges.extend(matches);
-            ranges.sort_by_key(|range| range.start);
-            ranges
-        });
-        Found {
-            mentioned,
-            keyword,
-            ranges,
-        }
+    pub(super) fn find_mentions(
+        &self,
+        network: NetworkId,
+        sender: &str,
+        kind: Kind,
+        body: &str,
+    ) -> cayenchat_runtime::mentions::Mentions {
+        cayenchat_runtime::mentions::find_mentions(
+            self.state,
+            self.notification_rules,
+            network,
+            sender,
+            kind,
+            body,
+        )
     }
 }
 
@@ -586,12 +553,7 @@ impl cayenchat_runtime::events::MessageContext for IncomingContext<'_> {
         replayed: bool,
     ) -> Incoming {
         let (kind, shown) = received_kind(&text, notice);
-        // NOTICE is displayed, but never runs normal chat attention rules.
-        let found = if kind.is_notice() {
-            Found::default()
-        } else {
-            self.find_mentions(network, &sender, shown)
-        };
+        let found = self.find_mentions(network, &sender, kind, shown);
         // Only an action's own text is a part of what arrived.
         let action = (shown.len() != text.len()).then(|| shown.to_owned());
         Incoming {
@@ -629,11 +591,7 @@ impl cayenchat_runtime::events::HistoryContext for IncomingContext<'_> {
         message: HistoryMessage,
     ) -> Option<cayenchat_app::timeline::TimelineLine> {
         let (kind, shown) = received_kind(&message.text, message.notice);
-        let found = if kind.is_notice() {
-            Found::default()
-        } else {
-            self.find_mentions(network, &message.sender, shown)
-        };
+        let found = self.find_mentions(network, &message.sender, kind, shown);
         let attention = self
             .notification_rules
             .attention(IncomingMessage {
