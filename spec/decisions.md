@@ -6872,14 +6872,14 @@ window state、attachment bytes、IRC parser / wire type を含めない。ネ�
 ## D132 — ローカル専用 WebUI HTTP 境界 (#1570)
 
 HTTP API は独立した `webui-server` transport crate に置き、既定では停止する。
-有効時も `127.0.0.1` のみで待ち受け、`GET /api/snapshot` だけを提供する。
+有効時も `127.0.0.1` のみで待ち受け、`GET /api/snapshot` と D133 の購読を提供する。
 認証は設けず、設定画面で同じコンピューター上の他プロセスが会話ログを読める
 ことを知らせる。reverse proxy は利用者が設定した厳密な `http://` または
 `https://` Origin だけを許可する。CORS grant を返さず、すべての応答に
 `Cache-Control: no-store` を付ける。読み取り専用は初期リリースの機能制限であり、
 書き込み要求は HTTP の入口で拒否する。共通のイベント購読には持ち込まない。
 
-応答本文は WebUI 専用の snapshot モデルを持たず、D128 の共通ストリームを購読した
+`/api/snapshot` の応答本文は WebUI 専用の snapshot モデルを持たず、D128 の共通ストリームを購読した
 ときに最初に届く現在値（同期）をそのまま符号化する。GET ごとに短い購読を開いて
 同期を受け取り、閉じる。件数・バイトの上限と、所属ネットワークを持たない会話を
 送らない規則はストリームのものを使う。ネットワーク名だけは接続先ホストを含むため、
@@ -6897,20 +6897,19 @@ wasm でも動く。詳細は `spec/chat-stream.md`。
 `host`、`host:port`、`[ipv6]`、`[ipv6]:port` 以外（ユーザー情報、符号付きや空のポート、
 括弧の後ろの余分な文字）は値を持たず、どの経路でも受理されない。
 
-## D133 — Live WebUI updates as snapshot events (#1572)
+## D133 — WebUI から共通ストリームを購読する (#1572, #1792)
 
-Live updates reuse D132's body. `GET /api/events` opens one subscription of the
-common stream per connection. Each connection uses `ChatStateSync` to update its
-`ChatState` and sends the changed JSON as a `snapshot` event at most every 250 ms. Chosen
-over per-change deltas: a delta format would need a second wire encoding of
-`Change` and of the lines, and a browser-side replica to apply it, for a view
-that already builds its state from the snapshot JSON. The cost is bandwidth
-(bounded by the 8 MiB cap, only while a browser is connected) and a rebuild of
-the view per event. Revisit with deltas if measurements ask for it. Resync is
-a reconnect: the browser's `EventSource` opens a new subscription whose first
-event replaces everything. The stream's wake hook (`watch_subscription`) is the
-only change to `app`: it signals, so the host stays event driven. See
-`spec/architecture.md`, "Live WebUI updates".
+当初は WebUI に差分の適用処理を重複実装しないため、接続ごとに現在値を組み立て、
+変更のたびに D132 と同じ JSON 全体を SSE で配信していた。#1792 では制御文字を
+含む発言 3,500 件が JSON の 8 MiB 上限を超え、初回同期と再接続がともに失敗した。
+
+現在はブラウザでも共通の `ChatStateSync` を使える。`GET /api/events` 一つで
+D128 の初回同期と以後の変更を順に渡す。公開可能な項目だけを共通の境界で
+CBOR に符号化する。JavaScript はフレームを組み立て、Rust 側が受信する。
+初回同期は複数フレームに分けられ、`SyncEnd` で表示を切り替える。切断時は
+再購読し、単独で送れないレコードや不正なフレームではエラーを表示して停止する。
+D132 の JSON は独立した参照用出力として残す。サーバーと WebUI の配布物は
+同時に更新する。詳細は `spec/architecture.md` の「Live WebUI updates」を参照。
 
 ## D134 — GPUI-free shared session runtime (#1720)
 

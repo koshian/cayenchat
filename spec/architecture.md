@@ -171,11 +171,11 @@ other processes on the same computer can read the conversation snapshot. One
 host path (`ui::webui::WebuiService`) starts, replaces and stops the listener
 for the settings and reports its applied address or startup/runtime failure to
 the settings page. Header reads are limited to five seconds and every
-connection ends within thirty seconds, freeing its bounded connection slot even
-when a peer stalls.
+non-streaming request ends within thirty seconds. Live connections have a
+write deadline (below).
 
-The body and each live `snapshot` event are written by the one
-`snapshot::encode`, which copies the public fields one by one (#1746):
+The optional JSON export and live stream share an explicit field allowlist
+(`app::stream::wire`, #1746). The JSON export contains
 
 - `id_space`, the scope of every ID and sequence below (#1747, see the
   [chat stream contract](chat-stream.md)): an opaque string to compare;
@@ -207,17 +207,14 @@ host supplies initial values on subscription and handles resynchronization
 on that same stream. The existing backend events and `AppState::apply`
 describe the current implementation. D128 specifies the migration target.
 
-The browser loader requests this endpoint from the same origin before starting
-the GPUI view. The WebUI maps the response's host-assigned network and
-conversation IDs, connection status, conversation details, members and lines
-into the common stream values and `model` types ("Browser screen" below). The
-WebUI's deserialization structs are limited to the HTTP response format and
-are not presentation state. The response's display time is a `HH:MM` string,
-which the browser parses while decoding.
+When the JSON body exceeds 8 MiB, the export fits complete pairs of members
+and messages in display order, reporting gaps in `omitted.detail`. If the
+summary alone exceeds the limit it returns 503. The browser uses only the
+live stream, so its initial display is independent of this export (#1792).
 
 ### Live WebUI updates (#1572)
 
-`GET /api/events` is a Server-Sent Events stream, checked by the same
+`GET /api/events` is a binary HTTP stream, checked by the same
 Host/Origin rules as the snapshot, GET only, `no-store`, no CORS grant. One
 connection is one subscription of the [common stream](chat-stream.md) (D128),
 the stream the snapshot is the first sync of. Its parts:
@@ -249,44 +246,28 @@ the stream the snapshot is the first sync of. Its parts:
   not the host's selection or order, nor another connection. Changing it takes
   a new connection, so it is under the same Host/Origin checks and stream
   limit.
-- **Connection** (HTTP thread): each connection applies items in order to its
-  own `ChatState` with `ChatStateSync`. When the public values change it writes
-  one `snapshot` event whose `data` is the same JSON as `GET /api/snapshot`
-  (the one `snapshot::encode`, capped at 8 MiB). A connection with a selection
-  of this ID scope does not end at that cap (#1785): the event keeps the members
-  and lines that fit, the selected conversation's first, then in the host's
-  order, sends `null` for the others and counts them in `omitted.detail`. So a
-  selection never turns a working stream into one that reconnects for ever, also
-  when the selected conversation alone does not fit. An unchanged value is not
-  sent again; `: keep-alive` comments are sent every 20 s; the first line sets
-  `retry: 3000`. The format is "all current values", not deltas, so a browser
-  that replaces its values with each event cannot miss or repeat a change, and
-  there is nothing to reconcile after a reconnect.
-- **Browser** (`webui::WebSession::update_from_json`): the loader fetches the
-  snapshot for the first paint, opens an `EventSource`, and passes each event to
-  `update`; both bodies are applied the same way ("Browser screen" below), and
-  the view shows a notice while the stream is down. The log is spliced by
-  `sequence`, not rebuilt: unchanged rows keep their measured height. A log
-  that fits the view, or is at its end, keeps following the end.
-  When the selected conversation has no members and lines, the session asks
-  the loader (`window.cayenchatFollow`) to close its `EventSource` and open one
-  with the selection; a closed one delivers nothing more, so an older stream
-  cannot overwrite a newer one. It asks only when the selection differs from
-  the one it last asked for, so a conversation the host has to leave out (a
-  size limit) does not make it reconnect for ever. A log whose lines arrive
-  this way starts at its top, like one just selected.
-  Every connection's query is built when it is opened (`stream_query`), from
-  the selection and `ChatState::resume_points` of that moment. So the loader
-  does not leave reconnecting to the `EventSource`, which would repeat the old
-  address: on an error it closes it and opens a new one 3 s later. Building a
-  query also records its selection as the one last asked for: the new stream
-  may leave out what an earlier one carried, which can then be asked for
-  again.
+- **Connection** (HTTP thread): `events::pump` encodes the subscription's
+  initial values and subsequent changes in order. It keeps no chat history.
+  The `application/octet-stream` response carries a sequence of frames. Each
+  starts with a big-endian u32 payload length followed by whole CBOR records
+  (`app::stream::wire`, feature `stream-wire`). Batches split between records
+  at 8 MiB per frame. Zero is a keep-alive every 20 s. A record that cannot
+  be sent alone ends the connection with length 0xffffffff and no payload.
+- **Browser**: one same-origin Fetch request supplies both the initial sync
+  and changes. The loader reassembles frames across HTTP chunks and hands
+  bytes to `WebSession::receive`. Rust applies the subscription through
+  `ChatStateSync`. The old view stays visible until `SyncEnd`. A malformed
+  frame or invalid length shows an error and stops retries. Deploy the
+  server and browser assets together. Earlier SSE clients are incompatible.
+  When the selection needs details, the loader aborts the old request and
+  ignores its remaining bytes. It asks once per missing selection. After
+  a disconnect it shows a notice and retries after 3 s with a fresh query
+  from the current selection and `ChatState::resume_points`.
 
 Resynchronization is a new subscription. When the host falls behind
 (D128 §5: 4,096 changes or 4 MiB queued) the subscription is cut off, the host
 ends the feed, the response ends, and the loader reconnects and receives a
-fresh first event with the newest 500 lines per detail conversation. When
+fresh sync with the newest 500 lines per detail conversation. When
 lines after the resume point fell outside that window, the log of the selected
 conversation shows a notice (the common stream's `history_gap`); older lines a
 first sync leaves out (`omitted_before`) show none. The lost lines are not
@@ -311,7 +292,7 @@ and lines added since then stay in the values until the stream is reconnected.
 The WebUI runs in a browser on the same machine as the CayenChat desktop host;
 the desktop host runs on macOS, Windows and Linux, and the headless one is
 distributed for Linux. A browser needs WebAssembly,
-WebGL2 and `EventSource` support, and must reach the host through the same origin.
+WebGL2 and streaming Fetch support, and must reach the host through the same origin.
 The checked browser path is Chrome for Testing 155 on Linux under Xvfb; other
 browser and OS combinations have not been validated. The host may also be the
 headless daemon above. The WebUI does not send
@@ -328,7 +309,7 @@ list and tree, then lays out the columns,
 the panes within them and the two shared splitters. The host chooses the size limits
 and handles resize callbacks. Desktop also supplies a source for the optional
 second `LogPane` (the combined log), a handle for resizing the logs, and
-persists its layout. The web session owns snapshot application, connection
+persists its layout. The web session applies the stream and owns connection
 notices and local interaction state. Its layout stays in memory. The tree's
 element ID includes the session's ID scope so a press cannot cross a restart.
 The click listener also checks the scope before a new frame has been drawn.
@@ -344,15 +325,10 @@ The browser shows four panes on the screen: the selected
 conversation's log (with its server, status and topic) over an input pane on
 the left, and the member list over the channel tree on the right. It is
 read-only: the input pane only says that nothing can be sent. It holds a
-`ChatState`, not an `AppState`: each body (the first load and every event) is
-decoded into stream values and applied as one complete sync
-(`ChatState::replaced_by`, which `ChatStateSync`'s value application shares).
-Nothing is persisted, notified or sent. A body that is cut off or inconsistent
-(unknown or repeated IDs, lines out of sequence order, members without lines
-or lines without members, or a missing key that the host writes even as
-`null`) changes nothing. The loader fetches the snapshot before it opens the
-`EventSource`, so an older
-body cannot follow a newer one.
+`ChatState` updated by the shared stream consumer. Values are staged until
+the initial sync completes. Subsequent changes update the state in place.
+The decoder checks frame syntax and sync boundaries before applying a frame.
+Nothing is persisted, notified or sent to IRC.
 
 The GPL-3.0-only `panes` crate contains chat-specific GPUI components.
 It uses `model`, the tree and selection types from `app`, GPUI and the generic
@@ -369,7 +345,7 @@ uses the supplied byte ranges for links and highlights only if display
 sanitization left the text unchanged.
 
 Both hosts provide a `MemberSource` to the screen. Its `MemberPane` uses
-the same drawing code for a live desktop roster and a browser snapshot.
+the same drawing code for a live desktop roster and a browser roster.
 Desktop keeps the pane cached by the member controller's entity ID. The pane
 observes the controller. Its own notifications must not notify the parent
 window again because that window already invalidates the controller.
@@ -379,7 +355,8 @@ roster. `ConversationTree` takes the same selection. It keeps the virtual
 list's position and sends the displayed ID and its scope back to the host.
 The input capability is supplied separately. The selection shares a handle
 to the current `ChatState`; it owns no parallel copy of the chat data.
-The browser draws directly from the current snapshot and scopes the scroll
+The tree holds a weak reference between frames so changes can reuse the same
+log storage. The browser scopes the scroll
 position to the conversation and the host's ID space.
 The pane draws the visible range of a borrowed channel roster in a GPUI
 `UniformList`. When the host knows our nickname, our row comes first.
@@ -401,7 +378,7 @@ conversation rows. It binds clicks to the displayed conversation ID.
 Desktop supplies a cached source with group editing, drag targets, menus
 and a scrollbar. The browser supplies the same `Rc<ChatState>`, ID scope and
 selection as the member list, plus a selection callback. It draws the new
-data in the same frame as the rest of the snapshot. Neither common pane
+data in the same frame as the rest of the screen. Neither common pane
 has a reference to the window or session.
 
 For both hosts `ChatScreen` builds `panes::log_pane::LogPane`. The pane
@@ -411,14 +388,14 @@ browser supplies `BoundedLog` with the same selected ID and shared chat
 values as the roster. It does not construct the list or draw individual rows.
 The pane uses `ui-common::log_list::LogList` to reconcile rows by sequence
 and keep their measured heights. A new browser log starts
-at the top. On subsequent snapshots `sync_snapshot` follows the end if it
-was already visible, and remeasures corrected lines whose display changed.
+at the top. `sync_snapshot` on resync and `sync_changes` on changes follow the
+end if it was visible and remeasure corrected lines.
 In the same `id_space` the selected conversation stays selected and the line
 being read is found by its `sequence`, never by its text; if it is gone the
 view moves to the next line that stayed, else the one before it. In another
 `id_space` (a restarted host) nothing is carried over by number. The tree
 lists each server with its status and then its conversations (the host's
-channel groups are not in the snapshot), and the pane boundaries are
+channel groups are not in the stream), and the pane boundaries are
 `ui-common::splitter`. The member list is a virtual list of all members, under
 their count; a conversation whose details were not sent gets no count, so it
 does not read as having no members. The desktop controllers, including the
@@ -426,8 +403,8 @@ combined log's merge and row formatting, stay in `ui`, which depends on GPUI Kit
 built for wasm32.
 
 The selected conversation, scroll positions and pane sizes live only in the
-browser; nothing is sent back, so they and the desktop's selection never move
-each other. Servers cannot be selected (the snapshot has no server log).
+browser. The query can request details without moving the desktop selection.
+Servers cannot be selected (the stream has no server log).
 
 `cayenchat-webui`'s screen tests build the view natively in GPUI's test window
 from what a real `webui-server` listener answers over HTTP for a host
