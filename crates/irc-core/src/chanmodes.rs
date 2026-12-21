@@ -64,8 +64,10 @@ impl ChannelModes {
                     return None;
                 }
                 let mut flags = Vec::new();
-                let letters = args.get(2).map(String::as_str).unwrap_or("");
-                apply(isupport, &mut flags, true, letters.chars());
+                // Only the first word: past the parser's parameter limit the
+                // rest of the line, a key included, stays in this parameter.
+                let letters = args.get(2).and_then(|rest| rest.split_whitespace().next());
+                apply(isupport, &mut flags, true, letters.unwrap_or("").chars());
                 let shown = flags.iter().collect();
                 if let Some(entry) = self.channels.get_mut(&key) {
                     entry.1 = Some(flags);
@@ -75,13 +77,26 @@ impl ChannelModes {
             Command::ChannelMODE(channel, modes) => {
                 let key = mapping.fold(channel);
                 let mut updated = self.channels.get_mut(&key)?.1.take()?;
+                // As for the `324`, only the first word of the mode string.
+                let mut in_word = false;
                 for mode in modes {
                     let (plus, mode) = match mode {
-                        Mode::Plus(mode, _) => (true, mode),
-                        Mode::Minus(mode, _) => (false, mode),
-                        Mode::Extra(_) | Mode::NoPrefix(_) => continue,
+                        Mode::Plus(mode, _) => (Some(true), mode),
+                        Mode::Minus(mode, _) => (Some(false), mode),
+                        Mode::NoPrefix(mode) => (None, mode),
+                        Mode::Extra(_) => continue,
                     };
-                    if let Some(letter) = mode.to_string().chars().next() {
+                    let Some(letter) = mode.to_string().chars().next() else {
+                        continue;
+                    };
+                    if letter.is_whitespace() {
+                        if in_word {
+                            break;
+                        }
+                        continue;
+                    }
+                    in_word = true;
+                    if let Some(plus) = plus {
                         set(isupport, &mut updated, plus, letter);
                     }
                 }
@@ -275,6 +290,38 @@ mod tests {
             .unwrap()
             .1;
         assert!(!shown.contains("secret") && !shown.contains("unknownarg"));
+    }
+
+    /// Past the parser's parameter limit the rest of a line stays in one
+    /// parameter, the mode string included.
+    #[test]
+    fn keys_among_many_spaces_never_become_flags() {
+        for spaces in 1..=20 {
+            let pad = " ".repeat(spaces);
+            let mut modes = in_x();
+            for line in [
+                format!(":s 324 me #x{pad}+nt"),
+                format!(":s 324 me #x +nt{pad}xyz"),
+                format!(":s 324 me #x{pad}+nt{pad}xyz"),
+                format!(":s 324 me{pad}#x +nt xyz"),
+            ] {
+                if let Some((_, shown)) = feed(&mut modes, &line) {
+                    assert_eq!(shown, "nt", "{line}");
+                }
+            }
+            feed(&mut modes, ":s 324 me #x +nt");
+            for line in [
+                format!(":a!u@h MODE #x{pad}+k xyz"),
+                format!(":a!u@h MODE #x +k{pad}xyz"),
+                format!(":a!u@h MODE #x{pad}+k{pad}xyz"),
+                format!(":a!u@h MODE{pad}#x +k xyz"),
+                format!(":a!u@h MODE #x{pad}o +k xyz"),
+            ] {
+                if let Some((_, shown)) = feed(&mut modes, &line) {
+                    assert!(shown == "nt" || shown == "ntk", "{line}: {shown}");
+                }
+            }
+        }
     }
 
     #[test]

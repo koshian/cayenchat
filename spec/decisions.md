@@ -2682,6 +2682,9 @@ conversation titles are unchanged.
   reach the title whatever the server's `CHANMODES` says. Letters of `CHANMODES`
   list type A and of `PREFIX` (default `beI` and `ov`) are not channel flags
   and are left out; every other letter is shown in the order learned, once.
+  Only the first space-separated word of the mode string is read: past the
+  parser's parameter limit the rest of a line, a key included, stays in that
+  parameter (#1811).
 - **Unknown until stated.** Until the 324 arrives the title shows no modes
   (not `[+]`); a known empty set shows no brackets. A `MODE` before the 324 is
   not applied (no baseline), and history replay does not change the modes.
