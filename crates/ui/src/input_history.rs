@@ -40,6 +40,7 @@ pub fn is_sensitive(text: &str, private_peer: Option<&str>) -> bool {
     let command = command.trim();
     let mut words = command.split_whitespace();
     let verb = words.next().unwrap_or("").to_ascii_uppercase();
+    let (_, rest) = split_word(command);
     match verb.as_str() {
         "OPER" | "PASS" | "AUTH" | "AUTHENTICATE" | "NS" | "NICKSERV" | "CS" | "CHANSERV"
         | "AUTHSERV" => true,
@@ -48,13 +49,21 @@ pub fn is_sensitive(text: &str, private_peer: Option<&str>) -> bool {
         "IDENTIFY" | "ID" | "LOGIN" | "REGAIN" => true,
         // `/join #channel key`: the second word is a channel key.
         "JOIN" => words.nth(1).is_some(),
-        "MODE" if may_carry_channel_key(words.clone()) => true,
+        // Without a channel the sender puts the selected one first; an empty
+        // word stands in for it.
+        "MODE"
+            if may_carry_channel_key(
+                (!words.next().is_some_and(cayenchat_irc_core::valid_channel))
+                    .then_some("")
+                    .into_iter()
+                    .chain(irc_params(rest)),
+            ) =>
+        {
+            true
+        }
         "MSG" | "PRIVMSG" | "NOTICE" | "SQUERY" => {
             // `/msg :text` and `/msg text` leave out the target: the
             // conversation's peer.
-            let rest = command
-                .split_once(char::is_whitespace)
-                .map_or("", |(_, r)| r.trim_start());
             let omitted = rest.starts_with(':') || rest.split_whitespace().count() == 1;
             if omitted {
                 private_peer.is_some_and(is_credential_service)
@@ -64,28 +73,41 @@ pub fn is_sensitive(text: &str, private_peer: Option<&str>) -> bool {
         }
         // `/me` and `/msg :text` in a service conversation go to the service.
         _ if private_peer.is_some_and(is_credential_service) => true,
-        "RAW" | "QUOTE" => command
-            .split_once(char::is_whitespace)
-            .is_some_and(|(_, raw)| is_sensitive(&format!("/{}", raw.trim_start()), None)),
+        // A raw line goes out as typed: no channel is filled in.
+        "RAW" | "QUOTE" => {
+            let (raw_verb, args) = split_word(rest);
+            if raw_verb.eq_ignore_ascii_case("MODE") {
+                may_carry_channel_key(irc_params(args))
+            } else {
+                is_sensitive(&format!("/{rest}"), None)
+            }
+        }
         _ => false,
     }
 }
 
-/// Whether the words after `/mode` set or clear a channel key (`k`) with an
-/// argument. The first mode string follows the channel, or comes first when
-/// the sender fills the channel in; it may have no sign or change signs
-/// midway (`k`, `t+k`). Later ones start with a sign (`+o nick +k key`), so
+/// The first word and what follows it, split as the sender splits a command.
+fn split_word(text: &str) -> (&str, &str) {
+    text.split_once(char::is_whitespace)
+        .map_or((text, ""), |(word, rest)| (word, rest.trim_start()))
+}
+
+/// The parameters of an IRC line as the server reads them: only a space
+/// separates them, so a full-width one stays inside a channel name.
+fn irc_params(args: &str) -> impl Iterator<Item = &str> + Clone {
+    args.split(' ').filter(|word| !word.is_empty())
+}
+
+/// Whether the parameters of a `MODE`, target first, set or clear a channel
+/// key (`k`) with an argument. The first mode string follows the target; it
+/// may have no sign or change signs midway (`k`, `t+k`). Other words count
+/// when they start with a sign (`+o nick +k key`, or a forgotten target), so
 /// other arguments, such as nicknames, are not read as modes.
-fn may_carry_channel_key<'a>(words: impl Iterator<Item = &'a str> + Clone) -> bool {
-    let first_mode = usize::from(
-        words
-            .clone()
-            .next()
-            .is_some_and(cayenchat_irc_core::valid_channel),
-    );
-    let followed = words.clone().skip(1);
-    words.zip(followed).enumerate().any(|(i, (word, _))| {
-        word.contains('k') && (i == first_mode || word.starts_with(['+', '-']))
+fn may_carry_channel_key<'a>(params: impl Iterator<Item = &'a str> + Clone) -> bool {
+    let followed = params.clone().skip(1);
+    params.zip(followed).enumerate().any(|(i, (word, _))| {
+        let word = word.trim_start_matches(':');
+        word.contains('k') && (i == 1 || word.starts_with(['+', '-']))
     })
 }
 
@@ -267,6 +289,10 @@ mod tests {
             "/mode t+k dummykey",
             "/raw MODE #other t+k dummykey",
             "/quote MODE #other t+k dummykey",
+            "/mode #room\u{3000}name t+k dummykey",
+            "/raw MODE #room\u{3000}name t+k dummykey",
+            "/raw MODE +other t+k dummykey",
+            "/quote MODE +other t+k dummykey",
             "/msg NickServ,bob regain me pw",
             "/squery NickServ identify pw",
             "/quote IDENTIFY pw",
