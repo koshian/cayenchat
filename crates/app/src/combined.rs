@@ -107,7 +107,7 @@ impl CombinedOrders {
 /// newest ends, so beyond the logs that changed (see [`CombinedOrders`]) the
 /// cost grows with `limit` and the number of conversations, not with every
 /// retained line (with several servers there are many conversations).
-pub fn newest_lines(
+fn newest_lines(
     conversations: &[cayenchat_model::Conversation],
     excluded: Option<ConversationId>,
     limit: usize,

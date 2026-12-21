@@ -3,7 +3,7 @@ use std::str::FromStr;
 
 use crate::chan::ChannelExt;
 use crate::error::MessageParseError;
-use crate::mode::{ChannelMode, Mode, UserMode};
+use crate::mode::{ChannelMode, Mode, ModeType, UserMode};
 use crate::response::Response;
 
 /// List of all client commands as defined in [RFC 2812](http://tools.ietf.org/html/rfc2812). This
@@ -220,6 +220,17 @@ fn stringify(cmd: &str, args: &[&str]) -> String {
     }
 }
 
+/// A `MODE` line: every flag in one word, then every argument in order.
+/// User modes too keep arguments (`+s +cF` is a server notice mask).
+fn mode_line<T: ModeType>(target: &str, modes: &[Mode<T>]) -> String {
+    let cmd = modes.iter().fold(format!("MODE {target} "), |mut acc, m| {
+        acc.push_str(&m.flag());
+        acc
+    });
+    let args: Vec<&str> = modes.iter().filter_map(|m| m.arg()).collect();
+    stringify(&cmd, &args)
+}
+
 impl<'a> From<&'a Command> for String {
     fn from(cmd: &'a Command) -> String {
         match *cmd {
@@ -227,13 +238,7 @@ impl<'a> From<&'a Command> for String {
             Command::NICK(ref n) => stringify("NICK", &[n]),
             Command::USER(ref u, ref m, ref r) => stringify("USER", &[u, m, "*", r]),
             Command::OPER(ref u, ref p) => stringify("OPER", &[u, p]),
-            Command::UserMODE(ref u, ref m) => {
-                // User modes never have arguments.
-                m.iter().fold(format!("MODE {u} "), |mut acc, m| {
-                    acc.push_str(&m.flag());
-                    acc
-                })
-            }
+            Command::UserMODE(ref u, ref m) => mode_line(u, m),
             Command::SERVICE(ref nick, ref r0, ref dist, ref typ, ref r1, ref info) => {
                 stringify("SERVICE", &[nick, r0, dist, typ, r1, info])
             }
@@ -246,14 +251,7 @@ impl<'a> From<&'a Command> for String {
             Command::JOIN(ref c, None, None) => stringify("JOIN", &[c]),
             Command::PART(ref c, Some(ref m)) => stringify("PART", &[c, m]),
             Command::PART(ref c, None) => stringify("PART", &[c]),
-            Command::ChannelMODE(ref c, ref m) => {
-                let cmd = m.iter().fold(format!("MODE {c} "), |mut acc, m| {
-                    acc.push_str(&m.flag());
-                    acc
-                });
-                let args: Vec<&str> = m.iter().filter_map(|m| m.arg()).collect();
-                stringify(&cmd, &args)
-            }
+            Command::ChannelMODE(ref c, ref m) => mode_line(c, m),
             Command::TOPIC(ref c, Some(ref t)) => stringify("TOPIC", &[c, t]),
             Command::TOPIC(ref c, None) => stringify("TOPIC", &[c]),
             Command::NAMES(Some(ref c), Some(ref t)) => stringify("NAMES", &[c, t]),
