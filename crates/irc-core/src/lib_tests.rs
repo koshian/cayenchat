@@ -7633,6 +7633,25 @@ fn mode_lines_keep_the_received_structure() {
             "MODE #c +kov [redacted] [redacted] [redacted]",
         ),
         (":a!u@h MODE #c -l+k key", "MODE #c -l+k [redacted]"),
+        // A later mode string reaches the parser as an argument.
+        (
+            ":a!u@h MODE #c +o kate +k key",
+            "MODE #c +o [redacted] [redacted] [redacted]",
+        ),
+        (
+            ":a!u@h MODE #c +o +k key",
+            "MODE #c +o [redacted] [redacted]",
+        ),
+        (
+            ":a!u@h MODE #c o kate +k key",
+            "MODE #c o [redacted] [redacted]",
+        ),
+        // Unsigned, the parser drops the `+k` it pairs with `o`.
+        (":a!u@h MODE #c o +k key", "MODE #c o [redacted]"),
+        (
+            ":a!u@h MODE #c +o kate t+k key",
+            "MODE #c +o [redacted] [redacted] [redacted]",
+        ),
     ] {
         let message: IrcMessage = line.parse().unwrap();
         let shown = redacted_wire_line(&message, false);
@@ -10742,4 +10761,45 @@ fn held_lines_for_a_user_who_left_are_not_sent_after_the_alive_check() {
         }
         assert_eq!(server.join().unwrap(), expected);
     }
+}
+
+/// Past the parser's parameter limit the rest of a line stays in one
+/// parameter: the mode string, a nickname or even the channel then holds the
+/// later words.
+#[test]
+fn channel_keys_among_many_spaces_stay_hidden() {
+    let pad = " ".repeat(16);
+    for line in [
+        format!("MODE #c +o{pad}kate +k dummy"),
+        format!("MODE #c{pad}+o kate +k dummy"),
+        format!("MODE #c{pad}+o kate t+k dummy"),
+        format!("MODE #c{pad}o kate +k dummy"),
+        format!("MODE #c{pad}t+k dummy"),
+        format!("MODE{pad}#c +o kate +k dummy"),
+        format!(":srv 324 me #c +o{pad}kate t+k dummy"),
+        format!(":srv 324 me #c{pad}+nk dummy"),
+    ] {
+        let message: IrcMessage = line.parse().unwrap();
+        for full_tags in [false, true] {
+            let shown = redacted_wire_line(&message, full_tags);
+            assert!(!shown.contains("dummy"), "{line}: {shown}");
+        }
+        let shown = without_channel_key(&message).unwrap().to_string();
+        assert!(!shown.contains("dummy"), "{line}: {shown}");
+        if let IrcCommand::ChannelMODE(_, modes) = &message.command {
+            let words = mode_words(modes).join(" ");
+            assert!(!words.contains("dummy"), "{line}: {words}");
+            let changes = Isupport::default().mode_changes(modes);
+            let privileges = privilege_changes(changes);
+            assert!(
+                privileges
+                    .iter()
+                    .all(|change| !change.target.contains("dummy")),
+                "{line}"
+            );
+        }
+    }
+    // Without a key, spaces alone hide nothing.
+    let message: IrcMessage = format!("MODE #c +ov{pad}kate bob").parse().unwrap();
+    assert!(redacted_wire_line(&message, false).contains("kate bob"));
 }
