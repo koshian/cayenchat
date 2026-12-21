@@ -2107,6 +2107,10 @@ fn slash_commands_infer_selected_channel_and_reject_injection() {
     );
     assert_eq!(wire("/mode +o bob", Some("#test")), "MODE #test +o bob");
     assert_eq!(
+        wire("/mode #other +k ::dummy", None),
+        "MODE #other +k ::dummy"
+    );
+    assert_eq!(
         wire("/kick bob goodbye", Some("#test")),
         "KICK #test bob goodbye"
     );

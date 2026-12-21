@@ -251,11 +251,8 @@ impl<'a> From<&'a Command> for String {
                     acc.push_str(&m.flag());
                     acc
                 });
-                m.iter().filter_map(|m| m.arg()).fold(cmd, |mut acc, arg| {
-                    acc.push(' ');
-                    acc.push_str(arg);
-                    acc
-                })
+                let args: Vec<&str> = m.iter().filter_map(|m| m.arg()).collect();
+                stringify(&cmd, &args)
             }
             Command::TOPIC(ref c, Some(ref t)) => stringify("TOPIC", &[c, t]),
             Command::TOPIC(ref c, None) => stringify("TOPIC", &[c]),

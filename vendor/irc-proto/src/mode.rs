@@ -383,6 +383,19 @@ mod test {
     }
 
     #[test]
+    fn trailing_argument_keeps_its_colon() {
+        for line in [
+            "MODE #foo +k ::dummy",
+            "MODE #foo +o+k nick ::dummy",
+            "MODE #foo +k :two words",
+            "MODE #foo +k :",
+        ] {
+            let message = line.parse::<Message>().unwrap();
+            assert_eq!(message.to_string(), format!("{line}\r\n"));
+        }
+    }
+
+    #[test]
     fn parse_no_plus() {
         let cmd = "MODE #foo b".parse::<Message>().unwrap().command;
         assert_eq!(
