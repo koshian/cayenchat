@@ -3,4 +3,5 @@
 
 pub mod log;
 pub mod members;
+pub mod screen;
 pub mod tree;

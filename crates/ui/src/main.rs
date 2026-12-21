@@ -138,6 +138,7 @@ use cayenchat_model::{
 use cayenchat_panes::log::{
     LogColors, TimeColumn, message_row, message_text, sender_prefix, styled_log_text,
 };
+use cayenchat_panes::screen::{ChatScreen, Layout, side_pane};
 use cayenchat_runtime::connection::{
     channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options, nick_collision,
     sasl_mechanism, saved_connection_secrets,
@@ -152,7 +153,7 @@ use cayenchat_storage::{
 use cayenchat_translate_ui::pair as translate_pair;
 use cayenchat_ui_common::input::select_unit;
 use cayenchat_ui_common::log_list::LogList;
-use cayenchat_ui_common::{button_order, key_recorder, list_keys, splitter};
+use cayenchat_ui_common::{button_order, key_recorder, list_keys};
 use channel_groups::GroupMenu;
 use draft_input::DraftInput;
 use futures_util::StreamExt;
@@ -6285,8 +6286,7 @@ impl ChatWindow {
             )
             .child(panes.combined_log.clone().cached(pane_style()));
 
-        let members = div()
-            .id("member-list-pane")
+        let members = side_pane("member-list-pane")
             .key_context("MemberList")
             .track_focus(&self.members_focus)
             .on_key_down(cx.listener(Self::members_key_down))
@@ -6294,13 +6294,6 @@ impl ChatWindow {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| window.focus(&this.members_focus, cx)),
             )
-            .relative()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .w_full()
             .when(!members_shown, |d| d.bg(theme.panes.member_list))
             .when(!fonts.member_list_font.is_empty(), |d| {
                 d.font_family(fonts.member_list_font.clone())
@@ -6403,12 +6396,6 @@ impl ChatWindow {
             });
         let column_bounds = self.left_column_bounds.clone();
         let left = div()
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .h_full()
             .child(
                 canvas(
                     move |bounds, _, _| column_bounds.set(Some(bounds)),
@@ -6433,102 +6420,67 @@ impl ChatWindow {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.log_split_dragging = false),
+            );
+        let right_column_bounds = self.right_column_bounds.clone();
+        let right = div().child(
+            canvas(
+                move |bounds, _, _| right_column_bounds.set(Some(bounds)),
+                |_, _, _, _| {},
             )
-            .child(channel_log_pane)
-            .child(editor)
-            .child(combined_pane);
-        // The right column keeps its width inside what the window can spare,
-        // and the member list its height inside the column.
-        let right_max =
-            (f32::from(window.viewport_size().width) - LEFT_MIN_WIDTH).max(RIGHT_WIDTH_MIN);
-        let right_width = self.right_width.clamp(RIGHT_WIDTH_MIN, right_max);
+            .absolute()
+            .size_full(),
+        );
+        let tree = side_pane("channel-tree-pane")
+            .key_context("ChannelTree")
+            .track_focus(&self.tree_focus)
+            .on_key_down(cx.listener(Self::tree_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| window.focus(&this.tree_focus, cx)),
+            )
+            .when(!tree_shown, |d| d.bg(theme.panes.channel_tree))
+            .children(tree_wallpaper)
+            .child(DraftInput::forward_from(
+                &self.draft_input,
+                &self.tree_focus,
+            ))
+            .child(AnyView::from(panes.channel_tree.clone()).cached(pane_style().w_full()));
+
         let column_height = self
             .right_column_bounds
             .get()
             .map(|bounds| f32::from(bounds.size.height));
-        let members_max = column_height.map_or(RIGHT_PANE_MIN_HEIGHT, |height| {
-            (height - RIGHT_PANE_MIN_HEIGHT).max(RIGHT_PANE_MIN_HEIGHT)
-        });
-        let members_height = self
-            .members_height
-            .map(|height| height.clamp(RIGHT_PANE_MIN_HEIGHT, members_max));
-        // Before the first drag the list takes half the column.
-        let members_size = members_height
-            .or(column_height.map(|height| height / 2.))
-            .unwrap_or(RIGHT_PANE_MIN_HEIGHT);
-        let right_split = splitter::splitter(
-            "right-split",
-            splitter::Axis::Horizontal,
-            splitter::Anchor::After,
-            right_width,
+        let right_max =
+            (f32::from(window.viewport_size().width) - LEFT_MIN_WIDTH).max(RIGHT_WIDTH_MIN);
+        let layout = Layout::new(
+            self.right_width,
             RIGHT_WIDTH_MIN..=right_max,
+            self.members_height,
+            column_height,
+            RIGHT_PANE_MIN_HEIGHT,
+        );
+        let screen = ChatScreen {
+            left,
+            right,
+            log: channel_log_pane,
+            input: editor.into_any_element(),
+            combined: Some(combined_pane),
+            members,
+            tree,
+        }
+        .draw(
+            layout,
             border,
             cx,
-            |this: &mut Self, width, _, cx| {
+            |this, width, cx| {
                 this.right_width = width;
                 this.schedule_layout_save(cx);
             },
-        );
-        let members_split = splitter::splitter(
-            "members-split",
-            splitter::Axis::Vertical,
-            splitter::Anchor::Before,
-            members_size,
-            RIGHT_PANE_MIN_HEIGHT..=members_max,
-            border,
-            cx,
-            |this: &mut Self, height, _, cx| {
+            |this, height, cx| {
                 this.members_height = Some(height);
                 this.schedule_layout_save(cx);
             },
         );
-        let right_column_bounds = self.right_column_bounds.clone();
-        let right = div()
-            .relative()
-            .flex()
-            .flex_col()
-            .w(px(right_width))
-            .flex_shrink_0()
-            .h_full()
-            .child(
-                canvas(
-                    move |bounds, _, _| right_column_bounds.set(Some(bounds)),
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            )
-            // `flex_1` gave the list a zero flex basis, which would win over
-            // a plain height.
-            .child(members.when_some(members_height, |d, height| {
-                d.flex_none().flex_basis(px(height)).h(px(height))
-            }))
-            .child(members_split)
-            .child(
-                div()
-                    .id("channel-tree-pane")
-                    .key_context("ChannelTree")
-                    .track_focus(&self.tree_focus)
-                    .on_key_down(cx.listener(Self::tree_key_down))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| window.focus(&this.tree_focus, cx)),
-                    )
-                    .relative()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .when(!tree_shown, |d| d.bg(theme.panes.channel_tree))
-                    .children(tree_wallpaper)
-                    .child(DraftInput::forward_from(
-                        &self.draft_input,
-                        &self.tree_focus,
-                    ))
-                    .child(AnyView::from(panes.channel_tree.clone()).cached(pane_style().w_full())),
-            );
 
         let server_menu =
             self.server_menu.as_ref().map(|menu| {
@@ -7053,16 +7005,7 @@ impl ChatWindow {
             }))
             // The search bar spans both columns above them.
             .children(search_bar)
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(left)
-                    .child(right_split)
-                    .child(right),
-            )
+            .child(screen)
             .when_some(
                 self.server_menu.as_ref().zip(server_menu),
                 |d, (at, menu)| d.child(snapped_menu(at.position, menu)),

@@ -240,7 +240,7 @@ the stream the snapshot is the first sync of. Its parts:
   `retry: 3000`. The format is "all current values", not deltas, so a browser
   that replaces its values with each event cannot miss or repeat a change, and
   there is nothing to reconcile after a reconnect.
-- **Browser** (`webui::BrowserChat::update_from_json`): the loader fetches the
+- **Browser** (`webui::WebSession::update_from_json`): the loader fetches the
   snapshot for the first paint, opens an `EventSource`, and passes each event to
   `update`; both bodies are applied the same way ("Browser screen" below), and
   the view shows a notice while the stream is down. The log is spliced by
@@ -283,7 +283,16 @@ desktop UI.
 
 ### Browser screen (#1386)
 
-`webui::BrowserChat` draws the desktop's four panes with GPUI: the selected
+Desktop `ChatWindow::render_chat` and `webui::WebSession::render` supply panes
+to the same `panes::screen::ChatScreen`. It lays out the columns, the panes
+within them and the two shared splitters. The host chooses the size limits
+and handles resize callbacks. Desktop also supplies its combined log and
+persists its layout. The web session owns snapshot application, connection
+notices and local interaction state. Its layout stays in memory. The tree's
+element ID includes the session's ID scope so a press cannot cross a restart.
+The click listener also checks the scope before a new frame has been drawn.
+
+The browser supplies four panes to the screen: the selected
 conversation's log (with its server, status and topic) over an input pane on
 the left, and the member list over the channel tree on the right. It is
 read-only: the input pane only says that nothing can be sent. It holds a
@@ -298,7 +307,7 @@ or lines without members, or a missing key that the host writes even as
 body cannot follow a newer one.
 
 The GPL-3.0-only `panes` crate contains chat-specific GPUI components.
-It depends only on `model` and GPUI. Desktop and WebUI use `panes::log`
+It uses `model`, GPUI and the generic splitters from `ui-common`. Desktop and WebUI use `panes::log`
 for the row layout, time column, sender prefix, body colors and styled text.
 Both draw a normal message as `alice: text`, an action as `* alice text`
 and activity without a sender. Desktop adds interactions, grouping, previews
