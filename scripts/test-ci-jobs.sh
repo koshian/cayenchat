@@ -35,6 +35,8 @@ expect 'documentation' '' false README.md spec/development.md .claude/x licenses
 expect 'windows script' '' false scripts/check-windows-subsystem.ps1
 expect 'e2e only' '' true scripts/e2e/history_gui.py scripts/ergo-metadata-interop.sh
 expect 'core and wasm' "$linux" true crates/model/src/lib.rs crates/app/src/lib.rs
+expect 'WebUI and wasm' "$linux" true crates/webui/src/lib.rs
+expect 'shared panes and wasm' "$linux" true crates/panes/src/screen.rs
 expect 'Cargo manifests and wasm' "$linux" true Cargo.toml Cargo.lock
 expect 'windows script and docs' '' false scripts/check-windows-subsystem.ps1 spec/a.md
 expect 'windows script and e2e' '' true scripts/check-windows-subsystem.ps1 scripts/e2e/a.py
