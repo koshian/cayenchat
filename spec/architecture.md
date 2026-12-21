@@ -373,6 +373,12 @@ the same drawing code for a live desktop roster and a browser snapshot.
 Desktop keeps the pane cached by the member controller's entity ID. The pane
 observes the controller. Its own notifications must not notify the parent
 window again because that window already invalidates the controller.
+For screens with a plain server/channel tree, `ChatScreen::from_selection`
+uses one `panes::selection::ChatSelection` for the inline header, log and
+roster. `ConversationTree` takes the same selection. It keeps the virtual
+list's position and sends the displayed ID and its scope back to the host.
+The input capability is supplied separately. The selection shares a handle
+to the current `ChatState`; it owns no parallel copy of the chat data.
 The browser draws directly from the current snapshot and scopes the scroll
 position to the conversation and the host's ID space.
 The pane draws the visible range of a borrowed channel roster in a GPUI
@@ -381,7 +387,7 @@ A private conversation shows the peer and, when known and distinct, ourselves.
 The browser knows only the peer, so it shows the name without a total.
 An omitted roster also has no count. Rank and name pass through
 `display::shown_line` and stay on one line. The browser supplies the heading
-label and a 256-character limit. Desktop's `MemberList` still reads its
+color; the plain roster limits names to 256 characters. Desktop's `MemberList` still reads its
 window for avatars and appearance and adds selection, tooltips and actions.
 
 The channel tree uses `ChatState::server_channels` for the order of servers

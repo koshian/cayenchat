@@ -1685,6 +1685,40 @@ mod row_tests {
     };
 
     #[gpui::test]
+    fn combined_rows_draw_while_the_window_is_borrowed(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = crate::support::window(&crate::settings_with_channels("#a"), cx);
+        chat.update(cx, |chat, cx| {
+            let network = NetworkId(1);
+            chat.state.update(cx, |state, _| {
+                state.dispatch(cayenchat_app::Command::SelectServer(network));
+                state.append_channel_message_at(
+                    network,
+                    "#a",
+                    "alex",
+                    "live",
+                    Kind::Message,
+                    MessageMeta::live(),
+                );
+                state.append_system_message(network, "CTCP VERSION".into());
+            });
+            let draw = super::CombinedDraw {
+                state: chat.state.clone(),
+                labels: [(network, "Example".to_owned())].into(),
+                style: super::LogStyle::new(&chat.appearance, crate::theme::current(cx)),
+            };
+            chat.combined_log.update(cx, |log, cx| {
+                log.sync(draw.state.read(cx));
+                assert_eq!(log.rows.len(), 2);
+                assert!(log.row(&draw, 0, cx).is_some());
+                assert!(log.row(&draw, 1, cx).is_some());
+                // The old index no longer refers to the line at this key.
+                log.rows.swap(0, 1);
+                assert!(log.row(&draw, 0, cx).is_none());
+            });
+        });
+    }
+
+    #[gpui::test]
     fn channel_log_sync_and_rows_read_live_state_while_the_window_is_borrowed(
         cx: &mut gpui::TestAppContext,
     ) {

@@ -10,4 +10,5 @@ pub mod log_pane;
 pub mod members;
 mod phrase_wrap;
 pub mod screen;
+pub mod selection;
 pub mod tree;

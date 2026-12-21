@@ -7,7 +7,9 @@ use cayenchat_app::{
     AppState, Kind, MessageMeta, NetworkConfig, Selection, Unread, stream::SubscriptionId,
 };
 use cayenchat_model::Member;
+use cayenchat_panes::header::ConversationHeader;
 use cayenchat_panes::log::{MessageFormat, MessageLine};
+use cayenchat_panes::tree::{TreeKey, TreeSource};
 use cayenchat_webui_server::{
     Batch, EventFeed, Server, capture, event_channel, poll, snapshot_channel, subscribe,
 };
@@ -132,6 +134,152 @@ fn messages_read_directly_and_from_a_snapshot_have_the_same_flow_and_spans() {
     }
 }
 
+/// Draw the shared screen straight from the common subscription. No HTTP
+/// listener, JSON, WebSession or desktop window is involved.
+#[gpui::test]
+fn two_screens_share_chat_values_but_not_selection_or_input(cx: &mut TestAppContext) {
+    use cayenchat_app::stream::{ChatStateSync, Scope};
+    use cayenchat_ui_common::input::TextInput;
+    use gpui::Entity;
+
+    struct Screen {
+        data: ChatSelection,
+        tree: Option<Entity<ConversationTree>>,
+        log: LogList,
+        editor: Option<Entity<TextInput>>,
+    }
+    impl Render for Screen {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let tree = ConversationTree::for_screen(
+                &mut self.tree,
+                &self.data,
+                cx,
+                |this, id, scope, cx| {
+                    assert_eq!(this.data.scope, scope);
+                    this.data.selected = Some(id);
+                    sync_snapshot(&mut this.log, None, &this.data.chat, Some(id));
+                    cx.notify();
+                },
+            );
+            let input = match &self.editor {
+                None => InputPane::ReadOnly {
+                    muted: self.data.muted,
+                },
+                Some(input) => InputPane::Editor {
+                    input: input.clone(),
+                    height: px(36.),
+                    background: rgb(0xffffff),
+                    font: None,
+                    size: None,
+                    drop_files: None,
+                    upload: None,
+                },
+            };
+            let viewport = window.viewport_size();
+            let layout = Layout::new(180., 80. ..=250., None, Some(viewport.height.into()), 40.);
+            ChatScreen::from_selection(
+                &self.data,
+                tree,
+                &self.log,
+                log_style(),
+                size(
+                    px(layout.left_width(viewport.width.into())),
+                    viewport.height,
+                ),
+                vec![],
+                input,
+            )
+            .draw(layout, rgb(LINE), window, cx, |_, _, _| {}, |_, _, _| {})
+            .size_full()
+        }
+    }
+
+    let mut host = host_state();
+    let id = host
+        .subscribe(&Scope {
+            detail: vec![ALPHA, BETA],
+            lines: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut sync = ChatStateSync::default();
+    let mut chat = ChatState::default();
+    // The second message is a change after the sync boundary.
+    host.append_conversation_message(
+        BETA,
+        "bob",
+        "another",
+        Kind::Message,
+        MessageMeta::live(),
+        Unread::Leave,
+    );
+    for item in host.poll_subscription(id, usize::MAX).unwrap() {
+        sync.feed(&mut chat, id, item);
+    }
+    host.unsubscribe(id);
+    assert!(sync.is_ready());
+    let data = ChatSelection {
+        chat: Rc::new(chat),
+        scope: sync.id_space().to_string(),
+        selected: Some(ALPHA),
+        muted: rgb(MUTED),
+        highlight: rgb(SELECTED),
+    };
+    let screen = |editor| {
+        let mut log = LogList::new_top();
+        sync_snapshot(&mut log, None, &data.chat, data.selected);
+        Screen {
+            data: data.clone(),
+            tree: None,
+            log,
+            editor,
+        }
+    };
+    let editor = cx.new(|cx| TextInput::new_live("Draft", cx));
+    let mut other = cx.clone();
+    let (first, a) = cx.add_window_view(|_, _| screen(None));
+    let (second, b) = other.add_window_view(|_, _| screen(Some(editor.clone())));
+    for view in [&mut *a, &mut *b] {
+        view.run_until_parked();
+        for selector in [
+            "message-text-0",
+            "member-row-0",
+            "conversation-2",
+            "pane-input",
+        ] {
+            bounds(view, selector);
+        }
+        assert!(view.debug_bounds("message-text-1").is_none());
+    }
+    let beta = bounds(a, "conversation-2").center();
+    a.simulate_click(beta, Modifiers::none());
+    a.run_until_parked();
+    bounds(a, "message-text-1");
+    assert!(b.debug_bounds("message-text-1").is_none());
+    for (screen, view, expected) in [(first, a, BETA), (second, &mut *b, ALPHA)] {
+        screen.read_with(view, |screen, _| {
+            assert_eq!(screen.data.selected, Some(expected));
+            let direct = host.chat();
+            assert_eq!(
+                screen.data.members().get(0).unwrap().nickname,
+                direct.members(expected).unwrap()[0].nickname
+            );
+            assert_eq!(
+                screen.log.state.item_count(),
+                lines_of(direct, expected).len()
+            );
+            assert_eq!(
+                lines_of(&screen.data.chat, expected).last().unwrap().text,
+                lines_of(direct, expected).last().unwrap().text
+            );
+        });
+    }
+    let input = bounds(b, "pane-input").center();
+    b.simulate_click(input, Modifiers::none());
+    b.simulate_input("hello");
+    editor.read_with(b, |editor, _| assert_eq!(editor.text(), "hello"));
+}
+
 #[gpui::test]
 fn the_snapshot_fills_four_panes_and_selection_stays_in_the_browser(cx: &mut TestAppContext) {
     let mut host = host_state();
@@ -251,7 +399,7 @@ fn the_virtual_tree_follows_a_channel_only_in_its_id_scope(cx: &mut TestAppConte
     bounds(cx, "conversation-1");
     assert!(cx.debug_bounds("conversation-500").is_none());
     chat.update(cx, |chat, cx| {
-        let tree = &chat.tree.as_ref().unwrap().read(cx).tree;
+        let tree = chat.tree.as_ref().unwrap().read(cx).tree();
         assert_eq!(tree.state.item_count(), 501);
         // A server and a conversation can have the same number.
         assert!(matches!(tree.key_at(0), Some(TreeKey::Server(7))));
