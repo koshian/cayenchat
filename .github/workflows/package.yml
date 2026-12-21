@@ -164,6 +164,9 @@ jobs:
           set -euo pipefail
           cargo about generate --locked --workspace --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
           grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list llama.cpp"; exit 1; }
+          if [ -f scripts/webui/package.sh ]; then
+            grep -q 'gpui-pre-web [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list the WebUI's crates"; exit 1; }
+          fi
 
       # ggml turns on AVX, AVX2, BMI2, FMA and F16C by default even without
       # GGML_NATIVE, so the translation would stop with SIGILL on a CPU
@@ -390,6 +393,9 @@ jobs:
           set -euo pipefail
           scripts/headless/package.sh "target/headless/$PACKAGE" "$BUILD_PROFILE" target/webui
           cargo about generate --locked --workspace about.hbs -o "target/headless/$PACKAGE/THIRD_PARTY_LICENSES.html"
+          if [ -f scripts/webui/package.sh ]; then
+            grep -q 'gpui-pre-web [0-9]' "target/headless/$PACKAGE/THIRD_PARTY_LICENSES.html" || { echo "::error::the notices do not list the WebUI's crates"; exit 1; }
+          fi
           tar -czf "$PACKAGE.tar.gz" -C target/headless "$PACKAGE"
           "target/headless/$PACKAGE/cayenchatd" --version
 
@@ -528,6 +534,9 @@ jobs:
           set -euo pipefail
           cargo about generate --locked --workspace --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
           grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list llama.cpp"; exit 1; }
+          if [ -f scripts/webui/package.sh ]; then
+            grep -q 'gpui-pre-web [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list the WebUI's crates"; exit 1; }
+          fi
 
       - name: Package
         shell: pwsh
@@ -688,6 +697,9 @@ jobs:
           set -euo pipefail
           cargo about generate --locked --workspace --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
           grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list llama.cpp"; exit 1; }
+          if [ -f scripts/webui/package.sh ]; then
+            grep -q 'gpui-pre-web [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list the WebUI's crates"; exit 1; }
+          fi
 
       - name: Package
         shell: pwsh
@@ -818,6 +830,9 @@ jobs:
           set -euo pipefail
           cargo about generate --locked --workspace --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
           grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list llama.cpp"; exit 1; }
+          if [ -f scripts/webui/package.sh ]; then
+            grep -q 'gpui-pre-web [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list the WebUI's crates"; exit 1; }
+          fi
 
       # The Test Build bundle has a separate name and identifier, so that it
       # is never mistaken for (or dragged over) an installed CayenChat.app.
@@ -1076,12 +1091,15 @@ jobs:
         run: cargo install cargo-about --version 0.9.2 --locked --features cli
 
       # --target replaces the targets of about.toml, so only the crates the
-      # FreeBSD binary contains are listed.
+      # FreeBSD binary and the bundled WebUI (wasm32) contain are listed.
       - name: Generate third-party licenses
         run: |
           set -euo pipefail
-          cargo about generate --locked --workspace --target x86_64-unknown-freebsd --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
+          cargo about generate --locked --workspace --target x86_64-unknown-freebsd --target wasm32-unknown-unknown --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
           grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list llama.cpp"; exit 1; }
+          if [ -f scripts/webui/package.sh ]; then
+            grep -q 'gpui-pre-web [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list the WebUI's crates"; exit 1; }
+          fi
 
       # Everything the package holds but the binary, which the VM adds.
       - name: Lay out the package files

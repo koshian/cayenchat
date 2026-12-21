@@ -28,8 +28,9 @@ ignore-build-dependencies = true
 # The workspace's own crates are covered by LICENSE and THIRD_PARTY_NOTICES.md.
 private = { ignore = true }
 # The platforms packaged by package.yml, so that platform-specific
-# dependencies of each are listed.
+# dependencies of each are listed, and wasm32 for the bundled WebUI.
 targets = [
+    "wasm32-unknown-unknown",
     "x86_64-unknown-linux-gnu",
     "x86_64-pc-windows-msvc",
     "aarch64-pc-windows-msvc",

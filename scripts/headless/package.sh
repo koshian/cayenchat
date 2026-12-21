@@ -10,7 +10,7 @@
 set -euo pipefail
 
 if [ $# -lt 1 ]; then
-  echo "usage: $0 DIR [PROFILE]" >&2
+  echo "usage: $0 DIR [PROFILE] [PREBUILT_WEBUI]" >&2
   exit 2
 fi
 out=$1

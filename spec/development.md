@@ -910,7 +910,9 @@ lists `llama-cpp-2` and `llama-cpp-sys-2`; llama.cpp's own MIT notice is
 `licenses/LLAMA-CPP-MIT.txt`, whose text `about.hbs` also prints at the end
 of the file, since llama.cpp is not a Rust crate)
 (cargo-about, installed at a pinned version like cargo-deb) and it is not
-committed (`.gitignore`). `about.toml` lists the platforms packaged and skips
+committed (`.gitignore`). `about.toml` lists the platforms packaged, plus
+`wasm32-unknown-unknown` for the bundled WebUI (FreeBSD's `--target` flags name
+it too, and each job checks that `gpui-pre-web` is listed), and skips
 dev- and build-dependencies; its `accepted` list repeats `allow` in
 `deny.toml`, so change both together. A `cargo deb` run outside the workflow
 needs the file generated first. Verify with `dpkg-deb -c`, `unzip -l`,
