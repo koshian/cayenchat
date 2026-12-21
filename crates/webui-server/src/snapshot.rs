@@ -4,10 +4,9 @@
 //!
 //! There is no snapshot model of the web server's own. [`capture`] opens a
 //! subscription on the host's state, takes the sync that opens its queue and
-//! closes it again, so the body is exactly what any second subscriber would
-//! start from, with the stream's own bounds and its rule that a conversation
-//! is delivered only with the network it belongs to. [`Capture::encode`]
-//! applies that sync to a [`ChatState`] and writes its values as JSON.
+//! closes it again. [`Capture::encode`] applies that sync to a [`ChatState`]
+//! and writes its public values as JSON. If the encoding exceeds the cap,
+//! the export reports how many conversations lack details.
 
 use std::{
     collections::HashMap,
@@ -170,29 +169,18 @@ impl Capture {
         for item in self.items {
             sync.feed(&mut chat, self.subscription, item);
         }
-        encode(&chat, &sync, None)
+        encode(&chat, &sync)
     }
 }
 
-/// The JSON of the values a replica holds, within the response size cap.
-/// The same text is the body of `GET /api/snapshot` and each `snapshot`
-/// event of the live stream. A stream with a selection in this ID scope
-/// leaves members and lines out rather than fail ([`Snapshot::fit`]).
-pub(crate) fn encode(
-    chat: &ChatState,
-    sync: &ChatStateSync,
-    selected: Option<&Selected>,
-) -> Result<Arc<[u8]>, io::Error> {
+/// The bounded JSON export is independent of the live subscription.
+fn encode(chat: &ChatState, sync: &ChatStateSync) -> Result<Arc<[u8]>, io::Error> {
     if !sync.is_ready() {
         return Err(io::Error::other("the sync did not finish"));
     }
     let mut snapshot = Snapshot::of(chat, sync);
-    let json = write_bounded(&snapshot).or_else(|error| {
-        let Some(selected) = selected.filter(|selected| selected.id_space == snapshot.id_space)
-        else {
-            return Err(error);
-        };
-        snapshot.fit(selected.conversation)?;
+    let json = write_bounded(&snapshot).or_else(|_| {
+        snapshot.fit()?;
         write_bounded(&snapshot)
     })?;
     Ok(json.into())
@@ -205,10 +193,9 @@ fn write_bounded(value: &impl Serialize) -> Result<Vec<u8>, io::Error> {
 }
 
 impl Snapshot {
-    /// Keeps the members and lines that fit the size cap, those of `first`
-    /// before the others in their order, and counts the rest as omitted.
-    fn fit(&mut self, first: ConversationId) -> Result<(), io::Error> {
-        let mut details: Vec<_> = self
+    /// Keep complete details in display order and report any omission.
+    fn fit(&mut self) -> Result<(), io::Error> {
+        let details: Vec<_> = self
             .conversations
             .iter_mut()
             .map(|c| c.members.take().zip(c.messages.take()))
@@ -216,10 +203,8 @@ impl Snapshot {
         // Measured with the largest count it can end up with.
         self.omitted.detail += details.iter().flatten().count();
         let mut room = MAX_SNAPSHOT_BYTES - write_bounded(self)?.len();
-        let mut order: Vec<usize> = (0..details.len()).collect();
-        order.sort_by_key(|&index| self.conversations[index].id != first.0);
-        for index in order {
-            let Some(detail) = details[index].take() else {
+        for (index, detail) in details.into_iter().enumerate() {
+            let Some(detail) = detail else {
                 continue;
             };
             // A little more than the two values add in place of their `null`s.
@@ -237,7 +222,7 @@ impl Snapshot {
 }
 
 #[derive(Serialize)]
-struct Snapshot {
+pub(super) struct Snapshot {
     /// The scope of the IDs below ([`cayenchat_app::stream::IdSpace`]): an
     /// opaque string, only to be compared.
     id_space: String,
@@ -283,7 +268,7 @@ struct ConversationView {
 impl Snapshot {
     /// Copies display values only; credentials, paths, account metadata,
     /// native state and protocol types have no representation here.
-    fn of(chat: &ChatState, sync: &ChatStateSync) -> Self {
+    pub(super) fn of(chat: &ChatState, sync: &ChatStateSync) -> Self {
         let omitted = sync.omitted();
         Self {
             id_space: sync.id_space().to_string(),
@@ -355,14 +340,14 @@ fn only_a_completed_sync_can_publish_an_empty_snapshot() {
     let sub = subscribe(&mut state, None).unwrap();
     let mut chat = ChatState::default();
     let mut sync = ChatStateSync::default();
-    assert!(encode(&chat, &sync, None).is_err());
+    assert!(encode(&chat, &sync).is_err());
     for item in poll(&mut state, sub, |_| String::new()).unwrap() {
-        assert!(encode(&chat, &sync, None).is_err());
+        assert!(encode(&chat, &sync).is_err());
         sync.feed(&mut chat, sub, item);
     }
-    assert!(encode(&chat, &sync, None).is_ok());
+    assert!(encode(&chat, &sync).is_ok());
     sync.disconnected();
-    assert!(encode(&chat, &sync, None).is_err());
+    assert!(encode(&chat, &sync).is_err());
 }
 
 #[cfg(test)]
@@ -459,7 +444,7 @@ mod tests {
         }
 
         fn room(&self) -> serde_json::Value {
-            let body = encode(&self.chat, &self.sync, None).unwrap();
+            let body = encode(&self.chat, &self.sync).unwrap();
             let text = std::str::from_utf8(&body).unwrap();
             for secret in ["secret", "account", "peer_key", "native"] {
                 assert!(!text.contains(secret), "{secret}");
@@ -551,11 +536,16 @@ mod tests {
     }
 
     #[test]
-    fn a_body_over_the_size_cap_is_refused() {
+    fn a_body_over_the_size_cap_reports_omitted_details() {
         // Control characters take six bytes each in JSON.
         let text = "\u{1}".repeat(MAX_FIELD_BYTES);
         let lines = (0..1_500).map(|index| line(index, &text)).collect();
         let replica = Replica::new(Vec::new(), lines, None);
-        assert!(encode(&replica.chat, &replica.sync, None).is_err());
+        let json = encode(&replica.chat, &replica.sync).unwrap();
+        assert!(json.len() <= MAX_SNAPSHOT_BYTES);
+        let body: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(body["omitted"]["detail"], 1);
+        assert!(body["conversations"][0]["messages"].is_null());
+        assert!(body["conversations"][0]["members"].is_null());
     }
 }

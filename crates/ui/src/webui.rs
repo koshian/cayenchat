@@ -131,7 +131,7 @@ fn serve_requests(mut requests: SnapshotRequests, cx: &mut Context<ChatWindow>) 
 
 /// Gives each `GET /api/events` connection a subscription (D128) of its own.
 /// A task per connection waits for the subscription's signal, takes what
-/// waits on the UI thread (a drain of a bounded queue; the JSON is written
+/// waits on the UI thread (a drain of a bounded queue; records are encoded
 /// on the HTTP thread) and ends the subscription when the connection goes,
 /// is too slow, or the subscription is cut off for falling behind.
 fn serve_events(mut requests: EventRequests, cx: &mut Context<ChatWindow>) -> Task<()> {

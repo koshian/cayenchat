@@ -15,8 +15,6 @@ cayenchat-model.workspace = true
 cayenchat-ui-common.workspace = true
 cayenchat-panes.workspace = true
 gpui.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 gpui_platform = { workspace = true, default-features = false }
@@ -27,6 +25,8 @@ wasm-bindgen = "0.2"
 # The screen tests draw the view in GPUI's test window from what the real HTTP
 # service answers.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
 cayenchat-webui-server = { path = "../webui-server" }
 gpui = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["rt"] }

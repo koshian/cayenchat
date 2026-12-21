@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Reads the JSON of `GET /api/snapshot` and of each `snapshot` event of the
-//! live stream (the same text) into the values of the common stream, which
-//! [`ChatState`](cayenchat_app::ChatState) applies. Each body is one complete
-//! sync (D133).
+//! Tests compare the separate HTTP JSON export with the common subscription.
 
 use std::collections::HashSet;
 

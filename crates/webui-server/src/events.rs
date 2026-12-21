@@ -1,25 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `GET /api/events`: live updates as Server-Sent Events (#1572).
-//!
-//! One connection is one subscription of the common stream (D128). The host
-//! opens it on the thread that owns the state and hands the items it polls to
-//! this module in order; [`ChatStateSync`] applies them to the connection’s
-//! [`ChatState`] on the HTTP thread. Each change of the public values is
-//! written as one `snapshot` event, the same JSON as `GET /api/snapshot`.
-//! The browser replaces its values with each event, so it cannot miss or
-//! repeat a change. Nothing is kept for a closed connection: the host sees
-//! the feed closed and ends the subscription with its queue.
+//! One connection carries one ordered subscription. Only the receiving
+//! screen applies the records. The HTTP thread has no chat state.
 
 use std::{convert::Infallible, pin::Pin, sync::Arc, task::Poll, time::Duration};
 
-use cayenchat_app::{
-    ChatState,
-    stream::{ChatStateSync, Item, SubscriptionId, Wake},
-};
+use cayenchat_app::stream::{Item, MAX_SYNC_BYTES, SubscriptionId, Wake, wire};
 use hyper::body::{Body, Bytes, Frame};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
-use crate::snapshot::{Selected, encode};
+use crate::snapshot::Selected;
 
 /// Live streams open at once. The state allows eight subscriptions in all;
 /// the rest stay free for `GET /api/snapshot`.
@@ -30,10 +19,7 @@ const FEED_BATCHES: usize = 4;
 const OUTPUT_FRAMES: usize = 2;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEP_ALIVE: Duration = Duration::from_secs(20);
-/// What `EventSource` waits before it connects again.
-const RETRY_MS: u32 = 3_000;
-
-pub(crate) const CONTENT_TYPE: &str = "text/event-stream";
+pub(crate) const CONTENT_TYPE: &str = "application/octet-stream";
 
 /// What one poll of a subscription gave: its items, oldest first.
 pub struct Batch {
@@ -133,7 +119,7 @@ impl EventClient {
         let (batches, feed) = mpsc::channel(FEED_BATCHES);
         let (reply, response) = oneshot::channel();
         let open = EventOpen {
-            selected: selected.clone(),
+            selected,
             feed: EventFeed {
                 batches,
                 news: Arc::new(Notify::new()),
@@ -150,7 +136,7 @@ impl EventClient {
             .ok()
             .filter(|opened| *opened)?;
         let (frames, body) = mpsc::channel(OUTPUT_FRAMES);
-        tokio::spawn(pump(feed, selected, frames, slot));
+        tokio::spawn(pump(feed, frames, slot));
         Some(EventBody(body))
     }
 }
@@ -179,62 +165,69 @@ async fn write(frames: &mpsc::Sender<Bytes>, bytes: Bytes) -> bool {
     frames.send(bytes).await.is_ok()
 }
 
-/// Applies the host's batches to a replica and writes each change of its
-/// JSON. Ends, and with it the subscription, when the host ends the feed,
-/// the peer is gone or stalls, or the values no longer fit the size cap
-/// (with a selection, only if they do not without any members and lines).
+/// A frame contains whole CBOR records, independent of HTTP chunks.
+/// Zero is a keep-alive. A permanently unencodable item ends the stream
+/// with an explicit error instead of triggering an endless reconnect.
 async fn pump(
     mut feed: mpsc::Receiver<Batch>,
-    selected: Option<Selected>,
     frames: mpsc::Sender<Bytes>,
     _slot: OwnedSemaphorePermit,
 ) {
-    let mut chat = ChatState::default();
-    let mut sync = ChatStateSync::default();
-    let mut last: Option<Arc<[u8]>> = None;
+    let mut subscription = None;
     let mut keep_alive = tokio::time::interval(KEEP_ALIVE);
     keep_alive.tick().await;
-    if !write(&frames, format!("retry: {RETRY_MS}\n\n").into()).await {
-        return;
-    }
     loop {
         tokio::select! {
             batch = feed.recv() => {
                 let Some(batch) = batch else { return };
-                for item in batch.items {
-                    sync.feed(&mut chat, batch.subscription, item);
-                }
-                if sync.is_syncing() {
-                    continue;
-                }
-                let Ok(json) = encode(&chat, &sync, selected.as_ref()) else { return };
-                if last.as_deref() == Some(&*json) {
-                    continue;
-                }
-                let mut frame = Vec::with_capacity(json.len() + 32);
-                frame.extend_from_slice(b"event: snapshot\ndata: ");
-                frame.extend_from_slice(&json);
-                frame.extend_from_slice(b"\n\n");
-                if !write(&frames, frame.into()).await {
+                if *subscription.get_or_insert(batch.subscription) != batch.subscription {
                     return;
                 }
-                last = Some(json);
+                if !send_batch(&frames, batch, MAX_SYNC_BYTES).await { return; }
             }
             _ = keep_alive.tick() => {
-                if !write(&frames, Bytes::from_static(b": keep-alive\n\n")).await {
-                    return;
-                }
+                if !write(&frames, Bytes::from_static(&[0; 4])).await { return; }
             }
             _ = frames.closed() => return,
         }
     }
 }
 
+async fn send_batch(frames: &mpsc::Sender<Bytes>, batch: Batch, limit: usize) -> bool {
+    let mut frame = vec![0; 4];
+    for item in batch.items {
+        if matches!(&item, Item::SyncBegin(id) if *id != batch.subscription) {
+            return false;
+        }
+        let start = frame.len();
+        if wire::append(&item, &mut frame).is_err() || frame.len() - start > limit {
+            write(frames, Bytes::from_static(&[255; 4])).await;
+            return false;
+        }
+        if frame.len() - 4 > limit {
+            let mut next = vec![0; 4];
+            next.extend_from_slice(&frame[start..]);
+            frame.truncate(start);
+            if !send_frame(frames, frame).await {
+                return false;
+            }
+            frame = next;
+        }
+    }
+    frame.len() == 4 || send_frame(frames, frame).await
+}
+
+async fn send_frame(frames: &mpsc::Sender<Bytes>, mut frame: Vec<u8>) -> bool {
+    let size = (frame.len() - 4) as u32;
+    frame[..4].copy_from_slice(&size.to_be_bytes());
+    write(frames, frame.into()).await
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
         cell::RefCell,
-        io::{BufRead, BufReader, Write},
+        io::{BufRead, BufReader, Read, Write},
         net::TcpStream,
         rc::Rc,
         sync::atomic::{AtomicUsize, Ordering},
@@ -242,7 +235,8 @@ mod tests {
     };
 
     use cayenchat_app::{
-        AppState, ConnectionStatus, Kind, MessageMeta, NetworkConfig, Unread,
+        AppState, ChatState, ConnectionStatus, Kind, MessageMeta, NetworkConfig, Unread,
+        stream::ChatStateSync,
         stream::{MAX_DETAIL_CONVERSATIONS, MAX_QUEUED_CHANGES},
     };
     use cayenchat_model::{
@@ -373,7 +367,13 @@ mod tests {
         );
     }
 
-    struct Stream(BufReader<TcpStream>);
+    struct Stream {
+        reader: BufReader<TcpStream>,
+        chat: ChatState,
+        sync: ChatStateSync,
+        headers_read: bool,
+        payload: Vec<u8>,
+    }
 
     impl Stream {
         fn connect(server: &Server) -> Self {
@@ -385,10 +385,16 @@ mod tests {
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let mut stream = Self(BufReader::new(stream));
+            let mut stream = Self {
+                reader: BufReader::new(stream),
+                chat: ChatState::default(),
+                sync: ChatStateSync::default(),
+                headers_read: false,
+                payload: Vec::new(),
+            };
             write!(
-                stream.0.get_mut(),
-                "GET {target} HTTP/1.1\r\nHost: {}\r\n\r\n",
+                stream.reader.get_mut(),
+                "GET {target} HTTP/1.0\r\nHost: {}\r\n\r\n",
                 server.address()
             )
             .unwrap();
@@ -397,27 +403,40 @@ mod tests {
 
         /// The status line, with the headers read.
         fn status(&mut self) -> String {
+            self.headers_read = true;
             let mut status = String::new();
-            self.0.read_line(&mut status).unwrap();
+            self.reader.read_line(&mut status).unwrap();
             loop {
                 let mut line = String::new();
-                self.0.read_line(&mut line).unwrap();
+                assert_ne!(self.reader.read_line(&mut line).unwrap(), 0);
                 if line == "\r\n" {
                     return status;
                 }
             }
         }
 
-        /// The JSON of the next `snapshot` event; `None` at the end of the
-        /// stream.
+        // Apply the actual frames on the receiving side. Compare the public
+        // values with the JSON export independently of its byte limit.
         fn next(&mut self) -> Option<serde_json::Value> {
+            if !self.headers_read && !self.status().contains("200") {
+                return None;
+            }
             loop {
-                let mut line = String::new();
-                if self.0.read_line(&mut line).ok()? == 0 {
-                    return None;
+                let mut size = [0; 4];
+                self.reader.read_exact(&mut size).ok()?;
+                let len = u32::from_be_bytes(size) as usize;
+                assert!(len <= MAX_SYNC_BYTES);
+                if len == 0 {
+                    continue;
                 }
-                if let Some(json) = line.strip_prefix("data: ") {
-                    return serde_json::from_str(json).ok();
+                self.payload.resize(len, 0);
+                self.reader.read_exact(&mut self.payload).unwrap();
+                self.sync.feed_frame(&mut self.chat, &self.payload).unwrap();
+                if self.sync.is_ready() {
+                    return Some(
+                        serde_json::to_value(crate::snapshot::Snapshot::of(&self.chat, &self.sync))
+                            .unwrap(),
+                    );
                 }
             }
         }
@@ -521,7 +540,16 @@ mod tests {
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let (_host, server) = server(secrets());
-        let event = Stream::connect(&server).next().unwrap();
+        let mut connection = Stream::connect(&server);
+        let event = connection.next().unwrap();
+        for secret in ["secret", "private.server.invalid", "peer_key", "account"] {
+            assert!(
+                !connection
+                    .payload
+                    .windows(secret.len())
+                    .any(|s| s == secret.as_bytes())
+            );
+        }
         // Each host numbers its lines and times them itself.
         let public = |mut json: serde_json::Value| {
             assert!(json.as_object_mut().unwrap().remove("id_space").is_some());
@@ -581,7 +609,50 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_over_the_size_cap_ends_without_an_event() {
+    fn a_sync_splits_only_between_records_and_a_single_oversize_record_stops_it() {
+        let mut host = state();
+        let mut batch = || {
+            let subscription = subscribe(&mut host, None).unwrap();
+            let items = poll(&mut host, subscription, |_| LABEL.into()).unwrap();
+            Batch {
+                subscription,
+                items,
+            }
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (frames, mut reader) = mpsc::channel(16);
+        let initial = batch();
+        let mut record = Vec::new();
+        let limit = initial
+            .items
+            .iter()
+            .map(|item| {
+                record.clear();
+                wire::append(item, &mut record).unwrap();
+                record.len()
+            })
+            .max()
+            .unwrap();
+        assert!(runtime.block_on(send_batch(&frames, initial, limit)));
+        assert!(reader.len() > 1);
+        let mut chat = ChatState::default();
+        let mut sync = ChatStateSync::default();
+        while let Ok(frame) = reader.try_recv() {
+            let length = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+            assert_eq!(length, frame.len() - 4);
+            assert!(length <= limit);
+            sync.feed_frame(&mut chat, &frame[4..]).unwrap();
+        }
+        assert!(sync.is_ready());
+        assert_eq!(chat.conversations().len(), 1);
+        assert!(!runtime.block_on(send_batch(&frames, batch(), 1)));
+        assert_eq!(reader.try_recv().unwrap().as_ref(), &[255; 4]);
+    }
+
+    #[test]
+    fn control_characters_beyond_the_json_cap_sync_and_then_send_only_the_change() {
         let mut state = state();
         // Control characters take six bytes each in JSON, in both of the
         // sync's detail conversations.
@@ -600,21 +671,21 @@ mod tests {
                 Provenance::Live,
             );
         }
-        assert!(
-            crate::capture(&mut state, |_| LABEL.to_owned())
-                .unwrap()
-                .encode()
-                .is_err()
-        );
-        let (_host, server) = server(state);
-        assert!(Stream::connect(&server).next().is_none());
+        let (host, server) = server(state);
+        let mut stream = Stream::connect(&server);
+        let json = stream.next().unwrap();
+        assert_eq!(json["omitted"]["detail"], 0);
+        assert_eq!(texts(&json).len(), 500);
+        assert_eq!(texts(&json)[499], line);
+        host.run(|state| say(state, "later"));
+        let json = stream.next().unwrap();
+        assert_eq!(texts(&json).last().unwrap(), "later");
+        assert!(stream.payload.len() < 512);
     }
 
     #[test]
-    fn a_selection_over_the_size_cap_leaves_details_out_and_stays_connected() {
-        // #room2 to #room7 nearly fill the cap; #room17 alone is within it
-        // or, with its members, over it.
-        for (members, chosen_fits) in [(1, true), (1_400, false)] {
+    fn a_selection_over_the_json_cap_keeps_all_subscribed_details() {
+        for members in [1, 1_400] {
             let mut state = state();
             // Control characters take six bytes each in JSON.
             let long = format!("x{}", "\u{7}".repeat(410));
@@ -649,12 +720,12 @@ mod tests {
                 &format!("/api/events?id_space={id_space}&conversation={}", chosen.0),
             );
             let json = screen.next().unwrap();
-            assert_eq!(detailed(&json).contains(&"#room17".to_owned()), chosen_fits);
+            assert!(detailed(&json).contains(&"#room17".to_owned()));
             assert_eq!(names(&json), names(&first));
             // Of the 16 in scope, the omitted are counted.
             let omitted = json["omitted"]["detail"].as_u64().unwrap();
             assert_eq!(omitted, 16 - detailed(&json).len() as u64);
-            assert_ne!(omitted, 0);
+            assert_eq!(omitted, 0);
             // The same stream goes on, for a conversation held before.
             assert!(detailed(&json).contains(&"#test".to_owned()));
             host.run(|state| say(state, "later"));
@@ -872,8 +943,11 @@ mod tests {
                 })
                 .collect();
             // Large changes that nobody reads fill every buffer on the way.
-            let line = "x".repeat(1_000);
-            for _ in 0..40 {
+            let line = "x".repeat(1_024);
+            for _ in 0..80 {
+                if host.open.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
                 let line = line.clone();
                 host.run(move |state| {
                     for _ in 0..200 {
