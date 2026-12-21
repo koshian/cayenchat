@@ -423,6 +423,9 @@ mod web {
             CHAT.with(|slot| *slot.borrow_mut() = Some(chat.clone()));
             cx.open_window(WindowOptions::default(), move |_, _| chat)
                 .expect("open browser chat window");
+            // WebPlatform initializes graphics asynchronously. An earlier
+            // response could reach update() before the session exists.
+            follow_conversation("");
         });
         APP_HANDLE.with(|slot| *slot.borrow_mut() = Some(handle));
     }

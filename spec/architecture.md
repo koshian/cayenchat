@@ -253,8 +253,9 @@ the stream the snapshot is the first sync of. Its parts:
   (`app::stream::wire`, feature `stream-wire`). Batches split between records
   at 8 MiB per frame. Zero is a keep-alive every 20 s. A record that cannot
   be sent alone ends the connection with length 0xffffffff and no payload.
-- **Browser**: one same-origin Fetch request supplies both the initial sync
-  and changes. The loader reassembles frames across HTTP chunks and hands
+- **Browser**: after GPUI finishes graphics initialization and opens the
+  window, one same-origin Fetch request supplies both the initial sync and
+  changes. The loader reassembles frames across HTTP chunks and hands
   bytes to `WebSession::receive`. Rust applies the subscription through
   `ChatStateSync`. The old view stays visible until `SyncEnd`. A malformed
   frame or invalid length shows an error and stops retries. Deploy the
