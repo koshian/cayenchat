@@ -830,7 +830,7 @@ impl ChatWindow {
             {
                 self.state
                     .as_mut(cx)
-                    .set_status(network, ConnectionStatus::Disconnected(cancelled.clone()));
+                    .connection_not_started(network, cancelled.clone());
             }
             self.state
                 .as_mut(cx)

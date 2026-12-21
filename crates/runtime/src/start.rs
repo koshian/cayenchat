@@ -11,7 +11,7 @@
 
 use std::time::Instant;
 
-use cayenchat_app::{AppState, ConnectionStatus, events as app, lifecycle};
+use cayenchat_app::{AppState, events as app, lifecycle};
 use cayenchat_irc_core::ConnectionConfig;
 use cayenchat_model::{ConversationId, NetworkId};
 use cayenchat_storage::ServerProfile;
@@ -104,24 +104,24 @@ pub fn begin(
     session.sent_secrets = unsaved_secrets(saved, config);
     session.connection_starting(config);
     session.connection_started = Some(Instant::now());
-    state.connection_starting(network);
-    let reset = fresh.map_or_else(Reset::default, |ids| {
-        state.set_own_nickname(network, config.nickname.clone());
-        reset_channels(state, ids, network, config.channels.clone())
-    });
-    state.set_status(network, ConnectionStatus::Connecting);
-    reset
+    match fresh {
+        Some(ids) => restart(state, ids, network, config),
+        None => {
+            state.connection_starting(network, None);
+            Reset::default()
+        }
+    }
 }
 
 /// Restarts `network`'s conversations from the configured channels, keeping
 /// the identities of those that remain and the private conversations.
-fn reset_channels(
+fn restart(
     state: &mut AppState,
     ids: &mut ConversationIds,
     network: NetworkId,
-    configured: Vec<String>,
+    config: &ConnectionConfig,
 ) -> Reset {
-    let channels = ids.configured_channels(state, network, configured);
+    let channels = ids.configured_channels(state, network, config.channels.clone());
     let ambiguous = channels
         .iter()
         .filter(|(_, id)| id.is_none())
@@ -141,7 +141,13 @@ fn reset_channels(
             .map(|conversation| (conversation.name.clone(), conversation.id)),
     );
     let kept: Vec<_> = channels.iter().map(|(_, id)| *id).collect();
-    let removed = state.reset_network_with_ids(network, channels);
+    let removed = state.connection_starting(
+        network,
+        Some(app::Restart {
+            nickname: config.nickname.clone(),
+            channels,
+        }),
+    );
     ids.forget_except(&removed, &kept);
     Reset {
         removed,
@@ -179,7 +185,7 @@ pub fn failed(
 
 #[cfg(test)]
 mod tests {
-    use cayenchat_app::notifications::NotificationRules;
+    use cayenchat_app::{ConnectionStatus, notifications::NotificationRules};
     use cayenchat_irc_core::SaslCredentials;
     use cayenchat_storage::Settings;
 

@@ -1003,7 +1003,7 @@ mod tests {
         cx.update(|cx| {
             state
                 .as_mut(cx)
-                .set_members_for(network, a, vec![Member::plain("alice")]);
+                .set_members(network, "#a", vec![Member::plain("alice")]);
         });
         cx.run_until_parked();
         assert_eq!(first(&primary, cx).as_deref(), Some("alice"));
@@ -1025,7 +1025,7 @@ mod tests {
         assert_eq!(first(&other, cx).as_deref(), Some("alice"));
         assert_eq!(renders(cx), (before.0 + 1, before.1 + 2));
         cx.update(|cx| {
-            state.as_mut(cx).set_members_for(network, a, Vec::new());
+            state.as_mut(cx).set_members(network, "#a", Vec::new());
         });
         cx.run_until_parked();
         assert_eq!(first(&primary, cx), None);
@@ -1042,8 +1042,7 @@ mod tests {
                 cx.notify();
                 for name in ["#a", "#b"] {
                     state.joined_channel(network, name);
-                    let id = state.channel_id(network, name).unwrap();
-                    state.set_members_for(network, id, vec![Member::plain("alice")]);
+                    state.set_members(network, name, vec![Member::plain("alice")]);
                 }
                 let id = state.channel_id(network, "#a").unwrap();
                 state.dispatch(cayenchat_app::Command::SelectChannel(id));

@@ -2772,11 +2772,9 @@ impl ChatWindow {
         // The status line and the tree show the start even when a channel is
         // selected and the server log is not.
         for network in &self.startup_connections {
-            self.state.update(cx, |state, cx| {
-                cx.notify();
-                state.append_server_message(*network, self.i18n.text(Key::EventConnecting));
-                state.set_status(*network, ConnectionStatus::Connecting)
-            });
+            self.state
+                .as_mut(cx)
+                .connection_pending(*network, self.i18n.text(Key::EventConnecting));
             if let Some(session) = self.sessions.get_mut(network) {
                 session.starting = true;
             }
@@ -2855,9 +2853,7 @@ impl ChatWindow {
                 Ok(failed) => failed,
                 Err(error) => {
                     let message = self.i18n.startup_invalid(&error);
-                    self.state
-                        .as_mut(cx)
-                        .set_status(network, ConnectionStatus::Disconnected(error));
+                    self.state.as_mut(cx).connection_not_started(network, error);
                     self.raise_error(Some(network), message, notices::Origin::User, cx);
                     cx.notify();
                     true
@@ -5731,7 +5727,7 @@ impl Render for ChatWindow {
             let bar = match &self.toolbar {
                 Some(bar) => bar.clone(),
                 None => {
-                    let bar = toolbar::view(self.toolbar_state(cx), cx);
+                    let bar = toolbar::view(self.toolbar_state(cx), &self.member_list, cx);
                     self.toolbar = Some(bar.clone());
                     bar
                 }

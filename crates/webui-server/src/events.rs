@@ -497,7 +497,7 @@ mod tests {
         assert_eq!(texts(&last), ["hello", "one", "two", "three"]);
 
         host.run(|state| {
-            state.set_topic_for(NETWORK, state.conversations()[0].id, "new topic");
+            state.set_topic(NETWORK, "#test", "new topic");
             state.set_members(
                 NETWORK,
                 "#test",
@@ -807,9 +807,8 @@ mod tests {
         // One job makes more changes than a queue holds before the
         // subscription is polled again.
         host.run(|state| {
-            let id = state.conversations()[0].id;
             for index in 0..=MAX_QUEUED_CHANGES {
-                state.set_topic_for(NETWORK, id, &format!("topic {index}"));
+                state.set_topic(NETWORK, "#test", &format!("topic {index}"));
             }
         });
         assert!(stream.next().is_none());

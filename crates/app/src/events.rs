@@ -31,6 +31,16 @@ const MAX_PENDING_SENDS: usize = 64;
 /// Our nickname where the backend has not said it.
 const UNKNOWN_NICKNAME: &str = "me";
 
+/// What a connection that starts a network again replaces it with.
+#[derive(Debug)]
+pub struct Restart {
+    /// The nickname asked for.
+    pub nickname: String,
+    /// The conversations that stay or appear, by the backend's identities;
+    /// the others are removed and every log is emptied.
+    pub channels: Vec<(String, ConversationId)>,
+}
+
 /// Something that happened on one network.
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -412,11 +422,56 @@ impl AppState {
         self.sessions.entry(network).or_default()
     }
 
-    /// Forgets what belonged to `network`'s previous connection.
-    pub fn connection_starting(&mut self, network: NetworkId) {
+    /// Whether `network`'s connection reached the server's sign-in. Such a
+    /// connection ends through [`Self::apply`], so announcing or giving up a
+    /// start leaves it alone.
+    fn reached_sign_in(&self, network: NetworkId) -> bool {
+        matches!(
+            self.status(network),
+            Some(ConnectionStatus::SigningIn | ConnectionStatus::Online)
+        )
+    }
+
+    /// A connection to `network` was announced, before there is anything to
+    /// connect with: `line` says so in its server log and it shows as
+    /// connecting. [`Self::connection_starting`] or
+    /// [`Self::connection_not_started`] follows. Does nothing to a connection
+    /// that reached the server's sign-in.
+    pub fn connection_pending(&mut self, network: NetworkId, line: String) {
+        if self.reached_sign_in(network) {
+            return;
+        }
+        self.append_server_message(network, line);
+        self.change_status(network, ConnectionStatus::Connecting);
+    }
+
+    /// `network` is starting a connection: what belonged to the previous one
+    /// is forgotten and it shows as connecting. With `restart` the
+    /// conversations and logs start again too (a reconnect keeps them).
+    /// Returns the removed conversation IDs.
+    pub fn connection_starting(
+        &mut self,
+        network: NetworkId,
+        restart: Option<Restart>,
+    ) -> Vec<ConversationId> {
         let session = self.session_mut(network);
         session.pending_sends.clear();
         session.user_accounts.clear();
+        let removed = restart.map_or_else(Vec::new, |restart| {
+            self.set_own_nickname(network, restart.nickname);
+            self.restart_network(network, restart.channels)
+        });
+        self.change_status(network, ConnectionStatus::Connecting);
+        removed
+    }
+
+    /// A start that was announced or tried did not become a connection:
+    /// `network` shows as disconnected with `reason`. Does nothing to a
+    /// connection that reached the server's sign-in.
+    pub fn connection_not_started(&mut self, network: NetworkId, reason: String) {
+        if !self.reached_sign_in(network) {
+            self.change_status(network, ConnectionStatus::Disconnected(reason));
+        }
     }
 
     pub fn own_nickname(&self, network: NetworkId) -> Option<&str> {
@@ -621,7 +676,7 @@ impl AppState {
         match event {
             Event::Diagnostic(line) => self.append_diagnostic_message(network, line),
             Event::ServerNotice(line) => self.append_server_message(network, line),
-            Event::SystemNotice(line) => self.append_system_message(network, line),
+            Event::SystemNotice(line) => self.push_system_message(network, line),
             Event::NameRule(rule) => self.set_name_rule(network, rule),
             Event::Identified { name, kind } => {
                 if let Some(id) = conversation {
@@ -638,7 +693,7 @@ impl AppState {
 
             Event::SigningIn { name_rule, line } => {
                 self.set_name_rule(network, name_rule);
-                self.set_status(network, ConnectionStatus::SigningIn);
+                self.change_status(network, ConnectionStatus::SigningIn);
                 self.append_server_message(network, line);
             }
             Event::Online { nickname, line } => {
@@ -650,7 +705,7 @@ impl AppState {
                 for state in self.views.values_mut() {
                     state.join_switches.remove(&network);
                 }
-                self.set_status(network, ConnectionStatus::Online);
+                self.change_status(network, ConnectionStatus::Online);
                 self.append_server_message(network, line);
             }
             Event::SessionEnded => {
@@ -660,7 +715,7 @@ impl AppState {
                 session.user_accounts.clear();
                 let unconfirmed: Vec<_> = session.pending_sends.drain().collect();
                 for (_, (id, sequence, _)) in unconfirmed {
-                    self.fail_message(id, sequence);
+                    self.fail_line(id, sequence);
                 }
                 self.end_avatars(network);
             }
@@ -676,7 +731,7 @@ impl AppState {
                 if was_online {
                     effects.extend(self.own_quit_lines(network, &reason).map(Effect::Log));
                 }
-                self.set_status(network, ConnectionStatus::Disconnected(reason));
+                self.change_status(network, ConnectionStatus::Disconnected(reason));
                 if was_online {
                     self.append_network_activity(network, &line);
                 }
@@ -788,7 +843,7 @@ impl AppState {
                 let own = self.own_nickname_or_unknown(network);
                 let conversation = private_id;
                 let appended = match conversation {
-                    Some(conversation) => self.append_conversation_message(
+                    Some(conversation) => self.push_conversation_message(
                         conversation,
                         &own,
                         &text,
@@ -875,7 +930,7 @@ impl AppState {
                     self.finish_history_for(id, gap_note);
                 }
             }
-            Event::HistoryAvailable(available) => self.set_history_paging(network, available),
+            Event::HistoryAvailable(available) => self.change_history_paging(network, available),
             Event::OlderHistoryEnded {
                 channel: _,
                 request,
@@ -910,15 +965,14 @@ impl AppState {
                     Place::Elsewhere { .. } => None,
                 };
                 let appended = match (&place, conversation) {
-                    (Place::Channel | Place::Private, Some(id)) => self
-                        .append_conversation_message(
-                            id,
-                            &own,
-                            shown,
-                            kind,
-                            MessageMeta::live(),
-                            Unread::Leave,
-                        ),
+                    (Place::Channel | Place::Private, Some(id)) => self.push_conversation_message(
+                        id,
+                        &own,
+                        shown,
+                        kind,
+                        MessageMeta::live(),
+                        Unread::Leave,
+                    ),
                     (Place::Channel, None) => {
                         self.append_server_message(network, format!("{target} <{own}> {shown}"));
                         true
@@ -979,7 +1033,7 @@ impl AppState {
                 {
                     // The final text of an action is its own text.
                     let text = if kind.is_action() { action } else { text };
-                    self.confirm_message(id, sequence, text, kind, meta);
+                    self.confirm_line(id, sequence, text, kind, meta);
                 }
             }
             Event::OutgoingFailed { local_id, line } => {
@@ -987,7 +1041,7 @@ impl AppState {
                 if let Some((id, sequence, _)) =
                     self.session_mut(network).pending_sends.remove(&local_id)
                 {
-                    self.fail_message(id, sequence);
+                    self.fail_line(id, sequence);
                 }
                 self.append_server_message(network, line);
             }
@@ -1008,11 +1062,11 @@ impl AppState {
             // Avatar references are recorded whether or not they are shown.
             Event::Avatar { nickname, url } => {
                 let key = self.name_rule(network).fold(&nickname);
-                self.set_avatar(network, &key, url.as_deref());
+                self.change_avatar(network, &key, url.as_deref());
             }
             Event::PeerAvatar { nickname, url } => {
                 let key = self.name_rule(network).fold(&nickname);
-                self.set_peer_avatar(network, &key, url.as_deref());
+                self.change_peer_avatar(network, &key, url.as_deref());
             }
             Event::AvatarMoved { from, to } => {
                 let rule = self.name_rule(network);
@@ -1102,7 +1156,7 @@ impl AppState {
     ) {
         let server_time = message.meta.server_time;
         let replayed = message.meta.provenance == Provenance::Replayed;
-        if !self.append_conversation_message(
+        if !self.push_conversation_message(
             conversation,
             &message.sender,
             &message.text,
@@ -1179,7 +1233,7 @@ impl AppState {
         // in the server log.
         match conversation {
             Some(id) => {
-                if !self.append_conversation_message(
+                if !self.push_conversation_message(
                     id,
                     &message.sender,
                     &message.text,
