@@ -70,6 +70,30 @@ pub fn uses_sasl_key(config: &ConnectionConfig) -> bool {
     })
 }
 
+/// The passwords `config` sends that the profile does not note as saved:
+/// the ones a refusal of the other password would otherwise lose.
+pub fn unsaved_secrets(
+    profile: Option<&ServerProfile>,
+    config: &ConnectionConfig,
+) -> (Option<Secret>, Option<Secret>) {
+    let server = config
+        .server_password
+        .as_deref()
+        .filter(|password| !password.is_empty())
+        .filter(|_| !profile.is_some_and(ServerProfile::server_password_saved))
+        .map(Secret::new);
+    // A key is always in the store; nothing of it is kept for a dialog.
+    let sasl = config
+        .sasl
+        .as_ref()
+        .filter(|_| !uses_sasl_key(config))
+        .map(|credentials| credentials.password.as_str())
+        .filter(|password| !password.is_empty())
+        .filter(|_| !profile.is_some_and(ServerProfile::sasl_password_saved))
+        .map(Secret::new);
+    (server, sasl)
+}
+
 /// Validates configurations whose SASL secret is still being requested.
 pub fn while_missing_sasl<R>(
     config: &mut ConnectionConfig,

@@ -13,6 +13,7 @@ pub mod logs;
 pub mod mentions;
 pub mod send;
 pub mod session;
+pub mod start;
 pub use conversation_ids::ConversationIds;
 pub use session::{KeyJoin, PeerAvatarConnection, Session, stage_line};
 
