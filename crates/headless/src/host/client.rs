@@ -27,10 +27,14 @@ pub struct Client {
 
 impl Client {
     /// Call inside a Tokio runtime. Only profiles marked for startup connect.
+    ///
+    /// The saved credentials of every profile are read here, on the calling
+    /// thread, and never again: load `settings` just before this call, and
+    /// open a new client to use later changes to either.
     pub fn open(settings: Settings, store: &CredentialStore) -> Result<Self, String> {
         let (messages, inbox) = mpsc::channel(64);
         let mut host = Host::new(settings, messages);
-        host.interactive = Some(Interactive::new(store));
+        host.interactive = Some(Interactive::new(&host.settings, store));
         host.notifications = mentions::notification_rules(&host.settings.notifications);
         host.state.set_view_in_front(ViewId::PRIMARY, true);
         host.connect_startup(store);

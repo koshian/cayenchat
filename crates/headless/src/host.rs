@@ -64,13 +64,6 @@ enum Message {
     Web(daemon::Request),
     /// The log writer has something to tell.
     LogNotice,
-    Credentials(
-        NetworkId,
-        Box<(
-            connection::ReconnectRead,
-            Option<connection::ReconnectSecrets>,
-        )>,
-    ),
 }
 
 struct Host {
@@ -78,7 +71,7 @@ struct Host {
     state: AppState,
     ids: ConversationIds,
     sessions: HashMap<NetworkId, Session>,
-    /// Only the unattended daemon reuses credentials read at startup.
+    /// The unattended daemon's configurations, made once at startup.
     configs: HashMap<NetworkId, ConnectionConfig>,
     logs: ConversationLogs,
     interactive: Option<connect::Interactive>,
@@ -145,10 +138,6 @@ impl Host {
             #[cfg(feature = "daemon")]
             Message::Web(request) => self.handle_web(request),
             Message::LogNotice => {}
-            Message::Credentials(network, result) => {
-                let (read, secrets) = *result;
-                self.credentials_ready(network, read, secrets);
-            }
         }
     }
 
@@ -184,7 +173,7 @@ impl Host {
                 .map(|(id, _)| *id);
             let Some(network) = network else { continue };
             if self.interactive.is_some() {
-                self.read_credentials(network, None);
+                self.authenticate(network, None);
                 continue;
             }
             match self.prepare(&profile_id, store) {
@@ -335,7 +324,7 @@ impl Host {
                 }
                 lifecycle::Effect::Reconnect => {
                     if self.interactive.is_some() {
-                        self.read_credentials(network, None);
+                        self.authenticate(network, None);
                     } else if let Some(config) = self.configs.get(&network) {
                         self.start(network, config.clone(), false);
                     }
@@ -378,7 +367,7 @@ impl Host {
         match after {
             Some(AfterEnd::Retry(retry)) => self.run_lifecycle(network, retry),
             Some(AfterEnd::PasswordRefused(refusal)) if self.interactive.is_some() => {
-                self.read_credentials(network, Some(refusal));
+                self.authenticate(network, Some(refusal));
             }
             Some(AfterEnd::Refused | AfterEnd::PasswordRefused(_)) => {
                 self.failure(network, Failure::Refused);

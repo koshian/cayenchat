@@ -95,15 +95,6 @@ async fn a_manual_connection_can_answer_a_refusal_join_chat_and_quit() {
             }
         };
         assert!(!client.drain(&wake).unwrap());
-        // Cancel before the worker result has been delivered. Only draining
-        // that result releases this network for a second read.
-        client.connect(net).unwrap();
-        client.disconnect(net).unwrap();
-        assert_eq!(client.connect(net), Err(Failure::Busy));
-        events.recv_timeout(WAIT).unwrap();
-        assert!(client.drain(&wake).unwrap());
-        assert!(client.password_request(net).is_none());
-        assert!(client.take_problem().is_none());
         let ask = |client: &mut Client| {
             client.connect(net).unwrap();
             assert_eq!(client.connect(net), Err(Failure::Busy));
@@ -153,6 +144,95 @@ async fn a_manual_connection_can_answer_a_refusal_join_chat_and_quit() {
             )
         });
         assert!(store.get(&key).unwrap().is_none());
+    })
+    .await
+    .unwrap();
+    peer.join().unwrap();
+}
+
+/// Registers three connections that must all send the password saved when the
+/// client opened. The first is dropped on `drop_first`, after the client has
+/// seen it online, so that it retries by itself.
+fn original_password_server(listener: TcpListener, drop_first: mpsc::Receiver<()>) {
+    for attempt in 0..3 {
+        let (mut out, _) = listener.accept().unwrap();
+        out.set_read_timeout(Some(WAIT)).unwrap();
+        let mut password = false;
+        for line in BufReader::new(out.try_clone().unwrap()).lines() {
+            let line = line.unwrap();
+            if line.starts_with("CAP LS") {
+                out.write_all(b":irc CAP * LS :\r\n").unwrap();
+            } else if let Some(sent) = line.strip_prefix("PASS ") {
+                assert_eq!(sent.trim_start_matches(':'), "test-original");
+                password = true;
+            } else if line.starts_with("USER ") {
+                assert!(password);
+                out.write_all(b":irc 001 me :Welcome\r\n:irc 376 me :End of MOTD\r\n")
+                    .unwrap();
+                if attempt == 0 {
+                    drop_first.recv_timeout(WAIT).unwrap();
+                    break;
+                }
+            } else if line.starts_with("QUIT") {
+                break;
+            }
+        }
+    }
+}
+
+/// The store names secrets by profile ID, so what another program saves after
+/// moving the profile to a new server must not reach the old one.
+#[tokio::test]
+async fn a_password_saved_later_is_not_sent_to_the_open_clients_server() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (drop_first, dropped) = mpsc::sync_channel(1);
+    let peer = std::thread::spawn(move || original_password_server(listener, dropped));
+    tokio::task::spawn_blocking(move || {
+        let mut settings = Settings::default();
+        settings.servers.push(ServerProfile {
+            id: "test".into(),
+            host: "127.0.0.1".into(),
+            port,
+            use_tls: false,
+            allow_plaintext_pass: true,
+            nickname: "me".into(),
+            username: "me".into(),
+            connect_on_startup: false,
+            server_saved: true,
+            ..Default::default()
+        });
+        let store = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
+            settings.credential_backend,
+        )));
+        let key = settings.servers[0].server_password_key();
+        store.set(&key, &Secret::new("test-original")).unwrap();
+        let mut client = Client::open(settings, &store).unwrap();
+        // Another program changes the destination and saves its password.
+        store.delete(&key).unwrap();
+        store.set(&key, &Secret::new("test-replacement")).unwrap();
+        let net = client.chat().networks()[0].id;
+        let (send, events) = mpsc::sync_channel(1);
+        let wake = Waker::from(Arc::new(Window(send)));
+        let until = |client: &mut Client, online: bool| {
+            let end = Instant::now() + WAIT;
+            client.drain(&wake).unwrap();
+            while matches!(client.chat().status(net), Some(ConnectionStatus::Online)) != online {
+                events
+                    .recv_timeout(end.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                client.drain(&wake).unwrap();
+            }
+        };
+        client.connect(net).unwrap();
+        until(&mut client, true);
+        drop_first.send(()).unwrap();
+        until(&mut client, false);
+        until(&mut client, true); // automatic retry
+        client.disconnect(net).unwrap();
+        until(&mut client, false);
+        client.connect(net).unwrap(); // manual reconnect
+        until(&mut client, true);
     })
     .await
     .unwrap();

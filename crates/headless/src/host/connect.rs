@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Interactive connections use the same credential decisions as the desktop.
-//! The client owns immutable settings. Its answers are for one attempt only.
+//! The client owns immutable settings and the saved credentials read with
+//! them. Its answers are for one attempt only.
 
-use super::{Client, Host, Message};
+use super::{Client, Host};
 use cayenchat_irc_core::{ConnectionConfig, NickCollision};
 use cayenchat_model::NetworkId;
 use cayenchat_runtime::{
-    connection::{self, MissingCredentials, ReadError, ReconnectRead, ReconnectSecrets},
+    connection::{self, MissingCredentials, ReconnectRead},
     session::Refusal,
 };
-use cayenchat_storage::{CredentialStore, Secret};
+use cayenchat_storage::{CredentialStore, Secret, Settings};
 use std::{collections::HashMap, sync::Arc};
 
 /// A localizable status. No server text, user input or secrets.
@@ -62,15 +63,16 @@ pub struct PasswordRequest {
 }
 
 pub(super) struct Interactive {
-    store: CredentialStore,
+    /// A copy taken at open, so it matches the settings.
+    saved: CredentialStore,
     prompts: HashMap<NetworkId, (Arc<PasswordRequest>, ConnectionConfig)>,
     failure: Option<(NetworkId, Failure)>,
 }
 
 impl Interactive {
-    pub(super) fn new(store: &CredentialStore) -> Self {
+    pub(super) fn new(settings: &Settings, store: &CredentialStore) -> Self {
         Self {
-            store: store.clone(),
+            saved: connection::credential_snapshot(&settings.servers, store),
             prompts: HashMap::new(),
             failure: None,
         }
@@ -79,7 +81,8 @@ impl Interactive {
 
 impl Client {
     /// Start or manually retry a configured network in a Tokio runtime.
-    /// Read the result via drain or poll, then inspect password_request.
+    /// Inspect password_request and take_problem on return; connection events
+    /// arrive through drain or poll.
     pub fn connect(&mut self, network: NetworkId) -> Result<(), Failure> {
         let session = self
             .host
@@ -87,7 +90,6 @@ impl Client {
             .get_mut(&network)
             .ok_or(Failure::UnknownNetwork)?;
         if session.irc.is_some()
-            || session.reading_saved
             || self
                 .host
                 .interactive
@@ -97,7 +99,7 @@ impl Client {
             return Err(Failure::Busy);
         }
         session.lifecycle.reconnect_requested();
-        self.host.read_credentials(network, None);
+        self.host.authenticate(network, None);
         self.refresh().map_err(|_| Failure::View)
     }
 
@@ -186,12 +188,14 @@ impl Host {
             .connection_not_started(network, error.message().into());
     }
 
-    pub(super) fn read_credentials(&mut self, network: NetworkId, refused: Option<Refusal>) {
-        let (Some(client), Some(session)) = (&self.interactive, self.sessions.get_mut(&network))
+    /// Connect with the credentials taken at open, or ask for what is absent.
+    pub(super) fn authenticate(&mut self, network: NetworkId, refused: Option<Refusal>) {
+        let (Some(client), Some(session)) =
+            (&mut self.interactive, self.sessions.get_mut(&network))
         else {
             return;
         };
-        if session.lifecycle.manual_disconnect() || session.reading_saved {
+        if session.lifecycle.manual_disconnect() {
             return;
         }
         let Some(profile) = self.settings.profile(&session.profile_id) else {
@@ -211,36 +215,10 @@ impl Host {
         let Ok(read) = ReconnectRead::begin(session, Some(profile), config, refused) else {
             return self.not_started(network, Failure::Settings);
         };
-        session.reading_saved = true;
-        let store = client.store.clone();
-        let job = read.job();
-        let messages = self.messages.clone();
-        tokio::spawn(async move {
-            let result = tokio::task::spawn_blocking(move || job(&store)).await.ok();
-            let _ = messages
-                .send(Message::Credentials(network, Box::new((read, result))))
-                .await;
-        });
-    }
-
-    pub(super) fn credentials_ready(
-        &mut self,
-        network: NetworkId,
-        read: ReconnectRead,
-        secrets: Option<ReconnectSecrets>,
-    ) {
-        let (Some(client), Some(session)) =
-            (&mut self.interactive, self.sessions.get_mut(&network))
-        else {
-            return;
-        };
-        session.reading_saved = false;
-        let profile = self.settings.profile(&session.profile_id);
-        let ready = match read.finish(session, profile, secrets) {
-            Ok(ready) => ready,
-            Err(ReadError::Stale) => return,
-            Err(ReadError::SettingsChanged) => return self.not_started(network, Failure::Settings),
-            Err(ReadError::Stopped) => return self.not_started(network, Failure::Store),
+        // In memory, so there is nothing to wait for.
+        let secrets = read.job()(&client.saved);
+        let Ok(ready) = read.finish(session, Some(profile), Some(secrets)) else {
+            return self.not_started(network, Failure::Settings);
         };
         if !ready.errors.is_empty() {
             client.failure = Some((network, Failure::Store));

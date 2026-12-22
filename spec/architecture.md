@@ -248,17 +248,20 @@ Use the IDs from `client.chat().networks()` for `Client::connect` and
 `Client::disconnect`. The latter shares `Session::disconnect` with desktop,
 including retry cancellation and draining the worker's final events.
 Startup, manual connects and retries use `connection::ReconnectRead` on
-the embedded client's fixed settings. Reads run off the calling thread,
-one at a time per network. Disconnect during a read discards the result.
-Until that read returns another connect reports `Failure::Busy`.
+the embedded client's fixed settings and a copy of the saved credentials
+(`connection::credential_snapshot`). `Client::open` takes the copy for
+every profile, on the calling thread. The store is keyed by profile ID
+alone, so reading it later could send what another program saved for a
+new destination to the old one. Changes to either need a new client.
 
-After each batch check `password_request(network)` for each network. Pass
-the original request to `answer_passwords` with only the missing fields,
-or disconnect to cancel. Requests stay pending independently of the
-latest status error (`take_problem`, or `take_failure` for the terminal).
-An answer goes to one connection attempt and is never saved. A SASL
-private key must already be in the store. The daemon retains its startup
-configuration. See the [event-driven example test](../crates/headless/tests/interactive.rs).
+After `open`, `connect` and each batch, check `password_request(network)`
+for each network. Pass the original request to `answer_passwords` with
+only the missing fields, or disconnect to cancel. Requests stay pending
+independently of the latest status error (`take_problem`, or
+`take_failure` for the terminal). An answer goes to one connection attempt
+and is never saved. A SASL private key must already be in the store. The
+daemon retains its startup configuration. See the
+[event-driven example test](../crates/headless/tests/interactive.rs).
 
 Both interactive hosts use `runtime::send::typed` to reserve the view's
 JOIN selection before a saved-key lookup. Open an already joined target
