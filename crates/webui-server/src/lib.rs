@@ -141,23 +141,13 @@ impl Server {
                         let _ = ready_tx.send(Err(io::Error::other(error)));
                     }
                     Ok(runtime) => runtime.block_on(async move {
-                        let listeners = match bind_loopbacks(port).await {
-                            Ok(listeners) => listeners,
+                        let (listeners, address) = match bind_loopbacks(port).await {
+                            Ok(bound) => bound,
                             Err(error) => {
                                 let _ = ready_tx.send(Err(error));
                                 return;
                             }
                         };
-                        let address = listeners
-                            .iter()
-                            .find(|listener| listener.local_addr().is_ok_and(|addr| addr.is_ipv4()))
-                            .and_then(|listener| listener.local_addr().ok())
-                            .or_else(|| {
-                                listeners
-                                    .first()
-                                    .and_then(|listener| listener.local_addr().ok())
-                            })
-                            .expect("a bound listener has a local address");
                         let _ = ready_tx.send(Ok(address));
                         if let Err(error) = accept_loop(
                             listeners,
@@ -205,53 +195,97 @@ impl Server {
 /// different process may receive requests sent to that protocol, so it is a
 /// startup error even when the other protocol was already bound. Only errors
 /// identifying an unavailable address family are treated as unavailable.
-async fn bind_loopbacks(port: u16) -> io::Result<Vec<TcpListener>> {
-    let v4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let v4_result = TcpListener::bind(v4_addr).await;
-    let mut listeners = Vec::with_capacity(2);
-    let v4_unavailable;
-    let next_port = match v4_result {
-        Ok(listener) => {
-            v4_unavailable = false;
-            let next_port = listener.local_addr()?.port();
-            listeners.push(listener);
-            next_port
-        }
-        Err(error) if error.kind() == io::ErrorKind::AddrInUse => return Err(error),
-        Err(error) if protocol_unavailable(&error) => {
-            v4_unavailable = true;
-            port
-        }
-        Err(error) => return Err(error),
-    };
+async fn bind_loopbacks(port: u16) -> io::Result<(Vec<TcpListener>, SocketAddr)> {
+    bind_loopbacks_with(port, TcpListener::bind).await
+}
 
-    let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), next_port);
-    match TcpListener::bind(v6_addr).await {
-        Ok(listener) => {
-            let bound_port = listener.local_addr()?.port();
-            listeners.push(listener);
-            if v4_unavailable {
-                let v4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bound_port);
-                match TcpListener::bind(v4_addr).await {
-                    Ok(listener) => listeners.push(listener),
-                    Err(error) if error.kind() == io::ErrorKind::AddrInUse => return Err(error),
-                    Err(error) if protocol_unavailable(&error) => {}
-                    Err(error) => return Err(error),
-                }
+async fn bind_loopbacks_with<F, Fut>(
+    port: u16,
+    bind: F,
+) -> io::Result<(Vec<TcpListener>, SocketAddr)>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = io::Result<TcpListener>>,
+{
+    let mut listeners = Vec::with_capacity(2);
+    let mut bound_port = port;
+    let mut last_unavailable = None;
+    let mut address = None;
+    for ip in [
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ] {
+        match bind(SocketAddr::new(ip, bound_port)).await {
+            Ok(listener) => {
+                let local_addr = listener.local_addr()?;
+                bound_port = local_addr.port();
+                address.get_or_insert(local_addr);
+                listeners.push(listener);
             }
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => return Err(error),
+            Err(error) if protocol_unavailable(&error) => last_unavailable = Some(error),
+            Err(error) => return Err(error),
         }
-        Err(error) if error.kind() == io::ErrorKind::AddrInUse => return Err(error),
-        Err(error) if protocol_unavailable(&error) && !listeners.is_empty() => {}
-        Err(error) => return Err(error),
     }
-    Ok(listeners)
+
+    if listeners.is_empty() {
+        Err(last_unavailable.unwrap_or_else(|| io::Error::other("no loopback listener bound")))
+    } else {
+        let address =
+            address.ok_or_else(|| io::Error::other("bound listener has no local address"))?;
+        Ok((listeners, address))
+    }
 }
 
 fn protocol_unavailable(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
-    )
+    ) || error.raw_os_error() == Some(address_family_not_supported_code())
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "solaris",
+    target_os = "illumos"
+))]
+const fn address_family_not_supported_code() -> i32 {
+    97
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+const fn address_family_not_supported_code() -> i32 {
+    47
+}
+
+#[cfg(windows)]
+const fn address_family_not_supported_code() -> i32 {
+    10047
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "solaris",
+    target_os = "illumos",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    windows
+)))]
+const fn address_family_not_supported_code() -> i32 {
+    -1
 }
 
 impl Drop for Server {
@@ -799,6 +833,71 @@ mod tests {
         if std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
             assert!(std::net::TcpStream::connect((Ipv6Addr::LOCALHOST, port)).is_ok());
         }
+    }
+
+    #[test]
+    fn address_family_not_supported_is_the_only_uncategorized_error_skipped() {
+        let error = io::Error::from_raw_os_error(address_family_not_supported_code());
+        assert!(protocol_unavailable(&error));
+        assert!(!protocol_unavailable(&io::Error::from(
+            io::ErrorKind::AddrInUse
+        )));
+        assert!(!protocol_unavailable(&io::Error::from_raw_os_error(
+            address_family_not_supported_code() + 1
+        )));
+    }
+
+    #[test]
+    fn binding_continues_when_one_loopback_family_is_not_supported() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut verified = 0;
+        for unavailable in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let result = runtime.block_on(bind_loopbacks_with(0, move |address| async move {
+                if address.ip() == unavailable {
+                    Err(io::Error::from_raw_os_error(
+                        address_family_not_supported_code(),
+                    ))
+                } else {
+                    TcpListener::bind(address).await
+                }
+            }));
+            let (listeners, address) = match result {
+                Ok(bound) => bound,
+                Err(error) if protocol_unavailable(&error) => {
+                    // Some CI hosts disable the family that this case needs to keep.
+                    continue;
+                }
+                Err(error) => panic!("unexpected bind error: {error}"),
+            };
+            assert_eq!(listeners.len(), 1);
+            assert_ne!(address.ip(), unavailable);
+            assert!(std::net::TcpStream::connect(address).is_ok());
+            verified += 1;
+        }
+        assert!(
+            verified > 0,
+            "no loopback protocol was available for the test"
+        );
+    }
+
+    #[test]
+    fn binding_fails_when_both_loopback_families_are_not_supported() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(bind_loopbacks_with(0, |_| async {
+            Err(io::Error::from_raw_os_error(
+                address_family_not_supported_code(),
+            ))
+        }));
+        assert!(result.is_err());
     }
 
     #[test]
