@@ -1686,17 +1686,12 @@ impl ChatWindow {
         }))
     }
 
-    /// Whoever left (or renamed) is no longer chosen, so a later user of that
-    /// nickname is not.
+    /// The member list's choice and menu follow the new roster of `id`.
     fn retain_chosen_members(&mut self, network: NetworkId, id: ConversationId, cx: &mut App) {
         self.member_list.update(cx, |list, cx| {
             let state = self.state.read(cx);
             if let Some(conversation) = state.conversation(id)
-                && list.selection.retain_present(
-                    state.name_rule(network),
-                    id,
-                    &conversation.members,
-                )
+                && list.retain_present(state.name_rule(network), id, &conversation.members)
             {
                 cx.notify();
             }
@@ -5171,7 +5166,7 @@ impl ChatWindow {
                 {
                     let rule = self.state.read(cx).name_rule(network);
                     self.member_list.update(cx, |list, cx| {
-                        if list.selection.retain_present(rule, id, users) {
+                        if list.retain_present(rule, id, users) {
                             cx.notify();
                         }
                     });

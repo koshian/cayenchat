@@ -303,3 +303,114 @@ fn a_member_menu_message_is_refused_once_a_rename_took_the_peer_name(cx: &mut Te
         assert!(chat.prompt_feedback.is_some());
     });
 }
+
+/// A menu about one member ends when they leave: someone else taking the
+/// nickname must not receive what the old menu does.
+#[gpui::test]
+fn a_member_menu_closes_when_its_member_leaves(cx: &mut TestAppContext) {
+    use cayenchat_irc_core::{ChannelActivityKind, ChannelEvent, RosterEvent};
+    use cayenchat_model::MemberChange;
+    crate::support::install_test_globals(cx);
+    let settings = crate::settings_with_channels("#a");
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    let network = NetworkId(1);
+    let names = |users: &[&str]| {
+        Event::Roster(RosterEvent::Names {
+            channel: "#a".into(),
+            users: crate::support::members(users),
+        })
+    };
+    let activity = |kind, change| {
+        Event::Roster(RosterEvent::ChannelActivity {
+            channel: "#a".into(),
+            actor: "alice".into(),
+            kind,
+            server_time: None,
+            replayed: false,
+            members: vec![change],
+        })
+    };
+    let left = |nickname: &str| {
+        activity(
+            ChannelActivityKind::Left { reason: None },
+            MemberChange::Left {
+                nickname: nickname.into(),
+            },
+        )
+    };
+    let joined = || {
+        activity(
+            ChannelActivityKind::Joined { mask: None },
+            MemberChange::Joined {
+                nickname: "alice".into(),
+            },
+        )
+    };
+    chat.update(cx, |chat, cx| {
+        chat.handle_events(
+            network,
+            vec![
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
+                    nickname: "me".into(),
+                }),
+                Event::Channel(ChannelEvent::Joined {
+                    channel: "#a".into(),
+                }),
+                names(&["me", "alice", "bob"]),
+            ],
+            Worker::Running,
+            cx,
+        );
+        let conversation = chat.state.read(cx).channel_id(network, "#a").unwrap();
+        let single = MemberMenu {
+            position: point(px(0.), px(0.)),
+            network,
+            conversation,
+            nickname: "alice".into(),
+            channel: "#a".into(),
+            private: false,
+            group: Vec::new(),
+            ctcp_open: false,
+        };
+        let mut run = |chat: &mut ChatWindow, menu: &MemberMenu, batch: Vec<Event>| {
+            open(chat, menu.clone(), cx);
+            chat.handle_events(network, batch, Worker::Running, cx);
+            let open = self::menu(chat, cx).is_some();
+            chat.handle_events(
+                network,
+                vec![names(&["me", "alice", "bob"])],
+                Worker::Running,
+                cx,
+            );
+            open
+        };
+
+        assert!(run(chat, &single, vec![left("bob")]), "someone else left");
+        assert!(!run(chat, &single, vec![left("alice"), joined()]));
+        // The roster in between is never applied, but she was gone from it.
+        assert!(!run(
+            chat,
+            &single,
+            vec![names(&["me", "bob"]), names(&["me", "alice", "bob"])],
+        ));
+        // A group menu acts on whoever is still chosen instead.
+        let group = MemberMenu {
+            group: vec!["alice".into(), "bob".into()],
+            ..single.clone()
+        };
+        assert!(run(chat, &group, vec![left("alice"), joined()]));
+        // We left: who is listed on a rejoin is not known to be the same.
+        assert!(!run(
+            chat,
+            &single,
+            vec![Event::Channel(ChannelEvent::OwnParted {
+                channel: "#a".into(),
+                actor: "me".into(),
+                reason: None,
+                server_time: None,
+            })],
+        ));
+    });
+}
