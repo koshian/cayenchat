@@ -7,7 +7,7 @@ use cayenchat_app::{
     stream::{ChatStateSync, Scope, SubscriptionId},
 };
 use cayenchat_model::ConversationId;
-use cayenchat_runtime::{input_history::InputHistory, mentions, send};
+use cayenchat_runtime::{KeyJoin, input_history::InputHistory, mentions, send};
 use cayenchat_storage::{CredentialStore, Settings};
 use std::{
     task::{Context, Poll, Waker},
@@ -256,31 +256,49 @@ impl Client {
                 return Ok(Some("Change the channel encoding in the desktop settings."));
             }
             send::Outcome::Join(network, channels, selection) => {
-                let config = host
-                    .sessions
-                    .get(&network)
-                    .and_then(|s| s.active_config.as_ref());
-                let keyed: Vec<_> = channels
-                    .into_iter()
-                    .map(|name| {
-                        let key = config
-                            .and_then(|c| c.channel_keys.get(&name))
-                            .map(String::as_str);
-                        (name, key)
-                    })
-                    .collect();
-                let connection = host.sessions.get(&network).and_then(|s| s.irc.as_ref());
+                let session = host.sessions.get_mut(&network).ok_or("Not connected")?;
+                let rule = host.state.name_rule(network);
+                let keyed: Vec<_> = channels.into_iter().map(|name| (name, ())).collect();
                 let sent = send::join_channels(
                     &mut host.state,
                     ViewId::PRIMARY,
                     network,
                     selection.request_id,
                     &keyed,
-                    |name, key| connection.ok_or("Not connected")?.join_channel(name, *key),
+                    |name, ()| {
+                        let key = session
+                            .active_config
+                            .as_ref()
+                            .and_then(|c| c.channel_keys.get(name));
+                        session
+                            .irc
+                            .as_ref()
+                            .ok_or("Not connected")?
+                            .join_channel(name, key.map(String::as_str))?;
+                        session.track_key_join(KeyJoin::untyped(name, false));
+                        if let Some(client) = &mut host.interactive {
+                            client.clear_key(network, name, rule);
+                        }
+                        Ok(())
+                    },
                 );
                 (selection.select, sent)
             }
-            send::Outcome::Sent { select, .. } => (select, Ok(())),
+            send::Outcome::Sent {
+                network,
+                joins,
+                select,
+            } => {
+                if let Some(session) = host.sessions.get_mut(&network) {
+                    for name in joins {
+                        session.track_key_join(KeyJoin::untyped(name, false));
+                        if let Some(client) = &mut host.interactive {
+                            client.clear_key(network, name, host.state.name_rule(network));
+                        }
+                    }
+                }
+                (select, Ok(()))
+            }
         };
         if sent.is_ok() {
             self.history.record(text, host.private_peer());

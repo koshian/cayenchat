@@ -1959,15 +1959,19 @@ D021 that stored typed passwords with Save of the server.
   a failure. Cancel is the usual Cancel. Other refusals (UTF8ONLY, a ban,
   465) keep the error notice.
 - **The other password after a refusal (the one exception to "no unsaved
-  password is kept").** The other side is read from the store if it is noted
-  as saved. If it is not saved, the value the refused connection sent is
-  used, so the user is not asked again for what was already typed.
-  `ServerSession::sent_secrets` holds the unsaved server and SASL passwords
-  a connection sends, from its start until it registers or ends. A
-  refusal hands them to the dialog's configuration; every other end drops
-  them: registration, a disconnect or refusal that is not answered by the
-  dialog, a manual disconnect, and Cancel (which also clears the dialog's
-  configuration). Ordinary reconnects still start from `forget_secrets`.
+  password is kept").** The other side is the value the refused connection
+  sent, so the user is not asked again for what was already typed. This
+  holds also when it is noted as saved: it can be a correction typed without
+  saving, and the stored value the wrong one it replaced (#1868). The store
+  is read for it only if none was sent. `ServerSession::sent_secrets` holds
+  the server and SASL passwords a connection sends, from its start until it
+  registers or ends. A refusal hands them to the dialog's configuration;
+  every other end drops them: registration, a disconnect or refusal that is
+  not answered by the dialog, a manual disconnect, and Cancel (which also
+  clears the dialog's configuration). Ordinary reconnects still start from
+  `forget_secrets`. Accepted limit: a password saved in settings while a
+  connection is opening is not picked up for its other side; if the old one
+  is then refused, the dialog asks.
 - **The SASL account.** Every dialog with a SASL password field (before a
   failure too) also has an account field, filled with the profile's
   `sasl_username` and checked like the settings window's (the connection

@@ -32,7 +32,7 @@ use tokio::sync::mpsc;
 mod client;
 pub use client::Client;
 mod connect;
-pub use connect::{Failure, PasswordRequest};
+pub use connect::{ChannelKeyRequest, Failure, NicknameRequest, PasswordRequest};
 #[cfg(feature = "daemon")]
 mod daemon;
 #[cfg(feature = "daemon")]
@@ -249,9 +249,8 @@ impl Host {
         } else {
             Start::Reconnect
         };
-        let saved = self.settings.profile(&session.profile_id);
         // Both views read conversation membership from the resulting state.
-        start::begin(session, &mut self.state, network, &mut config, saved, kind);
+        start::begin(session, &mut self.state, network, &mut config, kind);
         if self.interactive.is_some()
             && !first
             && let Some(active) = &mut session.active_config
@@ -372,6 +371,9 @@ impl Host {
         let Some(end) = summary.end() else {
             return;
         };
+        if let Some(client) = &mut self.interactive {
+            client.clear_inputs(network);
+        }
         let after = end.finish(&mut self.state, network, self.sessions.get_mut(&network));
         match after {
             Some(AfterEnd::Retry(retry)) => self.run_lifecycle(network, retry),
@@ -379,6 +381,10 @@ impl Host {
                 self.authenticate(network, Some(refusal));
             }
             Some(AfterEnd::Refused | AfterEnd::PasswordRefused(_)) => {
+                // Nobody here to ask, so the sent passwords are not needed.
+                if let Some(session) = self.sessions.get_mut(&network) {
+                    session.sent_secrets = (None, None);
+                }
                 self.failure(network, Failure::Refused);
                 self.report_server(
                     network,
@@ -392,6 +398,21 @@ impl Host {
     fn handle_event(&mut self, network: NetworkId, event: Event) {
         let translated = match event {
             Event::Connection(event) => {
+                if let Some(client) = &mut self.interactive
+                    && let Some(session) = self.sessions.get_mut(&network)
+                    && !session.lifecycle.manual_disconnect()
+                {
+                    match &event {
+                        ConnectionEvent::Registered { .. } => {
+                            client.clear_inputs(network);
+                            session.track_auto_joins();
+                        }
+                        ConnectionEvent::NicknameRejected { nickname } => {
+                            client.ask_nickname(network, nickname);
+                        }
+                        _ => {}
+                    }
+                }
                 if let ConnectionEvent::Registered { nickname } = &event {
                     self.report_server(network, &format!("connected as {nickname}"));
                 }
@@ -419,16 +440,35 @@ impl Host {
                 }
             }
             Event::Channel(event) => {
+                if let cayenchat_irc_core::ChannelEvent::Joined { channel } = &event
+                    && let Some(client) = &mut self.interactive
+                    && let Some(session) = self.sessions.get_mut(&network)
+                {
+                    let rule = self.state.name_rule(network);
+                    session.take_key_join(rule, channel);
+                    client.clear_key(network, channel, rule);
+                }
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.observe_channel_event(&event, self.state.name_rule(network));
                 }
                 events::translate_channel_event(event, &Words(self))
             }
-            Event::Roster(event) => Some(events::translate_roster_event(event, |channel, _| {
-                self.report_server(network, &format!("could not join {channel}"));
-                self.failure(network, Failure::Join);
-                false
-            })),
+            Event::Roster(event) => {
+                Some(events::translate_roster_event(event, |channel, bad_key| {
+                    self.report_server(network, &format!("could not join {channel}"));
+                    self.failure(network, Failure::Join);
+                    if let Some(client) = &mut self.interactive
+                        && let Some(session) = self.sessions.get_mut(&network)
+                        && !session.lifecycle.manual_disconnect()
+                    {
+                        let rule = self.state.name_rule(network);
+                        if let Some(join) = session.refused_key_join(rule, channel, bad_key) {
+                            return client.ask_key(network, join.channel, rule);
+                        }
+                    }
+                    false
+                }))
+            }
             Event::Message(event) => Some(events::translate_message_event(
                 network,
                 event,
@@ -610,6 +650,7 @@ impl events::ChannelContext for Words<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cayenchat_irc_core::{ConnectionRefusal, SaslCredentials, SaslMechanism};
     use cayenchat_storage::ServerProfile;
 
     #[tokio::test]
@@ -653,5 +694,51 @@ mod tests {
             .filter(|message| message.text.starts_with("Reconnecting in"))
             .count();
         assert_eq!(retries, 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_password_drops_the_sent_ones_and_is_not_retried() {
+        for refusal in [
+            ConnectionRefusal::ServerPassword,
+            ConnectionRefusal::SaslFailed,
+        ] {
+            let mut settings = Settings::default();
+            settings.servers.push(ServerProfile {
+                id: "test".into(),
+                host: "127.0.0.1".into(),
+                // Nothing answers here.
+                port: 9,
+                nickname: "me".into(),
+                username: "me".into(),
+                ..ServerProfile::default()
+            });
+            let mut config = ConnectionConfig {
+                port: 9,
+                ..ConnectionConfig::tls("127.0.0.1".into(), "me".into(), Vec::new())
+            };
+            config.server_password = Some("server".into());
+            config.sasl = Some(SaslCredentials {
+                mechanism: SaslMechanism::Plain,
+                username: "me".into(),
+                password: "sasl".into(),
+            });
+            let (messages, _inbox) = mpsc::channel(64);
+            let mut host = Host::new(settings, messages);
+            let network = NetworkId(1);
+            host.start(network, config, true);
+            let session = &host.sessions[&network];
+            assert!(session.sent_secrets.0.is_some() && session.sent_secrets.1.is_some());
+
+            host.handle(Message::Irc {
+                network,
+                generation: session.lifecycle.generation(),
+                events: vec![Event::Connection(ConnectionEvent::Refused(refusal))],
+                closed: false,
+            });
+
+            let session = &host.sessions[&network];
+            assert!(session.sent_secrets.0.is_none() && session.sent_secrets.1.is_none());
+            assert!(!session.lifecycle.retry_pending());
+        }
     }
 }

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 /// JOINs tracked per server, so a long auto-join list does not grow it
 /// without bound.
-const MAX_TRACKED: usize = 256;
+pub const MAX_TRACKED: usize = 256;
 
 /// What the store is asked to do once a JOIN worked.
 pub enum StoreChange {
@@ -176,6 +176,33 @@ impl KeyScan {
 }
 
 impl Session {
+    /// Registration starts a new set of automatic JOINs.
+    pub fn track_auto_joins(&mut self) {
+        self.key_joins.clear();
+        let Some(config) = &self.active_config else {
+            return;
+        };
+        let joins: Vec<_> = config
+            .channels
+            .iter()
+            .map(|name| KeyJoin::untyped(name, config.channel_keys.contains_key(name)))
+            .collect();
+        for join in joins {
+            self.track_key_join(join);
+        }
+    }
+
+    /// Consume every refusal, but request input only for a 475 that
+    /// corresponds to a JOIN sent on this network.
+    pub fn refused_key_join(
+        &mut self,
+        rule: NameRule,
+        channel: &str,
+        bad_key: bool,
+    ) -> Option<KeyJoin> {
+        self.take_key_join(rule, channel).filter(|_| bad_key)
+    }
+
     /// Tracks `join`, replacing an earlier one for the same channel. Only names
     /// differing in ASCII case count as the same here: `#x[` and `#x{` are one
     /// channel under the default mapping but two under `ascii`, which the server

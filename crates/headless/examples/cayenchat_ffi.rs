@@ -27,7 +27,7 @@ impl Handle {
             None => cayenchat_runtime::load_settings(),
             Some(path) => storage::load_from(Path::new(path)),
         };
-        let settings = load()?.ok_or("No settings file")?;
+        let mut settings = load()?.ok_or("No settings file")?;
         // Never pass the user's saved credentials to an alternate profile.
         let store = if path.is_some() {
             CredentialStore::with_backend(Arc::new(MemoryBackend::new(settings.credential_backend)))
@@ -38,6 +38,12 @@ impl Handle {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
+        // The terminal has no nickname dialog.
+        for profile in &mut settings.servers {
+            if profile.nick_collision == storage::NickCollision::Dialog {
+                profile.nick_collision = storage::NickCollision::Underscore;
+            }
+        }
         let client = runtime.block_on(async { Client::open(settings, &store, &load) })?;
         Ok(Self {
             client,

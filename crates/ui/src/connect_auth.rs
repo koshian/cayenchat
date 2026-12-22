@@ -293,10 +293,10 @@ impl ChatWindow {
     /// is the notice: the password is asked for, so a server that wants one
     /// need not be told in advance. The refusal stays in the server log.
     ///
-    /// Only the refused password is asked for. The other one is read from
-    /// the store if it is saved there; an unsaved one is the value the
-    /// refused connection sent, kept until now and handed on to the dialog's
-    /// configuration, which drops it when the dialog closes.
+    /// Only the refused password is asked for. The other one is the value
+    /// the refused connection sent, kept until now and handed on to the
+    /// dialog's configuration, which drops it when the dialog closes. It is
+    /// read from the store only if none was sent.
     pub(crate) fn password_refused(
         &mut self,
         network: NetworkId,
@@ -875,9 +875,8 @@ impl ChatWindow {
 mod tests {
     use super::{Missing, apply_secrets, matches_profile, note_found, rebuild_config};
     use cayenchat_irc_core::{ConnectionConfig, SaslCredentials};
-    use cayenchat_runtime::connection::unsaved_secrets;
     use cayenchat_runtime::connection::{
-        fill_secrets as fill, while_missing_sasl as while_incomplete,
+        fill_secrets as fill, sent_passwords, while_missing_sasl as while_incomplete,
     };
     use cayenchat_storage::Secret;
 
@@ -1029,7 +1028,7 @@ mod tests {
         let key = cayenchat_irc_core::generate_sasl_key().unwrap();
         let missing = fill(&mut config, None, Some(&Secret::new(key.as_str())), false);
         assert!(!missing.sasl_secret());
-        assert_eq!(unsaved_secrets(None, &config), (None, None));
+        assert_eq!(sent_passwords(&config), (None, None));
     }
 
     #[test]

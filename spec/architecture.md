@@ -268,13 +268,27 @@ startup profile can use one. The daemon retains its startup
 configuration. See the
 [event-driven example test](../crates/headless/tests/interactive.rs).
 
+For a rejected registration nickname, get `nickname_request(network)`
+and pass that request to `answer_nickname`, or disconnect to cancel.
+For a matching 475, `channel_key_requests()` lists the outstanding
+questions. Answer the original request with `answer_channel_key` and
+a secret or dismiss it with `None`. The retry uses the originally sent
+name, regardless of the server's spelling or the current selection.
+It does not save the key, put it in history or request a view change.
+Disconnect invalidates both kinds of requests. Session cleanup also
+forgets unanswered JOINs before the next connection can receive a 475,
+even one sent before registration (D052). The Ruby example uses
+the underscore fallback for the dialog setting and reports JOIN errors.
+
 Both interactive hosts use `runtime::send::typed` to reserve the view's
 JOIN selection before a saved-key lookup. Open an already joined target
 immediately. Otherwise confirmation moves the view only if the user has
 not moved elsewhere. After lookup, `send::join_channels` tracks refusals
 only for queued names and cancels unsent names only for that request.
 The editor records successful submissions against the original peer.
-The desktop reads keys asynchronously and offers a prompt on 475.
+Both clients track automatic JOINs with `Session::track_auto_joins` and
+consume refusals with `Session::refused_key_join`. The desktop also
+reads stored keys asynchronously for manual JOINs.
 The terminal can only reuse channel keys loaded at connection time.
 The terminal has one draft, so any key gives up the pending selection,
 and it reads keys before each network poll: the destination and masking
@@ -329,7 +343,8 @@ with the last configuration and an optional refusal. Run its `job()` on
 the store worker and pass the result to `finish` with the current session
 and profile. A replaced attempt, a disconnect or a changed destination
 must not supply credentials or update the saved marks. The refused secret
-is skipped. A different unsaved password is kept for the retry. Only a
+is skipped. The other password the refused connection sent is kept for the
+retry and not read from the store. Only a
 successful store lookup can correct a saved mark. Report read errors and
 ask for the missing passwords. A missing SASL signing key requires settings
 instead of a password prompt.
@@ -3783,9 +3798,10 @@ a reconnect, a launch connection and a connection refused with 464 or by SASL re
 store when the connection starts (not the password that was refused) and ask for what is
 missing in `connect_auth`'s dialog, which then replaces the error notice. The dialog asks
 only for the refused side (the SASL side with an editable account name, written to the
-profile's `sasl_username`). The one exception to keeping no unsaved password: the unsaved
+profile's `sasl_username`). The one exception to keeping no unsaved password: the
 passwords a connection sent are held in `ServerSession::sent_secrets` until it registers or
-ends, so a refusal can send the other one again; every other end and Cancel drop them.
+ends, so a refusal can send the other one again (a saved mark does not mean the store holds
+the value sent, #1868); every other end and Cancel drop them.
 The IRC library keeps its copy of the server password in its own `Config` for
 as long as the connection lives and cannot be wiped from outside; the worker keeps
 no copy of its own beyond the `PASS` command it sends, and the SASL handshake

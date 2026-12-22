@@ -34,8 +34,14 @@ fn open_chat(
     profile.use_tls = true;
     profile.sasl_enabled = true;
     profile.sasl_username = "acct".into();
-    // Saved passwords are sent only to what the settings file names.
-    cx.update(|cx| cx.set_global(crate::settings_file::TestFile::with(&settings)));
+    // Saved passwords are sent only to what the settings file names. The
+    // earlier file goes first: dropped after the new one, it would clear it.
+    cx.update(|cx| {
+        if cx.has_global::<crate::settings_file::TestFile>() {
+            cx.remove_global::<crate::settings_file::TestFile>();
+        }
+        cx.set_global(crate::settings_file::TestFile::with(&settings));
+    });
     let (chat, cx) = cx.add_window_view(|window, cx| {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
@@ -824,6 +830,71 @@ fn a_sasl_failure_asks_for_the_account_and_password_and_sends_the_server_passwor
         file.servers[0].sasl_username, "other",
         "written to the profile"
     );
+}
+
+/// Both saved passwords are wrong and each is corrected without saving: the
+/// next refusal of the other one must not bring the stored value back
+/// (#1868).
+#[gpui::test]
+fn corrections_of_two_wrong_saved_passwords_survive_each_others_refusal(cx: &mut TestAppContext) {
+    for sasl_first in [true, false] {
+        let (chat, store, cx) = open_chat(cx);
+        chat.update(cx, |chat, cx| {
+            let profile = &mut chat.saved.servers[0];
+            profile.set_server_password_saved(true);
+            profile.set_sasl_password_saved(true);
+            store
+                .set(&profile.server_password_key(), &Secret::new("old-server"))
+                .unwrap();
+            store
+                .set(&profile.sasl_password_key(), &Secret::new("old-sasl"))
+                .unwrap();
+            chat.start_reconnect(NET, false, cx);
+        });
+        cx.run_until_parked();
+        chat.update(cx, |chat, _| stop(chat));
+
+        let refuse = |sasl: bool, cx: &mut gpui::VisualTestContext| {
+            let refusal = if sasl {
+                ConnectionRefusal::SaslFailed
+            } else {
+                ConnectionRefusal::ServerPassword
+            };
+            chat.update(cx, |chat, cx| {
+                chat.handle_events(
+                    NET,
+                    vec![Event::Connection(
+                        cayenchat_irc_core::ConnectionEvent::Refused(refusal),
+                    )],
+                    Worker::Running,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        };
+        let answer = |sasl: bool, text: &str, cx: &mut gpui::VisualTestContext| {
+            chat.update_in(cx, |chat, window, cx| {
+                type_password(chat, sasl, text, cx);
+                chat.submit_credential_prompt(NET, window, cx);
+            });
+            cx.run_until_parked();
+        };
+
+        refuse(sasl_first, cx);
+        answer(sasl_first, "first", cx);
+        chat.update(cx, |chat, _| stop(chat));
+        refuse(!sasl_first, cx);
+        answer(!sasl_first, "second", cx);
+        let (server, sasl) = if sasl_first {
+            ("second", "first")
+        } else {
+            ("first", "second")
+        };
+        chat.update(cx, |chat, _| {
+            assert_eq!(sent(chat), (Some(server.into()), Some(sasl.into())));
+            stop(chat);
+        });
+    }
 }
 
 #[gpui::test]
