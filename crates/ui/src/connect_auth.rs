@@ -182,7 +182,7 @@ impl ChatWindow {
             Ok(request) => request,
             Err(error) => return self.reconnect_read_error(network, error, cx),
         };
-        let reading = secrets::run(cx, request.job());
+        let reading = secrets::run(cx, request.job(crate::settings_file::load));
         cx.spawn(async move |this, cx| {
             let result = reading.await;
             let _ = this.update(cx, |this, cx| {

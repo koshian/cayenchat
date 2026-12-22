@@ -3,7 +3,7 @@
 //! The client owns immutable settings and the saved credentials read with
 //! them. Its answers are for one attempt only.
 
-use super::{Client, Host};
+use super::{Client, Host, SavedSettings};
 use cayenchat_irc_core::{ConnectionConfig, NickCollision};
 use cayenchat_model::NetworkId;
 use cayenchat_runtime::{
@@ -66,18 +66,33 @@ pub(super) struct Interactive {
     /// What the startup connections read at open. Other profiles have none
     /// here and ask: a later read could be for another destination.
     saved: CredentialStore,
+    /// Startup profiles moved in the saved settings while `saved` was being
+    /// read: what it holds for them may be for the new destination.
+    moved: Vec<String>,
     prompts: HashMap<NetworkId, (Arc<PasswordRequest>, ConnectionConfig)>,
     failure: Option<(NetworkId, Failure)>,
 }
 
 impl Interactive {
-    pub(super) fn new(settings: &Settings, store: &CredentialStore) -> Self {
-        let startup = settings.ordered_servers();
+    pub(super) fn new(
+        settings: &Settings,
+        store: &CredentialStore,
+        saved_settings: SavedSettings,
+    ) -> Self {
+        let startup: Vec<_> = settings
+            .ordered_servers()
+            .filter(|profile| profile.connect_on_startup)
+            .collect();
+        let saved = connection::credential_snapshot(startup.iter().copied(), store);
+        // After the store is read (see `SavedSettings`).
+        let moved = startup
+            .iter()
+            .filter(|profile| connection::profile_moved(profile, saved_settings))
+            .map(|profile| profile.id.clone())
+            .collect();
         Self {
-            saved: connection::credential_snapshot(
-                startup.filter(|profile| profile.connect_on_startup),
-                store,
-            ),
+            saved,
+            moved,
             prompts: HashMap::new(),
             failure: None,
         }
@@ -206,6 +221,9 @@ impl Host {
         let Some(profile) = self.settings.profile(&session.profile_id) else {
             return;
         };
+        if client.moved.contains(&profile.id) {
+            return self.not_started(network, Failure::Settings);
+        }
         let mut config = match &session.active_config {
             Some(config) => config.clone(),
             None => match connection::connection_config(profile, None) {
@@ -220,8 +238,9 @@ impl Host {
         let Ok(read) = ReconnectRead::begin(session, Some(profile), config, refused) else {
             return self.not_started(network, Failure::Settings);
         };
-        // In memory, so there is nothing to wait for.
-        let secrets = read.job()(&client.saved);
+        // In memory, so there is nothing to wait for. The settings file was
+        // checked when the copy was taken.
+        let secrets = read.job(|| Ok(None))(&client.saved);
         let Ok(ready) = read.finish(session, Some(profile), Some(secrets)) else {
             return self.not_started(network, Failure::Settings);
         };

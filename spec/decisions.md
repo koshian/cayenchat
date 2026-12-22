@@ -4642,6 +4642,22 @@ otherwise be sent the old host's passwords.
   `connect_auth::matches_profile` compares the host exactly, so a reconnect
   or dialog after the change neither reuses the passwords held in memory nor
   reads the store for the changed profile; it asks to connect again.
+- **Other clients (#1870).** The settings and the store share no transaction,
+  and a client can hold settings older than the file. Because a new host is
+  saved before any secret for it, every read for starting a connection
+  (startup, Connect, reconnect, the credential dialog's channel keys) reads
+  the settings file again afterwards
+  (`runtime::connection::saved_destination_matches`). Unless it still has the
+  profile with the same host, port, TLS, certificate check, plaintext PASS,
+  SASL mechanism and account, nothing read is sent and no connection is made
+  (a file that cannot be read counts as changed; no file, as unchanged).
+  Stored entries carry no destination of their own, so secrets saved by
+  earlier versions keep working. The embedded client makes that check for
+  its startup profiles when it takes its copy of the store, not on later
+  retries, which send only the copy.
+- **Not covered by that check.** The key read for a `/join` on a connection
+  that is already open; a client with old settings that *saves* a password
+  typed for the old host; and a host changed and changed back within one read.
 - **Accepted limitation.** If some of the entries were deleted before another
   one failed, the notes are not changed; the entries that are gone are
   reported missing at the next connection, as after any outside change.

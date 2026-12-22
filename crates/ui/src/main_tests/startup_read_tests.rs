@@ -180,6 +180,26 @@ fn an_unreadable_store_asks_and_cancelling_ends_the_start(cx: &mut TestAppContex
     });
 }
 
+/// Another client moved the server after this window read its settings, and
+/// what the store holds may be for the new one (#1870).
+#[gpui::test]
+fn a_startup_server_moved_in_the_settings_file_is_not_connected(cx: &mut TestAppContext) {
+    let mut moved = settings(true);
+    moved.servers[0].host = "moved.example".into();
+    let _file = crate::settings_file::TestFile::with(&moved);
+    let (chat, _watch, cx) = open_chat(cx, settings(true));
+    chat.update_in(cx, |chat, window, cx| {
+        chat.connect_at_startup(window, cx);
+        chat.connect_startup_servers(window, cx);
+    });
+    cx.run_until_parked();
+    chat.read_with(cx, |chat, _| {
+        assert!(chat.sessions[&NET].irc.is_none());
+        assert!(chat.sessions[&NET].active_config.is_none());
+        assert!(chat.credential_prompts.is_empty(), "nothing to type");
+    });
+}
+
 /// A store that answers a read only when the test lets it, like a system
 /// store waiting for the user to allow it (#640).
 struct GatedBackend {

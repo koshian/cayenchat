@@ -10,7 +10,7 @@ use cayenchat_irc_core::{
 };
 use cayenchat_storage::{
     CredentialBackendKind, CredentialError, CredentialStore, SaslMechanism, Secret, SecretKey,
-    ServerProfile, credentials::CredentialBackend,
+    ServerProfile, Settings, credentials::CredentialBackend,
 };
 
 /// Saved channel keys for a profile's marked auto-join channels.
@@ -490,6 +490,7 @@ pub struct ReconnectSecrets {
     server: Option<Result<Option<Secret>, CredentialError>>,
     sasl: Option<Result<Option<Secret>, CredentialError>>,
     keys: StoredKeys,
+    destination_changed: bool,
 }
 
 pub struct ReconnectCredentials {
@@ -540,16 +541,32 @@ impl ReconnectRead {
         })
     }
 
-    pub fn job(&self) -> impl FnOnce(&CredentialStore) -> ReconnectSecrets + use<> {
+    /// `load` reads the saved settings again, after the store (see
+    /// [`saved_destination_matches`]).
+    pub fn job<L>(&self, load: L) -> impl FnOnce(&CredentialStore) -> ReconnectSecrets + use<L>
+    where
+        L: FnOnce() -> Result<Option<Settings>, String>,
+    {
         let profile = self.profile.clone();
+        let profile_id = self.profile_id.clone();
+        let config = self.config.clone();
         let refused = self.refused;
         move |store| {
             let p = profile.as_ref();
             let (server, sasl) = p.map(|p| credential_keys(p, refused)).unwrap_or_default();
+            let server = server.map(|key| store.get(&key));
+            let sasl = sasl.map(|key| store.get(&key));
+            let keys = p.map(|p| stored_channel_keys(p, store)).unwrap_or_default();
+            let read = [&server, &sasl]
+                .into_iter()
+                .any(|secret| matches!(secret, Some(Ok(Some(_)))))
+                || !keys.keys.is_empty();
             ReconnectSecrets {
-                server: server.map(|key| store.get(&key)),
-                sasl: sasl.map(|key| store.get(&key)),
-                keys: p.map(|p| stored_channel_keys(p, store)).unwrap_or_default(),
+                destination_changed: read
+                    && !saved_destination_matches(&profile_id, &config, load()),
+                server,
+                sasl,
+                keys,
             }
         }
     }
@@ -578,6 +595,9 @@ impl ReconnectRead {
             return Err(ReadError::SettingsChanged);
         }
         let mut read = result.ok_or(ReadError::Stopped)?;
+        if read.destination_changed {
+            return Err(ReadError::SettingsChanged);
+        }
         // Reconnect can recover a key missing from the last read. Only a
         // complete refresh may remove a key from the running configuration.
         read.keys.complete = false;
@@ -694,6 +714,85 @@ pub fn saved_connection_secrets(
     Ok((server, sasl))
 }
 
+/// Whether the settings as saved now still send the credentials of
+/// `profile_id` where `config` goes, under the same authentication and
+/// transport policy.
+///
+/// The settings file and the credential store share no transaction, and
+/// entries are named by profile ID, so another client may have moved the
+/// profile and saved the new server's secrets while this one holds an older
+/// copy of it. A new destination is saved before its secrets (D090): call
+/// this after reading them, and send none of what was read when it is false.
+/// Without a settings file nothing says otherwise.
+pub fn saved_destination_matches(
+    profile_id: &str,
+    config: &ConnectionConfig,
+    saved: Result<Option<Settings>, String>,
+) -> bool {
+    match saved {
+        Ok(Some(saved)) => saved.profile(profile_id).cloned().is_some_and(|mut now| {
+            // Without TLS there is no certificate to check, and a saved file
+            // always holds the default.
+            if !config.use_tls {
+                now.verify_tls_certificates = config.verify_tls_certificates;
+            }
+            matches_profile(&now, config)
+        }),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+/// What the store holds for a connection made from a profile.
+pub struct SavedCredentials {
+    pub secrets: Result<(Option<Secret>, Option<Secret>), CredentialError>,
+    pub keys: StoredKeys,
+}
+
+/// [`saved_connection_secrets`] and [`stored_channel_keys`] of `profile`.
+/// `None` when something was read that [`saved_destination_matches`] does not
+/// let a connection made from this copy of the profile send; `load` reads the
+/// saved settings and is called only then.
+pub fn read_saved_credentials(
+    profile: &ServerProfile,
+    store: &CredentialStore,
+    load: impl FnOnce() -> Result<Option<Settings>, String>,
+) -> Option<SavedCredentials> {
+    let secrets = saved_connection_secrets(profile, store);
+    let keys = stored_channel_keys(profile, store);
+    let read = matches!(&secrets, Ok((server, sasl)) if server.is_some() || sasl.is_some())
+        || !keys.keys.is_empty();
+    if read && profile_moved(profile, load) {
+        return None;
+    }
+    Some(SavedCredentials { secrets, keys })
+}
+
+/// [`stored_channel_keys`] under the same rule as [`read_saved_credentials`];
+/// held back keys make an incomplete read, which removes nothing.
+pub fn read_saved_channel_keys(
+    profile: &ServerProfile,
+    store: &CredentialStore,
+    load: impl FnOnce() -> Result<Option<Settings>, String>,
+) -> StoredKeys {
+    let keys = stored_channel_keys(profile, store);
+    if !keys.keys.is_empty() && profile_moved(profile, load) {
+        return StoredKeys::default();
+    }
+    keys
+}
+
+/// Whether [`saved_destination_matches`] no longer lets a connection made
+/// from this copy of `profile` use what the store holds.
+pub fn profile_moved(
+    profile: &ServerProfile,
+    load: impl FnOnce() -> Result<Option<Settings>, String>,
+) -> bool {
+    // A profile that makes no configuration makes no connection either.
+    connection_config(profile, None)
+        .is_ok_and(|config| !saved_destination_matches(&profile.id, &config, load()))
+}
+
 /// Builds a connection configuration from a saved profile, its saved
 /// credentials and its marked auto-join keys. An unreadable store is reported
 /// to the host as `readable == false`; missing values remain available for a
@@ -757,6 +856,7 @@ mod tests {
                 server: Some(Ok(Some(Secret::new("test-value")))),
                 sasl: None,
                 keys: StoredKeys::default(),
+                destination_changed: false,
             })
         };
         assert!(matches!(
@@ -824,7 +924,7 @@ mod tests {
             Some(Refusal::Server { sent: true }),
         )
         .unwrap();
-        let result = request.job()(&store);
+        let result = request.job(|| Ok(None))(&store);
         assert!(result.server.is_none());
         let ready = request
             .finish(&mut session, Some(&profile), Some(result))
@@ -873,6 +973,75 @@ mod tests {
             let next = rebuild_config(&changed, &opened, None).unwrap();
             assert!(next.server_password.is_none());
             assert!(next.sasl.unwrap().password.is_empty());
+        }
+    }
+
+    #[test]
+    fn secrets_are_not_read_out_for_a_destination_the_settings_no_longer_name() {
+        use cayenchat_storage::{CredentialBackendKind, credentials::MemoryBackend};
+        let mut profile = ServerProfile {
+            host: "irc.example".into(),
+            username: "me".into(),
+            use_tls: true,
+            server_saved: true,
+            channels: "#a".into(),
+            ..Default::default()
+        };
+        profile.note_channel_key("#a", true);
+        profile.keyed_channels = Some(vec!["#a".into()]);
+        let store = CredentialStore::with_backend(std::sync::Arc::new(MemoryBackend::new(
+            CredentialBackendKind::System,
+        )));
+        let saved = |profile: ServerProfile| {
+            move || {
+                let mut settings = Settings::default();
+                settings.servers = vec![profile];
+                Ok(Some(settings))
+            }
+        };
+        let moved = ServerProfile {
+            host: "elsewhere.example".into(),
+            ..profile.clone()
+        };
+        // Nothing read, nothing to hold back.
+        assert!(read_saved_credentials(&profile, &store, saved(moved.clone())).is_some());
+
+        for key in [
+            profile.server_password_key(),
+            SecretKey::channel_key(&profile.id, "#a"),
+        ] {
+            store.set(&key, &Secret::new("test-value")).unwrap();
+            assert!(read_saved_credentials(&profile, &store, saved(profile.clone())).is_some());
+            for changed in [
+                moved.clone(),
+                ServerProfile {
+                    port: profile.port.wrapping_add(1),
+                    ..profile.clone()
+                },
+                ServerProfile {
+                    verify_tls_certificates: !profile.verify_tls_certificates,
+                    ..profile.clone()
+                },
+                ServerProfile {
+                    id: "another".into(),
+                    ..profile.clone()
+                },
+            ] {
+                assert!(read_saved_credentials(&profile, &store, saved(changed)).is_none());
+            }
+            assert!(
+                read_saved_credentials(&profile, &store, || Err("unreadable".into())).is_none()
+            );
+
+            let mut session = Session::new(profile.id.clone());
+            let config = connection_config(&profile, None).unwrap();
+            let request = ReconnectRead::begin(&mut session, Some(&profile), config, None).unwrap();
+            let result = request.job(saved(moved.clone()))(&store);
+            assert!(matches!(
+                request.finish(&mut session, Some(&profile), Some(result)),
+                Err(ReadError::SettingsChanged)
+            ));
+            store.delete(&key).unwrap();
         }
     }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A single interactive view of the in-process host. No HTTP listener.
 
-use super::{Host, Message, connect::Interactive};
+use super::{Host, Message, SavedSettings, connect::Interactive};
 use cayenchat_app::{
     ChatState, Command, Selection, ViewId,
     stream::{ChatStateSync, Scope, SubscriptionId},
@@ -33,13 +33,21 @@ impl Client {
     /// open a new client to use later changes to either. Other profiles never
     /// use saved credentials; answer their password requests. One that needs
     /// a SASL private key cannot connect.
-    pub fn open(settings: Settings, store: &CredentialStore) -> Result<Self, String> {
+    ///
+    /// `saved` reads again where `settings` came from (see [`SavedSettings`]);
+    /// a caller whose settings nothing else changes returns a copy of them. A
+    /// startup profile moved there meanwhile does not connect.
+    pub fn open(
+        settings: Settings,
+        store: &CredentialStore,
+        saved: SavedSettings,
+    ) -> Result<Self, String> {
         let (messages, inbox) = mpsc::channel(64);
         let mut host = Host::new(settings, messages);
-        host.interactive = Some(Interactive::new(&host.settings, store));
+        host.interactive = Some(Interactive::new(&host.settings, store, saved));
         host.notifications = mentions::notification_rules(&host.settings.notifications);
         host.state.set_view_in_front(ViewId::PRIMARY, true);
-        host.connect_startup(store);
+        host.connect_startup(store, saved);
         let mut client = Self {
             host,
             inbox,
@@ -318,8 +326,52 @@ fn send_error(error: send::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cayenchat_storage::{CredentialBackendKind, credentials::MemoryBackend};
+    use crate::host::Failure;
+    use cayenchat_storage::{
+        CredentialBackendKind, Secret, ServerProfile, credentials::MemoryBackend,
+    };
     use std::{sync::Arc, task::Wake};
+
+    /// Another client moved the second server and saved its new password
+    /// while the first one's was being read (#1870).
+    #[tokio::test]
+    async fn a_server_moved_while_credentials_are_read_is_not_sent_the_new_password() {
+        let server = |id: &str| ServerProfile {
+            id: id.into(),
+            host: "127.0.0.1".into(),
+            port: 9,
+            use_tls: false,
+            allow_plaintext_pass: true,
+            nickname: "me".into(),
+            username: "me".into(),
+            connect_on_startup: true,
+            server_saved: true,
+            ..ServerProfile::default()
+        };
+        let mut settings = Settings::default();
+        settings.servers = vec![server("first"), server("second")];
+        let store = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
+            CredentialBackendKind::System,
+        )));
+        for profile in &settings.servers {
+            store
+                .set(&profile.server_password_key(), &Secret::new("for-b"))
+                .unwrap();
+        }
+        let mut moved = settings.clone();
+        moved.servers[1].host = "moved.example".into();
+
+        let mut client = Client::open(settings, &store, &|| Ok(Some(moved.clone()))).unwrap();
+
+        let networks = client.chat().networks();
+        let (first, second) = (networks[0].id, networks[1].id);
+        assert!(client.host.sessions[&first].used());
+        assert!(!client.host.sessions[&second].used());
+        assert_eq!(client.take_problem(), Some((second, Failure::Settings)));
+        assert!(client.password_request(second).is_none(), "nothing to type");
+        client.connect(second).unwrap();
+        assert!(!client.host.sessions[&second].used());
+    }
 
     #[tokio::test]
     async fn an_idle_client_wakes_and_drains_a_burst_without_a_timer() {
@@ -334,7 +386,7 @@ mod tests {
         let store = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
             CredentialBackendKind::System,
         )));
-        let mut client = Client::open(Settings::default(), &store).unwrap();
+        let mut client = Client::open(Settings::default(), &store, &|| Ok(None)).unwrap();
         assert!(!client.drain(&wake).unwrap());
         for n in [17, 1] {
             for _ in 0..n {

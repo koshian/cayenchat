@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Daemon entry point and the WebUI side of the host queue.
 
-use super::{Host, Message, report};
+use super::{Host, Message, SavedSettings, report};
 use cayenchat_app::stream::SubscriptionId;
 use cayenchat_runtime::host;
 use cayenchat_storage::{CredentialStore, Settings};
@@ -22,9 +22,11 @@ pub(super) enum Request {
 }
 
 /// Runs until `stop` resolves, then quits every server and writes the logs.
-/// `store` is read once, before the first connection.
+/// `store` is read once, before the first connection; `saved` reads again
+/// where `settings` came from (see [`SavedSettings`]).
 pub async fn run(
     settings: Settings,
+    saved: SavedSettings<'_>,
     store: &CredentialStore,
     assets: Option<&Path>,
     stop: impl Future<Output = ()>,
@@ -35,7 +37,7 @@ pub async fn run(
     let server = start_webui(&settings, assets, &messages)?;
 
     let mut host = Host::new(settings, messages);
-    host.connect_startup(store);
+    host.connect_startup(store, saved);
 
     let mut stop = std::pin::pin!(stop);
     loop {

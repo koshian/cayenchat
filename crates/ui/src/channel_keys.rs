@@ -17,6 +17,9 @@ use cayenchat_irc_core::{ConnectionConfig, valid_channel_key};
 use cayenchat_model::{NetworkId, names::NameRule};
 pub(crate) use cayenchat_runtime::KeyJoin;
 pub(crate) use cayenchat_runtime::connection::StoredKeys;
+use cayenchat_runtime::connection::read_saved_channel_keys;
+#[cfg(test)]
+pub(crate) use cayenchat_runtime::connection::stored_channel_keys;
 use cayenchat_storage::{CredentialStore, Secret, SecretKey, ServerProfile};
 use gpui::{prelude::*, *};
 
@@ -65,8 +68,6 @@ pub struct KeyPrompt {
     focus_pending: bool,
 }
 
-pub(crate) use cayenchat_runtime::connection::stored_channel_keys;
-
 /// The saved keys of the auto-join channels `profile` notes as keyed, read on
 /// the store thread. The store is not touched when no channel is noted (#643).
 pub fn read_stored_keys(
@@ -74,8 +75,11 @@ pub fn read_stored_keys(
     profile: &ServerProfile,
 ) -> impl Future<Output = StoredKeys> + use<> {
     let profile = profile.clone();
-    let reading = (!profile.channels_to_read_keys_for().is_empty())
-        .then(|| secrets::run(cx, move |store| stored_channel_keys(&profile, store)));
+    let reading = (!profile.channels_to_read_keys_for().is_empty()).then(|| {
+        secrets::run(cx, move |store| {
+            read_saved_channel_keys(&profile, store, crate::settings_file::load)
+        })
+    });
     async move {
         match reading {
             Some(reading) => reading.await.unwrap_or_default(),

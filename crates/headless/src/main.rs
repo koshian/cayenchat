@@ -75,7 +75,14 @@ fn start(assets: Option<PathBuf>) -> Result<(), String> {
     runtime.block_on(async {
         // Installed before anything connects, so that a stop always sends QUIT.
         let stop = stop_signal().map_err(|error| error.to_string())?;
-        host::run(settings, &store, assets.as_deref(), stop).await
+        host::run(
+            settings,
+            &cayenchat_runtime::load_settings,
+            &store,
+            assets.as_deref(),
+            stop,
+        )
+        .await
     })
 }
 

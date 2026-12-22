@@ -138,9 +138,11 @@ use cayenchat_panes::log::{
     message_text, sender_prefix, styled_log_text,
 };
 use cayenchat_panes::screen::{ChatScreen, Layout};
+#[cfg(test)]
+use cayenchat_runtime::connection::saved_connection_secrets;
 use cayenchat_runtime::connection::{
     channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options, nick_collision,
-    saved_connection_secrets,
+    read_saved_credentials,
 };
 use cayenchat_runtime::host::startup_profiles;
 use cayenchat_runtime::mentions::notification_rules;
@@ -311,16 +313,27 @@ struct StoredConnection {
     /// a profile changed while the read was queued needs a new read (the
     /// secret of a key mechanism must never be sent as a password).
     read_for: Option<ServerProfile>,
+    /// The settings file no longer sends what is stored where `read_for`
+    /// goes; nothing of it is here, and no connection is made (#1870).
+    destination_changed: bool,
 }
 
 impl StoredConnection {
     /// Reads on the store thread; the store is touched only for what the
     /// profile notes as saved.
     fn read(profile: &ServerProfile, store: &CredentialStore) -> Self {
-        Self {
-            secrets: saved_connection_secrets(profile, store),
-            keys: channel_keys::stored_channel_keys(profile, store),
-            read_for: Some(profile.clone()),
+        match read_saved_credentials(profile, store, settings_file::load) {
+            Some(read) => Self {
+                secrets: read.secrets,
+                keys: read.keys,
+                read_for: Some(profile.clone()),
+                destination_changed: false,
+            },
+            None => Self {
+                read_for: Some(profile.clone()),
+                destination_changed: true,
+                ..Self::nothing()
+            },
         }
     }
 
@@ -330,6 +343,7 @@ impl StoredConnection {
             secrets: Ok((None, None)),
             keys: Default::default(),
             read_for: None,
+            destination_changed: false,
         }
     }
 
@@ -337,8 +351,7 @@ impl StoredConnection {
     fn unreadable() -> Self {
         Self {
             secrets: Err(secrets::stopped()),
-            keys: Default::default(),
-            read_for: None,
+            ..Self::nothing()
         }
     }
 
@@ -468,6 +481,9 @@ fn saved_connection_config_read(
     stored: impl StoredSource,
 ) -> Result<(ConnectionConfig, connect_auth::Missing, bool), String> {
     let stored = stored.stored(profile);
+    if stored.destination_changed {
+        return Err(i18n_error(language, Key::ReconnectSettingsChanged));
+    }
     cayenchat_runtime::connection::prepare_saved_config(
         profile,
         shared_peer_avatar(profile),
