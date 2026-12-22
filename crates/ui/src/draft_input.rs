@@ -11,7 +11,8 @@ pub(crate) enum DraftInputEvent {
 }
 
 pub(crate) struct DraftInput {
-    selection: Selection,
+    state: Entity<AppState>,
+    view: cayenchat_app::ViewId,
     inputs: HashMap<Selection, Entity<TextInput>>,
     history: input_history::InputHistory,
 }
@@ -40,16 +41,18 @@ impl DraftInput {
     }
 
     pub(crate) fn new(
-        selection: Selection,
-        keys: impl IntoIterator<Item = Selection>,
+        state: Entity<AppState>,
+        view: cayenchat_app::ViewId,
         placeholder: &str,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut draft = Self {
-            selection,
+            state,
+            view,
             inputs: HashMap::new(),
             history: Default::default(),
         };
+        let keys = draft_selections(draft.state.read(cx)).collect::<Vec<_>>();
         draft.ensure_inputs(keys, placeholder, cx);
         draft
     }
@@ -116,15 +119,15 @@ impl DraftInput {
         self.inputs.remove(&selection);
     }
 
-    pub(crate) fn select(&mut self, selection: Selection, cx: &mut Context<Self>) {
-        if self.selection != selection {
-            self.selection = selection;
-            cx.notify();
-        }
+    // Commands can switch conversations before a pending IME commit or the
+    // next paint. Read the current selection when deciding where focus goes.
+    fn selection(&self, cx: &App) -> Selection {
+        self.state.read(cx).selection_in(self.view)
     }
 
     pub(crate) fn request_send(&self, notice: bool, cx: &mut Context<Self>) {
-        let Some(input) = self.input(self.selection) else {
+        let selection = self.selection(cx);
+        let Some(input) = self.input(selection) else {
             return;
         };
         let input = input.read(cx);
@@ -132,7 +135,7 @@ impl DraftInput {
             return;
         }
         cx.emit(DraftInputEvent::Send(
-            self.selection,
+            selection,
             input.text().to_owned(),
             notice,
         ));
@@ -160,14 +163,15 @@ impl DraftInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(input) = self.input(self.selection) else {
+        let selection = self.selection(cx);
+        let Some(input) = self.input(selection) else {
             return;
         };
         let input_state = input.read(cx);
         if input_state.is_composing() || !input_state.focus_handle(cx).is_focused(window) {
             return;
         }
-        let scope = selection_scope(self.selection);
+        let scope = selection_scope(selection);
         let current = input_state.text().to_owned();
         let recalled = if older {
             self.history.previous(scope, &current)
@@ -201,10 +205,11 @@ impl PaneInput {
         cx: &App,
     ) -> Option<Self> {
         let draft = drafts.read(cx);
+        let selection = draft.selection(cx);
         Some(Self {
             drafts: drafts.downgrade(),
-            selection: draft.selection,
-            editor_id: draft.inputs.get(&draft.selection)?.entity_id(),
+            selection,
+            editor_id: draft.inputs.get(&selection)?.entity_id(),
             pane: pane.downgrade(),
             bounds,
         })
@@ -225,7 +230,7 @@ impl PaneInput {
         // A late commit still belongs to its original draft, but must not
         // move focus back from another field or a different conversation.
         if let Some(window) = focus_on_edit
-            && draft.selection == self.selection
+            && draft.selection(cx) == self.selection
             && self
                 .pane
                 .upgrade()
