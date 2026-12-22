@@ -177,6 +177,24 @@ and 354 / 307 µs respectively. These differences are within the observed
 run-to-run spread. The edit path adds no pane redraw: the existing
 `typing_reuses_panes_and_new_messages_redraw_them` test still passes.
 
+## Channel tree observation (#1843, 2026-12-22)
+
+The folded-tree test counts one projection per tree across a selection
+change and a simultaneous host fold, including the ensuing draw. It also
+checks a selection change in just one view without a window notification.
+Compared 7594ccf1 with 6bdb29be on the same host as the combined log below.
+Median paired change in run medians over 12 pairs per mode, CPU 6:
+
+| Avatars | typing | channel_switch | select_same | event_batch_256 | roster_2000 | roster_burst_32 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| off | +3.7% | −1.7% | +5.1% | +1.4% | +3.7% | +4.3% |
+| on  | −1.8% | +1.9% | +3.6% | +1.1% | −4.8% | −1.4% |
+
+The first six pairs overlapped a local build or tests. The next six
+ran without either in this experiment, still on shared vCPUs. For typing
+the latter gave +1.8% and −4.1% respectively. The wall-clock numbers
+do not establish a consistent speedup.
+
 ## Combined log observation (#1843, 2026-12-22)
 
 Headless release test on the same Linux host as the member list below.
