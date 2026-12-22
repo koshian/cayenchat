@@ -52,13 +52,11 @@ fn a_multiline_paste_is_joined_with_spaces_when_switched_off(cx: &mut TestAppCon
         let input = chat.draft_for(chat.state.read(cx).selection(), cx);
         // One space per line break, an empty line included.
         assert_eq!(input.read(cx).text(), "one two  three ");
-        assert!(chat.pending_paste.is_none());
+        assert!(chat.paste_prompt.is_none());
     });
 }
 
 fn drive_dialog(chat: &mut ChatWindow, window: &mut Window, cx: &mut Context<ChatWindow>) {
-    // The frame drawn after the paste opened the question.
-    assert!(chat.pending_paste.is_none());
     let input = chat.draft_for(chat.state.read(cx).selection(), cx);
     assert_eq!(input.read(cx).text(), "", "nothing inserted");
     assert_eq!(lines_shown(chat, cx), ["one", "two", "", "three"]);
@@ -92,21 +90,64 @@ fn a_multiline_paste_opens_the_dialog_when_switched_on(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-fn an_image_paste_is_deferred_until_the_input_update_finishes(cx: &mut TestAppContext) {
-    install_globals(cx, false);
-    let settings = crate::settings_with_channels("#a");
+fn a_multiline_paste_keeps_its_target_before_the_next_frame(cx: &mut TestAppContext) {
+    install_globals(cx, true);
+    let mut settings = crate::settings_with_channels("#a,#b");
+    settings.confirm_multiline_paste = true;
     let (chat, cx) =
         cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
-    chat.update_in(cx, |chat, _, cx| {
+    chat.update_in(cx, |chat, window, cx| {
+        let channels = chat.state.read(cx).conversations();
+        let (a, b) = (channels[0].id, channels[1].id);
+        chat.dispatch(cayenchat_app::Command::SelectChannel(a), window, cx);
         let input = chat.draft_for(chat.state.read(cx).selection(), cx);
-        input.update(cx, |_, cx| {
-            cx.emit(crate::input::ClipboardImagePaste(ClipboardItem::new_image(
-                &gpui::Image::empty(),
-            )));
+        chat.draft_input.update(cx, |_, cx| {
+            cx.emit(crate::draft_input::DraftInputEvent::MultilinePaste(
+                input,
+                "one\ntwo".into(),
+            ));
+        });
+        chat.dispatch(cayenchat_app::Command::SelectChannel(b), window, cx);
+        // GPUI drains events and deferred callbacks before drawing dirty windows.
+        let renders = chat.window_renders;
+        let view = cx.entity();
+        cx.defer(move |cx| {
+            let chat = view.read(cx);
+            assert_eq!(chat.window_renders, renders);
+            assert_eq!(chat.paste_prompt.as_ref().unwrap().conversation(), a);
         });
     });
+}
+
+#[gpui::test]
+fn a_clipboard_file_fallback_cannot_reach_a_different_draft(cx: &mut TestAppContext) {
+    install_globals(cx, false);
+    let settings = crate::settings_with_channels("#a,#b");
+    let (chat, cx) =
+        cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
+    let paste = |chat: &ChatWindow, cx: &mut Context<ChatWindow>| {
+        let input = chat.draft_for(chat.state.read(cx).selection(), cx);
+        input.update(cx, |_, cx| {
+            cx.emit(crate::input::ClipboardImagePaste(
+                ClipboardItem::new_string("fallback".into()),
+            ));
+        });
+    };
+    chat.update_in(cx, |chat, window, cx| {
+        let channels = chat.state.read(cx).conversations();
+        let (a, b) = (channels[0].id, channels[1].id);
+        chat.dispatch(cayenchat_app::Command::SelectChannel(a), window, cx);
+        paste(chat, cx);
+        chat.dispatch(cayenchat_app::Command::SelectChannel(b), window, cx);
+    });
     cx.run_until_parked();
-    chat.update_in(cx, |chat, _, _| assert!(chat.pending_image_paste.is_none()));
+    let second = chat.update_in(cx, |chat, _, cx| {
+        let input = chat.draft_for(chat.state.read(cx).selection(), cx);
+        assert!(input.read(cx).text().is_empty());
+        paste(chat, cx);
+        input
+    });
+    second.read_with(cx, |input, _| assert_eq!(input.text(), "fallback"));
 }
 
 /// Lines added in the editor after the dialog opened are checked again when
