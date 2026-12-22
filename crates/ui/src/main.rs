@@ -1697,8 +1697,19 @@ impl ChatWindow {
             }
         });
         if let Some(conversation) = self.state.read(cx).conversation(id) {
-            let members = conversation.members.clone();
-            self.expire_member_prompt(network, id, &members, cx);
+            self.expire_member_prompt(network, id, &conversation.members, cx);
+        }
+    }
+
+    /// `network`'s connection is gone and every roster with it: who holds a
+    /// nickname on the next one is not known.
+    fn expire_member_prompt_of_network(&mut self, network: NetworkId, cx: &App) {
+        if let Some(id) = self
+            .member_prompt
+            .as_ref()
+            .and_then(|prompt| prompt.member_of)
+        {
+            self.expire_member_prompt(network, id, &[], cx);
         }
     }
 
@@ -1715,6 +1726,7 @@ impl ChatWindow {
         if let Some(prompt) = self.member_prompt.as_mut()
             && prompt.network == network
             && prompt.member_of == Some(id)
+            && !prompt.member_left
             && !present
                 .iter()
                 .any(|member| rule.same(&member.nickname, &prompt.nickname))
@@ -2932,6 +2944,8 @@ impl ChatWindow {
         self.credential_prompts
             .retain(|prompt| prompt.network != network);
         self.prompt_feedback = None;
+        // A live connection replaced here never reports that it ended.
+        self.expire_member_prompt_of_network(network, cx);
         match cayenchat_runtime::connection::connect(config) {
             Ok(connection) => {
                 connection.set_transcript(self.debug_enabled);

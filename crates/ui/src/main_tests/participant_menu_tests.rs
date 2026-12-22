@@ -167,6 +167,18 @@ fn a_member_prompt_does_not_reach_a_later_holder_of_the_nickname(cx: &mut TestAp
             ctcp_open: false,
         };
         let gone = chat.i18n.text(Key::MemberLeft);
+        let lost = || {
+            use cayenchat_irc_core::ConnectionEvent;
+            vec![
+                Event::Connection(ConnectionEvent::Disconnected("lost".into())),
+                Event::Connection(ConnectionEvent::Registered {
+                    nickname: "me".into(),
+                }),
+                Event::Channel(ChannelEvent::Joined {
+                    channel: "#a".into(),
+                }),
+            ]
+        };
         let cases = [
             (PrivateMessage, vec![left("bob")], false),
             (PrivateMessage, vec![left("alice"), joined()], true),
@@ -189,6 +201,9 @@ fn a_member_prompt_does_not_reach_a_later_holder_of_the_nickname(cx: &mut TestAp
                 })],
                 true,
             ),
+            // The next connection's rosters may list someone else as alice.
+            (PrivateMessage, lost(), true),
+            (Invite, lost(), true),
         ];
         for (kind, batch, refused) in cases {
             open(chat, member.clone(), cx);
@@ -207,6 +222,25 @@ fn a_member_prompt_does_not_reach_a_later_holder_of_the_nickname(cx: &mut TestAp
             assert_eq!(prompt.member_left, refused);
             assert_eq!(chat.prompt_feedback.as_ref() == Some(&gone), refused);
         }
+
+        open(chat, member.clone(), cx);
+        chat.open_member_prompt(PrivateMessage, window, cx);
+        // Another network's connection ending says nothing about this roster.
+        chat.handle_events(NetworkId(2), lost(), Worker::Running, cx);
+        assert!(!chat.member_prompt.as_ref().unwrap().member_left);
+        // A reconnect asked for while connected drops the old connection
+        // without its end being reported. Port 0 fails at validation.
+        let mut config =
+            cayenchat_irc_core::ConnectionConfig::tls("127.0.0.1".into(), "me".into(), vec![]);
+        config.port = 0;
+        chat.start_reconnect_with(network, config, false, cx);
+        chat.submit_member_prompt(window, cx);
+        assert!(
+            chat.member_prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt.member_left)
+        );
+        assert_eq!(chat.prompt_feedback.as_ref(), Some(&gone));
     });
 }
 

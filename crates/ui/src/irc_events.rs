@@ -348,6 +348,7 @@ impl ChatWindow {
             )
         });
         self.run_effects(network, effects, cx);
+        self.expire_member_prompt_of_network(network, cx);
         self.member_list.update(cx, |list, cx| {
             let state = self.state.read(cx);
             if list.forget_if(|id| state.conversation(id).is_some_and(|c| c.network == network)) {
