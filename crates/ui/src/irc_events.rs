@@ -118,11 +118,9 @@ impl ChatWindow {
         match effect {
             app::Effect::Received(received) => self.announce(received),
             app::Effect::MembersChanged(id) => self.retain_chosen_members(network, id, cx),
-            app::Effect::Parted(id) => self.member_list.update(cx, |list, _| {
-                if list.selection.forget_conversation(id) {
-                    list.selection_revision = list.selection_revision.wrapping_add(1);
-                }
-            }),
+            app::Effect::Parted(id) => self
+                .member_list
+                .update(cx, |list, _| list.forget_conversation(id)),
             app::Effect::JoinSelected { view, conversation } => {
                 if view == cayenchat_app::ViewId::PRIMARY {
                     self.join_selected = Some(conversation);

@@ -1664,19 +1664,12 @@ impl ChatWindow {
         }))
     }
 
-    /// Whoever left (or renamed) is no longer chosen, so a later user of that
-    /// nickname is not.
+    /// The member list's choice and menu follow the new roster of `id`.
     fn retain_chosen_members(&mut self, network: NetworkId, id: ConversationId, cx: &mut App) {
         self.member_list.update(cx, |list, cx| {
             let state = self.state.read(cx);
-            if let Some(conversation) = state.conversation(id)
-                && list.selection.retain_present(
-                    state.name_rule(network),
-                    id,
-                    &conversation.members,
-                )
-            {
-                list.selection_revision = list.selection_revision.wrapping_add(1);
+            if let Some(conversation) = state.conversation(id) {
+                list.retain_present(state.name_rule(network), id, &conversation.members);
             }
         });
     }
@@ -5099,11 +5092,8 @@ impl ChatWindow {
                         .joined_channel(self.state.read(cx), network, channel)
                 {
                     let rule = self.state.read(cx).name_rule(network);
-                    self.member_list.update(cx, |list, _| {
-                        if list.selection.retain_present(rule, id, users) {
-                            list.selection_revision = list.selection_revision.wrapping_add(1);
-                        }
-                    });
+                    self.member_list
+                        .update(cx, |list, _| list.retain_present(rule, id, users));
                 }
                 continue;
             }
