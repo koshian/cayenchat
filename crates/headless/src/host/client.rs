@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A single interactive view of the in-process host. No HTTP listener.
 
-use super::{Host, Message};
+use super::{Host, Message, connect::Interactive};
 use cayenchat_app::{
     ChatState, Command, Selection, ViewId,
     stream::{ChatStateSync, Scope, SubscriptionId},
@@ -16,7 +16,7 @@ use std::{
 use tokio::sync::mpsc;
 
 pub struct Client {
-    host: Host,
+    pub(super) host: Host,
     inbox: mpsc::Receiver<Message>,
     history: InputHistory,
     chat: ChatState,
@@ -30,7 +30,7 @@ impl Client {
     pub fn open(settings: Settings, store: &CredentialStore) -> Result<Self, String> {
         let (messages, inbox) = mpsc::channel(64);
         let mut host = Host::new(settings, messages);
-        host.interactive = true;
+        host.interactive = Some(Interactive::new(store));
         host.notifications = mentions::notification_rules(&host.settings.notifications);
         host.state.set_view_in_front(ViewId::PRIMARY, true);
         host.connect_startup(store);
@@ -94,7 +94,7 @@ impl Client {
         Ok(true)
     }
 
-    fn refresh(&mut self) -> Result<(), String> {
+    pub(super) fn refresh(&mut self) -> Result<(), String> {
         let selected = self.selected();
         let state = &mut self.host.state;
         // A new selection changes the detail scope. Replace a lagged
@@ -136,7 +136,7 @@ impl Client {
 
     /// Most recent asynchronous error in the batch, for the status line.
     pub fn take_failure(&mut self) -> Option<&'static str> {
-        self.host.last_failure.take()
+        self.take_problem().map(|(_, problem)| problem.message())
     }
 
     pub fn chat(&self) -> &ChatState {
@@ -242,7 +242,10 @@ impl Client {
                 return Ok(Some("Change the channel encoding in the desktop settings."));
             }
             send::Outcome::Join(network, channels, selection) => {
-                let config = host.configs.get(&network);
+                let config = host
+                    .sessions
+                    .get(&network)
+                    .and_then(|s| s.active_config.as_ref());
                 let keyed: Vec<_> = channels
                     .into_iter()
                     .map(|name| {

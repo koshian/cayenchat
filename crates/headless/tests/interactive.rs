@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MPL-2.0
+//! A toolkit thread using only the public, event-driven client API.
+use cayenchat_app::ConnectionStatus;
+use cayenchat_headless::host::{Client, Failure};
+use cayenchat_storage::{
+    CredentialStore, Secret, ServerProfile, Settings, credentials::MemoryBackend,
+};
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    sync::{Arc, mpsc},
+    task::{Wake, Waker},
+    time::{Duration, Instant},
+};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+struct Window(mpsc::SyncSender<()>);
+impl Wake for Window {
+    fn wake(self: Arc<Self>) {
+        let _ = self.0.try_send(());
+    }
+}
+
+fn server(listener: TcpListener) {
+    for attempt in 0..3 {
+        let (mut out, _) = listener.accept().unwrap();
+        out.set_read_timeout(Some(WAIT)).unwrap();
+        let mut password = false;
+        let mut said = false;
+        for line in BufReader::new(out.try_clone().unwrap()).lines() {
+            let line = line.unwrap();
+            if line.starts_with("CAP LS") {
+                out.write_all(b":irc CAP * LS :\r\n").unwrap();
+            } else if line.starts_with("PASS ") {
+                assert!(attempt == 2 && line.contains("test-answer"));
+                password = true;
+            } else if line.starts_with("USER ") {
+                if attempt < 2 {
+                    out.write_all(b":irc 464 me :Password required\r\nERROR :Closing link\r\n")
+                        .unwrap();
+                    break;
+                }
+                assert!(password);
+                out.write_all(b":irc 001 me :Welcome\r\n:irc 376 me :End of MOTD\r\n")
+                    .unwrap();
+            } else if line.starts_with("JOIN #room") {
+                out.write_all(b":me!me@host JOIN #room\r\n").unwrap();
+            } else if line == "PRIVMSG #room :hello room" {
+                said = true;
+                out.write_all(b":alice!user@host PRIVMSG #room :received\r\n")
+                    .unwrap();
+            } else if line.starts_with("QUIT") {
+                assert!(said);
+                return;
+            }
+        }
+    }
+    panic!("no QUIT");
+}
+
+#[tokio::test]
+async fn a_manual_connection_can_answer_a_refusal_join_chat_and_quit() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = std::thread::spawn(move || server(listener));
+    tokio::task::spawn_blocking(move || {
+        let mut settings = Settings::default();
+        settings.servers.push(ServerProfile {
+            id: "test".into(),
+            host: "127.0.0.1".into(),
+            port,
+            use_tls: false,
+            allow_plaintext_pass: true,
+            nickname: "me".into(),
+            username: "me".into(),
+            connect_on_startup: false,
+            ..Default::default()
+        });
+        let store = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
+            settings.credential_backend,
+        )));
+        let key = settings.servers[0].server_password_key();
+        let mut client = Client::open(settings, &store).unwrap();
+        let net = client.chat().networks()[0].id;
+        let (send, events) = mpsc::sync_channel(1);
+        let wake = Waker::from(Arc::new(Window(send)));
+        let until = |client: &mut Client, done: &dyn Fn(&Client) -> bool| {
+            let end = Instant::now() + WAIT;
+            while !done(client) {
+                events
+                    .recv_timeout(end.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                client.drain(&wake).unwrap();
+            }
+        };
+        assert!(!client.drain(&wake).unwrap());
+        // Cancel before the worker result has been delivered. Only draining
+        // that result releases this network for a second read.
+        client.connect(net).unwrap();
+        client.disconnect(net).unwrap();
+        assert_eq!(client.connect(net), Err(Failure::Busy));
+        events.recv_timeout(WAIT).unwrap();
+        assert!(client.drain(&wake).unwrap());
+        assert!(client.password_request(net).is_none());
+        assert!(client.take_problem().is_none());
+        let ask = |client: &mut Client| {
+            client.connect(net).unwrap();
+            assert_eq!(client.connect(net), Err(Failure::Busy));
+            until(client, &|c| c.password_request(net).is_some());
+            assert_eq!(
+                client.take_problem(),
+                Some((net, Failure::PasswordRequired))
+            );
+            client.password_request(net).unwrap()
+        };
+        let old = ask(&mut client);
+        client.disconnect(net).unwrap();
+        let prompt = ask(&mut client);
+        let answer = Secret::new("test-answer");
+        assert!(prompt.missing.server && !prompt.missing.sasl);
+        assert_eq!(
+            client.answer_passwords(&old, Some(&answer), None),
+            Err(Failure::Stale)
+        );
+        assert_eq!(
+            client.answer_passwords(&prompt, None, None),
+            Err(Failure::PasswordRequired)
+        );
+        client
+            .answer_passwords(&prompt, Some(&answer), None)
+            .unwrap();
+        until(&mut client, &|c| {
+            c.chat().status(net) == Some(&ConnectionStatus::Online)
+        });
+        client.submit("/join #room").unwrap();
+        until(&mut client, &|c| {
+            c.selected()
+                .is_some_and(|id| c.chat().is_active_channel(id))
+        });
+        let room = client.selected().unwrap();
+        client.submit("hello room").unwrap();
+        until(&mut client, &|c| {
+            c.chat()
+                .lines(room)
+                .is_some_and(|lines| lines.iter().any(|m| m.text == "received"))
+        });
+        client.disconnect(net).unwrap();
+        until(&mut client, &|c| {
+            matches!(
+                c.chat().status(net),
+                Some(ConnectionStatus::Disconnected(_))
+            )
+        });
+        assert!(store.get(&key).unwrap().is_none());
+    })
+    .await
+    .unwrap();
+    peer.join().unwrap();
+}
