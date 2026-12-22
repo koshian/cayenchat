@@ -1035,8 +1035,9 @@ nothing itself:
   per reply; it is not part of `Session`.
 
 When a connection is retried, watched and given up is decided by
-`app::lifecycle::Lifecycle` (#1506), one per server, which `ui` keeps in its
-`ServerSession` next to the `Connection`. It is not part of `AppState`, which
+`app::lifecycle::Lifecycle` (#1506), one per server, which each host's
+`runtime::Session` holds next to the `Connection` (`ui` names that type
+`ServerSession`). It is not part of `AppState`, which
 holds nothing about the host's connections. It reads no clock and opens
 nothing:
 
@@ -1056,8 +1057,9 @@ nothing:
   attempt, Disconnect, Connect, Reconnect or a sleep that holds the retry or
   the read.
 
-Making connections, their configuration and credentials, and dialogs stay in
-`ui`.
+Making connections, preparing their configuration and reading stored
+credentials are `runtime`'s, not `app`'s; what each host keeps is listed under
+[Shared presentation state and host boundary](#shared-presentation-state-and-host-boundary-d126).
 
 ### ui-common
 
@@ -1566,11 +1568,15 @@ The visual treatment should follow `spec/project.md`: compact, direct, and Choco
 
 ## Current implementation
 
-The seven workspace members use the `cayenchat-` package prefix. Dependencies include
-`ui -> app -> model`, `ui -> irc-core`, `ui -> storage`, `ui -> notify-rust`, `ui -> upload ->
-storage/model/media`, `ui -> media -> model`, `storage -> keyring`, `upload -> ureq`,
+Workspace members use the `cayenchat-` package prefix (the Cayenslate crates
+use `cayenslate`). Dependencies include `ui` / `headless -> runtime -> app ->
+model`, `runtime -> irc-core` / `storage`, `ui -> panes -> ui-common -> model`,
+`ui -> notify-rust`, `ui -> upload -> storage/model/media`,
+`ui -> media -> model`, `storage -> keyring`, `upload -> ureq`,
 `media -> ureq/url/image` and `irc-core -> irc-proto/Tokio/rustls`.
-There are no dependency cycles and GPUI occurs only in `ui`.
+There are no dependency cycles. GPUI is used by `ui`, `ui-common`, `panes`,
+`translate-ui`, `cayenslate-gui` and `webui`, never by the core crates
+([License boundary](#license-boundary-d042)).
 
 `irc-core::Connection` owns a dedicated current-thread Tokio runtime. It translates
 the lines `irc-proto` parses into owned application events and accepts bounded outgoing
@@ -2108,10 +2114,13 @@ server or add a view. To hand the result over, select and copy the server log.
 Every server profile in the settings is a network in the channel tree,
 connected or not, in the order added. With no servers the selection is
 `Selection::None`: the tree is empty, the channel log explains how to add one
-and the first run shows the setup wizard (settings do not open at startup). `ui::session::ServerSession`
-holds everything per connection: the `Connection`, the configuration reused by
-reconnects, its `app::lifecycle::Lifecycle` (retry state), the current
-nickname and pending WHOIS nicknames.
+and the first run shows the setup wizard (settings do not open at startup).
+`runtime::Session` (`ServerSession` in `ui`) holds what the host keeps per
+server: the
+`Connection`, the configuration reused by reconnects, its
+`app::lifecycle::Lifecycle` (retry state) and pending WHOIS nicknames. What
+the server's events depend on, such as our current nickname, is in `app`'s
+`events::NetworkSession` (see [app](#app)).
 The connection diagnostics are lines of the server log in
 `app::AppState` (D080). The chat window keys sessions by
 `NetworkId`; a profile keeps its network for the whole run. Events carry no
@@ -3115,7 +3124,7 @@ told apart. Lines the duplicate filter recognizes
 (a live line the reply repeats, bouncer playback) are skipped. Nothing is
 marked unread or highlighted and nothing notifies, but each line is
 searched for mentions and keywords by the same code as a live line
-(`ChatWindow::find_mentions`): its ranges become `Message::highlights`, and
+(`runtime::mentions::find_mentions`): its ranges become `Message::highlights`, and
 a line the notification rules call attention-worthy
 (`TimelineLine::attention`) is queued for the jump to notified lines under
 the sequence it was given, in order within its conversation. The combined log
@@ -3325,16 +3334,19 @@ channels the bouncer knows but we have not joined.
 ## Notifications
 
 ```text
-irc-core Event::ChannelMessage { mentioned } / Event::PrivateMessage
-        |   (irc-core::text: nickname word match, formatting and ACTION)
+irc-core MessageEvent::ChannelMessage / PrivateMessage
+        |   ui::irc_events (the desktop's IRC adapter)
         v
-ui::ChatWindow::notify_message -> app::notifications::IncomingMessage
-        |   (plain text, channel/private, notice, from_self, mentioned, replayed)
+runtime::events::translate_message_event
+        |   received_kind (ACTION), then runtime::mentions::find_mentions
+        |   -> app::events::Incoming { mentioned, keyword, highlight ranges }
         v
-app::notifications::NotificationRules::trigger  (GPUI- and protocol-free:
-        |                          mention / keyword / private message)
+app::AppState::apply -> app::notifications::NotificationRules::attention
+        |   (GPUI- and protocol-free: mention / keyword / private message;
+        |    Effect::Received { notify } is unset when notifications are off,
+        |    for replayed lines and for the line in front of the user)
         v
-ui::ChatWindow  (skip the visible conversation, burst limit)
+ui::ChatWindow::notify_message  (plain text, burst limit)
         |
         v
 ui::notifier worker thread -> notify-rust
@@ -3343,11 +3355,12 @@ ui::notifier worker thread -> notify-rust
         +-- Windows: WinRT toast via tauri-winrt-notification
 ```
 
-Events carry the wire text; the UI tells a PRIVMSG's CTCP ACTION (`/me`) apart
-once when the event arrives (`received_kind`) and adds it as `Kind::Action`
-with only the action's own text, so `Message::action` is set and nothing
-searches for `\x01ACTION` again when drawing. Mentions, keywords, links and
-the conversation log then see the action's text; the log draws `* alice waves`
+Events carry the wire text; `runtime::events` tells a PRIVMSG's CTCP ACTION
+(`/me`) apart once when the event arrives (`received_kind`) and adds it as
+`Kind::Action` with only the action's own text, so `Message::action` is set
+and nothing searches for `\x01ACTION` again when drawing. Mentions, keywords,
+links and the conversation log then see the action's text; the log draws
+`* alice waves`
 for such a line (`sender_prefix`), our own `/me` included. A NOTICE is never
 an action.
 
@@ -3361,11 +3374,12 @@ marks, desktop notifications, sounds, taskbar flashes or attention-jump
 bookmarks. The former opt-in channel NOTICE notification setting has been
 removed; any old `channel_notices` value in settings is ignored. Mentions
 and keywords remain separate choices for normal PRIVMSG and ACTION.
-`irc-core` sets `mentioned` when someone else names our nickname as a whole
-word (RFC 1459 case mapping, formatting ignored), which also covers `nick:`
-and `@nick`; keywords are case-insensitive substrings, so the nickname is
-matched inside other words only if the user adds it as a keyword. The rules
-only receive the `mentioned` flag: a Matrix adapter would set it from the
+`runtime::mentions::find_mentions` sets `mentioned` when someone else names
+our nickname as a whole word (the network's case mapping, formatting ignored),
+which also covers `nick:` and `@nick`; keywords are case-insensitive
+substrings, so the nickname is matched inside other words only if the user
+adds it as a keyword. The rules receive only the `mentioned` and `keyword`
+flags: a Matrix adapter would set `mentioned` from the
 event's intentional mentions (`m.mentions`) and push rules instead of parsing
 text, so no `@`-specific rule is needed in `app`. Our own messages never
 notify (bouncer echoes), and neither does replayed history: `irc-core`
@@ -3387,7 +3401,7 @@ dedicated thread does it; UI tests record notifications instead.
 For ordinary messages, the same matches are shown in the logs whether or
 not notifications are on. NOTICEs do not generate these matches.
 They are found once, when a live channel or private message from someone else
-arrives (`ChatWindow::find_mentions`): `irc-core::text::mention_ranges` and
+arrives (`runtime::mentions::find_mentions`): `irc-core::text::mention_ranges` and
 `app::notifications::keyword_ranges` run on the text without formatting codes
 (for a `/me`, on the action only), and `irc-core::text::plain_ranges` maps
 the matches back to byte ranges of the received text. A nickname match that
@@ -4320,8 +4334,9 @@ if no further server line arrives.
 `irc-core::accounts::Accounts` sees each incoming line before translation
 (JOIN, ACCOUNT, PART, KICK, QUIT, NICK, its WHOX reply), the member lists
 published at the end of NAMES (`Event::Names`) and our own JOINs, and emits `Event::UserAccount` /
-`UserAccountForgotten`. `ServerSession::user_accounts` mirrors them;
-`complete_whois` uses it. Active only with the "User accounts" preference.
+`UserAccountForgotten`. `AppState::apply` keeps them in the network's
+`events::NetworkSession::user_accounts`; the desktop's `complete_whois` uses
+it. Active only with the "User accounts" preference.
 
 ## account-tag (D033)
 
@@ -4337,29 +4352,13 @@ and none is planned before 1.0. The ones that cost performance per message,
 per draw or per roster change are handled before 1.0 and are not listed here.
 Each item is its own task; the order is the suggested one.
 
-1. **Move IRC event handling and session lifecycle from `ui` into `app`.**
-   "Responsibilities" gives `app` event routing and network lifecycle.
-   `app` does not depend on `irc-core`: events are applied by
-   `AppState::apply` (#1504) and user commands by `AppState::dispatch`
-   (#1505, see "Responsibilities"), but the chat window still has the rest:
-   - `ServerSession` and its `Connection` live in `ui`;
-   - `ChatWindow` has about 66 fields that mix drawing state with session
-     state.
-
-   As a result, many changes meet in `crates/ui/src/main.rs`. Reconnect,
-   watchdog and connection generation decisions are already in
-   `app::lifecycle` (#1506). The remaining step is to leave `ChatWindow` with
-   drawing and window management.
-
-   Every step reduces redraws as well: each one leaves fewer `cx.notify()`
-   calls on unrelated state.
-2. **Split the `irc-core` worker loop.** The loop state is the `Worker`
+1. **Split the `irc-core` worker loop.** The loop state is the `Worker`
    struct, and each `select!` branch of `run_cancellable` is one `Worker`
    method (`on_command`, `on_incoming`, `on_*_deadline`), so rustfmt covers
    them. Registration and ISUPPORT have their own modules (#1464), but the
    methods still handle CAP, history requests and shutdown together. Split them
-   by concern. This is easier after item 1, which settles the events.
-3. **Keep presentation out of message text.** `Message::text` carries the
+   by concern.
+2. **Keep presentation out of message text.** `Message::text` carries the
    `[NOTICE]` marker, server-log lines are formatted as `<sender> text` or
    `#channel <sender> text`, and IRC formatting codes are stored raw. Range
    data (highlights, URLs) therefore has to be shifted past prefixes, and
@@ -4369,12 +4368,13 @@ Each item is its own task; the order is the suggested one.
    and the marker or sender as separate fields, and compose them when
    drawing. Do this together with showing mIRC colors (L4 in
    `security-review-2026-09-26.md`).
-4. **One owner for per-connection protocol state.** Our nickname is held by
-   the worker (`current_nick`) and by `ServerSession::own_nickname`. The worker
+3. **One owner for per-connection protocol state.** Our nickname is held by
+   the worker (`current_nick`) and by `app`'s
+   `NetworkSession::own_nickname`. The worker
    owns the ISUPPORT values and passes them to the modules per call;
    `CaseMapping` is reported by an event as its `NameRule` (the five modules that key state by it
    keep a copy only to re-key) and `CHANTYPES` is shared with the `Connection`
    handle.
-5. **Vendored crates.** `vendor/gpui-pre*`, `vendor/irc-proto` and
+4. **Vendored crates.** `vendor/gpui-pre*`, `vendor/irc-proto` and
    `vendor/zed-xim` cost a merge on every upstream update. Check the
    switch-back conditions in `vendor/README.md` when updating dependencies.
