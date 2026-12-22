@@ -14,11 +14,10 @@ use std::time::Instant;
 use cayenchat_app::{AppState, events as app, lifecycle};
 use cayenchat_irc_core::ConnectionConfig;
 use cayenchat_model::{ConversationId, NetworkId};
-use cayenchat_storage::ServerProfile;
 
 use crate::{
     ConversationIds, Session,
-    connection::{same_server, unsaved_secrets},
+    connection::{same_server, sent_passwords},
     events::{DisconnectWording, apply_event, disconnected},
 };
 
@@ -51,15 +50,14 @@ pub struct Reset {
     pub ambiguous: Vec<(NetworkId, String)>,
 }
 
-/// Records that `session` is starting a connection with `config`. `saved` is
-/// the session's profile as saved now. A fresh start also carries into
-/// `config` what the last connection learned that still holds.
+/// Records that `session` is starting a connection with `config`. A fresh
+/// start also carries into `config` what the last connection learned that
+/// still holds.
 pub fn begin(
     session: &mut Session,
     state: &mut AppState,
     network: NetworkId,
     config: &mut ConnectionConfig,
-    saved: Option<&ServerProfile>,
     start: Start<'_>,
 ) -> Reset {
     let fresh = match start {
@@ -80,7 +78,7 @@ pub fn begin(
             }
             // The copy reconnects start from never holds a password: the
             // saved ones are read from the store again, and an unsaved one is
-            // asked for again (#635).
+            // asked for again (#635). `sent_secrets` covers refusals only.
             let mut kept = config.clone();
             kept.forget_secrets();
             if !keep_channel_keys {
@@ -101,7 +99,7 @@ pub fn begin(
         }
     };
     session.server_password_used = config.server_password.is_some();
-    session.sent_secrets = unsaved_secrets(saved, config);
+    session.sent_secrets = sent_passwords(config);
     session.connection_starting(config);
     session.connection_started = Some(Instant::now());
     match fresh {
@@ -187,7 +185,7 @@ pub fn failed(
 mod tests {
     use cayenchat_app::{ConnectionStatus, notifications::NotificationRules};
     use cayenchat_irc_core::SaslCredentials;
-    use cayenchat_storage::Settings;
+    use cayenchat_storage::{ServerProfile, Settings};
 
     use super::*;
     use crate::host::{Configured, configured_networks};
@@ -231,7 +229,6 @@ mod tests {
             &mut configured.state,
             NET,
             config,
-            None,
             start,
         )
     }
