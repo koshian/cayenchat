@@ -1514,14 +1514,14 @@ alone. The channel tree is its own `ChannelTree` entity (#1508): it owns the
 virtual list, row projection, reveal position, drag feedback and group-name
 input. It observes app state and the theme. The desktop binding in
 `ChatWindow::new_channel_tree` observes the window and supplies server
-labels, status tips, folding, joined spelling and fonts. A deferred
-comparison coalesces the notifications. The tree
+labels, status tips, folding, joined spelling and fonts. A synchronous
+callback carries each action with the current GPUI window so focus changes
+stay in the input event. A deferred comparison coalesces notifications. The tree
 uses the same projection for drawing and keyboard navigation, with selection,
 unread and highlight marks taken from its own `ViewId`, including on folded
 headings. Shared `panes::tree` still owns row order, keys, list synchronization
-and drawing the common rows. A synchronous callback carries each tree
-action with the current GPUI window so focus changes stay in the input
-event. The desktop routes these actions to the existing command or saved-layout
+and drawing the common rows. Selection, folding, moving and
+group changes go through the chat window's existing command or saved-layout
 paths. The channel log (`ChannelData`): the selection, the selected
 conversation's revision (or the newest line of the selected server's log), the
 own nickname, connection status and name rule of its network,
