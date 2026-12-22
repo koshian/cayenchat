@@ -271,13 +271,27 @@ startup profile can use one. The daemon retains its startup
 configuration. See the
 [event-driven example test](../crates/headless/tests/interactive.rs).
 
+For a rejected registration nickname, get `nickname_request(network)`
+and pass that request to `answer_nickname`, or disconnect to cancel.
+For a matching 475, `channel_key_requests()` lists the outstanding
+questions. Answer the original request with `answer_channel_key` and
+a secret or dismiss it with `None`. The retry uses the originally sent
+name, regardless of the server's spelling or the current selection.
+It does not save the key, put it in history or request a view change.
+Disconnect invalidates both kinds of requests. Session cleanup also
+forgets unanswered JOINs before the next connection can receive a 475,
+even one sent before registration (D052). The Ruby example uses
+the underscore fallback for the dialog setting and reports JOIN errors.
+
 Both interactive hosts use `runtime::send::typed` to reserve the view's
 JOIN selection before a saved-key lookup. Open an already joined target
 immediately. Otherwise confirmation moves the view only if the user has
 not moved elsewhere. After lookup, `send::join_channels` tracks refusals
 only for queued names and cancels unsent names only for that request.
 The editor records successful submissions against the original peer.
-The desktop reads keys asynchronously and offers a prompt on 475.
+Both clients track automatic JOINs with `Session::track_auto_joins` and
+consume refusals with `Session::refused_key_join`. The desktop also
+reads stored keys asynchronously for manual JOINs.
 The terminal can only reuse channel keys loaded at connection time.
 The terminal has one draft, so any key gives up the pending selection,
 and it reads keys before each network poll: the destination and masking
