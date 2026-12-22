@@ -211,10 +211,22 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
         cx.run_until_parked();
     };
 
+    let whois = |cx: &mut gpui::VisualTestContext| {
+        chat.read_with(cx, |chat, cx| {
+            crate::toolbar::displayed_state(chat.toolbar.as_ref().unwrap(), cx).can_whois
+        })
+    };
+    assert!(!whois(cx));
     click(cx, row(1), none);
     assert_eq!(chosen(&chat, cx), ["alice"]);
+    assert!(whois(cx));
+    click(cx, row(1), crate::shortcuts::secondary_modifiers());
+    assert!(!whois(cx));
+    click(cx, row(1), none);
+    assert!(whois(cx));
     click(cx, row(3), crate::shortcuts::secondary_modifiers());
     assert_eq!(chosen(&chat, cx), ["alice", "carol"]);
+    assert!(!whois(cx));
     // The range starts at the member clicked last (carol).
     click(cx, row(0), Modifiers::shift());
     assert_eq!(chosen(&chat, cx), ["op", "alice", "bob", "carol"]);
@@ -394,7 +406,7 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     assert_eq!(renders(cx), before);
 
     // A member list update changes nothing a log shows.
-    let pane_renders = chat.read_with(cx, |chat, _| chat.pane_renders);
+    let pane_renders = chat.read_with(cx, crate::ChatWindow::pane_renders);
     chat.update(cx, |chat, cx| {
         chat.state.as_mut(cx).set_members(
             NetworkId(1),
@@ -406,12 +418,12 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     cx.run_until_parked();
     assert_eq!(renders(cx), before);
     assert_eq!(
-        chat.read_with(cx, |chat, _| chat.pane_renders),
+        chat.read_with(cx, crate::ChatWindow::pane_renders),
         pane_renders + 1,
         "a roster change redraws only the member list"
     );
 
-    let pane_renders = chat.read_with(cx, |chat, _| chat.pane_renders);
+    let pane_renders = chat.read_with(cx, crate::ChatWindow::pane_renders);
     chat.update(cx, |chat, cx| {
         chat.handle_event(
             NetworkId(1),
@@ -424,14 +436,14 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     });
     cx.run_until_parked();
     assert_eq!(
-        chat.read_with(cx, |chat, _| chat.pane_renders),
+        chat.read_with(cx, crate::ChatWindow::pane_renders),
         pane_renders,
         "another channel's roster does not redraw the selected member list"
     );
 
     // Avatars are disabled in these settings, so the avatar state is not an
     // input to the member list.
-    let pane_renders = chat.read_with(cx, |chat, _| chat.pane_renders);
+    let pane_renders = chat.read_with(cx, crate::ChatWindow::pane_renders);
     chat.update(cx, |chat, cx| {
         let event =
             cayenchat_irc_core::Event::Metadata(cayenchat_irc_core::MetadataEvent::UserAvatar {
@@ -444,7 +456,7 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     let after_avatar = renders(cx);
     assert_eq!(after_avatar, before, "hidden avatars change no log input");
     assert_eq!(
-        chat.read_with(cx, |chat, _| chat.pane_renders),
+        chat.read_with(cx, crate::ChatWindow::pane_renders),
         pane_renders,
         "an avatar hidden by settings redraws no pane"
     );
@@ -541,14 +553,14 @@ fn avatar_metadata_only_redraws_a_member_list_that_shows_that_member(cx: &mut Te
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
     });
     cx.run_until_parked();
-    let before = chat.read_with(cx, |chat, _| chat.pane_renders);
+    let before = chat.read_with(cx, crate::ChatWindow::pane_renders);
     let logs_before = chat.read_with(cx, |chat, cx| {
         (
             chat.channel_log.read(cx).renders,
             chat.combined_log.read(cx).renders,
         )
     });
-    let avatar_revision = chat.read_with(cx, |chat, cx| chat.member_list.read(cx).avatar_revision);
+    let renders = chat.read_with(cx, |chat, cx| chat.member_list.read(cx).renders);
     chat.update(cx, |chat, cx| {
         chat.handle_event(
             NetworkId(1),
@@ -569,23 +581,23 @@ fn avatar_metadata_only_redraws_a_member_list_that_shows_that_member(cx: &mut Te
         "an avatar unused by the selected log redraws neither log"
     );
     assert_eq!(
-        chat.read_with(cx, |chat, _| chat.pane_renders),
+        chat.read_with(cx, crate::ChatWindow::pane_renders),
         before,
         "the unrelated member list is not notified"
     );
     assert_eq!(
-        chat.read_with(cx, |chat, cx| chat.member_list.read(cx).avatar_revision),
-        avatar_revision
+        chat.read_with(cx, |chat, cx| chat.member_list.read(cx).renders),
+        renders
     );
 
-    let before = chat.read_with(cx, |chat, _| chat.pane_renders);
+    let before = chat.read_with(cx, crate::ChatWindow::pane_renders);
     let logs_before = chat.read_with(cx, |chat, cx| {
         (
             chat.channel_log.read(cx).renders,
             chat.combined_log.read(cx).renders,
         )
     });
-    let avatar_revision = chat.read_with(cx, |chat, cx| chat.member_list.read(cx).avatar_revision);
+    let renders = chat.read_with(cx, |chat, cx| chat.member_list.read(cx).renders);
     chat.update(cx, |chat, cx| {
         chat.handle_event(
             NetworkId(1),
@@ -598,7 +610,7 @@ fn avatar_metadata_only_redraws_a_member_list_that_shows_that_member(cx: &mut Te
     });
     cx.run_until_parked();
     assert!(
-        chat.read_with(cx, |chat, _| chat.pane_renders) > before,
+        chat.read_with(cx, crate::ChatWindow::pane_renders) > before,
         "an avatar for a selected roster member redraws the member list"
     );
     assert_eq!(
@@ -609,10 +621,8 @@ fn avatar_metadata_only_redraws_a_member_list_that_shows_that_member(cx: &mut Te
         logs_before,
         "the unused logs stay cached"
     );
-    assert_eq!(
-        chat.read_with(cx, |chat, cx| chat.member_list.read(cx).avatar_revision),
-        avatar_revision + 1
-    );
+    // A load completing can also repaint the row.
+    assert!(chat.read_with(cx, |chat, cx| chat.member_list.read(cx).renders) > renders);
 }
 
 #[gpui::test]
@@ -659,7 +669,7 @@ fn a_private_peer_rename_redraws_the_selected_member_list(cx: &mut TestAppContex
         cx.notify();
     });
     cx.run_until_parked();
-    let before = chat.read_with(cx, |chat, _| chat.pane_renders);
+    let before = chat.read_with(cx, crate::ChatWindow::pane_renders);
     chat.update(cx, |chat, cx| {
         chat.handle_event(
             NetworkId(1),
@@ -672,7 +682,7 @@ fn a_private_peer_rename_redraws_the_selected_member_list(cx: &mut TestAppContex
     });
     cx.run_until_parked();
     assert!(
-        chat.read_with(cx, |chat, _| chat.pane_renders) > before,
+        chat.read_with(cx, crate::ChatWindow::pane_renders) > before,
         "the selected member list redraws when its private peer's display name changes"
     );
     assert_eq!(
@@ -732,7 +742,7 @@ fn disconnecting_a_private_peer_refreshes_only_its_member_avatar(cx: &mut TestAp
         cx.notify();
     });
     cx.run_until_parked();
-    let before = chat.read_with(cx, |chat, _| chat.pane_renders);
+    let before = chat.read_with(cx, crate::ChatWindow::pane_renders);
     let logs_before = chat.read_with(cx, |chat, cx| {
         (
             chat.channel_log.read(cx).renders,
@@ -749,7 +759,10 @@ fn disconnecting_a_private_peer_refreshes_only_its_member_avatar(cx: &mut TestAp
         );
     });
     cx.run_until_parked();
-    assert_eq!(chat.read_with(cx, |chat, _| chat.pane_renders), before + 1);
+    assert_eq!(
+        chat.read_with(cx, crate::ChatWindow::pane_renders),
+        before + 1
+    );
     assert_eq!(
         chat.read_with(cx, |chat, cx| (
             chat.channel_log.read(cx).renders,
@@ -1206,6 +1219,20 @@ fn the_list_panes_forward_typing_and_candidate_position(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn changing_only_the_member_font_refreshes_cached_rows(cx: &mut TestAppContext) {
+    let (chat, cx) = crate::support::window(&crate::settings_with_channels("#a"), cx);
+    let renders = |chat: &ChatWindow, cx: &gpui::App| chat.member_list.read(cx).renders;
+    let before = chat.read_with(cx, renders);
+    chat.update(cx, |chat, cx| {
+        let mut appearance = chat.appearance.clone();
+        appearance.fonts.member_list_font = "monospace".into();
+        chat.apply_appearance(appearance, chat.theme_mode, cx);
+    });
+    cx.run_until_parked();
+    assert!(chat.read_with(cx, renders) > before);
+}
+
+#[gpui::test]
 fn member_keys_scroll_only_when_the_row_leaves_the_view(cx: &mut TestAppContext) {
     use cayenchat_irc_core::Event;
 
@@ -1315,6 +1342,137 @@ fn member_keys_scroll_only_when_the_row_leaves_the_view(cx: &mut TestAppContext)
     );
 }
 
+fn joined_with_alice() -> Vec<cayenchat_irc_core::Event> {
+    use cayenchat_irc_core::{ChannelEvent, ConnectionEvent, Event, RosterEvent};
+
+    vec![
+        Event::Connection(ConnectionEvent::Registered {
+            nickname: "me".into(),
+        }),
+        Event::Channel(ChannelEvent::Joined {
+            channel: "#a".into(),
+        }),
+        Event::Roster(RosterEvent::Names {
+            channel: "#a".into(),
+            users: crate::support::members(&["alice"]),
+        }),
+    ]
+}
+
+#[gpui::test]
+fn reconnect_does_not_choose_a_new_user_of_the_same_nickname(cx: &mut TestAppContext) {
+    use cayenchat_irc_core::{ConnectionEvent, Event};
+    let (chat, cx) = crate::support::window(&crate::settings_with_channels("#a"), cx);
+    let network = NetworkId(1);
+    let id = chat.update_in(cx, |chat, window, cx| {
+        chat.handle_events(network, joined_with_alice(), Worker::Running, cx);
+        let id = chat.state.read(cx).channel_id(network, "#a").unwrap();
+        chat.dispatch(cayenchat_app::Command::SelectChannel(id), window, cx);
+        window.focus(&chat.members_focus, cx);
+        chat.click_member(0, crate::member_selection::Click::Only, cx);
+        id
+    });
+    cx.run_until_parked();
+    let chosen = |chat: &ChatWindow, cx: &gpui::App| chat.member_list.read(cx).selection.count(id);
+    assert_eq!(chat.read_with(cx, chosen), 1);
+    chat.update(cx, |chat, cx| {
+        let lost = Event::Connection(ConnectionEvent::Disconnected("connection lost".into()));
+        chat.handle_events(network, vec![lost], Worker::Running, cx);
+        assert_eq!(chosen(chat, cx), 0);
+        assert!(
+            chat.state
+                .read(cx)
+                .conversation(id)
+                .unwrap()
+                .members
+                .is_empty()
+        );
+    });
+    cx.run_until_parked();
+    chat.update(cx, |chat, cx| {
+        chat.handle_events(network, joined_with_alice(), Worker::Running, cx);
+        assert_eq!(
+            chat.state.read(cx).conversation(id).unwrap().members[0].nickname,
+            "alice"
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(chat.read_with(cx, chosen), 0);
+}
+
+#[gpui::test]
+fn a_message_batch_reuses_the_roster(cx: &mut TestAppContext) {
+    use cayenchat_irc_core::{Event, MessageEvent};
+    let (chat, cx) = crate::support::window(&crate::settings_with_channels("#a"), cx);
+    let network = NetworkId(1);
+    chat.update_in(cx, |chat, window, cx| {
+        chat.handle_events(network, joined_with_alice(), Worker::Running, cx);
+        let id = chat.state.read(cx).channel_id(network, "#a").unwrap();
+        chat.dispatch(cayenchat_app::Command::SelectChannel(id), window, cx);
+    });
+    cx.run_until_parked();
+    let counts = |chat: &ChatWindow, cx: &gpui::App| {
+        let list = chat.member_list.read(cx);
+        (list.checks, list.renders, chat.window_renders)
+    };
+    let before = chat.read_with(cx, counts);
+    chat.update(cx, |chat, cx| {
+        let messages = (0..256)
+            .map(|i| {
+                Event::Message(MessageEvent::ChannelMessage {
+                    channel: "#a".into(),
+                    sender: "alice".into(),
+                    text: i.to_string(),
+                    notice: false,
+                    server_time: None,
+                    msgid: None,
+                    account: None,
+                    replayed: false,
+                })
+            })
+            .collect();
+        chat.handle_events(network, messages, Worker::Running, cx);
+    });
+    cx.run_until_parked();
+    let after = chat.read_with(cx, counts);
+    assert_eq!(after.0, before.0 + 1);
+    assert_eq!(after.2, before.2 + 1);
+    assert_eq!(after.1, before.1);
+
+    // Reading the event stream must not wake any view.
+    chat.update(cx, |chat, cx| {
+        chat.state.update(cx, |state, _| {
+            let id = cayenchat_webui_server::subscribe(state, None).unwrap();
+            cayenchat_webui_server::poll(state, id, |_| "test".into()).unwrap();
+            assert!(
+                cayenchat_webui_server::poll(state, id, |_| "test".into())
+                    .unwrap()
+                    .is_empty()
+            );
+            state.unsubscribe(id);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(chat.read_with(cx, counts), after);
+
+    chat.update(cx, |chat, cx| {
+        let rosters = (0..32)
+            .map(|i| {
+                Event::Roster(cayenchat_irc_core::RosterEvent::Names {
+                    channel: "#a".into(),
+                    users: vec![cayenchat_model::Member::plain(format!("user{i}"))],
+                })
+            })
+            .collect();
+        chat.handle_events(network, rosters, Worker::Running, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        chat.read_with(cx, counts),
+        (after.0 + 1, after.1 + 1, after.2 + 1)
+    );
+}
+
 #[gpui::test]
 fn a_member_who_leaves_stays_unchosen_when_the_nickname_is_taken_again(cx: &mut TestAppContext) {
     use cayenchat_irc_core::Event;
@@ -1416,6 +1574,42 @@ fn a_member_who_leaves_stays_unchosen_when_the_nickname_is_taken_again(cx: &mut 
         )
     });
     cx.run_until_parked();
+
+    // Live JOIN/PART arrive as deltas rather than replacement rosters.
+    chat.update(cx, |chat, cx| {
+        use cayenchat_irc_core::{ChannelActivityKind, RosterEvent};
+        use cayenchat_model::MemberChange;
+        chat.click_member(1, crate::member_selection::Click::Only, cx);
+        let activity = |kind, change| {
+            Event::Roster(RosterEvent::ChannelActivity {
+                channel: "#a".into(),
+                actor: "alice".into(),
+                kind,
+                server_time: None,
+                replayed: false,
+                members: vec![change],
+            })
+        };
+        let left = activity(
+            ChannelActivityKind::Left { reason: None },
+            MemberChange::Left {
+                nickname: "alice".into(),
+            },
+        );
+        let joined = activity(
+            ChannelActivityKind::Joined { mask: None },
+            MemberChange::Joined {
+                nickname: "alice".into(),
+            },
+        );
+        chat.handle_events(NetworkId(1), vec![left, joined], Worker::Running, cx);
+        assert_eq!(
+            chat.state.read(cx).selected_channel().unwrap().members[1].nickname,
+            "alice"
+        );
+    });
+    cx.run_until_parked();
+    assert!(chosen(&chat, cx).is_empty());
 
     // The same while a group menu is open: it keeps the nicknames it was
     // opened with, but what it acts on is who is still chosen when an item
@@ -1548,7 +1742,11 @@ fn a_click_on_a_stale_member_row_does_nothing(cx: &mut TestAppContext) {
             });
             cx.simulate_mouse_move(second, None, none);
             cx.run_until_parked();
-            chat.update(cx, |chat, cx| change(&mut chat.state.as_mut(cx)));
+            // Keep the old frame on screen until the click. Dropping an
+            // as_mut borrow now wakes the list and replaces its listeners.
+            chat.update(cx, |chat, cx| {
+                chat.state.update(cx, |state, _| change(state))
+            });
             cx.simulate_mouse_down(second, button, none);
             cx.simulate_mouse_up(second, button, none);
             cx.run_until_parked();
@@ -4583,7 +4781,7 @@ fn typing_reuses_panes_and_new_messages_redraw_them(cx: &mut TestAppContext) {
         window.refresh();
     });
     cx.run_until_parked();
-    let rendered = chat.read_with(cx, |chat, _| chat.pane_renders);
+    let rendered = chat.read_with(cx, crate::ChatWindow::pane_renders);
     assert!(rendered >= 4, "panes rendered {rendered} times");
     // The server row and the two configured channels.
     assert_eq!(
@@ -4604,14 +4802,17 @@ fn typing_reuses_panes_and_new_messages_redraw_them(cx: &mut TestAppContext) {
     // later one must reuse them.
     cx.simulate_input("h");
     cx.run_until_parked();
-    let rendered = chat.read_with(cx, |chat, _| chat.pane_renders);
+    let rendered = chat.read_with(cx, crate::ChatWindow::pane_renders);
     cx.simulate_input("ello");
     cx.run_until_parked();
     assert_eq!(
         input.read_with(cx, |input, _| input.text().to_owned()),
         "hello"
     );
-    assert_eq!(chat.read_with(cx, |chat, _| chat.pane_renders), rendered);
+    assert_eq!(
+        chat.read_with(cx, crate::ChatWindow::pane_renders),
+        rendered
+    );
 
     chat.update(cx, |chat, cx| {
         let name = chat.state.read(cx).conversations()[0].name.clone();
@@ -4627,7 +4828,7 @@ fn typing_reuses_panes_and_new_messages_redraw_them(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(
-        chat.read_with(cx, |chat, _| chat.pane_renders),
+        chat.read_with(cx, crate::ChatWindow::pane_renders),
         rendered + 1,
         "a selected conversation line redraws only its log"
     );
@@ -4640,7 +4841,7 @@ fn typing_reuses_panes_and_new_messages_redraw_them(cx: &mut TestAppContext) {
 
     // What only the channel log shows redraws it alone: the other three
     // panes stay cached.
-    let rendered = chat.read_with(cx, |chat, _| chat.pane_renders);
+    let rendered = chat.read_with(cx, crate::ChatWindow::pane_renders);
     let log = chat.read_with(cx, |chat, _| chat.channel_log.clone());
     log.update(cx, |log, cx| {
         log.url_hover = Some((channel, 0));
@@ -4648,7 +4849,7 @@ fn typing_reuses_panes_and_new_messages_redraw_them(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(
-        chat.read_with(cx, |chat, _| chat.pane_renders),
+        chat.read_with(cx, crate::ChatWindow::pane_renders),
         rendered + 1,
         "only the channel log redraws"
     );

@@ -140,6 +140,17 @@ The host coordinates effects, groups and history requests. On desktop,
 The host finishes each state update before running effects or calling back
 into a pane. Pane invalidation still compares the inputs each pane draws.
 GPUI ownership stays in `ui`.
+
+During the [pane migration](decisions.md#d138--separate-pane-redraws-from-ordered-state-changes-1843),
+test each source with two independent selections on the same state. A host
+supplies appearance and capabilities. A source reads the selected data for
+its `ViewId` and owns the redraw decision. GPUI's `Entity::update` requires
+explicit notification for observers, whereas dropping an `as_mut` borrow
+notifies automatically. Keep stream polling silent. Exercise production
+event and command paths in tests, including updates with no window redraw.
+The browser can draw directly from a synchronized snapshot. Cache lifetimes
+and notification mechanisms are local to each host.
+
 Frontend interaction state (selection, unread and
 highlight marks, notified lines to visit, the channel a typed join waits to
 select) is not a shared display value. `AppState` keeps it in one
@@ -489,8 +500,9 @@ A private conversation shows the peer and, when known and distinct, ourselves.
 The browser knows only the peer, so it shows the name without a total.
 An omitted roster also has no count. Rank and name pass through
 `display::shown_line` and stay on one line. The browser supplies the heading
-color; the plain roster limits names to 256 characters. Desktop's `MemberList` still reads its
-window for avatars and appearance and adds selection, tooltips and actions.
+color. The plain roster limits names to 256 characters. Desktop's
+`MemberList` receives avatar inputs from the host and adds selection,
+tooltips and actions.
 
 The channel tree uses `ChatState::server_channels` for the order of servers
 and their conversations. Desktop adds local groups and folding. Both hosts
@@ -1292,10 +1304,10 @@ window whenever the draft input changes, so rebuilding every retained line made
 typing, IME composition and channel switching slow, most visibly on Linux. The
 two logs, the member list and the channel tree are therefore separate views drawn
 with `AnyView::cached`: a keystroke redraws only the window shell and the input,
-while each pane reuses its previous layout and paint. A single router observes
-the chat window and notifies only the panes whose rendered inputs changed; a
-pane's own scroll or hover state notifies that pane directly. State changes
-that affect panes still call `cx.notify()` on the chat window.
+while each pane reuses its previous layout and paint. A router observes
+the chat window for changes to log and tree inputs. The member list observes
+`AppState` directly (D138). A pane's own scroll or hover state notifies
+that pane directly.
 `panes::input::InputPane` draws either the active `TextInput` with optional
 upload controls or a read-only notice. The latter has no editor, file drop
 handler or send action. On desktop the GPUI entity `DraftInput` in
@@ -1404,17 +1416,16 @@ context menu (the popup itself is drawn by the chat window, above the panes).
 The list reads participants from the shared `AppState` entity. Like the
 channel log it receives `AvatarDraw` for one draw and needs no window
 borrow to build virtual rows. The list uses current avatars, the log looks
-up avatars at the message sequence. The window supplies `MemberData` with the
-selection, conversation and member revision, private peer's display name,
-own nickname, name rule, avatar setting and appearance. The list borrows
-these inputs for comparison and keeps an owned copy only when it draws.
-It also checks its own selection and avatar revisions and whether its menu
-is open.
-`AppState` advances a conversation's member revision only when its roster
-changes. The avatar revision advances only for avatar metadata or reset/move
-events affecting a member in the selected roster; ordinary events do not scan
-or copy the roster's avatar URLs. The router notifies the member list only when
-those inputs change. When an avatar load succeeds or fails, its source is
+up avatars at the message sequence. On a state notification the list compares
+`MemberData` for its `ViewId` with the last draw. It borrows the conversation
+ID, member revision, private peer's display name, network, own nickname and
+name rule, keeping an owned copy only when it draws. Selection and menu changes
+notify the list directly. The toolbar observes both the list and the window
+so WHOIS follows mouse selection even without a window notification.
+A departure or session end clears the affected
+selection synchronously, even if a nickname is reused before the next draw.
+Avatar metadata and resets affecting visible rows still invalidate the list
+directly. When an avatar load succeeds or fails, its source is
 matched against sources requested by the last drawn member rows. A retry timer
 notifies only panes with visible rows for due sources.
 The channel log records the rows supplied by its virtual list, including every
@@ -1426,9 +1437,9 @@ Only panes whose current cached draw references that ID are notified, and the
 atlas entry is dropped from the chat window after those panes redraw, including
 when the row has since scrolled off screen.
 Applying server settings notifies the list when the selected network's avatar
-setting or displayed saved avatar URL changes. Row listeners call the chat window,
-which then updates the list, because the list cannot be updated while it
-handles its own event and the window reaches into it.
+setting or displayed saved avatar URL changes. The list handles left clicks
+and emits a `MenuRequest` on right clicks. The host checks that the row still
+shows the same nickname in the same conversation before opening the menu.
 GPUI redraws every view, cached or not, after `window.refresh()`, which it
 calls itself when the focus moves and when a mouse button goes down or up on a
 clickable element. So a click still redraws the logs; this is not something a

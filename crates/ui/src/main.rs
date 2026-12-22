@@ -799,6 +799,8 @@ struct ChatWindow {
     window_active: bool,
     #[cfg(test)]
     pane_renders: usize,
+    #[cfg(test)]
+    window_renders: usize,
 }
 
 struct ServerMenu {
@@ -1187,6 +1189,7 @@ impl ChatWindow {
         let previews = previews::Previews::new(saved.appearance.image_previews);
         let log = cx.reserve_entity();
         let members = cx.reserve_entity();
+        let members_focus = cx.focus_handle();
         let avatars = avatars::Avatars::new(
             saved.servers.iter().any(|p| p.user_avatars),
             log.entity_id(),
@@ -1210,7 +1213,13 @@ impl ChatWindow {
             }),
             combined_log: cx.new(|cx| CombinedLog::new(&chat, cx)),
             member_list: cx.insert_entity(members, |cx| {
-                member_list::MemberList::new(&chat, state, avatars.rows.clone(), cx)
+                member_list::MemberList::new(
+                    state,
+                    cayenchat_app::ViewId::PRIMARY,
+                    members_focus.clone(),
+                    avatars.rows.clone(),
+                    cx,
+                )
             }),
             wallpapers: channel_look::Wallpapers::default(),
             panes: None,
@@ -1316,7 +1325,7 @@ impl ChatWindow {
             i18n,
             log_focus,
             tree_focus: cx.focus_handle(),
-            members_focus: cx.focus_handle(),
+            members_focus,
             log_split: DEFAULT_LOG_SPLIT,
             log_split_dragging: false,
             left_column_bounds: Rc::new(Cell::new(None)),
@@ -1331,6 +1340,8 @@ impl ChatWindow {
             window_active: window.is_window_active(),
             #[cfg(test)]
             pane_renders: 0,
+            #[cfg(test)]
+            window_renders: 0,
         };
         let chat_window = window
             .window_handle()
@@ -1405,6 +1416,10 @@ impl ChatWindow {
         .detach();
         cx.subscribe(&this.channel_log, |this, _, _: &avatars::Queued, cx| {
             this.pump_avatars(cx)
+        })
+        .detach();
+        cx.subscribe_in(&this.member_list, window, |this, _, request, window, cx| {
+            this.open_member_menu(request, window, cx)
         })
         .detach();
         cx.subscribe(&this.member_list, |this, _, _: &avatars::Queued, cx| {
@@ -1668,8 +1683,10 @@ impl ChatWindow {
     fn retain_chosen_members(&mut self, network: NetworkId, id: ConversationId, cx: &mut App) {
         self.member_list.update(cx, |list, cx| {
             let state = self.state.read(cx);
-            if let Some(conversation) = state.conversation(id) {
-                list.retain_present(state.name_rule(network), id, &conversation.members);
+            if let Some(conversation) = state.conversation(id)
+                && list.retain_present(state.name_rule(network), id, &conversation.members)
+            {
+                cx.notify();
             }
         });
     }
@@ -2043,6 +2060,11 @@ impl ChatWindow {
     }
 
     fn forget_conversation_views(&mut self, removed: &[ConversationId], cx: &mut Context<Self>) {
+        self.member_list.update(cx, |list, cx| {
+            if list.forget_if(|id| removed.contains(&id)) {
+                cx.notify();
+            }
+        });
         for id in removed {
             self.draft_input.update(cx, |draft, _| {
                 draft.forget(Selection::Channel(*id));
@@ -2273,7 +2295,8 @@ impl ChatWindow {
                 }
             }
         }
-        let removed = self.state.update(cx, |state, _| {
+        let removed = self.state.update(cx, |state, cx| {
+            cx.notify();
             state.sync_networks_with_ids(&networks, &configured_ids)
         });
         self.log_ambiguous_channel_settings(&ambiguous, cx);
@@ -2365,7 +2388,8 @@ impl ChatWindow {
         // What the last connection asked says nothing about this one.
         self.avatar_lookups
             .update(cx, |lookups, _| lookups.clear(network));
-        let reset = self.state.update(cx, |state, _| {
+        let reset = self.state.update(cx, |state, cx| {
+            cx.notify();
             start::begin(
                 session,
                 state,
@@ -2859,7 +2883,8 @@ impl ChatWindow {
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
-        self.state.update(cx, |state, _| {
+        self.state.update(cx, |state, cx| {
+            cx.notify();
             start::begin(
                 session,
                 state,
@@ -4169,7 +4194,8 @@ impl ChatWindow {
             // The server closed the link while the prompt was open.
             session.lifecycle.reconnect_requested();
         }
-        self.state.update(cx, |state, _| {
+        self.state.update(cx, |state, cx| {
+            cx.notify();
             state.set_own_nickname(network, nickname.clone());
             state.append_server_message(network, self.i18n.event_nick_retry(&nickname))
         });
@@ -4933,7 +4959,7 @@ impl ChatWindow {
         self.close_member_menu(cx);
         self.channel_menu = None;
         self.log_menu = None;
-        let effects = self.state.update(cx, |state, _| state.dispatch(command));
+        let effects = self.state.as_mut(cx).dispatch(command);
         self.channel_log.update(cx, |log, _| log.selection = None);
         self.prompt_feedback = None;
         for effect in effects {
@@ -4948,7 +4974,7 @@ impl ChatWindow {
     /// Runs a command that leaves the window as it is (no focus or title to
     /// follow). Whether it changed anything the host has to act on.
     fn run_command(&mut self, command: Command<'_>, cx: &mut Context<Self>) -> bool {
-        let effects = self.state.update(cx, |state, _| state.dispatch(command));
+        let effects = self.state.as_mut(cx).dispatch(command);
         let acted = !effects.is_empty();
         for effect in effects {
             self.carry_out(effect, cx);
@@ -5092,8 +5118,11 @@ impl ChatWindow {
                         .joined_channel(self.state.read(cx), network, channel)
                 {
                     let rule = self.state.read(cx).name_rule(network);
-                    self.member_list
-                        .update(cx, |list, _| list.retain_present(rule, id, users));
+                    self.member_list.update(cx, |list, cx| {
+                        if list.retain_present(rule, id, users) {
+                            cx.notify();
+                        }
+                    });
                 }
                 continue;
             }
@@ -5695,7 +5724,7 @@ impl Render for ChatWindow {
             let bar = match &self.toolbar {
                 Some(bar) => bar.clone(),
                 None => {
-                    let bar = toolbar::view(self.toolbar_state(cx), cx);
+                    let bar = toolbar::view(self.toolbar_state(cx), &self.member_list, cx);
                     self.toolbar = Some(bar.clone());
                     bar
                 }
@@ -5757,7 +5786,16 @@ impl ChatWindow {
             .expect("each selection has a draft input")
     }
 
+    #[cfg(test)]
+    fn pane_renders(&self, cx: &App) -> usize {
+        self.pane_renders + self.member_list.read(cx).renders
+    }
+
     fn render_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        #[cfg(test)]
+        {
+            self.window_renders += 1;
+        }
         let theme = theme::current(cx);
         self.sync_log_lists(cx);
         self.search_refresh_if_stale(window, cx);
@@ -6075,6 +6113,9 @@ impl ChatWindow {
             column_height,
             RIGHT_PANE_MIN_HEIGHT,
         );
+        self.member_list.update(cx, |list, cx| {
+            list.avatar_draw = avatars::AvatarDraw::selected(self, self.state.read(cx));
+        });
         let screen = ChatScreen {
             header: None, // The native window title already shows the conversation.
             left,
@@ -6953,9 +6994,6 @@ impl ChatWindow {
             .read_with(cx, |tree, cx| tree.needs_redraw(self, cx));
         if tree_changed {
             panes.channel_tree.update(cx, |_, cx| cx.notify());
-        }
-        if self.member_list_needs_redraw(cx) {
-            self.member_list.update(cx, |_, cx| cx.notify());
         }
     }
 }
