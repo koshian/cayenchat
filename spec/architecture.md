@@ -3635,7 +3635,9 @@ noted channel key, therefore never reads it. For channel keys the note is
 `ServerProfile::keyed_channels`: connecting and the refresh after an auto-join
 change read only the noted channels, the refresh runs only when a noted channel
 was added to the list, and the note is corrected from what the store returned
-(D052).
+(D052). A key saved while the first scan is pending is noted in
+`early_keyed_channels`; finishing the scan moves every such note it did not
+look up into `keyed_channels` (#1864).
 
 **Concurrent writers of the credential notes (CRED-3, CRED-4).** The backend
 choice is changed only by `settings_file::set_credential_backend`, a short

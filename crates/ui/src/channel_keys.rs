@@ -740,10 +740,10 @@ impl ChatWindow {
             if scanning && !unknown.is_empty() {
                 return false;
             }
+            let mut early = Vec::new();
             if scanning {
-                // The early keys are in `read`, so the scan notes them.
                 profile.keyed_channels = Some(Vec::new());
-                profile.early_keyed_channels.clear();
+                early = std::mem::take(&mut profile.early_keyed_channels);
             }
             let mut changed = scanning;
             for channel in read {
@@ -756,6 +756,13 @@ impl ChatWindow {
                 if scanning || profile.channel_key_noted(channel) {
                     let saved = found.keys().any(|name| name.eq_ignore_ascii_case(channel));
                     changed |= profile.note_channel_key(channel, saved);
+                }
+            }
+            // A key saved during the scan that this scan did not look up
+            // keeps its note.
+            for channel in early {
+                if !read.iter().any(|name| name.eq_ignore_ascii_case(&channel)) {
+                    profile.note_channel_key(&channel, true);
                 }
             }
             changed
