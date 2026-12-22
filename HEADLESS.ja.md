@@ -137,15 +137,15 @@ systemctl --user stop cayenchatd # 停止
 
 ## WebUI を開く
 
-WebUI は `127.0.0.1` だけで待ち受け、**認証はありません**。同じコンピューターの
+WebUI は IPv4・IPv6 のループバックだけで待ち受け、**認証はありません**。同じコンピューターの
 他のプロセスやユーザーは会話を読めます。
 
 手元のブラウザから VPS/NAS の WebUI を開くには SSH で転送します。ポート番号は
-両側で同じにし、`localhost` ではなく `127.0.0.1` で開きます。
+両側で同じにし、`http://localhost:<port>/` で開きます。
 
 ```sh
 ssh -N -L 8080:127.0.0.1:8080 user@server
-# ブラウザで http://127.0.0.1:8080/
+# ブラウザで http://localhost:8080/
 ```
 
 ### reverse proxy

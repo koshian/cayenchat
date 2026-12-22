@@ -148,7 +148,7 @@ impl SettingsWindow {
                     let path = if screen { "/" } else { "/api/snapshot" };
                     this.i18n.format(
                         Key::WebuiStatusListening,
-                        &[("url", &format!("http://{address}{path}"))],
+                        &[("url", &format!("http://localhost:{}{path}", address.port()))],
                     )
                 }
             };
@@ -172,7 +172,9 @@ impl SettingsWindow {
                 row = row.child(
                     settings_theme::button("open-webui", false, cx)
                         .child(this.i18n.text(Key::WebuiOpen))
-                        .on_click(move |_, _, cx| cx.open_url(&format!("http://{address}/"))),
+                        .on_click(move |_, _, cx| {
+                            cx.open_url(&format!("http://localhost:{}/", address.port()))
+                        }),
                 );
             }
             row.into_any_element()
