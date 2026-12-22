@@ -6,8 +6,9 @@
 //! grouping go to the [`ChatWindow`] as app commands; which headings are
 //! folded is saved state and stays there too.
 //!
-//! The tree observes the chat state and the window's presentation settings.
-//! It compares the resulting rows once, then draws directly from that copy.
+//! The tree observes the chat state, the window's presentation settings and
+//! the theme, which picks the fonts. It compares the resulting rows once,
+//! then draws directly from that copy.
 
 use super::*;
 use cayenchat_app::ViewId;
@@ -218,7 +219,7 @@ pub(crate) struct KeyCommand {
 pub(crate) struct ChannelTree {
     chat: WeakEntity<ChatWindow>,
     view: ViewId,
-    _changes: [Subscription; 2],
+    _changes: [Subscription; 3],
     refresh_queued: bool,
     #[cfg(test)]
     projections: usize,
@@ -258,6 +259,7 @@ impl ChannelTree {
             _changes: [
                 cx.observe(state, |tree, _, cx| tree.queue_refresh(cx)),
                 cx.observe(chat, |tree, _, cx| tree.queue_refresh(cx)),
+                cx.observe_global::<theme::Theme>(|tree, cx| tree.queue_refresh(cx)),
             ],
             refresh_queued: false,
             #[cfg(test)]
@@ -1087,5 +1089,32 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(visible(&second, cx), Some(Selection::Channel(a)));
         assert_eq!(visible(&first, cx), Some(Selection::Channel(a)));
+    }
+
+    #[gpui::test]
+    fn a_theme_change_alone_switches_the_tree_fonts(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = crate::support::window(&crate::settings_with_channels("#a"), cx);
+        let appearance = chat.update(cx, |chat, _| {
+            chat.appearance.fonts.channel_tree_font_size = 12;
+            let mut dark = chat.appearance.fonts.clone();
+            dark.channel_tree_font = "Dark Tree".into();
+            dark.channel_tree_font_size = 25;
+            chat.appearance.dark_fonts = Some(dark);
+            chat.appearance.split_fonts = true;
+            chat.appearance.clone()
+        });
+        let tree = chat.read_with(cx, |chat, _| {
+            chat.panes.as_ref().unwrap().channel_tree.clone()
+        });
+        for (mode, font, size) in [
+            (cayenchat_storage::ThemeMode::Dark, "Dark Tree", 25),
+            (cayenchat_storage::ThemeMode::Light, "", 12),
+        ] {
+            cx.update(|_, cx| crate::theme::apply(mode, &appearance, cx));
+            cx.run_until_parked();
+            tree.read_with(cx, |tree, _| {
+                assert_eq!((tree.data.font.as_str(), tree.data.font_size), (font, size));
+            });
+        }
     }
 }
