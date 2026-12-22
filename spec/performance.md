@@ -216,6 +216,12 @@ change from shared CPU load.
 
 ## Channel tree observation (#1843, 2026-12-22)
 
+With the desktop binding separated (#1854, 2026-12-23),
+`the_desktop_tree_selects_and_redraws_without_a_chat_window` constructs
+the desktop source and shared pane alone. One simulated channel click
+changes the selection and adds exactly one projection. The folded-tree,
+theme and cached typing checks below still pass.
+
 The folded-tree test counts one projection per tree across a selection
 change and a simultaneous host fold, including the ensuing draw. It also
 checks a selection change in just one view without a window notification.

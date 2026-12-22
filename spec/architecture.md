@@ -1512,13 +1512,16 @@ over the window's own elements) shows in none. A log redraws when what it
 compares with its last draw differs, and each value is of what that log shows
 alone. The channel tree is its own `ChannelTree` entity (#1508): it owns the
 virtual list, row projection, reveal position, drag feedback and group-name
-input. It also observes the window for server folding, labels, joined spelling
-and appearance. A deferred comparison coalesces both notifications. The tree
+input. It observes app state and the theme. The desktop binding in
+`ChatWindow::new_channel_tree` observes the window and supplies server
+labels, status tips, folding, joined spelling and fonts. A deferred
+comparison coalesces the notifications. The tree
 uses the same projection for drawing and keyboard navigation, with selection,
 unread and highlight marks taken from its own `ViewId`, including on folded
 headings. Shared `panes::tree` still owns row order, keys, list synchronization
-and drawing the common rows. Selection, folding, moving and
-group changes go through the chat window's existing command or saved-layout
+and drawing the common rows. A synchronous callback carries each tree
+action with the current GPUI window so focus changes stay in the input
+event. The desktop routes these actions to the existing command or saved-layout
 paths. The channel log (`ChannelData`): the selection, the selected
 conversation's revision (or the newest line of the selected server's log), the
 own nickname, connection status and name rule of its network,

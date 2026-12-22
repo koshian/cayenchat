@@ -214,36 +214,6 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// Drop of a channel on a group heading: to the end of the group.
-    pub(crate) fn drop_on_group(
-        &mut self,
-        dragged: &DraggedChannel,
-        group: GroupId,
-        cx: &mut Context<Self>,
-    ) {
-        self.run_command(
-            Command::MoveToGroup {
-                id: dragged.id,
-                group,
-            },
-            cx,
-        );
-        cx.notify();
-    }
-
-    /// Drop of a channel on a server heading: back to its own server only.
-    pub(crate) fn drop_on_server(
-        &mut self,
-        dragged: &DraggedChannel,
-        server: NetworkId,
-        cx: &mut Context<Self>,
-    ) {
-        if dragged.network == server {
-            self.run_command(Command::ReturnToServer(dragged.id), cx);
-        }
-        cx.notify();
-    }
-
     /// Opens the name field for a group that will be created for the channel.
     pub(crate) fn begin_new_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.channel_menu.take() else {
