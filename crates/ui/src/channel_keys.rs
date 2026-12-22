@@ -389,11 +389,12 @@ impl ChatWindow {
             return;
         };
         let rule = self.state.read(cx).name_rule(network);
-        // The server that was joined, which the write is checked against.
-        let Some(joined) = session.active_config.clone() else {
+        let Some((change, revision)) = session.confirm_key_join(rule, channel) else {
             return;
         };
-        let Some((change, revision)) = session.confirm_key_join(rule, channel) else {
+        // The server that was joined, which the write is checked against.
+        // Copied only when there is a write; a tracked JOIN has a connection.
+        let Some(joined) = session.active_config.clone() else {
             return;
         };
         let generation = session.lifecycle.generation();

@@ -751,6 +751,7 @@ fn a_join_on_the_old_server_leaves_the_key_of_the_moved_one_alone(cx: &mut TestA
 
     // A key to be saved, then a stale one to be forgotten.
     for (remember, stale) in [(true, false), (false, true)] {
+        let failures = store.write_failures();
         chat.update(cx, |chat, cx| {
             chat.saved.servers[0].keyed_channels = Some(Vec::new());
             let session = chat.sessions.get_mut(&NET).unwrap();
@@ -768,6 +769,7 @@ fn a_join_on_the_old_server_leaves_the_key_of_the_moved_one_alone(cx: &mut TestA
             assert!(!chat.saved.servers[0].channel_key_noted("#Secret"));
             assert_eq!(chat.sessions[&NET].channel_key_writes_pending, 0);
         });
+        assert_eq!(store.write_failures(), failures + 1);
     }
 }
 

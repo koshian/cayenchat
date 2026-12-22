@@ -326,7 +326,7 @@ impl CredentialStore {
     ) -> Result<(), CredentialError> {
         let _writes = self.lock_writes()?;
         if !wanted() {
-            return Err(CredentialError::DestinationChanged);
+            return self.refused();
         }
         self.counted(self.backend.delete(key))
     }
@@ -343,17 +343,21 @@ impl CredentialStore {
         wanted: impl Fn() -> bool,
     ) -> Result<(), CredentialError> {
         let _writes = self.lock_writes()?;
-        // A refusal is a failed write too (`write_failures`).
-        let refused = || self.counted(Err(CredentialError::DestinationChanged));
         if !wanted() {
-            return refused();
+            return self.refused();
         }
         self.put(key, value)?;
         if !wanted() {
             self.counted(self.backend.delete(key))?;
-            return refused();
+            return self.refused();
         }
         Ok(())
+    }
+
+    /// A write or delete turned away by its condition is a failed write too
+    /// ([`Self::write_failures`]).
+    fn refused(&self) -> Result<(), CredentialError> {
+        self.counted(Err(CredentialError::DestinationChanged))
     }
 
     fn lock_writes(&self) -> Result<ProgramsLock, CredentialError> {
