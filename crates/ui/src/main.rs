@@ -943,6 +943,13 @@ struct MemberPrompt {
     /// `nickname` as its peer: a row left history-only by a rename collision
     /// must not reach whoever holds the nickname now.
     peer: Option<ConversationId>,
+    /// For a private message or invite opened on a member of a channel list,
+    /// that channel.
+    member_of: Option<ConversationId>,
+    /// Set once `member_of` stopped listing `nickname`. It stays set: whoever
+    /// holds the nickname later is someone else. The prompt stays open, so
+    /// what is being typed does not move to the channel's input.
+    member_left: bool,
     kind: MemberPromptKind,
     input: Entity<TextInput>,
     /// Set when opened without a window; render focuses the input.
@@ -1694,6 +1701,32 @@ impl ChatWindow {
                 cx.notify();
             }
         });
+        if let Some(conversation) = self.state.read(cx).conversation(id) {
+            let members = conversation.members.clone();
+            self.expire_member_prompt(network, id, &members, cx);
+        }
+    }
+
+    /// Stops the prompt about a member of channel `id` from sending once
+    /// `present` no longer lists them.
+    fn expire_member_prompt(
+        &mut self,
+        network: NetworkId,
+        id: ConversationId,
+        present: &[Member],
+        cx: &App,
+    ) {
+        let rule = self.state.read(cx).name_rule(network);
+        if let Some(prompt) = self.member_prompt.as_mut()
+            && prompt.network == network
+            && prompt.member_of == Some(id)
+            && !present
+                .iter()
+                .any(|member| rule.same(&member.nickname, &prompt.nickname))
+        {
+            prompt.member_left = true;
+            self.prompt_feedback = Some(self.i18n.text(Key::MemberLeft));
+        }
     }
 
     /// The settings spelling of channel `id` and the rule its saved entries
@@ -4054,9 +4087,16 @@ impl ChatWindow {
         };
         let peer = (menu.private && matches!(kind, MemberPromptKind::PrivateMessage))
             .then_some(menu.conversation);
+        let member_of = (!menu.private
+            && matches!(
+                kind,
+                MemberPromptKind::PrivateMessage | MemberPromptKind::Invite
+            ))
+        .then_some(menu.conversation);
         self.show_member_prompt(menu.network, menu.nickname, kind, menu.position, window, cx);
         if let Some(prompt) = self.member_prompt.as_mut() {
             prompt.peer = peer;
+            prompt.member_of = member_of;
         }
     }
 
@@ -4134,6 +4174,8 @@ impl ChatWindow {
             nickname,
             channel: None,
             peer: None,
+            member_of: None,
+            member_left: false,
             kind,
             input: input.clone(),
             focus_pending: false,
@@ -4315,6 +4357,11 @@ impl ChatWindow {
         }
         let value = prompt.input.read(cx).text().to_owned();
         let network = prompt.network;
+        if prompt.member_left {
+            self.prompt_feedback = Some(self.i18n.text(Key::MemberLeft));
+            cx.notify();
+            return;
+        }
         let peer = prompt.peer;
         let kind = prompt.kind;
         let nickname = prompt.nickname.clone();
@@ -5128,6 +5175,7 @@ impl ChatWindow {
                             cx.notify();
                         }
                     });
+                    self.expire_member_prompt(network, id, users, cx);
                 }
                 continue;
             }

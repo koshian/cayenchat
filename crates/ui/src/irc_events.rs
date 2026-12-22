@@ -119,11 +119,15 @@ impl ChatWindow {
         match effect {
             app::Effect::Received(received) => self.announce(received),
             app::Effect::MembersChanged(id) => self.retain_chosen_members(network, id, cx),
-            app::Effect::Parted(id) => self.member_list.update(cx, |list, cx| {
-                if list.forget_if(|chosen| chosen == id) {
-                    cx.notify();
-                }
-            }),
+            app::Effect::Parted(id) => {
+                self.member_list.update(cx, |list, cx| {
+                    if list.forget_if(|chosen| chosen == id) {
+                        cx.notify();
+                    }
+                });
+                // Who is listed after a rejoin is not known to be the same.
+                self.expire_member_prompt(network, id, &[], cx);
+            }
             app::Effect::JoinSelected { view, conversation } => {
                 if view == cayenchat_app::ViewId::PRIMARY {
                     self.join_selected = Some(conversation);

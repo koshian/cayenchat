@@ -84,6 +84,132 @@ fn ctcp_submenu_opens_and_closes_without_closing_the_menu(cx: &mut TestAppContex
     );
 }
 
+/// A message or invite prompt opened on a channel member stops sending once
+/// they are gone, even when someone else has taken the nickname since.
+#[gpui::test]
+fn a_member_prompt_does_not_reach_a_later_holder_of_the_nickname(cx: &mut TestAppContext) {
+    use super::MemberPromptKind::{Invite, PrivateMessage};
+    use crate::localization::Key;
+    use cayenchat_irc_core::{ChannelActivityKind, ChannelEvent, RosterEvent};
+    use cayenchat_model::MemberChange;
+    crate::support::install_test_globals(cx);
+    let settings = crate::settings_with_channels("#a");
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    let network = NetworkId(1);
+    let names = |users: &[&str]| {
+        Event::Roster(RosterEvent::Names {
+            channel: "#a".into(),
+            users: crate::support::members(users),
+        })
+    };
+    let activity = |actor: &str, kind, change| {
+        Event::Roster(RosterEvent::ChannelActivity {
+            channel: "#a".into(),
+            actor: actor.into(),
+            kind,
+            server_time: None,
+            replayed: false,
+            members: vec![change],
+        })
+    };
+    let left = |nickname: &str| {
+        activity(
+            nickname,
+            ChannelActivityKind::Left { reason: None },
+            MemberChange::Left {
+                nickname: nickname.into(),
+            },
+        )
+    };
+    let joined = || {
+        activity(
+            "alice",
+            ChannelActivityKind::Joined { mask: None },
+            MemberChange::Joined {
+                nickname: "alice".into(),
+            },
+        )
+    };
+    let renamed = activity(
+        "alice",
+        ChannelActivityKind::NickChanged { to: "carol".into() },
+        MemberChange::Renamed {
+            from: "alice".into(),
+            to: "carol".into(),
+        },
+    );
+    chat.update_in(cx, |chat, window, cx| {
+        chat.handle_events(
+            network,
+            vec![
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
+                    nickname: "me".into(),
+                }),
+                Event::Channel(ChannelEvent::Joined {
+                    channel: "#a".into(),
+                }),
+                names(&["me", "alice", "bob"]),
+            ],
+            Worker::Running,
+            cx,
+        );
+        let conversation = chat.state.read(cx).channel_id(network, "#a").unwrap();
+        let member = MemberMenu {
+            position: point(px(0.), px(0.)),
+            network,
+            conversation,
+            nickname: "alice".into(),
+            channel: "#a".into(),
+            private: false,
+            group: Vec::new(),
+            ctcp_open: false,
+        };
+        let gone = chat.i18n.text(Key::MemberLeft);
+        let cases = [
+            (PrivateMessage, vec![left("bob")], false),
+            (PrivateMessage, vec![left("alice"), joined()], true),
+            (Invite, vec![left("alice"), joined()], true),
+            (PrivateMessage, vec![renamed], true),
+            // The roster in between is never applied, but alice was gone from it.
+            (
+                Invite,
+                vec![names(&["me", "bob"]), names(&["me", "alice", "bob"])],
+                true,
+            ),
+            // We left: who is listed on a rejoin is not known to be the same.
+            (
+                PrivateMessage,
+                vec![Event::Channel(ChannelEvent::OwnParted {
+                    channel: "#a".into(),
+                    actor: "me".into(),
+                    reason: None,
+                    server_time: None,
+                })],
+                true,
+            ),
+        ];
+        for (kind, batch, refused) in cases {
+            open(chat, member.clone(), cx);
+            chat.open_member_prompt(kind, window, cx);
+            let input = chat.member_prompt.as_ref().unwrap().input.clone();
+            input.update(cx, |input, cx| input.set_text("#other", cx));
+            chat.handle_events(network, batch, Worker::Running, cx);
+            chat.handle_events(
+                network,
+                vec![names(&["me", "alice", "bob"])],
+                Worker::Running,
+                cx,
+            );
+            chat.submit_member_prompt(window, cx);
+            let prompt = chat.member_prompt.as_ref().expect("the prompt stays open");
+            assert_eq!(prompt.member_left, refused);
+            assert_eq!(chat.prompt_feedback.as_ref() == Some(&gone), refused);
+        }
+    });
+}
+
 /// The private-message prompt of a peer menu goes only to the person the
 /// conversation still means: after a rename collision the old row is history
 /// only, and the nickname now belongs to someone else.

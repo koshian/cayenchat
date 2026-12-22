@@ -286,6 +286,7 @@
   "member_invite_title": "Invite {nickname}",
   "member_message_placeholder": "Message",
   "member_message_required": "Enter a message.",
+  "member_left": "This participant left or changed nickname, so nothing can be sent.",
   "member_channel_placeholder": "#channel",
   "server_menu_join": "Join channel…",
   "server_menu_nick": "Change nickname…",
