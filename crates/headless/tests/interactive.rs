@@ -43,10 +43,24 @@ fn server(listener: TcpListener) {
                     break;
                 }
                 assert!(password);
-                out.write_all(b":irc 001 me :Welcome\r\n:irc 376 me :End of MOTD\r\n")
+                out.write_all(b":irc 433 * me :Nickname in use\r\n")
+                    .unwrap();
+            } else if line == "NICK next" {
+                out.write_all(b":irc 001 next :Welcome\r\n:irc 376 next :End of MOTD\r\n")
                     .unwrap();
             } else if line.starts_with("JOIN #room") {
-                out.write_all(b":me!me@host JOIN #room\r\n").unwrap();
+                out.write_all(b":next!me@host JOIN #room\r\n").unwrap();
+            } else if line == "JOIN #side" {
+                out.write_all(b":next!me@host JOIN #side\r\n").unwrap();
+            } else if line == "JOIN #locked" {
+                out.write_all(
+                    b":irc 475 next #other :bad key\r\n:irc 475 next #LOCKED :bad key\r\n",
+                )
+                .unwrap();
+            } else if line == "JOIN #locked test-key" {
+                out.write_all(b":next!me@host JOIN #locked\r\n").unwrap();
+            } else if line == "JOIN #later" || line == "JOIN #later wrong" {
+                out.write_all(b":irc 475 next #later :bad key\r\n").unwrap();
             } else if line == "PRIVMSG #room :hello room" {
                 said = true;
                 out.write_all(b":alice!user@host PRIVMSG #room :received\r\n")
@@ -74,6 +88,7 @@ async fn a_manual_connection_can_answer_a_refusal_join_chat_and_quit() {
             use_tls: false,
             allow_plaintext_pass: true,
             nickname: "me".into(),
+            nick_collision: cayenchat_storage::NickCollision::Dialog,
             username: "me".into(),
             connect_on_startup: false,
             ..Default::default()
@@ -122,6 +137,15 @@ async fn a_manual_connection_can_answer_a_refusal_join_chat_and_quit() {
         client
             .answer_passwords(&prompt, Some(&answer), None)
             .unwrap();
+        until(&mut client, &|c| c.nickname_request(net).is_some());
+        let nick = client.nickname_request(net).unwrap();
+        assert_eq!(nick.rejected, "me");
+        assert_eq!(
+            client.answer_nickname(&nick, "invalid name"),
+            Err(Failure::Nickname)
+        );
+        client.answer_nickname(&nick, "next").unwrap();
+        assert_eq!(client.answer_nickname(&nick, "other"), Err(Failure::Stale));
         until(&mut client, &|c| {
             c.chat().status(net) == Some(&ConnectionStatus::Online)
         });
@@ -131,13 +155,57 @@ async fn a_manual_connection_can_answer_a_refusal_join_chat_and_quit() {
                 .is_some_and(|id| c.chat().is_active_channel(id))
         });
         let room = client.selected().unwrap();
+        client.submit("/join #locked").unwrap();
+        until(&mut client, &|c| !c.channel_key_requests().is_empty());
+        assert_eq!(client.channel_key_requests().len(), 1);
+        let locked = client.channel_key_requests()[0].clone();
+        assert_eq!(locked.channel, "#locked");
+        client.submit("/join #side").unwrap();
+        until(&mut client, &|c| c.selected().is_some_and(|id| id != room));
+        let side = client.selected();
+        let key_answer = Secret::new("test-key");
+        assert_eq!(
+            client.answer_channel_key(&locked, Some(&Secret::new("a b"))),
+            Err(Failure::InvalidKey)
+        );
+        client
+            .answer_channel_key(&locked, Some(&key_answer))
+            .unwrap();
+        until(&mut client, &|c| {
+            c.chat()
+                .conversations()
+                .iter()
+                .any(|row| row.name == "#locked" && c.chat().is_active_channel(row.id))
+        });
+        assert_eq!(client.selected(), side);
+        assert!(client.channel_key_requests().is_empty());
+        client.select(room).unwrap();
         client.submit("hello room").unwrap();
         until(&mut client, &|c| {
             c.chat()
                 .lines(room)
                 .is_some_and(|lines| lines.iter().any(|m| m.text == "received"))
         });
+        client.submit("/join #later").unwrap();
+        until(&mut client, &|c| !c.channel_key_requests().is_empty());
+        let first = client.channel_key_requests()[0].clone();
+        client
+            .answer_channel_key(&first, Some(&Secret::new("wrong")))
+            .unwrap();
+        until(&mut client, &|c| !c.channel_key_requests().is_empty());
+        assert_eq!(client.answer_channel_key(&first, None), Err(Failure::Stale));
+        let retry = client.channel_key_requests()[0].clone();
+        client.answer_channel_key(&retry, None).unwrap();
+        assert!(client.channel_key_requests().is_empty());
+
+        client.submit("/join #later").unwrap();
+        until(&mut client, &|c| !c.channel_key_requests().is_empty());
+        let late = client.channel_key_requests()[0].clone();
         client.disconnect(net).unwrap();
+        assert_eq!(
+            client.answer_channel_key(&late, Some(&key_answer)),
+            Err(Failure::Stale)
+        );
         until(&mut client, &|c| {
             matches!(
                 c.chat().status(net),
@@ -148,6 +216,67 @@ async fn a_manual_connection_can_answer_a_refusal_join_chat_and_quit() {
     })
     .await
     .unwrap();
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn an_unanswered_join_cannot_prompt_on_the_next_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut settings = Settings::default();
+    settings.servers.push(ServerProfile {
+        id: "test".into(),
+        host: "127.0.0.1".into(),
+        port: listener.local_addr().unwrap().port(),
+        use_tls: false,
+        nickname: "me".into(),
+        nick_collision: cayenchat_storage::NickCollision::Dialog,
+        username: "me".into(),
+        connect_on_startup: true,
+        ..Default::default()
+    });
+    let peer = std::thread::spawn(move || {
+        for first in [true, false] {
+            let (mut out, _) = listener.accept().unwrap();
+            out.set_read_timeout(Some(WAIT)).unwrap();
+            for line in BufReader::new(out.try_clone().unwrap()).lines() {
+                let line = line.unwrap();
+                if line.starts_with("CAP LS") {
+                    out.write_all(b":irc CAP * LS :\r\n").unwrap();
+                } else if line.starts_with("USER ") {
+                    if first {
+                        out.write_all(b":irc 001 me :Welcome\r\n:irc 376 me :End\r\n")
+                            .unwrap();
+                    } else {
+                        // The nickname prompt tells us the preceding 475 was processed.
+                        out.write_all(b":irc 475 * #old :bad key\r\n:irc 433 * me :In use\r\n")
+                            .unwrap();
+                    }
+                } else if line == "JOIN #old" {
+                    assert!(first);
+                    break;
+                } else if line.starts_with("QUIT") {
+                    return;
+                }
+            }
+        }
+    });
+    let store =
+        CredentialStore::with_backend(Arc::new(MemoryBackend::new(settings.credential_backend)));
+    let mut client = Client::open(settings, &store).unwrap();
+    let net = client.chat().networks()[0].id;
+    tokio::time::timeout(WAIT, async {
+        while client.chat().status(net) != Some(&ConnectionStatus::Online) {
+            client.poll(WAIT).await.unwrap();
+        }
+        client.submit("/join #old").unwrap();
+        while client.nickname_request(net).is_none() {
+            client.poll(WAIT).await.unwrap();
+        }
+        assert!(client.channel_key_requests().is_empty());
+    })
+    .await
+    .unwrap();
+    drop(client);
     peer.join().unwrap();
 }
 

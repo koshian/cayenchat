@@ -370,6 +370,7 @@ impl Session {
     fn finish_connection(&mut self, refused: bool, password: Option<Refusal>) -> AfterEnd {
         self.irc = None;
         self.filehost = None;
+        self.key_joins.clear();
         // Only a refused password uses them again.
         if let Some(refusal) = password {
             return AfterEnd::PasswordRefused(refusal);
