@@ -1289,8 +1289,6 @@ impl ChannelLog {
         self.previews.begin_draw(window);
         self.avatars
             .begin_draw(avatars::Pane::ChannelLog, window, cx);
-        #[cfg(test)]
-        chat.update(cx, |chat, _| chat.pane_renders += 1);
         let chat = chat.read(cx);
         let data = ChannelData::of(chat, self.state.read(cx));
         let draw = ChannelDraw::new(chat, &data, theme, cx);

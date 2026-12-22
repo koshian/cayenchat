@@ -694,7 +694,7 @@ fn a_private_peer_rename_redraws_the_selected_member_list(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn disconnecting_a_private_peer_refreshes_only_its_member_avatar(cx: &mut TestAppContext) {
+fn disconnecting_a_private_peer_refreshes_the_avatar_and_server_icon(cx: &mut TestAppContext) {
     disconnect_private_peer("", cx);
 }
 
@@ -752,10 +752,19 @@ fn disconnect_private_peer(channels: &str, cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     let before = chat.read_with(cx, crate::ChatWindow::pane_renders);
-    let logs_before = chat.read_with(cx, |chat, cx| {
+    let (logs_before, members_before, tree_before) = chat.read_with(cx, |chat, cx| {
+        let tree = chat.panes.as_ref().unwrap().channel_tree.read(cx);
+        assert_eq!(
+            tree.data.server_status(NetworkId(1)),
+            Some(&cayenchat_app::ConnectionStatus::Online)
+        );
         (
-            chat.channel_log.read(cx).renders,
-            chat.combined_log.read(cx).renders,
+            (
+                chat.channel_log.read(cx).renders,
+                chat.combined_log.read(cx).renders,
+            ),
+            chat.member_list.read(cx).renders,
+            tree.renders,
         )
     });
     chat.update(cx, |chat, cx| {
@@ -773,9 +782,16 @@ fn disconnect_private_peer(channels: &str, cx: &mut TestAppContext) {
     let other = usize::from(!channels.is_empty());
     assert_eq!(
         chat.read_with(cx, crate::ChatWindow::pane_renders),
-        before + 1 + other
+        before + 2 + other
     );
     chat.read_with(cx, |chat, cx| {
+        let tree = chat.panes.as_ref().unwrap().channel_tree.read(cx);
+        assert_eq!(tree.renders, tree_before + 1);
+        assert!(matches!(
+            tree.data.server_status(NetworkId(1)),
+            Some(cayenchat_app::ConnectionStatus::Disconnected(_))
+        ));
+        assert_eq!(chat.member_list.read(cx).renders, members_before + 1);
         assert_eq!(chat.channel_log.read(cx).renders, logs_before.0);
         let combined = chat.combined_log.read(cx);
         assert_eq!(combined.renders, logs_before.1 + other);

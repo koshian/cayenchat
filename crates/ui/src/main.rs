@@ -798,8 +798,6 @@ struct ChatWindow {
     /// conversation of a focused window are already visible.
     window_active: bool,
     #[cfg(test)]
-    pane_renders: usize,
-    #[cfg(test)]
     window_renders: usize,
 }
 
@@ -1352,8 +1350,6 @@ impl ChatWindow {
             notifier: Notifier::new(),
             notification_burst: BurstLimiter::default(),
             window_active: window.is_window_active(),
-            #[cfg(test)]
-            pane_renders: 0,
             #[cfg(test)]
             window_renders: 0,
         };
@@ -5848,7 +5844,13 @@ impl ChatWindow {
 
     #[cfg(test)]
     fn pane_renders(&self, cx: &App) -> usize {
-        self.pane_renders + self.member_list.read(cx).renders + self.combined_log.read(cx).renders
+        self.channel_log.read(cx).renders
+            + self.member_list.read(cx).renders
+            + self.combined_log.read(cx).renders
+            + self
+                .panes
+                .as_ref()
+                .map_or(0, |p| p.channel_tree.read(cx).renders)
     }
 
     fn render_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -5975,7 +5977,9 @@ impl ChatWindow {
         // and paint until the chat state they show is notified.
         let panes = self
             .panes
-            .get_or_insert_with(|| ChatPanes::new(self.previews.rows.spinners.clone(), cx))
+            .get_or_insert_with(|| {
+                ChatPanes::new(&self.state, self.previews.rows.spinners.clone(), cx)
+            })
             .clone();
         let channel_log = div()
             .id(("channel-log", log_id))
@@ -6871,10 +6875,16 @@ struct ChatPanes {
 }
 
 impl ChatPanes {
-    fn new(spinners: previews::SpinnerSlots, cx: &mut Context<ChatWindow>) -> Self {
+    fn new(
+        state: &Entity<AppState>,
+        spinners: previews::SpinnerSlots,
+        cx: &mut Context<ChatWindow>,
+    ) -> Self {
         let chat = cx.entity();
         Self {
-            channel_tree: cx.new(|cx| tree_view::ChannelTree::new(&chat, cx)),
+            channel_tree: cx.new(|cx| {
+                tree_view::ChannelTree::new(&chat, state, cayenchat_app::ViewId::PRIMARY, cx)
+            }),
             preview_spinners: cx
                 .new(|_| previews::SpinnerOverlay { slots: spinners })
                 .into(),
@@ -7056,19 +7066,12 @@ impl ChatWindow {
     /// Route it only to cached panes whose rendered inputs changed.
     fn notify_changed_panes(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        let Some(panes) = self.panes.clone() else {
+        if self.panes.is_none() {
             return;
-        };
+        }
         let channel = log_view::ChannelData::of(self, state);
         self.channel_log
             .update(cx, |log, cx| log.notify_if_changed(&channel, cx));
-
-        let tree_changed = panes
-            .channel_tree
-            .read_with(cx, |tree, cx| tree.needs_redraw(self, cx));
-        if tree_changed {
-            panes.channel_tree.update(cx, |_, cx| cx.notify());
-        }
     }
 }
 
