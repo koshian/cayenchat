@@ -317,6 +317,20 @@ impl CredentialStore {
         self.counted(self.backend.delete(key))
     }
 
+    /// Deletes the secret only if `wanted` holds, asked under the lock of
+    /// [`Self::set_if`].
+    pub fn delete_if(
+        &self,
+        key: &SecretKey,
+        wanted: impl Fn() -> bool,
+    ) -> Result<(), CredentialError> {
+        let _writes = self.lock_writes()?;
+        if !wanted() {
+            return Err(CredentialError::DestinationChanged);
+        }
+        self.counted(self.backend.delete(key))
+    }
+
     /// Stores `value` only if `wanted` holds, asked before and again after
     /// the write (which can wait for the user to unlock the store); an entry
     /// no longer wanted is deleted. No other write or delete through a

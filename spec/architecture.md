@@ -194,9 +194,10 @@ highlight IRC messages use `runtime::mentions::find_mentions` with their
 notification rules for both live and historical lines.
 `runtime::connection::rebuild_config` checks the current profile before
 reusing credentials. `Session::confirm_key_join` decides when to save or
-forget a channel key. Hosts perform the store operation and call
-`Session::finish_key_write` to check whether the connection may still
-use that result. Across reconnects, `channel_keys::KeyNoteOrders` tracks
+forget a channel key. Hosts perform the store operation with
+`channel_keys::StoreChange::apply`, which refuses once the saved profile no
+longer names the joined server (D090), and call `Session::finish_key_write`
+to check whether the connection may still use that result. Across reconnects, `channel_keys::KeyNoteOrders` tracks
 the newest successful write per profile and channel in store queue order.
 `KeyScan` reconciles saved marks using channel names and presence alone.
 On the credential worker, `connection::PasswordSave::job` writes the selected
