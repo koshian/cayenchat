@@ -196,7 +196,12 @@ notification rules for both live and historical lines.
 reusing credentials. `Session::confirm_key_join` decides when to save or
 forget a channel key. Hosts perform the store operation and call
 `Session::finish_key_write` to check whether the connection may still
-use that result. A host
+use that result. Across reconnects, `channel_keys::KeyNoteOrders` tracks
+the newest successful write per profile and channel in store queue order.
+`KeyScan` reconciles saved marks using channel names and presence alone.
+On the credential worker, `connection::PasswordSave::job` writes the selected
+passwords. Record each success on its original profile as a password even
+if the SASL mechanism now uses a key. A host
 passes every resulting `app::Effect` to `logs::ConversationLogs::persist`, which
 alone decides what is written, held for the server's confirmation or dropped,
 and then acts on the effects that concern its frontend. An ended connection is
