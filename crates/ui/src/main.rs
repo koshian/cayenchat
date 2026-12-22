@@ -1211,7 +1211,14 @@ impl ChatWindow {
                     avatars.rows.clone(),
                 )
             }),
-            combined_log: cx.new(|cx| CombinedLog::new(&chat, cx)),
+            combined_log: cx.new(|cx| {
+                CombinedLog::new(
+                    state.clone(),
+                    cayenchat_app::ViewId::PRIMARY,
+                    LogStyle::new(&saved.appearance, theme::current(cx)),
+                    cx,
+                )
+            }),
             member_list: cx.insert_entity(members, |cx| {
                 member_list::MemberList::new(
                     state,
@@ -1388,6 +1395,7 @@ impl ChatWindow {
             },
         )
         .detach();
+        this.update_combined_labels(cx);
         cx.subscribe_in(&this.combined_log, window, |this, _, target, window, cx| {
             match *target {
                 log_view::CombinedTarget::Server(id) => {
@@ -1893,12 +1901,10 @@ impl ChatWindow {
                 lifecycle::Effect::StartTimer { timer, after } => {
                     if matches!(timer, lifecycle::Timer::Retry { .. }) {
                         let seconds = after.as_secs().to_string();
-                        self.state.update(cx, |state, _| {
-                            state.append_server_message(
-                                network,
-                                self.i18n.event_retry_scheduled(&seconds),
-                            )
-                        });
+                        self.state.as_mut(cx).append_server_message(
+                            network,
+                            self.i18n.event_retry_scheduled(&seconds),
+                        );
                         cx.notify();
                     }
                     self.start_lifecycle_timer(network, timer, None, after, cx);
@@ -1988,7 +1994,8 @@ impl ChatWindow {
 
     /// Gives every network its saved channel order (D041).
     fn restore_channel_orders(&mut self, cx: &mut App) {
-        self.state.update(cx, |state, _| {
+        self.state.update(cx, |state, cx| {
+            cx.notify();
             for (id, session) in &self.sessions {
                 state.set_channel_order(
                     *id,
@@ -2080,8 +2087,7 @@ impl ChatWindow {
             Selection::Channel(id) => !removed.contains(&id),
             _ => true,
         });
-        self.combined_log.update(cx, |log, _| log.invalidate());
-        self.redraw_logs(cx);
+        self.redraw_channel_log(cx);
     }
 
     /// Makes the networks follow the saved server profiles: new servers
@@ -2203,8 +2209,7 @@ impl ChatWindow {
             self.refresh_stored_keys(id, &profile, cx);
         }
         for (id, error) in realname_errors {
-            self.state
-                .update(cx, |state, _| state.append_server_message(id, error));
+            self.state.as_mut(cx).append_server_message(id, error);
         }
         let stale: Vec<NetworkId> = self
             .sessions
@@ -2322,8 +2327,8 @@ impl ChatWindow {
         self.overlay_pending_notes(&mut settings);
         self.saved = settings;
         self.refresh_whois_avatars(cx);
-        // Server labels and whose avatars show are read from these.
-        self.redraw_logs(cx);
+        self.update_combined_labels(cx);
+        self.redraw_channel_log(cx);
         if member_avatar_settings_changed {
             App::notify(cx, self.member_list.entity_id());
         }
@@ -2538,7 +2543,8 @@ impl ChatWindow {
             Stop::RetryCancelled => {
                 let message = self.i18n.text(Key::EventRetryCancelled);
                 self.state
-                    .update(cx, |state, _| state.append_server_message(network, message));
+                    .as_mut(cx)
+                    .append_server_message(network, message);
             }
             Stop::Nothing => {}
         }
@@ -2761,9 +2767,9 @@ impl ChatWindow {
         // The status line and the tree show the start even when a channel is
         // selected and the server log is not.
         for network in &self.startup_connections {
-            self.state.update(cx, |state, _| {
-                state.connection_pending(*network, self.i18n.text(Key::EventConnecting))
-            });
+            self.state
+                .as_mut(cx)
+                .connection_pending(*network, self.i18n.text(Key::EventConnecting));
             if let Some(session) = self.sessions.get_mut(network) {
                 session.starting = true;
             }
@@ -2842,8 +2848,7 @@ impl ChatWindow {
                 Ok(failed) => failed,
                 Err(error) => {
                     let message = self.i18n.startup_invalid(&error);
-                    self.state
-                        .update(cx, |state, _| state.connection_not_started(network, error));
+                    self.state.as_mut(cx).connection_not_started(network, error);
                     self.raise_error(Some(network), message, notices::Origin::User, cx);
                     cx.notify();
                     true
@@ -2950,7 +2955,8 @@ impl ChatWindow {
             notifications: &self.notification_rules,
             window_active: self.window_active,
         };
-        let failed = self.state.update(cx, |state, _| {
+        let failed = self.state.update(cx, |state, cx| {
+            cx.notify();
             start::failed(
                 session,
                 &mut self.conversation_ids,
@@ -3003,13 +3009,11 @@ impl ChatWindow {
                     }
                 }
             };
-            self.state.update(cx, |state, _| {
-                session.push_diagnostic(
-                    state,
-                    network,
-                    format!("Sleep notice (connection #{generation}): {note}"),
-                )
-            });
+            session.push_diagnostic(
+                &mut self.state.as_mut(cx),
+                network,
+                format!("Sleep notice (connection #{generation}): {note}"),
+            );
         }
         let deadline = Instant::now() + SLEEP_WAIT;
         for network in &closing {
@@ -3021,20 +3025,18 @@ impl ChatWindow {
             };
             let closed = connection.wait_closed(deadline.saturating_duration_since(Instant::now()));
             let generation = session.lifecycle.generation();
-            self.state.update(cx, |state, _| {
-                session.push_diagnostic(
-                    state,
-                    *network,
-                    format!(
-                        "Sleep QUIT (connection #{generation}): {}",
-                        if closed {
-                            "worker ended"
-                        } else {
-                            "worker still open when the wait ran out"
-                        }
-                    ),
-                )
-            });
+            session.push_diagnostic(
+                &mut self.state.as_mut(cx),
+                *network,
+                format!(
+                    "Sleep QUIT (connection #{generation}): {}",
+                    if closed {
+                        "worker ended"
+                    } else {
+                        "worker still open when the wait ran out"
+                    }
+                ),
+            );
         }
         cx.notify();
     }
@@ -3052,9 +3054,9 @@ impl ChatWindow {
             match session.lifecycle.wake() {
                 Wake::LeftAlone => continue,
                 Wake::Reconnect => {
-                    self.state.update(cx, |state, _| session.push_diagnostic(state, network, format!(
+                    session.push_diagnostic(&mut self.state.as_mut(cx), network, format!(
                         "Wake-up (connection #{generation}, {source:?}): reconnecting after the sleep QUIT"
-                    )));
+                    ));
                     self.start_reconnect(network, false, cx);
                     continue;
                 }
@@ -3708,10 +3710,9 @@ impl ChatWindow {
             help_command::Request::List => self.i18n.text(Key::HelpText),
             help_command::Request::Usage => self.i18n.text(Key::HelpUsage),
         };
+        let mut state = self.state.as_mut(cx);
         for line in text.lines() {
-            self.state.update(cx, |state, _| {
-                state.append_server_message(network, line.to_owned())
-            });
+            state.append_server_message(network, line.to_owned());
         }
         Ok(())
     }
@@ -3891,9 +3892,9 @@ impl ChatWindow {
                 }
             }
         };
-        self.state.update(cx, |state, _| {
-            state.append_conversation_activity(conversation, report)
-        });
+        self.state
+            .as_mut(cx)
+            .append_conversation_activity(conversation, report);
         cx.notify();
         Ok(())
     }
@@ -4087,8 +4088,7 @@ impl ChatWindow {
             let line = self
                 .i18n
                 .event_config_channel_ambiguous(&display::neutralize_bidi(name));
-            self.state
-                .update(cx, |state, _| state.append_server_message(*network, line));
+            self.state.as_mut(cx).append_server_message(*network, line);
         }
     }
 
@@ -4694,8 +4694,7 @@ impl ChatWindow {
         if let Err(error) =
             connection.request_older_history(&channel, page.request, reference, page.limit)
         {
-            self.state
-                .update(cx, |state, _| state.older_history_failed(id, page.request));
+            self.state.as_mut(cx).older_history_failed(id, page.request);
             self.push_diagnostic(network, format!("Older history for {channel}: {error}"), cx);
         }
     }
@@ -4924,8 +4923,7 @@ impl ChatWindow {
 
     fn push_diagnostic(&mut self, network: NetworkId, line: String, cx: &mut App) {
         if let Some(session) = self.sessions.get(&network) {
-            self.state
-                .update(cx, |state, _| session.push_diagnostic(state, network, line));
+            session.push_diagnostic(&mut self.state.as_mut(cx), network, line);
         }
     }
 
@@ -5190,9 +5188,9 @@ impl ChatWindow {
                     self.password_refused(network, refusal, cx);
                 }
                 Some(AfterEnd::Refused) => {
-                    self.state.update(cx, |state, _| {
-                        state.append_server_message(network, self.i18n.text(Key::EventRetryRefused))
-                    });
+                    self.state
+                        .as_mut(cx)
+                        .append_server_message(network, self.i18n.text(Key::EventRetryRefused));
                 }
                 Some(AfterEnd::Retry(retry)) => self.run_lifecycle(network, retry, cx),
                 None => {}
@@ -5788,7 +5786,7 @@ impl ChatWindow {
 
     #[cfg(test)]
     fn pane_renders(&self, cx: &App) -> usize {
-        self.pane_renders + self.member_list.read(cx).renders
+        self.pane_renders + self.member_list.read(cx).renders + self.combined_log.read(cx).renders
     }
 
     fn render_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -5985,6 +5983,14 @@ impl ChatWindow {
                 pane_line_height(appearance.combined_log_line_height),
                 |d, ratio| d.line_height(relative(ratio)),
             );
+
+        self.combined_log.update(cx, |log, cx| {
+            let style = LogStyle {
+                slice: combined_slice,
+                ..LogStyle::new(appearance, theme)
+            };
+            log.set_style(style, self.wallpapers.combined_log.image_id(), cx);
+        });
 
         let member_frame = div()
             .key_context("MemberList")
@@ -6951,13 +6957,22 @@ impl LogStyle {
 }
 
 impl ChatWindow {
-    /// Updates the virtualized log lists to match application state before
-    /// they lay out their visible rows.
+    fn update_combined_labels(&self, cx: &mut App) {
+        let labels = self
+            .state
+            .read(cx)
+            .networks()
+            .iter()
+            .map(|network| (network.id, self.network_label(network)))
+            .collect();
+        self.combined_log
+            .update(cx, |log, cx| log.set_labels(labels, cx));
+    }
+
+    /// Sync the channel log before layout or an immediate scroll.
     fn sync_log_lists(&mut self, cx: &mut Context<Self>) {
         self.channel_log
             .update(cx, |log, cx| log.sync(self.appearance.reiwa_mode, cx));
-        self.combined_log
-            .update(cx, |log, cx| log.sync(self.state.read(cx)));
     }
 
     /// Redraws the window and the channel log: for a change of what its rows
@@ -6983,11 +6998,8 @@ impl ChatWindow {
             return;
         };
         let channel = log_view::ChannelData::of(self, state);
-        let combined = log_view::CombinedData::of(self, state);
         self.channel_log
             .update(cx, |log, cx| log.notify_if_changed(&channel, cx));
-        self.combined_log
-            .update(cx, |log, cx| log.notify_if_changed(&combined, cx));
 
         let tree_changed = panes
             .channel_tree

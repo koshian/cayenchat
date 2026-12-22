@@ -695,10 +695,19 @@ fn a_private_peer_rename_redraws_the_selected_member_list(cx: &mut TestAppContex
 
 #[gpui::test]
 fn disconnecting_a_private_peer_refreshes_only_its_member_avatar(cx: &mut TestAppContext) {
+    disconnect_private_peer("", cx);
+}
+
+#[gpui::test]
+fn disconnecting_also_draws_the_other_channels_disconnect_line(cx: &mut TestAppContext) {
+    disconnect_private_peer("#a", cx);
+}
+
+fn disconnect_private_peer(channels: &str, cx: &mut TestAppContext) {
     use cayenchat_irc_core::Event;
 
     crate::support::install_test_globals(cx);
-    let mut settings = crate::settings_with_channels("#a");
+    let mut settings = crate::settings_with_channels(channels);
     settings.servers[0].user_avatars = true;
     let (chat, cx) = cx.add_window_view(|window, cx| {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
@@ -759,18 +768,22 @@ fn disconnecting_a_private_peer_refreshes_only_its_member_avatar(cx: &mut TestAp
         );
     });
     cx.run_until_parked();
+    // A DM alone has no other log to update. With #a, the disconnect
+    // appends one activity line there even if the host does not redraw.
+    let other = usize::from(!channels.is_empty());
     assert_eq!(
         chat.read_with(cx, crate::ChatWindow::pane_renders),
-        before + 1
+        before + 1 + other
     );
-    assert_eq!(
-        chat.read_with(cx, |chat, cx| (
-            chat.channel_log.read(cx).renders,
-            chat.combined_log.read(cx).renders,
-        )),
-        logs_before,
-        "disconnect preserves both log images"
-    );
+    chat.read_with(cx, |chat, cx| {
+        assert_eq!(chat.channel_log.read(cx).renders, logs_before.0);
+        let combined = chat.combined_log.read(cx);
+        assert_eq!(combined.renders, logs_before.1 + other);
+        assert_eq!(combined.rows.len(), other);
+        if let Some(id) = chat.state.read(cx).channel_id(NetworkId(1), "#a") {
+            assert_eq!(combined.rows, [super::CombinedRow::Line(id, 0)]);
+        }
+    });
 }
 
 use gpui::{Context, IntoElement, Window, div, prelude::*, px};
@@ -2577,7 +2590,7 @@ fn the_combined_log_orders_late_history_by_its_time(cx: &mut TestAppContext) {
         settings.language = cayenchat_storage::Language::English;
         let (chat, cx) =
             cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
-        chat.update(cx, |chat, cx| {
+        let wanted = chat.update(cx, |chat, cx| {
             let mut events = vec![Event::Connection(
                 cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "alice".into(),
@@ -2678,7 +2691,10 @@ fn the_combined_log_orders_late_history_by_its_time(cx: &mut TestAppContext) {
                 })
                 .collect();
             assert_eq!(newest, wanted[5..]);
-            chat.sync_log_lists(cx);
+            wanted
+        });
+        cx.run_until_parked();
+        chat.read_with(cx, |chat, cx| {
             let shown: Vec<_> = chat
                 .combined_log
                 .read(cx)
@@ -2733,8 +2749,11 @@ fn history_inserted_later_reaches_the_combined_log(cx: &mut TestAppContext) {
         chat.state
             .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(a));
-        chat.sync_log_lists(cx);
-        let before = chat.combined_log.read(cx).rows.len();
+    });
+    cx.run_until_parked();
+    let len = |chat: &ChatWindow, cx: &gpui::App| chat.combined_log.read(cx).rows.len();
+    let before = chat.read_with(cx, len);
+    chat.update(cx, |chat, cx| {
         // The history is appended with an ordinary sequence; the combined
         // log must be rebuilt.
         let sequence = chat.state.read(cx).last_message_sequence();
@@ -2758,9 +2777,9 @@ fn history_inserted_later_reaches_the_combined_log(cx: &mut TestAppContext) {
             cx,
         );
         assert_eq!(chat.state.read(cx).last_message_sequence(), sequence + 1);
-        chat.sync_log_lists(cx);
-        assert_eq!(chat.combined_log.read(cx).rows.len(), before + 1);
     });
+    cx.run_until_parked();
+    assert_eq!(chat.read_with(cx, len), before + 1);
 }
 
 #[gpui::test]

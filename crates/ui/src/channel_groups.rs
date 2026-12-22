@@ -58,7 +58,7 @@ impl ChatWindow {
                     .collect(),
             })
             .collect();
-        self.state.update(cx, |state, _| state.set_groups(specs));
+        self.state.as_mut(cx).set_groups(specs);
     }
 
     /// Saves the channel order of `network` (when it changed) and the groups.
@@ -160,17 +160,20 @@ impl ChatWindow {
 
     /// Folds (or opens) every server and group heading, saving once (#943).
     pub(crate) fn set_all_headings_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
-        let mut changed = false;
-        let groups: Vec<GroupId> = self.state.read(cx).groups().iter().map(|g| g.id).collect();
-        for id in groups {
-            // The layout is saved once below, not for each effect.
-            changed |= !self
-                .state
-                .update(cx, |state, _| {
-                    state.dispatch(Command::SetGroupCollapsed { id, collapsed })
-                })
-                .is_empty();
-        }
+        let mut changed = self.state.update(cx, |state, cx| {
+            let groups: Vec<GroupId> = state.groups().iter().map(|g| g.id).collect();
+            let mut changed = false;
+            for id in groups {
+                // Save the layout once below, not for each effect.
+                changed |= !state
+                    .dispatch(Command::SetGroupCollapsed { id, collapsed })
+                    .is_empty();
+            }
+            if changed {
+                cx.notify();
+            }
+            changed
+        });
         let profiles: Vec<String> = self
             .sessions
             .values()

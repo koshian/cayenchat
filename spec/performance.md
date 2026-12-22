@@ -53,7 +53,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | WHOIS collection capped (32 pending nicknames, 512 items each, 256 KiB total channel-entry bytes and 256 KiB total extra-line bytes); rosters cached only for joined channels | `irc-core` `MAX_PENDING_WHOIS`, `MAX_WHOIS_ITEMS`, `MAX_WHOIS_CHANNEL_BYTES`, `MAX_WHOIS_EXTRA_BYTES` | Same. |
 | Virtualized panes: both logs, member list and channel tree use GPUI `list`/`uniform_list` with 400 px overdraw | `ui-common::log_list` | Only rows near the viewport are laid out. |
 | `LogList::sync` splices only rows whose sequences appeared or disappeared | `ui-common::log_list` | Measured row heights and scroll position survive appends, trims and channel switches. |
-| The four panes are separate views drawn with `AnyView::cached`; the member list observes app state and the window routes log and tree updates | `ui` `ChatWindow::notify_changed_panes`, `log_view`, `member_list`, `tree_view` | A keystroke redraws only the window shell and the draft; a GPUI test (`typing_reuses_panes_and_new_messages_redraw_them`) asserts it. The logs own their selection, hover, emphasis and scroll state, and a change of it redraws that log alone. The member list compares its view's roster inputs once per state notification, so line-only changes leave it cached. |
+| The four panes are separate views drawn with `AnyView::cached`; the member list and combined log observe app state and the window routes channel log and tree updates | `ui` `ChatWindow::notify_changed_panes`, `log_view`, `member_list`, `tree_view` | A keystroke redraws only the window shell and the draft; a GPUI test (`typing_reuses_panes_and_new_messages_redraw_them`) asserts it. The logs own their selection, hover, emphasis and scroll state, and a change of it redraws that log alone. The member list compares its view's roster inputs once per state notification, so line-only changes leave it cached. |
 | Message times stored as minutes (`TimeOfDay`); a retained `Message` is 64 bytes plus its sender and text | `model` | Smaller logs, one fewer allocation per line. |
 | Member changes are sent as deltas (the whole list only at the end of NAMES); a QUIT or NICK touches only the channels that listed the user; a delta is placed by binary search in the sorted list; roster sort keys computed once per member; IRC channel lookup uses the exact JOIN spelling or a folded-name index (an ambiguous fold resolves to nothing) | `irc-core` `MemberTable` and `PresenceIndex`, `sorted_members` | Large channels and late CASEMAPPING changes. |
 | Linux: bounded per-word shaping cache (swept every 128 lines, entries unused for four sweeps dropped). **Not applied since GPUI 0.3.12 (D094):** the cache key lacks the text direction | `vendor/gpui` (0.2.2 reference), see `PATCHES.md` | A channel switch does not reshape every newly visible line from scratch (issue #5). |
@@ -176,6 +176,28 @@ Typing is 3.5% higher and typing after is 3.8% lower; p95 medians are 288 / 296
 and 354 / 307 µs respectively. These differences are within the observed
 run-to-run spread. The edit path adds no pane redraw: the existing
 `typing_reuses_panes_and_new_messages_redraw_them` test still passes.
+
+## Combined log observation (#1843, 2026-12-22)
+
+Headless release test on the same Linux host as the member list below.
+Compared f16549f3 and 759cf8d5 with the same fixture (including the user's
+own URL when avatars are on). Each pair ran on CPU 6 in alternating order.
+All 16 pairs per mode are included. Each cell shows the median across pairs
+of the percentage change in run medians. Positive values mean slower.
+
+| Avatars | typing | channel_switch | select_same | event_batch_256 | roster_2000 | roster_burst_32 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| off | +1.5% | −6.6% | +2.3% | −1.0% | −2.6% | −3.5% |
+| on  | +1.4% | −6.1% | −3.1% | +7.6% | +4.9% | +1.5% |
+
+Shared vCPU load varied substantially. With avatars the mixed batch was
+slower in 11 of 16 pairs, with run medians spanning 1697–3849 µs before
+and 1716–7570 µs after. Recheck on an idle machine before attributing a
+change to the observer. Typing was slower in eight pairs in each mode.
+In eight additional pairs with avatars after the local builds finished,
+the mixed batch was slower in four pairs and the median paired change was
+−1.6%. The earlier slowdown did not reproduce consistently.
+The pane tests check redraws and contents independently of timing.
 
 ## Member list observation (#1843, 2026-12-22)
 

@@ -513,9 +513,9 @@ impl ChatWindow {
                         ("error", &secrets::error_text(&self.i18n, &error)),
                     ],
                 );
-                self.state.update(cx, |state, _| {
-                    state.append_server_message(network, text.clone())
-                });
+                self.state
+                    .as_mut(cx)
+                    .append_server_message(network, text.clone());
                 self.raise_error(Some(network), text, crate::notices::Origin::User, cx);
             }
         }
