@@ -63,10 +63,12 @@ impl Handle {
     }
 
     fn lines(&self) -> &[Message] {
-        self.client
+        let lines = self
+            .client
             .selected()
             .and_then(|id| self.client.chat().lines(id))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        &lines[lines.len().saturating_sub(100)..]
     }
 }
 
