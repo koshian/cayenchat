@@ -23,6 +23,7 @@ pub struct ConversationTree {
     chat: std::rc::Weak<ChatState>,
     selected: Option<ConversationId>,
     scope: String,
+    muted: gpui::Rgba,
     highlight: gpui::Rgba,
     tree: LogList<TreeKey>,
     select: SelectChannel,
@@ -48,6 +49,7 @@ impl ConversationTree {
                 source.chat = Rc::downgrade(&data.chat);
                 source.scope.clone_from(&data.scope);
                 source.selected = data.selected;
+                source.muted = data.muted;
                 source.highlight = data.highlight;
             });
             return source.clone();
@@ -58,6 +60,7 @@ impl ConversationTree {
                 chat: Rc::downgrade(&data.chat),
                 scope: data.scope.clone(),
                 selected: data.selected,
+                muted: data.muted,
                 highlight: data.highlight,
                 tree: LogList::new_top(),
                 select: Rc::new(move |id, scope, cx| {
@@ -106,7 +109,7 @@ impl tree::TreeSource for ConversationTree {
                 Some(tree::Item::Server {
                     id,
                     label: info.network_name().to_owned().into(),
-                    status: None,
+                    status: Some((info.status_text(), self.muted)),
                 })
             }
             TreeKey::Channel(id) => {
@@ -150,6 +153,9 @@ impl MemberSource for ChatSelection {
     fn id(&self) -> gpui::ElementId {
         let id = self.selected.map_or(0, |id| id.0);
         SharedString::from(format!("members-{}-{id}", self.scope)).into()
+    }
+    fn heading(&self) -> Option<(&'static str, gpui::Rgba)> {
+        Some(("Members", self.muted))
     }
     fn participants<'a>(&'a self, _: &'a gpui::App) -> Participants<'a> {
         self.members()

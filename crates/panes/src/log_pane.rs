@@ -46,7 +46,8 @@ pub fn sync_messages(log: &mut LogList, lines: &[Message], status: bool, shapes:
 }
 
 /// Pass a previous state only for the same conversation in the same ID
-/// space. A new selection or newly available details start at the top.
+/// space. A new selection or newly available details start at the newest line,
+/// as the desktop opens a log.
 pub fn sync_snapshot(
     log: &mut LogList,
     previous: Option<&ChatState>,
@@ -62,7 +63,6 @@ pub fn sync_snapshot(
             !drawn_alike(&before[i], &lines[j])
         });
     } else {
-        // At the newest line, as the desktop opens a log.
         *log = LogList::new();
         sync_messages(log, lines, false, &[]);
     }

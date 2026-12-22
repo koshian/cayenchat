@@ -455,7 +455,11 @@ conversation's log (with its server, status and topic) over an input pane and
 the combined log on the left, and the member list over the channel tree on
 the right. It starts each log at its newest line, and takes the desktop's
 default light or dark colors (`panes::palette`, which the desktop theme also
-falls back to) by the browser's color scheme. It is
+falls back to) by the browser's color scheme. It
+differs from the desktop where the plain shared sources write as text what the
+desktop shows elsewhere: each server's status under its name (an icon on the
+desktop) and the member count above the member list (in the desktop's window
+title). Neither is dropped to look closer to the desktop. It is
 read-only: the input pane only says that nothing can be sent.
 
 The browser's combined log (`panes::log_pane::BoundedCombined`) merges the
@@ -533,7 +537,7 @@ browser supplies `BoundedLog` with the same selected ID and shared chat
 values as the roster. It does not construct the list or draw individual rows.
 The pane uses `ui-common::log_list::LogList` to reconcile rows by sequence
 and keep their measured heights. A new browser log starts
-at the top. `sync_snapshot` on resync and `sync_changes` on changes follow the
+at its newest line. `sync_snapshot` on resync and `sync_changes` on changes follow the
 end if it was visible and remeasure corrected lines.
 In the same `id_space` the selected conversation stays selected and the line
 being read is found by its `sequence`, never by its text; if it is gone the

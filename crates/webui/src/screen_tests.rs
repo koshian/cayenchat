@@ -10,7 +10,8 @@ use cayenchat_app::{
 use cayenchat_model::Member;
 use cayenchat_panes::header::ConversationHeader;
 use cayenchat_panes::log::{MessageFormat, MessageLine};
-use cayenchat_panes::tree::{TreeKey, TreeSource};
+use cayenchat_panes::members::MemberSource;
+use cayenchat_panes::tree::{Item as TreeItem, TreeKey, TreeSource};
 use cayenchat_webui_server::{
     Batch, EventFeed, Server, capture, event_channel, poll, snapshot_channel, subscribe,
 };
@@ -529,11 +530,11 @@ fn members_that_were_not_sent_are_not_counted_as_none(cx: &mut TestAppContext) {
             cx.notify();
         });
         cx.run_until_parked();
+        // What the member pane writes above the list.
         chat.read_with(cx, |chat, _| {
-            assert_eq!(
-                chat.screen_selection(&LIGHT).members().heading("Members"),
-                heading
-            )
+            let source = chat.screen_selection(&LIGHT);
+            let (label, _) = source.heading().expect("the pane has a heading");
+            assert_eq!(source.members().heading(label), heading);
         });
     }
 }
@@ -1275,4 +1276,48 @@ fn the_combined_log_shows_the_other_conversations_and_opens_a_line(cx: &mut Test
     );
     update(&chat, cx, &get_snapshot(&mut host));
     assert_eq!(sequences(&chat, cx, BETA), 2);
+}
+
+/// Each server's name and status, as the drawn tree takes them.
+fn server_rows(
+    chat: &gpui::Entity<WebSession>,
+    cx: &mut VisualTestContext,
+) -> Vec<(String, Option<String>)> {
+    let tree = chat.read_with(cx, |chat, _| chat.tree.clone().expect("drawn"));
+    tree.update(cx, |tree, cx| {
+        (0..tree.tree().state.item_count())
+            .filter_map(|index| match tree.item(index, cx)? {
+                TreeItem::Server { label, status, .. } => {
+                    Some((label.into_owned(), status.map(|(text, _)| text.to_owned())))
+                }
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn every_server_keeps_its_status_even_without_conversations(cx: &mut TestAppContext) {
+    let server = |id, channels: &[&str]| NetworkConfig {
+        id: NetworkId(id),
+        name: format!("irc{id}.example"),
+        channels: channels.iter().map(|name| (*name).to_owned()).collect(),
+        name_rule: Default::default(),
+    };
+    let mut host = AppState::with_networks_and_ids(
+        vec![server(7, &["#alpha"]), server(8, &[])],
+        vec![(NetworkId(7), "#alpha".into(), ALPHA)],
+    );
+    host.set_status(NetworkId(7), ConnectionStatus::Online);
+    let body = get_snapshot(&mut host);
+    let (chat, cx) = cx.add_window_view(|_, _| WebSession::from_json(&body));
+    cx.run_until_parked();
+    let statuses: Vec<_> = server_rows(&chat, cx)
+        .into_iter()
+        .map(|(_, status)| status)
+        .collect();
+    assert_eq!(
+        statuses,
+        [Some("Connected".into()), Some("Disconnected".into())]
+    );
 }
