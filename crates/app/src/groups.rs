@@ -391,9 +391,18 @@ impl AppState {
     /// that heading, which the caller already has; a channel moved into a
     /// group counts for the group only.
     pub fn heading_marks(&self, children: &[ConversationId]) -> HeadingMarks {
+        self.heading_marks_in(crate::ViewId::PRIMARY, children)
+    }
+
+    /// A folded heading reflects what the reader of this view has seen.
+    pub fn heading_marks_in(
+        &self,
+        view: crate::ViewId,
+        children: &[ConversationId],
+    ) -> HeadingMarks {
         HeadingMarks {
-            unread: children.iter().any(|c| self.is_unread(*c)),
-            highlighted: children.iter().any(|c| self.is_highlighted(*c)),
+            unread: children.iter().any(|c| self.is_unread_in(view, *c)),
+            highlighted: children.iter().any(|c| self.is_highlighted_in(view, *c)),
         }
     }
 
@@ -872,6 +881,23 @@ mod tests {
         state.mark_highlighted(NetworkId(1), "#a");
         assert_eq!(state.heading_marks(&children(&state)), marks(true, true));
         assert_eq!(state.heading_marks(&[]), marks(false, false));
+    }
+
+    #[test]
+    fn reading_in_one_view_only_clears_that_views_heading_marks() {
+        let mut state = state();
+        let group = mixed(&mut state);
+        let channel = id(&state, 2, "#a");
+        let tree = state.display_tree();
+        let children = tree.children(Parent::Group(group));
+        state.dispatch(crate::Command::SelectServer(NetworkId(3)));
+        let other = state.open_view();
+        state.mark_unread(channel);
+        state.highlight(channel);
+        assert_eq!(state.heading_marks_in(other, children), marks(true, true));
+        state.dispatch_in(other, crate::Command::SelectChannel(channel));
+        assert_eq!(state.heading_marks_in(other, children), marks(false, false));
+        assert_eq!(state.heading_marks(children), marks(true, true));
     }
 
     #[test]
