@@ -577,6 +577,49 @@ fn a_failed_save_holds_the_quit_for_the_user(cx: &mut TestAppContext) {
     assert!(!chat.read_with(cx, |c, _| c.quit_dialog.is_waiting()));
 }
 
+/// The connect dialog's save, refused because the server moved while it
+/// waited for the store (D090), holds the quit like any failed save.
+#[gpui::test]
+fn a_save_refused_for_a_moved_server_holds_the_quit(cx: &mut TestAppContext) {
+    let app = cx.clone();
+    cx.update(|cx| {
+        set_theme(cx);
+        GatedBackend::install(cx);
+    });
+    let (chat, cx) = cx
+        .add_window_view(|window, cx| ChatWindow::with_settings(settings(false), None, window, cx));
+    cx.executor().allow_parking();
+    let profile = settings(false).servers[0].clone();
+    let mut moved = settings(false);
+    moved.servers[0].host = "moved.example".into();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    let job = cayenchat_runtime::connection::PasswordSave::job(
+        &profile,
+        None,
+        Some(Secret::new("typed")),
+        move || {
+            gate.lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("the test lets the save go");
+            Ok(Some(moved.clone()))
+        },
+    );
+    let result = cx.update(|_, cx| Box::pin(crate::secrets::run(cx, job)));
+    app.update(crate::quit_app);
+    cx.run_until_parked();
+    assert!(chat.read_with(cx, |c, _| c.quit_dialog.is_waiting()));
+    release.send(()).unwrap();
+    cx.update(|_, cx| cx.spawn(async move |_| drop(result.await)).detach());
+    let started = std::time::Instant::now();
+    while !chat.read_with(cx, |c, _| c.quit_dialog.shows_trouble()) {
+        assert!(started.elapsed().as_secs() < 20);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+}
+
 /// A note that cannot be written leaves the secret without its record; the
 /// quit is held for the user instead of ending silently.
 #[gpui::test]

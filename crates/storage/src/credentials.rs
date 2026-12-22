@@ -329,13 +329,15 @@ impl CredentialStore {
         wanted: impl Fn() -> bool,
     ) -> Result<(), CredentialError> {
         let _writes = self.lock_writes()?;
+        // A refusal is a failed write too (`write_failures`).
+        let refused = || self.counted(Err(CredentialError::DestinationChanged));
         if !wanted() {
-            return Err(CredentialError::DestinationChanged);
+            return refused();
         }
         self.put(key, value)?;
         if !wanted() {
             self.counted(self.backend.delete(key))?;
-            return Err(CredentialError::DestinationChanged);
+            return refused();
         }
         Ok(())
     }

@@ -827,6 +827,7 @@ mod tests {
         let write = set_secret_for(&store, &typed_for, &key, &new, || saved(&moved));
         assert_eq!(write, refused);
         assert_eq!(stored().as_deref(), Some("for-b"));
+        assert_eq!(store.write_failures(), 1);
         for load in [Ok(None), Err("unreadable".to_owned())] {
             let write = set_secret_for(&store, &typed_for, &key, &new, || load.clone());
             assert_eq!(write, refused);
@@ -834,12 +835,14 @@ mod tests {
         }
         // Moved while the store was writing: nothing is left to send.
         let reads = Cell::new(0);
+        let failures = store.write_failures();
         let write = set_secret_for(&store, &typed_for, &key, &new, || {
             reads.set(reads.get() + 1);
             saved(if reads.get() == 1 { &typed_for } else { &moved })
         });
         assert_eq!(write, refused);
         assert_eq!(stored(), None);
+        assert_eq!(store.write_failures(), failures + 1);
 
         set_secret_for(&store, &typed_for, &key, &new, || saved(&typed_for)).unwrap();
         assert_eq!(stored().as_deref(), Some("for-a"));
@@ -887,11 +890,14 @@ mod tests {
             if reads.get() > 1 {
                 profile.host = "b.example".into();
                 let (theirs, key, done) = (theirs.clone(), key.clone(), done.clone());
+                let (started, starting) = mpsc::channel();
                 other.set(Some(std::thread::spawn(move || {
+                    started.send(()).unwrap();
                     theirs.set(&key, &Secret::new("for-b")).unwrap();
                     let _ = done.send(());
                 })));
                 // It has to wait until we are done.
+                starting.recv().unwrap();
                 assert!(finished.recv_timeout(Duration::from_millis(200)).is_err());
             }
             let mut settings = Settings::default();
