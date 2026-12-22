@@ -20,13 +20,12 @@ class Terminal
     STDIN.raw do
       print "\e[?1049h\e[?7l\e[?2004h"
       draw
+      status = 0
       loop do
-        input = IO.select([STDIN], nil, nil, 0)
-        # A draft stays with its conversation when a JOIN is confirmed.
-        C.cc_hold_selection(@h) unless @draft.empty?
-        status = C.check(@h, C.cc_poll(@h, input ? 0 : 40))
-        @note = C.cc_result(@h) if status == 2 && !@overflow
-        changed = status.positive?
+        # Wait on the keyboard and read it before polling, so a key typed on
+        # this screen is handled before a confirmed JOIN can move it.
+        input = IO.select([STDIN], nil, nil, status.positive? ? 0 : 0.04)
+        changed = false
         # Drain a burst of input without delaying the next network poll.
         128.times do
           break unless input
@@ -35,6 +34,9 @@ class Terminal
           changed = key(char.scrub) || changed
           input = IO.select([STDIN], nil, nil, 0)
         end
+        status = C.check(@h, C.cc_poll(@h, 0))
+        @note = C.cc_result(@h) if status == 2 && !@overflow
+        changed ||= status.positive?
         draw if changed || @size != STDOUT.winsize
       end
     ensure
@@ -49,6 +51,10 @@ class Terminal
   end
 
   def key(char)
+    # Someone at the keyboard keeps their conversation: any key gives up a
+    # pending JOIN's move, so a draft or paste never changes destination.
+    # Enter on /join reserves afresh when it submits below.
+    C.cc_hold_selection(@h)
     if char == "\e"
       @escape = +""
       return false

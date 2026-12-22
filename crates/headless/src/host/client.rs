@@ -137,8 +137,9 @@ impl Client {
         self.refresh()
     }
 
-    /// Keep the current selection when a pending JOIN is confirmed. The
-    /// editor calls this while it holds a draft, which belongs here.
+    /// Keep the current selection when a pending JOIN is confirmed. An
+    /// editor calls this on input, before it next polls, so a draft keeps
+    /// its destination.
     pub fn hold_selection(&mut self) {
         for &network in self.host.sessions.keys() {
             self.host

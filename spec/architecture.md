@@ -231,8 +231,9 @@ only for queued names and cancels unsent names only for that request.
 The editor records successful submissions against the original peer.
 The desktop reads keys asynchronously and offers a prompt on 475.
 The terminal can only reuse keys loaded at connection time.
-The terminal has one draft, so it gives up the pending selection while
-that draft is not empty: the draft's destination and masking stay.
+The terminal has one draft, so any key gives up the pending selection,
+and it reads keys before each network poll: the destination and masking
+of a draft or paste stay.
 A host composing a `/join` for a chosen network, such as the desktop's
 join dialog, sends it with `send::join_command`.
 

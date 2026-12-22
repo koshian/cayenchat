@@ -49,9 +49,9 @@ an empty in-memory credential store. See the
 | Ctrl+D / Ctrl+C | Send QUIT, flush logs and restore the terminal. |
 
 The terminal selects `#room` when the server confirms `/join #room`, or
-immediately if already joined. Switching conversations or starting a
-draft while waiting keeps your selection, so the draft is not sent to
-`#room`. The terminal can reuse
+immediately if already joined. Pressing any key while waiting keeps your
+selection, so a draft or paste is not sent to `#room`; use Tab to move
+there. The terminal can reuse
 only channel keys loaded at startup for auto-join channels. It cannot
 look up additional keys or save a new key from the terminal.
 
@@ -114,8 +114,9 @@ ABI can change with the source. Build both from the same revision.
   for this instance. `cc_name` and `cc_network` take an ID. `cc_flags` bits
   1, 2 and 4 are unread, highlighted and active. Selection and unread marks
   come from the client's own view. Use `cc_select` or `cc_next_unread`.
-  A confirmed JOIN can also move the selection during `cc_poll`. While
-  editing, call `cc_hold_selection` before polling to prevent that.
+  A confirmed JOIN can also move the selection during `cc_poll`. On input,
+  call `cc_hold_selection` before the next poll to prevent that, and
+  handle pending input before polling.
 - `cc_member(index)`, `cc_line_count` and `cc_line(index, sender)` read the
   selection, with zero-based indexes. Read the sender with true and the
   body with false. Read each frame before the next poll or selection change.

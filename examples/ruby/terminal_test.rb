@@ -63,22 +63,43 @@ Timeout.timeout(25) do
         screen_until(out, "Test/NickServ")
         input.write("\t")
         screen_until(out, "[Test/NickServ")
-        input.write("/join #public\r")
-        raise "missing JOIN" unless peer.each_line.find { |line| line.start_with?("JOIN #public") }
-        # Every NickServ draft is hidden: wait for a frame drawn after the
-        # command left the editor before looking for the next draft.
-        peer.write(":NickServ!s@host PRIVMSG me :command sent\r\n")
-        screen_until(out, "command sent")
+        join = lambda do |channel|
+          input.write("/join #{channel}\r")
+          raise "missing JOIN" unless peer.each_line.find { |line| line.start_with?("JOIN #{channel}") }
+          # Wait until the terminal has drawn past the command and is idle.
+          peer.write(":NickServ!s@host PRIVMSG me :sent #{channel}\r\n")
+          screen_until(out, "sent #{channel}")
+        end
+        confirm = lambda do |channel|
+          peer.write(":me!me@host JOIN #{channel}\r\n")
+          screen_until(out, "Test/#{channel}")
+        end
+        # The confirmation follows the first keys at once, while the terminal
+        # may still be waiting for the network.
+        join.call("#public")
         input.write("IDENTIFY dummy-example")
-        screen_until(out, "> [hidden]")
-        peer.write(":me!me@host JOIN #public\r\n")
-        joined = screen_until(out, "Test/#public")
+        sleep 0.005
+        joined = confirm.call("#public")
+        joined << screen_until(out, "> [hidden]") unless joined.include?("> [hidden]".b)
         raise "secret shown" if joined.include?("dummy-example".b)
         input.write("\r")
         secret = peer.each_line.find { |line| line.start_with?("PRIVMSG ") }
         raise "draft moved: #{secret.inspect}" unless secret&.chomp == "PRIVMSG NickServ :IDENTIFY dummy-example"
         input.write("\u0010")
         screen_until(out, "> /join #public")
+        input.write("\u0015")
+        # A paste has started but its text has not arrived yet.
+        join.call("#pasted")
+        input.write("\e[200~")
+        screen_until(out, "Paste: Enter sends")
+        confirm.call("#pasted")
+        input.write("IDENTIFY dummy-example\e[201~")
+        pasted = screen_until(out, "> [hidden]")
+        raise "pasted secret shown" if pasted.include?("dummy-example".b)
+        input.write("\r")
+        screen_until(out, "Refusing to paste")
+        input.write("\u0015\u0010")
+        screen_until(out, "> /join #pasted")
         input.write("\u0015")
         input.write("\u0004")
         raise "missing QUIT" unless peer.each_line.any? { |line| line.start_with?("QUIT") }
