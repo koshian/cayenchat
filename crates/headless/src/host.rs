@@ -354,6 +354,10 @@ impl Host {
         match after {
             Some(AfterEnd::Retry(retry)) => self.run_lifecycle(network, retry),
             Some(AfterEnd::Refused | AfterEnd::PasswordRefused(_)) => {
+                // Nobody here to ask, so the sent passwords are not needed.
+                if let Some(session) = self.sessions.get_mut(&network) {
+                    session.sent_secrets = (None, None);
+                }
                 self.report_server(
                     network,
                     "refused by the server; not retrying. Fix the settings and restart.",
@@ -584,6 +588,7 @@ impl events::ChannelContext for Words<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cayenchat_irc_core::{ConnectionRefusal, SaslCredentials, SaslMechanism};
     use cayenchat_storage::ServerProfile;
 
     #[tokio::test]
@@ -628,5 +633,52 @@ mod tests {
             .filter(|message| message.text.starts_with("Reconnecting in"))
             .count();
         assert_eq!(retries, 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_password_drops_the_sent_ones_and_is_not_retried() {
+        for refusal in [
+            ConnectionRefusal::ServerPassword,
+            ConnectionRefusal::SaslFailed,
+        ] {
+            let mut settings = Settings::default();
+            settings.servers.push(ServerProfile {
+                id: "test".into(),
+                host: "127.0.0.1".into(),
+                // Nothing answers here.
+                port: 9,
+                nickname: "me".into(),
+                username: "me".into(),
+                ..ServerProfile::default()
+            });
+            let mut config = ConnectionConfig {
+                port: 9,
+                ..ConnectionConfig::tls("127.0.0.1".into(), "me".into(), Vec::new())
+            };
+            config.server_password = Some("server".into());
+            config.sasl = Some(SaslCredentials {
+                mechanism: SaslMechanism::Plain,
+                username: "me".into(),
+                password: "sasl".into(),
+            });
+            let (messages, _inbox) = mpsc::channel(64);
+            let mut host = Host::new(settings, messages);
+            let network = NetworkId(1);
+            host.configs.insert(network, config);
+            host.connect(network, true);
+            let session = &host.sessions[&network];
+            assert!(session.sent_secrets.0.is_some() && session.sent_secrets.1.is_some());
+
+            host.handle(Message::Irc {
+                network,
+                generation: session.lifecycle.generation(),
+                events: vec![Event::Connection(ConnectionEvent::Refused(refusal))],
+                closed: false,
+            });
+
+            let session = &host.sessions[&network];
+            assert!(session.sent_secrets.0.is_none() && session.sent_secrets.1.is_none());
+            assert!(!session.lifecycle.retry_pending());
+        }
     }
 }
