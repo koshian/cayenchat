@@ -177,6 +177,21 @@ and 354 / 307 µs respectively. These differences are within the observed
 run-to-run spread. The edit path adds no pane redraw: the existing
 `typing_reuses_panes_and_new_messages_redraw_them` test still passes.
 
+## Channel log synchronization (#1843, 2026-12-22)
+
+Compared 36cd64b9 and ec94c2c7 in 12 alternating release pairs per mode
+on the same shared CPU as the tree below. Median paired change in run medians:
+
+| Avatars | typing | channel_switch | select_same | event_batch_256 | roster_2000 | roster_burst_32 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| off | −6.0% | −8.6% | −1.6% | −3.6% | −10.3% | −3.6% |
+| on  | −3.4% | −3.0% | −1.9% | −0.2% | −0.3% | −0.6% |
+
+Typing and switching were each faster in eight pairs in each mode. The host
+no longer walks the log's sequence numbers on every keystroke. The first
+six pairs overlapped other local work. Timing alone cannot isolate this
+change from shared CPU load.
+
 ## Channel tree observation (#1843, 2026-12-22)
 
 The folded-tree test counts one projection per tree across a selection
