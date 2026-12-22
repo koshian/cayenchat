@@ -144,7 +144,7 @@ use cayenchat_runtime::connection::{
 };
 use cayenchat_runtime::host::{startup_profiles, superseded_rosters};
 use cayenchat_runtime::mentions::notification_rules;
-use cayenchat_runtime::send::{self, join_command_channels};
+use cayenchat_runtime::send;
 use cayenchat_runtime::session::AfterEnd;
 use cayenchat_runtime::start::{self, Start};
 use cayenchat_runtime::{charset_command, help_command, input_history};
@@ -3942,14 +3942,6 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// Remembers the channels of a `/join` command just sent, so a refusal of
-    /// one that has no conversation yet can still be shown. Bounded.
-    fn note_join_request(&mut self, network: NetworkId, command: &str, cx: &mut App) {
-        for channel in join_command_channels(command) {
-            self.note_join(network, channel, false, cx);
-        }
-    }
-
     fn join_channel(
         &mut self,
         network: NetworkId,
@@ -4343,6 +4335,9 @@ impl ChatWindow {
         let plain_join = matches!(kind, MemberPromptKind::Join)
             .then(|| send::plain_join_channels(&format!("/join {}", value.trim())))
             .flatten();
+        let join_line = format!("/join {}", value.trim());
+        // An explicitly keyed JOIN's channels, once it is sent.
+        let mut keyed_joins = Vec::new();
         let result = if let Some(channels) = &plain_join {
             self.join_channels(network, channels, cx)
         } else {
@@ -4363,9 +4358,12 @@ impl ChatWindow {
                     MemberPromptKind::Join if value.trim().is_empty() => {
                         Err(self.i18n.text(Key::ChannelJoinRequired))
                     }
-                    MemberPromptKind::Join => {
-                        connection.send_command(&format!("/join {}", value.trim()), None)
-                    }
+                    MemberPromptKind::Join => self
+                        .state
+                        .update(cx, |state, _| {
+                            send::join_command(state, network, connection, &join_line)
+                        })
+                        .map(|joins| keyed_joins = joins),
                     MemberPromptKind::Nick if value.trim().is_empty() => {
                         Err(self.i18n.text(Key::NicknameChangeRequired))
                     }
@@ -4388,13 +4386,11 @@ impl ChatWindow {
         };
         match result {
             Ok(()) => {
-                if let Some(prompt) = self
-                    .member_prompt
-                    .take()
-                    .filter(|prompt| matches!(prompt.kind, MemberPromptKind::Join))
-                    && plain_join.is_none()
-                {
-                    self.note_join_request(prompt.network, &format!("/join {}", value.trim()), cx);
+                self.member_prompt = None;
+                if let Some(session) = self.sessions.get_mut(&network) {
+                    for channel in keyed_joins {
+                        session.track_key_join(channel_keys::KeyJoin::untyped(channel, false));
+                    }
                 }
                 self.prompt_feedback = None;
                 window.focus(

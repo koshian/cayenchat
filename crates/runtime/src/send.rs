@@ -205,16 +205,38 @@ pub fn typed<'a, 't>(
     if let Some(replies) = replies {
         replies.note(network, [text], Instant::now());
     }
-    let joins = join_command_channels(text);
-    for channel in &joins {
-        state.expect_join(network, channel);
-    }
+    let joins = expect_command_joins(state, network, text);
     let selection = reserve_joins(state, view, ids, network, joins.iter().copied());
     Ok(Outcome::Sent {
         network,
         joins,
         select: selection.select,
     })
+}
+
+/// Send a `/join` a host composed for a network it chose, such as a dialog's
+/// channel and key. Returns its channels, whose refusals are now tracked; the
+/// selection is not moved.
+pub fn join_command<'t>(
+    state: &mut AppState,
+    network: NetworkId,
+    connection: &Connection,
+    command: &'t str,
+) -> Result<Vec<&'t str>, String> {
+    connection.send_command(command, None)?;
+    Ok(expect_command_joins(state, network, command))
+}
+
+fn expect_command_joins<'t>(
+    state: &mut AppState,
+    network: NetworkId,
+    command: &'t str,
+) -> Vec<&'t str> {
+    let joins = join_command_channels(command);
+    for channel in &joins {
+        state.expect_join(network, channel);
+    }
+    joins
 }
 
 /// Send to the conversation captured when the paste began, even when the

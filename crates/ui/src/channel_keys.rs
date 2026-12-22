@@ -308,24 +308,6 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// Remembers a JOIN just sent: a refusal of a channel with no conversation
-    /// yet can be shown, and a 475 for it asks for the key. `stale` says a
-    /// saved key was sent.
-    pub(crate) fn note_join(
-        &mut self,
-        network: NetworkId,
-        channel: &str,
-        stale: bool,
-        cx: &mut App,
-    ) {
-        let Some(session) = self.sessions.get_mut(&network) else {
-            return;
-        };
-        self.state
-            .update(cx, |state, _| state.expect_join(network, channel));
-        session.track_key_join(KeyJoin::untyped(channel, stale));
-    }
-
     /// A new connection registered: its auto-join JOINs (with the saved keys
     /// it was configured with) are about to be answered.
     pub(crate) fn start_key_tracking(&mut self, network: NetworkId, cx: &mut Context<Self>) {
