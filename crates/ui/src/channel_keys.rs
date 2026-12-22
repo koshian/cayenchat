@@ -58,6 +58,11 @@ pub(super) struct JoinRead {
     pub(super) request_id: Option<u64>,
 }
 
+pub(super) struct PendingJoinRead {
+    pub(super) request: JoinRead,
+    pub(super) keyed: Vec<(String, Option<Secret>)>,
+}
+
 /// The dialog asking for the key of one channel on one server.
 pub struct KeyPrompt {
     pub network: NetworkId,
@@ -273,6 +278,26 @@ impl ChatWindow {
                 self.cancel_join_request(network, request_id, cx);
                 return;
             };
+            if session.profile_id != profile || session.lifecycle.generation() != generation {
+                self.cancel_join_request(network, request_id, cx);
+                return;
+            }
+            if session.channel_key_writes_pending > 0 {
+                self.pending_join_reads
+                    .entry(network)
+                    .or_default()
+                    .push(PendingJoinRead {
+                        request: JoinRead {
+                            profile,
+                            generation,
+                            revision,
+                            channels,
+                            request_id,
+                        },
+                        keyed,
+                    });
+                return;
+            }
             let channels = channels
                 .into_iter()
                 .map(|(channel, _)| {
@@ -296,20 +321,27 @@ impl ChatWindow {
             );
             return;
         }
+        let rule = self.state.read(cx).name_rule(network);
+        let mut sent = Vec::new();
         for (index, (channel, saved)) in keyed.iter().enumerate() {
-            let sent = self
+            let result = self
                 .registered_connection(network, cx)
                 .and_then(|connection| {
                     connection.join_channel(channel, saved.as_ref().map(Secret::expose))
                 });
-            match sent {
-                Ok(()) => self.note_join(network, channel, saved.is_some(), cx),
+            match result {
+                Ok(()) => {
+                    sent.push(channel.as_str());
+                    self.note_join(network, channel, saved.is_some(), cx)
+                }
                 Err(error) => {
                     if let Some(request_id) = request_id {
                         for (unsent, _) in &keyed[index..] {
-                            self.state.update(cx, |state, _| {
-                                state.cancel_join_channel(network, request_id, unsent);
-                            });
+                            if !sent.iter().any(|sent| rule.same(sent, unsent)) {
+                                self.state.update(cx, |state, _| {
+                                    state.cancel_join_channel(network, request_id, unsent);
+                                });
+                            }
                         }
                     }
                     self.raise_error(Some(network), error, crate::notices::Origin::User, cx);
@@ -378,8 +410,13 @@ impl ChatWindow {
     }
 
     /// The connection ended: its JOINs will never be answered.
-    pub(crate) fn end_key_tracking(&mut self, network: NetworkId) {
+    pub(crate) fn end_key_tracking(&mut self, network: NetworkId, cx: &mut Context<Self>) {
         self.key_prompts.retain(|prompt| prompt.network != network);
+        if let Some(requests) = self.pending_join_reads.remove(&network) {
+            for pending in requests {
+                self.cancel_join_request(network, pending.request.request_id, cx);
+            }
+        }
         if let Some(session) = self.sessions.get_mut(&network) {
             session.key_joins.clear();
         }
@@ -563,6 +600,7 @@ impl ChatWindow {
             })
             .detach();
         }
+        self.resume_pending_join_reads(network, cx);
         if !current {
             cx.notify();
             return;
@@ -597,6 +635,60 @@ impl ChatWindow {
             }
         }
         cx.notify();
+    }
+
+    /// A stale read waits here until the serialized credential writes finish.
+    /// Then it reads once against the final store state, or is dropped if its
+    /// connection ended while waiting.
+    fn resume_pending_join_reads(&mut self, network: NetworkId, cx: &mut Context<Self>) {
+        if self
+            .sessions
+            .get(&network)
+            .is_some_and(|session| session.channel_key_writes_pending > 0)
+        {
+            return;
+        }
+        let Some(requests) = self.pending_join_reads.remove(&network) else {
+            return;
+        };
+        for pending in requests {
+            let request = pending.request;
+            let current = self.sessions.get(&network).is_some_and(|session| {
+                session.profile_id == request.profile
+                    && session.lifecycle.generation() == request.generation
+            });
+            if !current {
+                self.cancel_join_request(network, request.request_id, cx);
+                continue;
+            }
+            if self.sessions[&network].channel_key_revision == request.revision {
+                self.send_joins(network, request, pending.keyed, cx);
+                continue;
+            }
+            let revision = self.sessions[&network].channel_key_revision;
+            let channels = request
+                .channels
+                .into_iter()
+                .map(|(channel, _)| {
+                    let noted = self
+                        .saved
+                        .profile(&request.profile)
+                        .is_some_and(|saved| saved.channel_key_noted(&channel));
+                    (channel, noted)
+                })
+                .collect();
+            self.spawn_join_read(
+                network,
+                JoinRead {
+                    profile: request.profile,
+                    generation: request.generation,
+                    revision,
+                    channels,
+                    request_id: request.request_id,
+                },
+                cx,
+            );
+        }
     }
 
     /// Gives the running connection's configuration the saved keys of its

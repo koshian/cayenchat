@@ -384,6 +384,19 @@ pub fn store(cx: &App) -> CredentialStore {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn install_stopped_worker(cx: &mut App) {
+    let (queue, jobs) = mpsc::channel::<Job>();
+    drop(jobs);
+    let current = store(cx);
+    cx.set_global(Worker {
+        queue,
+        current: Arc::new(Mutex::new(current)),
+        outstanding: Default::default(),
+        failed: Arc::new(AtomicBool::new(false)),
+    });
+}
+
 /// Opens `kind` to switch to it. While the installed store is in memory
 /// (tests), the new one is in memory too, so a switch reaches neither the
 /// operating system nor the disk.
