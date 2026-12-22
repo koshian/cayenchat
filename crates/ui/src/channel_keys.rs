@@ -318,9 +318,6 @@ impl ChatWindow {
                 self.cancel_join_request(network, pending.request.request_id, cx);
             }
         }
-        if let Some(session) = self.sessions.get_mut(&network) {
-            session.key_joins.clear();
-        }
     }
 
     fn key_prompt_index(&self, network: NetworkId, channel: &str, cx: &App) -> Option<usize> {

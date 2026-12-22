@@ -678,7 +678,11 @@ fn a_dialog_does_not_survive_the_connection(cx: &mut TestAppContext) {
         event(chat, registered(), cx);
         event(chat, refused("#secret", true), cx);
         assert_eq!(chat.key_prompts.len(), 1);
-        chat.end_key_tracking(NET, cx);
+        event(
+            chat,
+            Event::Connection(cayenchat_irc_core::ConnectionEvent::Closed("bye".into())),
+            cx,
+        );
         assert!(chat.key_prompts.is_empty());
         assert!(chat.sessions[&NET].key_joins.is_empty());
         // The late answer of the old connection asks for nothing.

@@ -275,7 +275,9 @@ questions. Answer the original request with `answer_channel_key` and
 a secret or dismiss it with `None`. The retry uses the originally sent
 name, regardless of the server's spelling or the current selection.
 It does not save the key, put it in history or request a view change.
-Disconnect invalidates both kinds of requests. The Ruby example uses
+Disconnect invalidates both kinds of requests. Session cleanup also
+forgets unanswered JOINs before the next connection can receive a 475,
+even one sent before registration (D052). The Ruby example uses
 the underscore fallback for the dialog setting and reports JOIN errors.
 
 Both interactive hosts use `runtime::send::typed` to reserve the view's
