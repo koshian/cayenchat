@@ -212,6 +212,9 @@ Shared vCPU load varied substantially. With avatars the mixed batch was
 slower in 11 of 16 pairs, with run medians spanning 1697–3849 µs before
 and 1716–7570 µs after. Recheck on an idle machine before attributing a
 change to the observer. Typing was slower in eight pairs in each mode.
+In eight additional pairs with avatars after the local builds finished,
+the mixed batch was slower in four pairs and the median paired change was
+−1.6%. The earlier slowdown did not reproduce consistently.
 The pane tests check redraws and contents independently of timing.
 
 ## Member list observation (#1843, 2026-12-22)
