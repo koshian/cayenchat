@@ -4663,7 +4663,12 @@ otherwise be sent the old host's passwords.
   a password another client saved for the new destination in between. A
   refusal is reported like any failed save. A draft server's passwords are not
   checked: its ID is new.
-  Not covered: channel keys saved after a `/join`, and deletions.
+  Not covered: channel keys saved after a `/join`.
+- **Deletes by a stale client (#1879).** The settings window's Delete buttons
+  (passwords, manual FILEHOST credentials, SASL key) go through
+  `connection::delete_secret_for`: the same destination check against the
+  window's copy, under the same lock (`CredentialStore::delete_if`). A refusal
+  keeps the entry and the saved note.
 - **Accepted limitation.** If some of the entries were deleted before another
   one failed, the notes are not changed; the entries that are gone are
   reported missing at the next connection, as after any outside change.

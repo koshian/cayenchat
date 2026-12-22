@@ -661,21 +661,41 @@ pub fn set_secret_for<L>(
 where
     L: Fn() -> Result<Option<Settings>, String>,
 {
-    let unchanged = || {
-        let Ok(Some(saved)) = load() else {
-            return false;
-        };
-        saved.profile(&typed_for.id).is_some_and(|now| {
-            // The manual FILEHOST credentials go to an endpoint of their own.
-            let (new, old) = (&now.filehost, &typed_for.filehost);
-            now.same_destination(typed_for)
-                && (!matches!(
-                    key,
-                    SecretKey::FileHostBasic { .. } | SecretKey::FileHostBearer { .. }
-                ) || (&new.url, new.auth, &new.username) == (&old.url, old.auth, &old.username))
-        })
+    store.set_if(key, secret, || still_sent_to(typed_for, key, &load))
+}
+
+/// Deletes a secret only while the saved settings (`load`) still send it
+/// where `shown_for`, the copy the user asked from, does: after a move by
+/// another client the entry holds the new server's secret (D090).
+pub fn delete_secret_for<L>(
+    store: &CredentialStore,
+    shown_for: &ServerProfile,
+    key: &SecretKey,
+    load: L,
+) -> Result<(), CredentialError>
+where
+    L: Fn() -> Result<Option<Settings>, String>,
+{
+    store.delete_if(key, || still_sent_to(shown_for, key, &load))
+}
+
+/// Whether the saved settings still send the secret `key` where `copy` does.
+fn still_sent_to<L>(copy: &ServerProfile, key: &SecretKey, load: &L) -> bool
+where
+    L: Fn() -> Result<Option<Settings>, String>,
+{
+    let Ok(Some(saved)) = load() else {
+        return false;
     };
-    store.set_if(key, secret, unchanged)
+    saved.profile(&copy.id).is_some_and(|now| {
+        // The manual FILEHOST credentials go to an endpoint of their own.
+        let (new, old) = (&now.filehost, &copy.filehost);
+        now.same_destination(copy)
+            && (!matches!(
+                key,
+                SecretKey::FileHostBasic { .. } | SecretKey::FileHostBearer { .. }
+            ) || (&new.url, new.auth, &new.username) == (&old.url, old.auth, &old.username))
+    })
 }
 
 impl PasswordSave {
@@ -859,6 +879,35 @@ mod tests {
             assert_eq!(write, refused);
             assert!(store.get(&key).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn a_secret_is_deleted_only_while_the_settings_send_it_where_it_was_shown_for() {
+        use cayenchat_storage::{CredentialBackendKind, credentials::MemoryBackend};
+        let store = CredentialStore::with_backend(std::sync::Arc::new(MemoryBackend::new(
+            CredentialBackendKind::System,
+        )));
+        let shown_for = ServerProfile {
+            host: "a.example".into(),
+            ..Default::default()
+        };
+        let mut moved = Settings::default();
+        moved.servers = vec![ServerProfile {
+            host: "b.example".into(),
+            ..shown_for.clone()
+        }];
+        let mut unmoved = Settings::default();
+        unmoved.servers = vec![shown_for.clone()];
+        let key = shown_for.sasl_key_key();
+        store.set(&key, &Secret::new("for-b")).unwrap();
+
+        for load in [Ok(Some(moved)), Ok(None), Err("unreadable".to_owned())] {
+            let delete = delete_secret_for(&store, &shown_for, &key, || load.clone());
+            assert_eq!(delete, Err(CredentialError::DestinationChanged));
+            assert!(store.get(&key).unwrap().is_some());
+        }
+        delete_secret_for(&store, &shown_for, &key, || Ok(Some(unmoved.clone()))).unwrap();
+        assert!(store.get(&key).unwrap().is_none());
     }
 
     #[test]

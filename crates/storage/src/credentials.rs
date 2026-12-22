@@ -201,8 +201,8 @@ pub enum CredentialError {
     Io(String),
     /// Stored data is not in the expected format.
     Format(String),
-    /// The saved settings no longer send this entry where the secret was
-    /// typed for, so it was not stored (#1874).
+    /// The saved settings no longer send this entry where the caller saw it
+    /// go, so it was not stored (#1874) or deleted (#1879).
     DestinationChanged,
 }
 
@@ -340,6 +340,21 @@ impl CredentialStore {
             return refused();
         }
         Ok(())
+    }
+
+    /// Deletes the secret only if `wanted` holds. No other write or delete
+    /// through a `CredentialStore` comes between the check and the delete.
+    pub fn delete_if(
+        &self,
+        key: &SecretKey,
+        wanted: impl Fn() -> bool,
+    ) -> Result<(), CredentialError> {
+        let _writes = self.lock_writes()?;
+        self.counted(if wanted() {
+            self.backend.delete(key)
+        } else {
+            Err(CredentialError::DestinationChanged)
+        })
     }
 
     fn lock_writes(&self) -> Result<ProgramsLock, CredentialError> {
