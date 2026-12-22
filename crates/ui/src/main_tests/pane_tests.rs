@@ -694,7 +694,7 @@ fn a_private_peer_rename_redraws_the_selected_member_list(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn disconnecting_a_private_peer_refreshes_the_avatar_and_server_icon(cx: &mut TestAppContext) {
+fn disconnecting_a_private_peer_refreshes_the_avatar_icon_and_status_row(cx: &mut TestAppContext) {
     disconnect_private_peer("", cx);
 }
 
@@ -751,22 +751,23 @@ fn disconnect_private_peer(channels: &str, cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.run_until_parked();
-    let before = chat.read_with(cx, crate::ChatWindow::pane_renders);
-    let (logs_before, members_before, tree_before) = chat.read_with(cx, |chat, cx| {
-        let tree = chat.panes.as_ref().unwrap().channel_tree.read(cx);
-        assert_eq!(
-            tree.data.server_status(NetworkId(1)),
-            Some(&cayenchat_app::ConnectionStatus::Online)
-        );
-        (
+    let (channel_before, combined_before, members_before, tree_before) =
+        chat.read_with(cx, |chat, cx| {
+            let tree = chat.panes.as_ref().unwrap().channel_tree.read(cx);
+            assert_eq!(
+                tree.data.server_status(NetworkId(1)),
+                Some(&cayenchat_app::ConnectionStatus::Online)
+            );
+            let log = chat.channel_log.read(cx);
+            let selected = chat.state.read(cx).selection();
+            assert_eq!(log.lists[&selected].state.item_count(), 1);
             (
-                chat.channel_log.read(cx).renders,
+                log.renders,
                 chat.combined_log.read(cx).renders,
-            ),
-            chat.member_list.read(cx).renders,
-            tree.renders,
-        )
-    });
+                chat.member_list.read(cx).renders,
+                tree.renders,
+            )
+        });
     chat.update(cx, |chat, cx| {
         chat.handle_event(
             NetworkId(1),
@@ -780,10 +781,6 @@ fn disconnect_private_peer(channels: &str, cx: &mut TestAppContext) {
     // A DM alone has no other log to update. With #a, the disconnect
     // appends one activity line there even if the host does not redraw.
     let other = usize::from(!channels.is_empty());
-    assert_eq!(
-        chat.read_with(cx, crate::ChatWindow::pane_renders),
-        before + 2 + other
-    );
     chat.read_with(cx, |chat, cx| {
         let tree = chat.panes.as_ref().unwrap().channel_tree.read(cx);
         assert_eq!(tree.renders, tree_before + 1);
@@ -792,9 +789,17 @@ fn disconnect_private_peer(channels: &str, cx: &mut TestAppContext) {
             Some(cayenchat_app::ConnectionStatus::Disconnected(_))
         ));
         assert_eq!(chat.member_list.read(cx).renders, members_before + 1);
-        assert_eq!(chat.channel_log.read(cx).renders, logs_before.0);
+        let log = chat.channel_log.read(cx);
+        let selected = chat.state.read(cx).selection();
+        assert_eq!(log.renders, channel_before + 1);
+        // Status, original DM, and the network's disconnect activity.
+        let messages = &chat.state.read(cx).selected_channel().unwrap().messages;
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].text, "hello");
+        assert!(messages[1].activity);
+        assert_eq!(log.lists[&selected].state.item_count(), 3);
         let combined = chat.combined_log.read(cx);
-        assert_eq!(combined.renders, logs_before.1 + other);
+        assert_eq!(combined.renders, combined_before + other);
         assert_eq!(combined.rows.len(), other);
         if let Some(id) = chat.state.read(cx).channel_id(NetworkId(1), "#a") {
             assert_eq!(combined.rows, [super::CombinedRow::Line(id, 0)]);

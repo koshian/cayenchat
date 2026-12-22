@@ -69,6 +69,30 @@ fn append(state: &mut cayenchat_app::AppState, channel: &str, text: &str) {
     );
 }
 
+#[gpui::test]
+fn the_selected_log_tracks_state_without_a_window_notification(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(UnreadLogPosition::Latest, cx);
+    let (state, log, selected) = chat.read_with(cx, |chat, cx| {
+        (
+            chat.state.clone(),
+            chat.channel_log.clone(),
+            chat.state.read(cx).selection(),
+        )
+    });
+    let counts = |cx: &VisualTestContext| {
+        log.read_with(cx, |log, _| {
+            (log.renders, log.lists[&selected].state.item_count())
+        })
+    };
+    let (renders, rows) = counts(cx);
+    cx.update(|_, cx| append(&mut state.as_mut(cx), "#b", "other"));
+    cx.run_until_parked();
+    assert_eq!(counts(cx), (renders, rows));
+    cx.update(|_, cx| append(&mut state.as_mut(cx), "#a", "visible"));
+    cx.run_until_parked();
+    assert_eq!(counts(cx), (renders + 1, rows + 1));
+}
+
 /// Selects `#b` and returns whether its log follows the bottom afterwards.
 fn select_b_follows_bottom(
     chat: &Entity<ChatWindow>,
