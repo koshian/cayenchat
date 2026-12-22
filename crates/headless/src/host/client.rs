@@ -28,9 +28,11 @@ pub struct Client {
 impl Client {
     /// Call inside a Tokio runtime. Only profiles marked for startup connect.
     ///
-    /// The saved credentials of every profile are read here, on the calling
-    /// thread, and never again: load `settings` just before this call, and
-    /// open a new client to use later changes to either.
+    /// Their saved credentials are read here, on the calling thread, and the
+    /// store is not read again: load `settings` just before this call, and
+    /// open a new client to use later changes to either. Other profiles never
+    /// use saved credentials; answer their password requests. One that needs
+    /// a SASL private key cannot connect.
     pub fn open(settings: Settings, store: &CredentialStore) -> Result<Self, String> {
         let (messages, inbox) = mpsc::channel(64);
         let mut host = Host::new(settings, messages);

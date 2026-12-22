@@ -250,17 +250,22 @@ including retry cancellation and draining the worker's final events.
 Startup, manual connects and retries use `connection::ReconnectRead` on
 the embedded client's fixed settings and a copy of the saved credentials
 (`connection::credential_snapshot`). `Client::open` takes the copy for
-every profile, on the calling thread. The store is keyed by profile ID
-alone, so reading it later could send what another program saved for a
-new destination to the old one. Changes to either need a new client.
+the startup profiles only, on the calling thread. The store is keyed by
+profile ID alone and shares no transaction with the settings file, so a
+later read could send what another program saved for a new destination
+to the old one. Other profiles therefore never use saved credentials.
+Changes to either need a new client. A change while `open` is reading can
+still be mismatched, as in the daemon's startup; closing that needs
+credentials bound to their destination.
 
 After `open`, `connect` and each batch, check `password_request(network)`
 for each network. Pass the original request to `answer_passwords` with
 only the missing fields, or disconnect to cancel. Requests stay pending
 independently of the latest status error (`take_problem`, or
 `take_failure` for the terminal). An answer goes to one connection attempt
-and is never saved. A SASL private key must already be in the store. The
-daemon retains its startup configuration. See the
+and is never saved. A SASL private key cannot be asked for, so only a
+startup profile can use one. The daemon retains its startup
+configuration. See the
 [event-driven example test](../crates/headless/tests/interactive.rs).
 
 Both interactive hosts use `runtime::send::typed` to reserve the view's

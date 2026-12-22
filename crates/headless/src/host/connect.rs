@@ -63,7 +63,8 @@ pub struct PasswordRequest {
 }
 
 pub(super) struct Interactive {
-    /// A copy taken at open, so it matches the settings.
+    /// What the startup connections read at open. Other profiles have none
+    /// here and ask: a later read could be for another destination.
     saved: CredentialStore,
     prompts: HashMap<NetworkId, (Arc<PasswordRequest>, ConnectionConfig)>,
     failure: Option<(NetworkId, Failure)>,
@@ -71,8 +72,12 @@ pub(super) struct Interactive {
 
 impl Interactive {
     pub(super) fn new(settings: &Settings, store: &CredentialStore) -> Self {
+        let startup = settings.ordered_servers();
         Self {
-            saved: connection::credential_snapshot(&settings.servers, store),
+            saved: connection::credential_snapshot(
+                startup.filter(|profile| profile.connect_on_startup),
+                store,
+            ),
             prompts: HashMap::new(),
             failure: None,
         }
@@ -227,14 +232,16 @@ impl Host {
         if connection::while_missing_sasl(&mut config, |c| c.validate()).is_err() {
             return self.not_started(network, Failure::Settings);
         }
-        if ready.missing.key {
+        let mut missing = ready.missing;
+        // Its saved password was not read, so ask before connecting.
+        missing.server |= !profile.connect_on_startup
+            && profile.server_password_saved()
+            && config.server_password.is_none();
+        if missing.key {
             return self.not_started(network, Failure::SaslKeyRequired);
         }
-        if ready.missing.any() {
-            let request = Arc::new(PasswordRequest {
-                network,
-                missing: ready.missing,
-            });
+        if missing.any() {
+            let request = Arc::new(PasswordRequest { network, missing });
             client.prompts.insert(network, (request, config));
             client.failure = Some((network, Failure::PasswordRequired));
             return;

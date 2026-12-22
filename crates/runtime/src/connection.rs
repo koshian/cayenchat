@@ -429,9 +429,12 @@ fn credential_keys(
 /// `store` now, for a host whose settings stay as they are. The store names
 /// its entries by profile ID alone, so a later read could return what another
 /// program saved for a new destination. Failed reads stay failed in the copy.
-pub fn credential_snapshot(profiles: &[ServerProfile], store: &CredentialStore) -> CredentialStore {
+pub fn credential_snapshot<'a>(
+    profiles: impl IntoIterator<Item = &'a ServerProfile>,
+    store: &CredentialStore,
+) -> CredentialStore {
     let entries = profiles
-        .iter()
+        .into_iter()
         .flat_map(|profile| {
             let (server, sasl) = credential_keys(profile, None);
             let channels = profile.channels_to_read_keys_for().into_iter();

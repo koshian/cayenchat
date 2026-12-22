@@ -3,7 +3,8 @@
 use cayenchat_app::ConnectionStatus;
 use cayenchat_headless::host::{Client, Failure};
 use cayenchat_storage::{
-    CredentialStore, Secret, ServerProfile, Settings, credentials::MemoryBackend,
+    CredentialBackendKind, CredentialStore, Secret, SecretKey, ServerProfile, Settings,
+    credentials::{CredentialBackend, CredentialError, MemoryBackend},
 };
 use std::{
     io::{BufRead, BufReader, Write},
@@ -180,6 +181,33 @@ fn original_password_server(listener: TcpListener, drop_first: mpsc::Receiver<()
     }
 }
 
+/// Another program moves the startup profile and saves its new password as
+/// soon as the manual profile's secret is read.
+struct MovedOnRead {
+    inner: MemoryBackend,
+    on: SecretKey,
+    moved: SecretKey,
+}
+
+impl CredentialBackend for MovedOnRead {
+    fn kind(&self) -> CredentialBackendKind {
+        self.inner.kind()
+    }
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+        if key.name() == self.on.name() {
+            self.inner
+                .set(&self.moved, &Secret::new("test-replacement"))?;
+        }
+        self.inner.get(key)
+    }
+    fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
+        self.inner.set(key, value)
+    }
+    fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
+        self.inner.delete(key)
+    }
+}
+
 /// The store names secrets by profile ID, so what another program saves after
 /// moving the profile to a new server must not reach the old one.
 #[tokio::test]
@@ -189,29 +217,41 @@ async fn a_password_saved_later_is_not_sent_to_the_open_clients_server() {
     let (drop_first, dropped) = mpsc::sync_channel(1);
     let peer = std::thread::spawn(move || original_password_server(listener, dropped));
     tokio::task::spawn_blocking(move || {
-        let mut settings = Settings::default();
-        settings.servers.push(ServerProfile {
-            id: "test".into(),
+        let profile = |id: &str, connect_on_startup| ServerProfile {
+            id: id.into(),
             host: "127.0.0.1".into(),
             port,
             use_tls: false,
             allow_plaintext_pass: true,
             nickname: "me".into(),
             username: "me".into(),
-            connect_on_startup: false,
+            connect_on_startup,
             server_saved: true,
             ..Default::default()
-        });
-        let store = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
-            settings.credential_backend,
-        )));
-        let key = settings.servers[0].server_password_key();
+        };
+        let mut settings = Settings::default();
+        // The manual profile comes first, so reading it would come first.
+        settings.servers = vec![profile("manual", false), profile("test", true)];
+        let manual = settings.servers[0].server_password_key();
+        let key = settings.servers[1].server_password_key();
+        let backend = MovedOnRead {
+            inner: MemoryBackend::new(settings.credential_backend),
+            on: manual.clone(),
+            moved: key.clone(),
+        };
+        let store = CredentialStore::with_backend(Arc::new(backend));
+        store.set(&manual, &Secret::new("test-manual")).unwrap();
         store.set(&key, &Secret::new("test-original")).unwrap();
         let mut client = Client::open(settings, &store).unwrap();
         // Another program changes the destination and saves its password.
         store.delete(&key).unwrap();
         store.set(&key, &Secret::new("test-replacement")).unwrap();
-        let net = client.chat().networks()[0].id;
+        let networks = client.chat().networks();
+        let (manual, net) = (networks[0].id, networks[1].id);
+        // A manual profile asks instead of sending a saved password.
+        client.connect(manual).unwrap();
+        assert!(client.password_request(manual).unwrap().missing.server);
+        client.disconnect(manual).unwrap();
         let (send, events) = mpsc::sync_channel(1);
         let wake = Waker::from(Arc::new(Window(send)));
         let until = |client: &mut Client, online: bool| {
@@ -224,8 +264,7 @@ async fn a_password_saved_later_is_not_sent_to_the_open_clients_server() {
                 client.drain(&wake).unwrap();
             }
         };
-        client.connect(net).unwrap();
-        until(&mut client, true);
+        until(&mut client, true); // startup
         drop_first.send(()).unwrap();
         until(&mut client, false);
         until(&mut client, true); // automatic retry
