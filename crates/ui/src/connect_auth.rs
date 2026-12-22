@@ -564,7 +564,7 @@ impl ChatWindow {
         }
         self.close_credential_prompt(index, window, cx);
         if let Some(account) = &account {
-            self.save_sasl_account(network, account);
+            self.save_sasl_account(network, account, &config);
         }
         self.save_prompted_secrets(network, saves, cx);
         match resume {
@@ -582,7 +582,12 @@ impl ChatWindow {
     /// The SASL account corrected in the dialog is written to the profile
     /// (and the copy reconnects start from), as if it had been changed in the
     /// settings window, which follows the file. It is no secret.
-    fn save_sasl_account(&mut self, network: NetworkId, account: &str) {
+    ///
+    /// Only the account is changed, in the file as it is now: another client
+    /// may have saved since this copy was taken (#1880). It is not written
+    /// if that client changed the account or where `config`, the connection
+    /// being made, sends it.
+    fn save_sasl_account(&mut self, network: NetworkId, account: &str, config: &ConnectionConfig) {
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
@@ -593,15 +598,33 @@ impl ChatWindow {
         {
             credentials.username = account.to_owned();
         }
-        let mut settings = self.saved.clone();
-        let Some(profile) = settings.profile_mut(&session.profile_id) else {
+        let Some(shown) = self
+            .saved
+            .profile(&session.profile_id)
+            .map(|profile| profile.sasl_username.clone())
+        else {
             return;
         };
-        if profile.sasl_username != account {
-            profile.sasl_username = account.to_owned();
-            if settings_file::save(&settings).is_ok() {
-                self.saved = settings;
-            }
+        if shown == account {
+            return;
+        }
+        // Saving over a file that cannot be read could destroy it.
+        let Ok(file) = settings_file::load() else {
+            return;
+        };
+        let mut file = file.unwrap_or_else(|| self.saved.clone());
+        let Some(theirs) = file.profile_mut(&session.profile_id) else {
+            return;
+        };
+        if theirs.sasl_username != shown {
+            return;
+        }
+        theirs.sasl_username = account.to_owned();
+        if matches_profile(theirs, config)
+            && settings_file::save(&file).is_ok()
+            && let Some(ours) = self.saved.profile_mut(&session.profile_id)
+        {
+            ours.sasl_username = account.to_owned();
         }
     }
 
