@@ -2412,7 +2412,6 @@ impl ChatWindow {
                 state,
                 network,
                 &mut config,
-                self.saved.profile(&session.profile_id),
                 Start::Fresh {
                     ids: &mut self.conversation_ids,
                     // Reconnects join with them, and `start_key_tracking`
@@ -2893,14 +2892,7 @@ impl ChatWindow {
         };
         self.state.update(cx, |state, cx| {
             cx.notify();
-            start::begin(
-                session,
-                state,
-                network,
-                &mut config,
-                self.saved.profile(&session.profile_id),
-                Start::Reconnect,
-            );
+            start::begin(session, state, network, &mut config, Start::Reconnect);
             state.append_server_message(network, self.i18n.text(Key::EventReconnecting))
         });
         // A dialog from an earlier attempt would act on this connection.

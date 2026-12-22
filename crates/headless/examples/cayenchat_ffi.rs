@@ -23,7 +23,7 @@ struct Handle {
 
 impl Handle {
     fn open(path: Option<&str>) -> Result<Self, String> {
-        let settings = match path {
+        let mut settings = match path {
             None => cayenchat_runtime::load_settings()?,
             Some(path) => storage::load_from(Path::new(path))?,
         }
@@ -38,6 +38,12 @@ impl Handle {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
+        // The terminal has no nickname dialog.
+        for profile in &mut settings.servers {
+            if profile.nick_collision == storage::NickCollision::Dialog {
+                profile.nick_collision = storage::NickCollision::Underscore;
+            }
+        }
         let client = runtime.block_on(async { Client::open(settings, &store) })?;
         Ok(Self {
             client,

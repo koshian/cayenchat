@@ -214,7 +214,8 @@ pub struct Session {
     pub active_config: Option<ConnectionConfig>,
     /// Whether the last attempt sent a server password.
     pub server_password_used: bool,
-    /// Unsaved credentials held only until registration or disconnect.
+    /// Passwords the last attempt sent, held only until registration or
+    /// disconnect.
     pub sent_secrets: (Option<Secret>, Option<Secret>),
     /// Retry and stale-attempt state for this connection only.
     pub lifecycle: Lifecycle,
@@ -369,6 +370,7 @@ impl Session {
     fn finish_connection(&mut self, refused: bool, password: Option<Refusal>) -> AfterEnd {
         self.irc = None;
         self.filehost = None;
+        self.key_joins.clear();
         // Only a refused password uses them again.
         if let Some(refusal) = password {
             return AfterEnd::PasswordRefused(refusal);

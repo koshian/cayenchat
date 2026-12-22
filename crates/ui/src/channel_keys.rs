@@ -294,22 +294,14 @@ impl ChatWindow {
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
-        session.key_joins.clear();
+        session.track_auto_joins();
         let Some(config) = session.active_config.as_ref() else {
             return;
         };
-        let joins: Vec<KeyJoin> = config
-            .channels
-            .iter()
-            .map(|channel| KeyJoin::untyped(channel, config.channel_keys.contains_key(channel)))
-            .collect();
         let scan = self
             .saved
             .profile(&session.profile_id)
             .map(|profile| KeyScan::new(session, profile, &config.channels, &config.channel_keys));
-        for join in joins {
-            session.track_key_join(join);
-        }
         // What the connection was configured with is what the store held for
         // the channels it was read for: correct the notes to it, and finish
         // the first scan of a file without notes.
@@ -325,9 +317,6 @@ impl ChatWindow {
             for pending in requests {
                 self.cancel_join_request(network, pending.request.request_id, cx);
             }
-        }
-        if let Some(session) = self.sessions.get_mut(&network) {
-            session.key_joins.clear();
         }
     }
 
@@ -354,13 +343,10 @@ impl ChatWindow {
         let Some(join) = self
             .sessions
             .get_mut(&network)
-            .and_then(|s| s.take_key_join(rule, channel))
+            .and_then(|s| s.refused_key_join(rule, channel, bad_key))
         else {
             return false;
         };
-        if !bad_key {
-            return false;
-        }
         let rejected = join.typed.is_some();
         if let Some(index) = self.key_prompt_index(network, channel, cx) {
             let prompt = &mut self.key_prompts[index];
