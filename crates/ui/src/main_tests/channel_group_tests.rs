@@ -456,3 +456,26 @@ fn the_heading_shortcuts_fold_what_the_mouse_folds(cx: &mut TestAppContext) {
         assert!(saved.collapsed_servers.is_empty() && !saved.groups[0].collapsed);
     });
 }
+
+#[gpui::test]
+fn folding_all_notifies_state_once_only_when_groups_change(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.update(cx, |chat, cx| {
+        let mut state = chat.state.as_mut(cx);
+        state.create_group("daily").unwrap();
+        state.create_group("weekly").unwrap();
+    });
+    cx.run_until_parked();
+    let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _watch = chat.update(cx, |chat, cx| {
+        let changes = changes.clone();
+        cx.observe(&chat.state, move |_, _, _| changes.set(changes.get() + 1))
+    });
+    for (collapsed, expected) in [(true, 1), (true, 1), (false, 2), (false, 2)] {
+        chat.update(cx, |chat, cx| {
+            chat.set_all_headings_collapsed(collapsed, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(changes.get(), expected);
+    }
+}
