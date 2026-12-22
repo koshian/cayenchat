@@ -382,6 +382,100 @@ fn successful_key_writes_for_different_channels_both_update_the_config(cx: &mut 
     );
 }
 
+fn join_beside_a_key_write(cx: &mut TestAppContext, write_first: bool) {
+    let (chat, _store, cx) = open_chat(None, cx);
+    let (connection, config, join_rx) = local_connection();
+    chat.update_in(cx, |chat, window, cx| {
+        let session = chat.sessions.get_mut(&NET).unwrap();
+        let mut config = config;
+        config.channels.clear();
+        session.active_config = Some(config);
+        session.irc = Some(connection);
+        event(chat, registered(), cx);
+        chat.sessions
+            .get_mut(&NET)
+            .unwrap()
+            .key_joins
+            .push(KeyJoin {
+                channel: "#keyed".into(),
+                typed: Some(Secret::new("k")),
+                remember: true,
+                stale: false,
+            });
+        if write_first {
+            chat.key_join_succeeded(NET, "#keyed", cx);
+        }
+        chat.send_text("/join #other", false, window, cx).unwrap();
+        if !write_first {
+            chat.key_join_succeeded(NET, "#keyed", cx);
+        }
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        join_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap(),
+        Some("JOIN #other".into())
+    );
+}
+
+#[gpui::test]
+fn a_join_typed_during_another_channels_key_write_is_sent(cx: &mut TestAppContext) {
+    join_beside_a_key_write(cx, true);
+}
+
+#[gpui::test]
+fn a_join_whose_key_read_meets_another_key_write_is_sent(cx: &mut TestAppContext) {
+    join_beside_a_key_write(cx, false);
+}
+
+#[gpui::test]
+fn a_join_rereads_its_key_when_that_channel_changes_during_the_read(cx: &mut TestAppContext) {
+    let (chat, store, cx) = open_chat(None, cx);
+    let (connection, config, join_rx) = local_connection();
+    let (profile, generation, revision) = chat.read_with(cx, |chat, _| {
+        let session = &chat.sessions[&NET];
+        (
+            session.profile_id.clone(),
+            session.lifecycle.generation(),
+            session.channel_key_revision,
+        )
+    });
+    store
+        .set(
+            &SecretKey::channel_key(&profile, "#Secret"),
+            &Secret::new("new-key"),
+        )
+        .unwrap();
+    chat.update(cx, |chat, cx| {
+        chat.saved.servers[0].keyed_channels = Some(vec!["#Secret".into()]);
+        let session = chat.sessions.get_mut(&NET).unwrap();
+        session.active_config = Some(config);
+        session.irc = Some(connection);
+        session.channel_key_revision = revision.wrapping_add(1);
+        event(chat, registered(), cx);
+        chat.send_joins(
+            NET,
+            crate::channel_keys::JoinRead {
+                profile: profile.clone(),
+                generation,
+                revision,
+                channels: vec![("#Secret".into(), true)],
+                request_id: None,
+            },
+            vec![("#Secret".into(), Some(Secret::new("old-key")))],
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        join_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap(),
+        Some("JOIN #Secret new-key".into())
+    );
+}
+
 #[test]
 fn join_targets_match_only_the_same_generation() {
     let mut session = crate::session::ServerSession::new("profile".into());

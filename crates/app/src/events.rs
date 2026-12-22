@@ -391,6 +391,8 @@ pub struct EventContext<'a> {
 /// own join creates one; auto-joins, rejoins and replayed history never do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinSwitch {
+    /// Identifies the command that created this reservation.
+    pub request_id: u64,
     /// Folded channels still waiting for our join.
     pub channels: HashSet<String>,
     /// The selection this request left or set. Anything else means the user

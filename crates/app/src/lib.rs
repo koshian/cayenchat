@@ -429,6 +429,7 @@ impl AppState {
             self.sessions.remove(&id);
             for view in self.views.values_mut() {
                 view.join_switches.remove(&id);
+                view.join_request_ids.remove(&id);
             }
             for group in &mut self.groups {
                 group.members.retain(|member| member.network != id);

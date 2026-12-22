@@ -33,7 +33,7 @@ fn typed(
     command: &str,
 ) {
     chat.update_in(cx, |chat, window, cx| {
-        chat.note_join_switch(network, command, window, cx);
+        let _ = chat.note_join_switch(network, command, window, cx);
     });
 }
 

@@ -712,6 +712,7 @@
   "key_prompt_rejected": "キーが受け付けられませんでした。もう一度入力してください。",
   "key_prompt_stale": "保存済みのキーは使えなくなっています。",
   "channel_key_save_failed": "{channel} に参加しましたが、チャンネルキーを保存できませんでした: {error}",
+  "channel_key_read_failed": "保存済みチャンネルキーを読み込めず、参加要求を送信できませんでした。",
   "channel_key_forget_failed": "{channel} に参加しましたが、古い保存済みチャンネルキーを削除できませんでした: {error}",
   "event_nick_rejected": "サーバーがニックネーム {nickname} を拒否しました（使用中または無効）。別のニックネームを入力してください。",
   "event_nick_retry": "ニックネーム {nickname} で登録を再試行します。",

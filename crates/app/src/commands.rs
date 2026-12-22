@@ -322,10 +322,21 @@ impl AppState {
         }
         // The selection the join may move on from, once `joined` is selected.
         let expected = joined.map_or(self.selection_in(view), Selection::Channel);
+        let request_id = (!waiting.is_empty()).then(|| {
+            self.views
+                .get_mut(&view)
+                .map(|state| {
+                    let next = state.join_request_ids.entry(network).or_default();
+                    *next = next.wrapping_add(1);
+                    *next
+                })
+                .unwrap_or_default()
+        });
         self.set_join_switch_in(
             view,
             network,
-            (!waiting.is_empty()).then_some(JoinSwitch {
+            request_id.map(|request_id| JoinSwitch {
+                request_id,
                 channels: waiting,
                 expected,
             }),
