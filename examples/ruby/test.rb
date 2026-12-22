@@ -131,7 +131,19 @@ Dir.mktmpdir("cayenchat-") do |root|
       C.check(h, C.cc_select(h, one))
       confirm_join(peer, h, "#late")
       check(C.cc_selected(h) == one, "late JOIN overrode manual selection")
-      C.check(h, C.cc_select(h, two))
+
+      C.check(h, C.cc_submit(h, "/join #new", 0))
+      check(read_until(peer, /^JOIN /) == "JOIN #new", "wrong JOIN")
+      check(C.cc_selected(h) == one, "selected before JOIN confirmation")
+      confirm_join(peer, h, "#new")
+      check(C.cc_name(h, C.cc_selected(h)) == "#new", "confirmed JOIN did not select #new")
+      C.check(h, C.cc_submit(h, "/join #keyed test-key", 0))
+      check(read_until(peer, /^JOIN /) == "JOIN #keyed test-key", "wrong explicit key")
+      confirm_join(peer, h, "#keyed")
+      check(C.cc_name(h, C.cc_selected(h)) == "#keyed", "confirmed keyed JOIN did not select #keyed")
+      C.check(h, C.cc_submit(h, "/join #two", 0))
+      check(read_until(peer, /^JOIN /) == "JOIN #two", "wrong repeated JOIN")
+      check(C.cc_selected(h) == two, "already joined channel was not selected immediately")
       peer.close
       wait_for(h, "retry") { IO.select([server], nil, nil, 0) }
       peer = server.accept

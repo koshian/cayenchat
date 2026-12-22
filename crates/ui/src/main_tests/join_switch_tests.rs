@@ -31,10 +31,23 @@ fn typed(
     cx: &mut VisualTestContext,
     network: NetworkId,
     command: &str,
-) {
+) -> Option<u64> {
     chat.update_in(cx, |chat, window, cx| {
-        let _ = chat.note_join_switch(network, command, window, cx);
-    });
+        use cayenchat_runtime::send;
+        let selection = chat.state.update(cx, |state, _| {
+            send::reserve_joins(
+                state,
+                cayenchat_app::ViewId::PRIMARY,
+                &chat.conversation_ids,
+                network,
+                send::join_command_channels(command),
+            )
+        });
+        if let Some(id) = selection.select {
+            chat.dispatch(cayenchat_app::Command::SelectChannel(id), window, cx);
+        }
+        selection.request_id
+    })
 }
 
 fn selected_name(chat: &gpui::Entity<ChatWindow>, cx: &mut VisualTestContext) -> Option<String> {
@@ -188,11 +201,8 @@ fn a_command_without_parsed_join_channels_does_not_reuse_an_earlier_request_id(
             .request_id
     });
 
-    chat.update_in(cx, |chat, window, cx| {
-        assert_eq!(
-            chat.note_join_switch(NetworkId(1), "/ join #other", window, cx),
-            None
-        );
+    assert_eq!(typed(&chat, cx, NetworkId(1), "/part #other"), None);
+    chat.update(cx, |chat, cx| {
         assert_eq!(
             chat.state
                 .read(cx)

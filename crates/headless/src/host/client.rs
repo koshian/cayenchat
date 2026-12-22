@@ -185,9 +185,10 @@ impl Client {
             |network| host.sessions.get(&network)?.irc.as_ref(),
             text,
             false,
+            None,
         )
         .map_err(send_error)?;
-        match result {
+        let (select, sent) = match result {
             send::Outcome::Help(_) => {
                 return Ok(Some(
                     "/join #channel   /msg nick text   /me action   /notice nick text",
@@ -196,29 +197,38 @@ impl Client {
             send::Outcome::Charset(_) => {
                 return Ok(Some("Change the channel encoding in the desktop settings."));
             }
-            send::Outcome::Join(network, channels) => {
-                let connection = host
-                    .sessions
-                    .get(&network)
-                    .and_then(|s| s.irc.as_ref())
-                    .ok_or("Not connected")?;
-                for channel in channels {
-                    let key = host
-                        .configs
-                        .get(&network)
-                        .and_then(|config| config.channel_keys.get(&channel));
-                    connection.join_channel(&channel, key.map(String::as_str))?;
-                    host.state.expect_join(network, &channel);
-                }
+            send::Outcome::Join(network, channels, selection) => {
+                let config = host.configs.get(&network);
+                let keyed: Vec<_> = channels
+                    .into_iter()
+                    .map(|name| {
+                        let key = config
+                            .and_then(|c| c.channel_keys.get(&name))
+                            .map(String::as_str);
+                        (name, key)
+                    })
+                    .collect();
+                let connection = host.sessions.get(&network).and_then(|s| s.irc.as_ref());
+                let sent = send::join_channels(
+                    &mut host.state,
+                    ViewId::PRIMARY,
+                    network,
+                    selection.request_id,
+                    &keyed,
+                    |name, key| connection.ok_or("Not connected")?.join_channel(name, *key),
+                );
+                (selection.select, sent)
             }
-            send::Outcome::Sent(network) => {
-                for channel in send::join_command_channels(text) {
-                    host.state.expect_join(network, channel);
-                }
-            }
+            send::Outcome::Sent { select, .. } => (select, Ok(())),
+        };
+        if sent.is_ok() {
+            self.history.record(text, host.private_peer());
         }
-        self.history.record(text, host.private_peer());
+        if let Some(id) = select {
+            host.state.dispatch(Command::SelectChannel(id));
+        }
         self.refresh()?;
+        sent?;
         Ok(None)
     }
 }

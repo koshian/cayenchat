@@ -48,8 +48,9 @@ an empty in-memory credential store. See the
 | Backspace / Ctrl+U | Delete the last character or clear the draft. |
 | Ctrl+D / Ctrl+C | Send QUIT, flush logs and restore the terminal. |
 
-After `/join #room` succeeds, use Tab to select the new conversation.
-The terminal keeps the current selection while you type. It can reuse
+The terminal selects `#room` when the server confirms `/join #room`, or
+immediately if already joined. Switching conversations while waiting
+keeps your manual selection. The terminal can reuse
 only channel keys loaded at startup for auto-join channels. It cannot
 look up additional keys or save a new key from the terminal.
 

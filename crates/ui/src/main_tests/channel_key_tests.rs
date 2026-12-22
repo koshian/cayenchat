@@ -442,7 +442,12 @@ fn join_beside_a_key_write(cx: &mut TestAppContext, write_first: bool) {
         if write_first {
             chat.key_join_succeeded(NET, "#keyed", cx);
         }
-        chat.send_text("/join #other", false, window, cx).unwrap();
+        event(chat, joined("#first"), cx);
+        event(chat, joined("#manual"), cx);
+        chat.send_text("/ join #other", false, window, cx).unwrap();
+        assert!(chat.state.read(cx).join_switch(NET).is_some());
+        let manual = chat.state.read(cx).channel_id(NET, "#manual").unwrap();
+        chat.dispatch(cayenchat_app::Command::SelectChannel(manual), window, cx);
         if !write_first {
             chat.key_join_succeeded(NET, "#keyed", cx);
         }
@@ -454,6 +459,13 @@ fn join_beside_a_key_write(cx: &mut TestAppContext, write_first: bool) {
             .unwrap(),
         Some("JOIN #other".into())
     );
+    chat.update(cx, |chat, cx| {
+        event(chat, joined("#other"), cx);
+        assert_eq!(
+            chat.state.read(cx).selected_channel().unwrap().name,
+            "#manual"
+        );
+    });
 }
 
 #[gpui::test]

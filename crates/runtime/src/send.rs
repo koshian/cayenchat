@@ -2,22 +2,99 @@
 //! Submit typed input or a confirmed literal paste. The application chooses
 //! a conversation, the IRC adapter supplies its current server spelling.
 
-use crate::{ConversationIds, charset_command, help_command};
+use crate::{ConversationIds, charset_command, help_command, reply_guess::ReplyGuess};
 use cayenchat_app::{
     AppState, Command, ConnectionStatus, ViewId,
     commands::{Effect, Refusal},
 };
 use cayenchat_irc_core::{Connection, valid_channel};
 use cayenchat_model::{ConversationId, NetworkId};
+use std::time::Instant;
 
 /// Work left to the host. Only `Sent` has queued anything on IRC.
 #[derive(Debug)]
-pub enum Outcome {
+pub enum Outcome<'a> {
     Help(help_command::Request),
     Charset(Result<charset_command::Request, charset_command::Problem>),
     /// The host can look up saved keys before issuing these JOINs.
-    Join(NetworkId, Vec<String>),
-    Sent(NetworkId),
+    Join(NetworkId, Vec<String>, JoinSelection),
+    Sent {
+        network: NetworkId,
+        /// Already sent. A host offering key prompts can track these attempts.
+        joins: Vec<&'a str>,
+        select: Option<ConversationId>,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct JoinSelection {
+    /// An already joined conversation the host should open immediately.
+    pub select: Option<ConversationId>,
+    /// Identifies only this view's outstanding selection, not the IRC send.
+    pub request_id: Option<u64>,
+}
+
+/// Reserve selection before a key lookup can yield to a manual selection.
+pub fn reserve_joins<'a>(
+    state: &mut AppState,
+    view: ViewId,
+    ids: &ConversationIds,
+    network: NetworkId,
+    names: impl IntoIterator<Item = &'a str>,
+) -> JoinSelection {
+    let channels: Vec<_> = names
+        .into_iter()
+        .map(|name| (name, ids.joined_channel(state, network, name)))
+        .collect();
+    if channels.is_empty() {
+        return JoinSelection::default();
+    }
+    let effects = state.dispatch_in(
+        view,
+        Command::ExpectJoins {
+            network,
+            channels: &channels,
+        },
+    );
+    JoinSelection {
+        select: effects.into_iter().find_map(|effect| match effect {
+            Effect::Select(id) => Some(id),
+            _ => None,
+        }),
+        request_id: state
+            .join_switch_in(view, network)
+            .map(|switch| switch.request_id),
+    }
+}
+
+/// Queue resolved JOINs in order. Only an accepted send can be refused by
+/// the server. A duplicate in the unsent suffix must not undo a sent name.
+pub fn join_channels<K>(
+    state: &mut AppState,
+    view: ViewId,
+    network: NetworkId,
+    request_id: Option<u64>,
+    keyed: &[(String, K)],
+    mut send: impl FnMut(&str, &K) -> Result<(), String>,
+) -> Result<(), String> {
+    for (index, (name, key)) in keyed.iter().enumerate() {
+        if let Err(error) = send(name, key) {
+            if let Some(id) = request_id {
+                let rule = state.name_rule(network);
+                for (unsent, _) in &keyed[index..] {
+                    if !keyed[..index]
+                        .iter()
+                        .any(|(sent, _)| rule.same(sent, unsent))
+                    {
+                        state.cancel_join_channel_in(view, network, id, unsent);
+                    }
+                }
+            }
+            return Err(error);
+        }
+        state.expect_join(network, name);
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -58,14 +135,15 @@ fn target<'a>(
 
 /// Local commands work offline. Resolve a connection only after the view's
 /// network is known. The selected ID accompanies the message until its echo.
-pub fn typed<'a>(
+pub fn typed<'a, 't>(
     state: &mut AppState,
     view: ViewId,
     ids: &ConversationIds,
     connection: impl FnOnce(NetworkId) -> Option<&'a Connection>,
-    text: &str,
+    text: &'t str,
     notice: bool,
-) -> Result<Outcome, Error> {
+    replies: Option<&mut ReplyGuess>,
+) -> Result<Outcome<'t>, Error> {
     if let Some(request) = help_command::parse(text) {
         return Ok(Outcome::Help(request));
     }
@@ -78,7 +156,14 @@ pub fn typed<'a>(
         return Err(Error::Registering);
     }
     if let Some(channels) = plain_join_channels(text) {
-        return Ok(Outcome::Join(network, channels));
+        let selection = reserve_joins(
+            state,
+            view,
+            ids,
+            network,
+            channels.iter().map(String::as_str),
+        );
+        return Ok(Outcome::Join(network, channels, selection));
     }
     if text.starts_with('/') {
         let selected = state.selected_channel_in(view);
@@ -117,7 +202,19 @@ pub fn typed<'a>(
         }
     }
     .map_err(Error::Irc)?;
-    Ok(Outcome::Sent(network))
+    if let Some(replies) = replies {
+        replies.note(network, [text], Instant::now());
+    }
+    let joins = join_command_channels(text);
+    for channel in &joins {
+        state.expect_join(network, channel);
+    }
+    let selection = reserve_joins(state, view, ids, network, joins.iter().copied());
+    Ok(Outcome::Sent {
+        network,
+        joins,
+        select: selection.select,
+    })
 }
 
 /// Send to the conversation captured when the paste began, even when the
@@ -146,10 +243,13 @@ pub fn paste<'a>(
 /// The valid channel names a typed `/join` command lists; none for any other
 /// command.
 pub fn join_command_channels(command: &str) -> Vec<&str> {
+    let Some(command) = command.strip_prefix('/') else {
+        return Vec::new();
+    };
     let mut words = command.split_whitespace();
     if !words
         .next()
-        .is_some_and(|word| word.eq_ignore_ascii_case("/join"))
+        .is_some_and(|word| word.eq_ignore_ascii_case("join"))
     {
         return Vec::new();
     }
