@@ -1084,7 +1084,7 @@
   "auto_phrase_hint": "日本語のメッセージを自然な文節の位置で折り返しますが、変わるのは表示だけで、コピーや保存されるテキストは受信したままです。",
   "group_exp_display": "表示",
   "group_exp_webui": "WebUI",
-  "webui_group_hint": "このコンピューターのブラウザで会話を閲覧できます。発言はできません。127.0.0.1 のみで待ち受けます。",
+  "webui_group_hint": "このコンピューターのブラウザで会話を閲覧できます。発言はできません。IPv4 と IPv6 のループバックだけで待ち受けます。",
   "webui_enabled": "ローカル WebUI を有効にする",
   "webui_local_warning": "認証はありません。同じコンピューター上でこのポートに接続できる人は、会話を閲覧できます。",
   "webui_status_disabled": "ローカル WebUI は停止中です。",

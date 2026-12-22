@@ -1084,7 +1084,7 @@
   "auto_phrase_hint": "Wraps Japanese chat text at natural phrase boundaries; only the display changes, not the copied or saved text.",
   "group_exp_display": "Display",
   "group_exp_webui": "WebUI",
-  "webui_group_hint": "Read conversations in a browser on this computer. Sending messages is disabled. The service listens only on 127.0.0.1.",
+  "webui_group_hint": "Read conversations in a browser on this computer. Sending messages is disabled. The service listens only on IPv4 and IPv6 loopback.",
   "webui_enabled": "Enable the local WebUI",
   "webui_local_warning": "No login is required. Anyone who can reach the port on this computer can read conversations.",
   "webui_status_disabled": "The local WebUI is stopped.",

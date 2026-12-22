@@ -276,7 +276,10 @@ also accepts an explicit directory (see [Headless operation](../HEADLESS.md)).
 ### Local read-only WebUI HTTP service (#1570)
 
 `webui-server` is the GPUI-free transport boundary. It is disabled by default
-and, when enabled, binds only to IPv4 loopback. `GET /api/snapshot` returns the
+and, when enabled, binds to IPv4 and IPv6 loopback on the same port; a protocol
+that is unavailable is skipped, but a port conflict on either side fails the
+start and drops both listeners. `localhost` and each successfully bound loopback
+address are separate allowed origins. `GET /api/snapshot` returns the
 current values a subscriber of the [common stream](chat-stream.md) (D128)
 receives on subscription: the host opens a short subscription on `AppState`,
 takes its sync (the first conversations carry members and lines) and closes it,

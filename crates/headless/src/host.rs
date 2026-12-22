@@ -139,7 +139,10 @@ fn start_webui(
         Some(assets),
     )
     .map_err(|error| format!("The WebUI could not start: {error}"))?;
-    report(&format!("WebUI: http://{}/", server.address()));
+    report(&format!(
+        "WebUI: http://localhost:{}/",
+        server.address().port()
+    ));
     if let Some(failure) = server.take_failure_receiver() {
         tokio::spawn(async move {
             if let Ok(error) = failure.await {

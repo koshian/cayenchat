@@ -2289,7 +2289,7 @@ impl ConversationLog {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Experimental {
-    /// Serve the local read-only WebUI API on IPv4 loopback. Off by default.
+    /// Serve the local read-only WebUI API on IPv4 and IPv6 loopback. Off by default.
     pub webui_enabled: bool,
     /// Nonzero local HTTP port used by the WebUI API.
     pub webui_port: u16,
