@@ -4332,10 +4332,10 @@ impl ChatWindow {
             return;
         }
         // A channel list without a key joins with the saved keys.
-        let plain_join = matches!(kind, MemberPromptKind::Join)
-            .then(|| send::plain_join_channels(&format!("/join {}", value.trim())))
-            .flatten();
         let join_line = format!("/join {}", value.trim());
+        let plain_join = matches!(kind, MemberPromptKind::Join)
+            .then(|| send::plain_join_channels(&join_line))
+            .flatten();
         // An explicitly keyed JOIN's channels, once it is sent.
         let mut keyed_joins = Vec::new();
         let result = if let Some(channels) = &plain_join {
