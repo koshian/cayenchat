@@ -34,6 +34,9 @@ class Terminal
           changed = key(char.scrub) || changed
           input = IO.select([STDIN], nil, nil, 0)
         end
+        # Enter at the burst limit may have just reserved a JOIN. The next
+        # key is already here and belongs to the same screen.
+        C.cc_hold_selection(@h) if input
         status = C.check(@h, C.cc_poll(@h, 0))
         @note = C.cc_result(@h) if status == 2 && !@overflow
         changed ||= status.positive?

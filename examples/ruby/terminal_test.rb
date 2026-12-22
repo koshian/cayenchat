@@ -101,6 +101,19 @@ Timeout.timeout(25) do
         input.write("\u0015\u0010")
         screen_until(out, "> /join #pasted")
         input.write("\u0015")
+        # End the first input burst exactly on Enter, with another draft
+        # already queued for NickServ before the JOIN can be confirmed.
+        peer.write(":NickServ!s@host PRIVMSG me :ready for burst\r\n")
+        screen_until(out, "ready for burst")
+        command = "/join #burst ".ljust(127, "a")
+        input.write("#{command}\rIDENTIFY dummy-example\r")
+        raise "missing burst JOIN" unless peer.each_line.any? { |line| line.start_with?("JOIN #burst ") }
+        burst = confirm.call("#burst")
+        raise "burst secret shown" if burst.include?("dummy-example".b)
+        sent = peer.each_line.find { |line| line.start_with?("PRIVMSG ") }
+        raise "burst draft moved" unless sent&.chomp == "PRIVMSG NickServ :IDENTIFY dummy-example"
+        input.write("\u0010")
+        screen_until(out, "> /join #pasted")
         input.write("\u0004")
         raise "missing QUIT" unless peer.each_line.any? { |line| line.start_with?("QUIT") }
         _, status = Process.wait2(pid)
