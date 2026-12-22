@@ -4656,8 +4656,13 @@ otherwise be sent the old host's passwords.
   plaintext `PASS`, SASL switch, mechanism and account; for the manual
   FILEHOST credentials also the URL, authentication and user name). It checks
   again after the write, which can wait for an unlock, and deletes the entry
-  if the destination moved meanwhile. A refusal is reported like any failed
-  save. A draft server's passwords are not checked: its ID is new.
+  if the destination moved meanwhile. The check, write, check and delete run
+  under one lock across programs (`CredentialStore::set_if`,
+  `credentials.write.lock`), which every write and delete through a
+  `CredentialStore` takes, on every backend: otherwise the delete could remove
+  a password another client saved for the new destination in between. A
+  refusal is reported like any failed save. A draft server's passwords are not
+  checked: its ID is new.
   Not covered: channel keys saved after a `/join`, and deletions.
 - **Accepted limitation.** If some of the entries were deleted before another
   one failed, the notes are not changed; the entries that are gone are

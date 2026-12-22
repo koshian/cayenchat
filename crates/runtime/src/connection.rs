@@ -647,11 +647,10 @@ pub struct PasswordSave {
 ///
 /// Entries are named by profile ID, so another client may have moved the
 /// profile since this copy was taken, and the secret would overwrite the new
-/// server's and be sent there. There is no transaction over the settings file
-/// and the store, so the settings are read again after the write, which can
-/// wait for the user to unlock the store; an entry written for a destination
-/// that moved meanwhile is deleted. A missing or unreadable file vouches for
-/// nothing.
+/// server's and be sent there. The settings are read inside the store's write
+/// lock, before and after the write ([`CredentialStore::set_if`]). There is
+/// no transaction over the settings file and the store. A missing or
+/// unreadable file vouches for nothing.
 pub fn set_secret_for<L>(
     store: &CredentialStore,
     typed_for: &ServerProfile,
@@ -676,15 +675,7 @@ where
                 ) || (&new.url, new.auth, &new.username) == (&old.url, old.auth, &old.username))
         })
     };
-    if !unchanged() {
-        return Err(CredentialError::DestinationChanged);
-    }
-    store.set(key, secret)?;
-    if !unchanged() {
-        store.delete(key)?;
-        return Err(CredentialError::DestinationChanged);
-    }
-    Ok(())
+    store.set_if(key, secret, unchanged)
 }
 
 impl PasswordSave {
@@ -865,6 +856,51 @@ mod tests {
             assert_eq!(write, refused);
             assert!(store.get(&key).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn a_refused_write_does_not_delete_what_another_program_stores_meanwhile() {
+        use cayenchat_storage::credentials::LocalFileBackend;
+        use std::cell::Cell;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("credentials.json");
+        let open = || {
+            CredentialStore::with_backend(std::sync::Arc::new(LocalFileBackend::new(path.clone())))
+        };
+        let (ours, theirs) = (open(), open());
+        let typed_for = ServerProfile {
+            host: "a.example".into(),
+            ..Default::default()
+        };
+        let key = typed_for.server_password_key();
+        let (done, finished) = mpsc::channel();
+        let other = Cell::new(None);
+        let reads = Cell::new(0);
+        // After our write the other program has moved the server and saves
+        // the new server's password before we take ours back.
+        let write = set_secret_for(&ours, &typed_for, &key, &Secret::new("for-a"), || {
+            reads.set(reads.get() + 1);
+            let mut profile = typed_for.clone();
+            if reads.get() > 1 {
+                profile.host = "b.example".into();
+                let (theirs, key, done) = (theirs.clone(), key.clone(), done.clone());
+                other.set(Some(std::thread::spawn(move || {
+                    theirs.set(&key, &Secret::new("for-b")).unwrap();
+                    let _ = done.send(());
+                })));
+                // It has to wait until we are done.
+                assert!(finished.recv_timeout(Duration::from_millis(200)).is_err());
+            }
+            let mut settings = Settings::default();
+            settings.servers = vec![profile];
+            Ok(Some(settings))
+        });
+        assert_eq!(write, Err(CredentialError::DestinationChanged));
+        other.take().unwrap().join().unwrap();
+        assert_eq!(ours.get(&key).unwrap().unwrap().expose(), "for-b");
     }
 
     #[test]
