@@ -286,6 +286,7 @@
   "member_invite_title": "{nickname} を招待",
   "member_message_placeholder": "メッセージ",
   "member_message_required": "メッセージを入力してください。",
+  "member_left": "この参加者の退出・改名、または接続の切断があったため、送信できません。",
   "member_channel_placeholder": "#チャンネル",
   "server_menu_join": "チャンネルに参加…",
   "server_menu_nick": "ニックネームを変更…",
