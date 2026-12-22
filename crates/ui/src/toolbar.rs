@@ -325,26 +325,33 @@ struct Toolbar {
     chat: WeakEntity<ChatWindow>,
     state: State,
     hold: Hold,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
-/// The toolbar's view, showing `state` until the chat window says otherwise.
-pub fn view(state: State, cx: &mut Context<ChatWindow>) -> AnyView {
+#[cfg(test)]
+pub(crate) fn displayed_state(bar: &AnyView, cx: &App) -> State {
+    bar.clone()
+        .downcast::<Toolbar>()
+        .ok()
+        .unwrap()
+        .read(cx)
+        .state
+}
+
+/// WHOIS also depends on clicks handled locally by the member list.
+pub fn view(
+    state: State,
+    members: &Entity<crate::member_list::MemberList>,
+    cx: &mut Context<ChatWindow>,
+) -> AnyView {
     let chat = cx.entity();
     cx.new(|cx: &mut Context<Toolbar>| Toolbar {
         chat: chat.downgrade(),
         state,
         hold: Hold::default(),
         _subscriptions: [
-            // The state is worked out when the chat window changes, and the
-            // bar redraws only if a button's availability or name did.
-            cx.observe(&chat, |this, chat, cx| {
-                let state = chat.read(cx).toolbar_state(cx);
-                if state != this.state {
-                    this.state = state;
-                    cx.notify();
-                }
-            }),
+            cx.observe(&chat, |this, _, cx| this.refresh(cx)),
+            cx.observe(members, |this, _, cx| this.refresh(cx)),
             // Light or dark, or other colors.
             cx.observe_global::<Theme>(|_, cx| cx.notify()),
         ],
@@ -353,6 +360,17 @@ pub fn view(state: State, cx: &mut Context<ChatWindow>) -> AnyView {
 }
 
 impl Toolbar {
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat.upgrade() else {
+            return;
+        };
+        let state = chat.read(cx).toolbar_state(cx);
+        if state != self.state {
+            self.state = state;
+            cx.notify();
+        }
+    }
+
     fn button(&self, spec: Button, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let Button {
             id,

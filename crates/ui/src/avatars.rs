@@ -1770,7 +1770,7 @@ mod tests {
             )
         });
         assert!(!visible, "the measured first row is outside the viewport");
-        let renders = chat.read_with(cx, |chat, _| chat.pane_renders);
+        let renders = chat.read_with(cx, crate::ChatWindow::pane_renders);
         events(
             &chat,
             cx,
@@ -1780,7 +1780,7 @@ mod tests {
             )],
         );
         assert_eq!(
-            chat.read_with(cx, |chat, _| chat.pane_renders),
+            chat.read_with(cx, crate::ChatWindow::pane_renders),
             renders,
             "offscreen metadata does not notify the member list"
         );
@@ -1837,10 +1837,13 @@ mod tests {
         // every later one must reuse them.
         cx.simulate_input("t");
         cx.run_until_parked();
-        let rendered = chat.read_with(cx, |chat, _| chat.pane_renders);
+        let rendered = chat.read_with(cx, crate::ChatWindow::pane_renders);
         cx.simulate_input("yping");
         cx.run_until_parked();
-        assert_eq!(chat.read_with(cx, |chat, _| chat.pane_renders), rendered);
+        assert_eq!(
+            chat.read_with(cx, crate::ChatWindow::pane_renders),
+            rendered
+        );
     }
 
     #[gpui::test]
@@ -2067,7 +2070,7 @@ mod tests {
         // retry more than once; only the direction is asserted.)
         for _ in 0..5 {
             let before = count(FLAKY);
-            let pane_renders = chat.read_with(cx, |chat, _| chat.pane_renders);
+            let pane_renders = chat.read_with(cx, crate::ChatWindow::pane_renders);
             let log_renders = chat.read_with(cx, |chat, cx| {
                 (
                     chat.channel_log.read(cx).renders,
@@ -2086,7 +2089,7 @@ mod tests {
             });
             assert_eq!(after_logs.1, log_renders.1, "the combined log stays cached");
             assert_eq!(
-                chat.read_with(cx, |chat, _| chat.pane_renders) - pane_renders,
+                chat.read_with(cx, crate::ChatWindow::pane_renders) - pane_renders,
                 after_logs.0 - log_renders.0,
                 "a log-only retry does not redraw the member list"
             );
@@ -2148,7 +2151,7 @@ mod tests {
             );
         });
 
-        let rendered = chat.read_with(cx, |chat, _| chat.pane_renders);
+        let rendered = chat.read_with(cx, crate::ChatWindow::pane_renders);
         let log_renders = chat.read_with(cx, |chat, cx| {
             (
                 chat.channel_log.read(cx).renders,
@@ -2164,7 +2167,7 @@ mod tests {
             "the timer redraws the member row and retries"
         );
         assert!(
-            chat.read_with(cx, |chat, _| chat.pane_renders) > rendered,
+            chat.read_with(cx, crate::ChatWindow::pane_renders) > rendered,
             "the member list is redrawn even though the avatar is absent from the logs"
         );
         assert_eq!(
@@ -2195,14 +2198,17 @@ mod tests {
         let calls = fetcher.calls();
         assert!(calls.contains(&ZED.to_owned()), "{calls:?}");
         assert!(calls.len() <= 61, "each image once: {}", calls.len());
-        let rendered = chat.read_with(cx, |chat, _| {
+        let rendered = chat.read_with(cx, |chat, cx| {
             let cache = chat.avatars.cache();
             assert!(cache.stats().dropped_from_queue > 0, "the queue overflowed");
             assert_eq!((cache.in_flight(), cache.queued()), (0, 0));
-            chat.pane_renders
+            chat.pane_renders(cx)
         });
         cx.run_until_parked();
-        assert_eq!(chat.read_with(cx, |chat, _| chat.pane_renders), rendered);
+        assert_eq!(
+            chat.read_with(cx, crate::ChatWindow::pane_renders),
+            rendered
+        );
     }
 
     #[gpui::test]
@@ -2307,7 +2313,7 @@ mod tests {
         });
         let log_renders = chat.read_with(cx, |chat, cx| chat.channel_log.read(cx).renders);
         let combined_renders = chat.read_with(cx, |chat, cx| chat.combined_log.read(cx).renders);
-        let rendered = chat.read_with(cx, |chat, _| chat.pane_renders);
+        let rendered = chat.read_with(cx, crate::ChatWindow::pane_renders);
         chat.update(cx, |chat, cx| chat.redraw_channel_log(cx));
         cx.run_until_parked();
         let next_log_renders = chat.read_with(cx, |chat, cx| chat.channel_log.read(cx).renders);
@@ -2321,7 +2327,7 @@ mod tests {
             "avatar release does not wake the combined log"
         );
         assert_eq!(
-            chat.read_with(cx, |chat, _| chat.pane_renders) - rendered,
+            chat.read_with(cx, crate::ChatWindow::pane_renders) - rendered,
             next_log_renders - log_renders,
             "the member list is not woken for a log-only image"
         );
@@ -2335,11 +2341,11 @@ mod tests {
             })
             .unwrap()
         }));
-        let stable = chat.read_with(cx, |chat, _| chat.pane_renders);
+        let stable = chat.read_with(cx, crate::ChatWindow::pane_renders);
         cx.executor()
             .advance_clock(std::time::Duration::from_secs(1));
         cx.run_until_parked();
-        assert_eq!(chat.read_with(cx, |chat, _| chat.pane_renders), stable);
+        assert_eq!(chat.read_with(cx, crate::ChatWindow::pane_renders), stable);
     }
 
     #[gpui::test]

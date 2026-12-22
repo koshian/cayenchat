@@ -992,13 +992,16 @@ mod tests {
         // The first frame also runs one-off work scheduled while drawing.
         cx.update(|window, cx| window.simulate_next_frame(cx));
         cx.run_until_parked();
-        let rendered = chat.read_with(cx, |chat, _| chat.pane_renders);
+        let rendered = chat.read_with(cx, crate::ChatWindow::pane_renders);
         for _ in 0..3 {
             let frames = cx.update(|window, cx| window.simulate_next_frame(cx));
             assert!(frames > 0, "the spinner turns");
             cx.run_until_parked();
         }
-        assert_eq!(chat.read_with(cx, |chat, _| chat.pane_renders), rendered);
+        assert_eq!(
+            chat.read_with(cx, crate::ChatWindow::pane_renders),
+            rendered
+        );
 
         // Done: the spinner goes and frames stop.
         chat.update(cx, |chat, cx| {
@@ -1148,10 +1151,13 @@ mod tests {
         // every later one must reuse them.
         cx.simulate_input("t");
         cx.run_until_parked();
-        let rendered = chat.read_with(cx, |chat, _| chat.pane_renders);
+        let rendered = chat.read_with(cx, crate::ChatWindow::pane_renders);
         cx.simulate_input("yping");
         cx.run_until_parked();
-        assert_eq!(chat.read_with(cx, |chat, _| chat.pane_renders), rendered);
+        assert_eq!(
+            chat.read_with(cx, crate::ChatWindow::pane_renders),
+            rendered
+        );
     }
 
     #[gpui::test]
