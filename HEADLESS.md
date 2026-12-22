@@ -137,15 +137,15 @@ logs.
 
 ## Opening the WebUI
 
-The WebUI listens on `127.0.0.1` only and has **no authentication**: other
+The WebUI listens on the IPv4 and IPv6 loopback addresses only and has **no authentication**: other
 processes and users of the same computer can read the conversations.
 
 To open a VPS/NAS's WebUI in your own browser, forward the port over SSH, with
-the same port number on both sides, and use `127.0.0.1`, not `localhost`:
+the same port number on both sides, and open `http://localhost:<port>/`:
 
 ```sh
 ssh -N -L 8080:127.0.0.1:8080 user@server
-# then open http://127.0.0.1:8080/
+# then open http://localhost:8080/
 ```
 
 ### Reverse proxy

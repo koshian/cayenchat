@@ -10,7 +10,7 @@ mod snapshot;
 
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -81,8 +81,8 @@ impl SnapshotClient {
     }
 }
 
-/// Runs an IPv4 loopback HTTP listener. Besides its own loopback endpoint it
-/// accepts the origins of the reverse proxies the user configured.
+/// Runs HTTP listeners on the available loopback protocols. Besides those
+/// endpoints it accepts `localhost` and configured reverse proxy origins.
 pub struct Server {
     address: SocketAddr,
     stop: Option<oneshot::Sender<()>>,
@@ -141,24 +141,26 @@ impl Server {
                         let _ = ready_tx.send(Err(io::Error::other(error)));
                     }
                     Ok(runtime) => runtime.block_on(async move {
-                        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-                        let listener = match TcpListener::bind(addr).await {
-                            Ok(listener) => listener,
+                        let listeners = match bind_loopbacks(port).await {
+                            Ok(listeners) => listeners,
                             Err(error) => {
                                 let _ = ready_tx.send(Err(error));
                                 return;
                             }
                         };
-                        let address = match listener.local_addr() {
-                            Ok(address) => address,
-                            Err(error) => {
-                                let _ = ready_tx.send(Err(error));
-                                return;
-                            }
-                        };
+                        let address = listeners
+                            .iter()
+                            .find(|listener| listener.local_addr().is_ok_and(|addr| addr.is_ipv4()))
+                            .and_then(|listener| listener.local_addr().ok())
+                            .or_else(|| {
+                                listeners
+                                    .first()
+                                    .and_then(|listener| listener.local_addr().ok())
+                            })
+                            .expect("a bound listener has a local address");
                         let _ = ready_tx.send(Ok(address));
                         if let Err(error) = accept_loop(
-                            listener,
+                            listeners,
                             snapshots,
                             events,
                             proxy_origins,
@@ -199,6 +201,59 @@ impl Server {
     }
 }
 
+/// Binds both loopback addresses to one port. An address in use means a
+/// different process may receive requests sent to that protocol, so it is a
+/// startup error even when the other protocol was already bound. Only errors
+/// identifying an unavailable address family are treated as unavailable.
+async fn bind_loopbacks(port: u16) -> io::Result<Vec<TcpListener>> {
+    let v4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let v4_result = TcpListener::bind(v4_addr).await;
+    let mut listeners = Vec::with_capacity(2);
+    let v4_unavailable;
+    let next_port = match v4_result {
+        Ok(listener) => {
+            v4_unavailable = false;
+            let next_port = listener.local_addr()?.port();
+            listeners.push(listener);
+            next_port
+        }
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => return Err(error),
+        Err(error) if protocol_unavailable(&error) => {
+            v4_unavailable = true;
+            port
+        }
+        Err(error) => return Err(error),
+    };
+
+    let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), next_port);
+    match TcpListener::bind(v6_addr).await {
+        Ok(listener) => {
+            let bound_port = listener.local_addr()?.port();
+            listeners.push(listener);
+            if v4_unavailable {
+                let v4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bound_port);
+                match TcpListener::bind(v4_addr).await {
+                    Ok(listener) => listeners.push(listener),
+                    Err(error) if error.kind() == io::ErrorKind::AddrInUse => return Err(error),
+                    Err(error) if protocol_unavailable(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => return Err(error),
+        Err(error) if protocol_unavailable(&error) && !listeners.is_empty() => {}
+        Err(error) => return Err(error),
+    }
+    Ok(listeners)
+}
+
+fn protocol_unavailable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
+    )
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         if let Some(stop) = self.stop.take() {
@@ -211,24 +266,31 @@ impl Drop for Server {
 }
 
 async fn accept_loop(
-    listener: TcpListener,
+    listeners: Vec<TcpListener>,
     snapshots: SnapshotClient,
     events: EventClient,
     proxy_origins: Vec<Origin>,
     assets: Option<Arc<Assets>>,
     mut stop: oneshot::Receiver<()>,
 ) -> io::Result<()> {
-    let endpoint = listener.local_addr()?;
-    let endpoint_origin = Origin::parse(&format!("http://{endpoint}"))
-        .ok_or_else(|| io::Error::other("the loopback endpoint has no origin"))?;
-    let allowed: Arc<[Origin]> = std::iter::once(endpoint_origin)
-        .chain(proxy_origins)
-        .collect();
+    let port = listeners[0].local_addr()?.port();
+    let mut allowed = vec![
+        Origin::parse(&format!("http://localhost:{port}"))
+            .ok_or_else(|| io::Error::other("localhost has no origin"))?,
+    ];
+    for listener in &listeners {
+        let endpoint = listener.local_addr()?;
+        allowed.push(
+            Origin::parse(&format!("http://{endpoint}"))
+                .ok_or_else(|| io::Error::other("the loopback endpoint has no origin"))?,
+        );
+    }
+    let allowed: Arc<[Origin]> = allowed.into_iter().chain(proxy_origins).collect();
     let connections = Arc::new(Semaphore::new(16));
     loop {
         tokio::select! {
             _ = &mut stop => return Ok(()),
-            accepted = listener.accept() => {
+            accepted = accept_from_any(&listeners) => {
                 let (stream, _) = accepted?;
                 let Ok(permit) = connections.clone().try_acquire_owned() else {
                     drop(stream);
@@ -293,6 +355,19 @@ async fn accept_loop(
                 });
             }
         }
+    }
+}
+
+async fn accept_from_any(
+    listeners: &[TcpListener],
+) -> io::Result<(tokio::net::TcpStream, SocketAddr)> {
+    match listeners {
+        [first] => first.accept().await,
+        [first, second, ..] => tokio::select! {
+            accepted = first.accept() => accepted,
+            accepted = second.accept() => accepted,
+        },
+        [] => Err(io::Error::other("no loopback listener is bound")),
     }
 }
 
@@ -647,6 +722,26 @@ mod tests {
     }
 
     #[test]
+    fn localhost_and_loopback_addresses_are_separate_origins() {
+        let allowed = [
+            Origin::parse("http://localhost:1234").unwrap(),
+            Origin::parse("http://127.0.0.1:1234").unwrap(),
+            Origin::parse("http://[::1]:1234").unwrap(),
+        ];
+        for host in ["localhost:1234", "127.0.0.1:1234", "[::1]:1234"] {
+            let origin = format!("http://{}", host);
+            assert!(
+                from_allowed_origin(&get(host, Some(&origin)), &allowed),
+                "{host}"
+            );
+        }
+        assert!(!from_allowed_origin(
+            &get("localhost:1234", Some("http://127.0.0.1:1234")),
+            &allowed
+        ));
+    }
+
+    #[test]
     fn default_ports_may_be_omitted() {
         let call = |host, origin, port: &str| {
             let allowed = vec![Origin::parse(&format!("http://127.0.0.1{port}")).unwrap()];
@@ -700,6 +795,24 @@ mod tests {
         let server = Server::bind(0, client(state()), event_channel().0, vec![]).unwrap();
         assert!(server.address().ip().is_loopback());
         assert_ne!(server.address().port(), 0);
+        let port = server.address().port();
+        if std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+            assert!(std::net::TcpStream::connect((Ipv6Addr::LOCALHOST, port)).is_ok());
+        }
+    }
+
+    #[test]
+    fn an_ipv6_conflict_fails_and_releases_the_ipv4_listener() {
+        let Ok(ipv6) = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else {
+            return;
+        };
+        let port = ipv6.local_addr().unwrap().port();
+        let Ok(ipv4_probe) = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)) else {
+            return;
+        };
+        drop(ipv4_probe);
+        assert!(Server::bind(port, client(state()), event_channel().0, vec![]).is_err());
+        assert!(std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
     }
 
     #[test]
@@ -709,25 +822,51 @@ mod tests {
         use std::time::Duration;
 
         let server = Server::bind(0, client(state()), event_channel().0, vec![]).unwrap();
-        let mut stream = TcpStream::connect(server.address()).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
+        let port = server.address().port();
+        let endpoint = if server.address().ip().is_ipv4() {
+            format!("127.0.0.1:{port}")
+        } else {
+            format!("[::1]:{port}")
+        };
+        let mut addresses = vec![
+            (server.address(), endpoint),
+            (server.address(), format!("localhost:{port}")),
+        ];
+        if server.address().ip().is_ipv4()
+            && std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok()
+        {
+            addresses.push((
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
+                format!("[::1]:{port}"),
+            ));
+        } else if server.address().ip().is_ipv6()
+            && std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).is_ok()
+        {
+            addresses.push((
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                format!("127.0.0.1:{port}"),
+            ));
+        }
+        for (address, host) in addresses {
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            write!(
+                stream,
+                "GET {SNAPSHOT_PATH} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+            )
             .unwrap();
-        write!(
-            stream,
-            "GET {SNAPSHOT_PATH} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            server.address()
-        )
-        .unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(
-            response
-                .to_ascii_lowercase()
-                .contains("cache-control: no-store")
-        );
-        assert!(response.contains("hello"));
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 OK"), "{host}");
+            assert!(
+                response
+                    .to_ascii_lowercase()
+                    .contains("cache-control: no-store")
+            );
+            assert!(response.contains("hello"));
+        }
     }
 
     #[test]

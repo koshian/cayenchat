@@ -88,7 +88,7 @@ Where the chooser cannot be opened, a dialog to type the path opens instead. A b
 
 In a desktop package, go to **Settings → Experimental → WebUI**, turn on **Enable the local WebUI** and click **Open in browser**. You can read conversations on your current connections. Sending messages and changing settings are disabled. No separate daemon is needed.
 
-The WebUI is off by default. When enabled it listens on `127.0.0.1` without authentication. Other users and programs on the same computer that can reach the port can also read conversations.
+The WebUI is off by default. When enabled it listens on the IPv4 and IPv6 loopback addresses without authentication. Other users and programs on the same computer that can reach the port can also read conversations.
 
 ## Headless operation
 
