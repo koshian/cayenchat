@@ -14,8 +14,9 @@
 //! GPUI's own notifications for hovering over the window's elements), so a
 //! notification alone redraws no log:
 //!
-//! - The window compares [`ChannelData`] with the last draw. The combined
-//!   log observes state directly and compares [`CombinedSource`] for its view.
+//! - Both logs observe state directly. The channel log also observes the
+//!   host for presentation changes. They compare [`ChannelData`] and
+//!   [`CombinedSource`] respectively.
 //! - Everything else a row shows asks for the redraw where it changes, with
 //!   [`ChatWindow::redraw_logs`] or [`ChatWindow::redraw_channel_log`]. A new
 //!   input of a row needs one of the two.
@@ -150,18 +151,10 @@ struct RowAvatar {
 /// Scrolling within this many messages of the top asks for an older page.
 const OLDER_HISTORY_TRIGGER_ROWS: usize = 5;
 
-/// What the cached Reiwa mode leads of a channel were derived from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ReiwaShapeKey {
-    channel: ConversationId,
-    revision: u64,
-    mapping: names::NameRule,
-}
-
 /// The window state the channel log draws that tells by its value whether it
 /// changed (see the module documentation).
 #[derive(PartialEq)]
-pub(crate) struct ChannelData {
+struct ChannelData {
     rows: ChannelRows,
     own_nickname: Option<String>,
     status: Option<ConnectionStatus>,
@@ -173,7 +166,7 @@ pub(crate) struct ChannelData {
 }
 
 impl ChannelData {
-    pub(crate) fn of(chat: &ChatWindow, state: &AppState) -> Self {
+    fn of(chat: &ChatWindow, state: &AppState) -> Self {
         let network = state.selected_network().map(|n| n.id);
         Self {
             rows: ChannelRows::of(state),
@@ -310,9 +303,10 @@ pub(crate) struct ChannelLog {
     /// The line a jump just chose and when, drawn emphasized while
     /// `reveal_strength` has anything left.
     pub(crate) reveal_flash: Option<(ConversationId, u64, Instant)>,
-    // The Reiwa mode leads of the selected channel's lines, with what they
-    // were derived from: rebuilt only when that changes, not on every redraw.
-    reiwa_shapes: Option<(ReiwaShapeKey, Vec<u8>)>,
+    // The inputs of the last list sync. In Reiwa mode a sender's name
+    // mapping also affects whether consecutive messages share a heading.
+    synced: Option<(ChannelRows, Option<names::NameRule>)>,
+    _changes: [Subscription; 2],
     phrase_joins: PhraseJoins,
     /// Whether the last draw included the jump button.
     #[cfg(test)]
@@ -341,8 +335,13 @@ impl ChannelLog {
         focus: FocusHandle,
         previews: Rc<previews::PreviewRows>,
         avatars: Rc<avatars::AvatarRows>,
+        cx: &mut Context<Self>,
     ) -> Self {
         Self {
+            _changes: [
+                cx.observe(&state, |log, _, cx| log.notify_if_changed(cx)),
+                cx.observe(chat, |log, _, cx| log.notify_if_changed(cx)),
+            ],
             state,
             translations: Default::default(),
             chat: chat.downgrade(),
@@ -355,7 +354,7 @@ impl ChannelLog {
             unit: None,
             url_hover: None,
             reveal_flash: None,
-            reiwa_shapes: None,
+            synced: None,
             phrase_joins: Default::default(),
             #[cfg(test)]
             latest_button_drawn: false,
@@ -379,60 +378,73 @@ impl ChannelLog {
         }
     }
 
-    pub(crate) fn notify_if_changed(&self, data: &ChannelData, cx: &mut Context<Self>) {
-        if self.drawn.as_ref() != Some(data) {
+    fn notify_if_changed(&self, cx: &mut Context<Self>) {
+        if let Some(chat) = self.chat.upgrade()
+            && self.drawn.as_ref() != Some(&ChannelData::of(chat.read(cx), self.state.read(cx)))
+        {
             cx.notify();
         }
     }
 
-    /// Updates the selected log's list to match application state before it
-    /// lays out its visible rows.
+    /// Synchronize before layout or an immediate jump, including when the
+    /// host is still processing the command and cannot be borrowed again.
     pub(crate) fn sync(&mut self, reiwa_mode: bool, cx: &App) {
         let state = self.state.read(cx);
-        let mut shapes: Vec<u8> = Vec::new();
+        let rows = ChannelRows::of(state);
         let channel = state.selected_channel();
-        let status = channel.is_none_or(|c| ChannelRows::show_status(state.chat(), c.network));
-        let lines = match channel {
-            Some(channel) => {
-                // A Reiwa mode line's height follows the line above it. The
-                // leads are derived again only when the lines, the case
-                // mapping or the mode changed.
-                if reiwa_mode {
-                    let mapping = state.name_rule(channel.network);
-                    let key = ReiwaShapeKey {
-                        channel: channel.id,
-                        revision: channel.revision,
-                        mapping,
-                    };
-                    if self.reiwa_shapes.as_ref().map(|(k, _)| k) != Some(&key) {
-                        let leads = channel.messages.iter().enumerate().map(|(index, message)| {
-                            let above = index.checked_sub(1).map(|above| &channel.messages[above]);
-                            reiwa_group::lead(above, message, mapping) as u8
-                        });
-                        self.reiwa_shapes = Some((key, leads.collect()));
-                    }
-                    if let Some((_, cached)) = &self.reiwa_shapes {
-                        shapes.extend_from_slice(cached);
-                    }
-                }
-                channel.messages.as_slice()
-            }
-            None => server_lines(state),
-        };
+        let mapping = channel
+            .filter(|_| reiwa_mode)
+            .map(|c| state.name_rule(c.network));
+        if self.synced == Some((rows, mapping)) && self.lists.contains_key(&rows.selection) {
+            return;
+        }
+        let lines = channel.map_or_else(|| server_lines(state), |c| c.messages.as_slice());
+        let shapes: Vec<u8> = mapping.map_or_else(Vec::new, |mapping| {
+            lines
+                .iter()
+                .enumerate()
+                .map(|(index, message)| {
+                    let above = index.checked_sub(1).map(|above| &lines[above]);
+                    reiwa_group::lead(above, message, mapping) as u8
+                })
+                .collect()
+        });
         sync_messages(
-            self.lists.entry(state.selection()).or_default(),
+            self.lists.entry(rows.selection).or_default(),
             lines,
-            status,
+            rows.status,
             &shapes,
         );
+        self.synced = Some((rows, mapping));
     }
 
     /// Scrolls `source`'s log to its newest line and follows new lines again.
-    pub(crate) fn scroll_to_latest(&self, source: Selection, cx: &mut Context<Self>) {
+    pub(crate) fn scroll_to_latest(
+        &mut self,
+        source: Selection,
+        reiwa_mode: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync(reiwa_mode, cx);
         if let Some(list) = self.lists.get(&source) {
             list.scroll_to_end();
             cx.notify();
         }
+    }
+
+    pub(crate) fn scroll_to_sequence(
+        &mut self,
+        source: Selection,
+        sequence: u64,
+        reiwa_mode: bool,
+        cx: &App,
+    ) -> bool {
+        self.sync(reiwa_mode, cx);
+        let Some(list) = self.lists.get_mut(&source) else {
+            return false;
+        };
+        list.scroll_to_sequence(sequence);
+        true
     }
 
     /// Drops what is kept for a log that no longer exists.
@@ -544,10 +556,14 @@ impl ChannelLog {
 
     /// Scrolls conversation `id`'s log to the line `sequence` and emphasizes
     /// it for a moment.
-    pub(crate) fn reveal(&mut self, id: ConversationId, sequence: u64, cx: &mut Context<Self>) {
-        if let Some(list) = self.lists.get_mut(&Selection::Channel(id)) {
-            list.scroll_to_sequence(sequence);
-        }
+    pub(crate) fn reveal(
+        &mut self,
+        id: ConversationId,
+        sequence: u64,
+        reiwa_mode: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroll_to_sequence(Selection::Channel(id), sequence, reiwa_mode, cx);
         let started = Instant::now();
         self.reveal_flash = Some((id, sequence, started));
         cx.notify();
@@ -1290,6 +1306,7 @@ impl ChannelLog {
         self.avatars
             .begin_draw(avatars::Pane::ChannelLog, window, cx);
         let chat = chat.read(cx);
+        self.sync(chat.appearance.reiwa_mode, cx);
         let data = ChannelData::of(chat, self.state.read(cx));
         let draw = ChannelDraw::new(chat, &data, theme, cx);
         let latest_name = SharedString::from(draw.i18n.text(Key::ShortcutScrollToLatest));
@@ -1299,7 +1316,7 @@ impl ChannelLog {
         let main = self
             .lists
             .get_mut(&selection)
-            .expect("synced before drawing");
+            .expect("sync creates the selected list");
         let unfilled = main.unfilled_from();
         if let Selection::Channel(id) = selection {
             let log = this.clone();

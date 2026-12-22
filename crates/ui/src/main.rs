@@ -601,8 +601,6 @@ struct ChatWindow {
     wallpapers: channel_look::Wallpapers,
     // Created on first render, when this window's entity exists.
     panes: Option<ChatPanes>,
-    /// Routes window state changes only to panes whose rendered inputs changed.
-    _pane_router: Subscription,
     // A channel a typed `/join` just selected; the window catches up (focus,
     // title) after the event batch.
     join_selected: Option<ConversationId>,
@@ -1207,13 +1205,14 @@ impl ChatWindow {
             state: state.clone(),
             conversation_ids,
             webui,
-            channel_log: cx.insert_entity(log, |_| {
+            channel_log: cx.insert_entity(log, |cx| {
                 ChannelLog::new(
                     &chat,
                     state.clone(),
                     log_focus.clone(),
                     previews.rows.clone(),
                     avatars.rows.clone(),
+                    cx,
                 )
             }),
             combined_log: cx.new(|cx| {
@@ -1235,7 +1234,6 @@ impl ChatWindow {
             }),
             wallpapers: channel_look::Wallpapers::default(),
             panes: None,
-            _pane_router: cx.observe_self(|this, cx| this.notify_changed_panes(cx)),
             join_selected: None,
             draft_input: draft_input.clone(),
             startup_notice: feedback.clone(),
@@ -4919,10 +4917,10 @@ impl ChatWindow {
         if self.dialog_open() {
             return;
         }
-        self.sync_log_lists(cx);
         let selection = self.state.read(cx).selection();
-        self.channel_log
-            .update(cx, |log, cx| log.scroll_to_latest(selection, cx));
+        self.channel_log.update(cx, |log, cx| {
+            log.scroll_to_latest(selection, self.appearance.reiwa_mode, cx)
+        });
     }
 
     fn copy_log_selection_menu(&mut self, _: &input::Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -5046,9 +5044,8 @@ impl ChatWindow {
             } => self.reveal_message(conversation, sequence, cx),
             CommandEffect::OpenedUnread(id) => {
                 if self.unread_log_position == UnreadLogPosition::Latest {
-                    self.sync_log_lists(cx);
                     self.channel_log.update(cx, |log, cx| {
-                        log.scroll_to_latest(Selection::Channel(id), cx)
+                        log.scroll_to_latest(Selection::Channel(id), self.appearance.reiwa_mode, cx)
                     });
                 }
             }
@@ -5065,9 +5062,9 @@ impl ChatWindow {
     /// Scrolls the selected conversation's log to the line `sequence` and
     /// emphasizes it for a moment.
     fn reveal_message(&mut self, id: ConversationId, sequence: u64, cx: &mut Context<Self>) {
-        self.sync_log_lists(cx);
-        self.channel_log
-            .update(cx, |log, cx| log.reveal(id, sequence, cx));
+        self.channel_log.update(cx, |log, cx| {
+            log.reveal(id, sequence, self.appearance.reiwa_mode, cx)
+        });
     }
 
     fn navigate(&mut self, action: &Navigate, window: &mut Window, cx: &mut Context<Self>) {
@@ -5859,7 +5856,6 @@ impl ChatWindow {
             self.window_renders += 1;
         }
         let theme = theme::current(cx);
-        self.sync_log_lists(cx);
         self.search_refresh_if_stale(window, cx);
         self.search_reveal_step(window, cx);
         let search_bar = self.render_search_bar(cx);
@@ -7041,7 +7037,8 @@ impl ChatWindow {
             .update(cx, |log, cx| log.set_labels(labels, cx));
     }
 
-    /// Sync the channel log before layout or an immediate scroll.
+    /// Tests that inspect a list before drawing it.
+    #[cfg(test)]
     fn sync_log_lists(&mut self, cx: &mut Context<Self>) {
         self.channel_log
             .update(cx, |log, cx| log.sync(self.appearance.reiwa_mode, cx));
@@ -7060,18 +7057,6 @@ impl ChatWindow {
     pub(crate) fn redraw_logs(&mut self, cx: &mut Context<Self>) {
         App::notify(cx, self.combined_log.entity_id());
         self.redraw_channel_log(cx);
-    }
-
-    /// A window notification can come from input, a menu, or state changes.
-    /// Route it only to cached panes whose rendered inputs changed.
-    fn notify_changed_panes(&mut self, cx: &mut Context<Self>) {
-        let state = self.state.read(cx);
-        if self.panes.is_none() {
-            return;
-        }
-        let channel = log_view::ChannelData::of(self, state);
-        self.channel_log
-            .update(cx, |log, cx| log.notify_if_changed(&channel, cx));
     }
 }
 

@@ -527,15 +527,12 @@ impl ChatWindow {
         if self.state.read(cx).selection() != selection {
             self.dispatch_keeping_focus(command, window, cx);
         }
-        self.sync_log_lists(cx);
         // The hit's own row goes to the top: rows above it may be taller
         // than the log and would push the match out of view. If the row
         // itself is taller than the log, `search_reveal_step` moves on to
         // where the row painted the match.
-        let found = self.channel_log.update(cx, |log, _| {
-            let list = log.lists.get_mut(&selection);
-            list.map(|list| list.scroll_to_sequence(hit.sequence))
-                .is_some()
+        let found = self.channel_log.update(cx, |log, cx| {
+            log.scroll_to_sequence(selection, hit.sequence, self.appearance.reiwa_mode, cx)
         });
         if found && let Some(search) = self.search.as_mut() {
             search.probe.set(None);

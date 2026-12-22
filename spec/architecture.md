@@ -1306,9 +1306,8 @@ window whenever the draft input changes, so rebuilding every retained line made
 typing, IME composition and channel switching slow, most visibly on Linux. The
 two logs, the member list and the channel tree are therefore separate views drawn
 with `AnyView::cached`: a keystroke redraws only the window shell and the input,
-while each pane reuses its previous layout and paint. A router observes
-the window for changes to the channel log. The member list, combined log and
-channel tree observe `AppState` directly (D138). The desktop notifies this
+while each pane reuses its previous layout and paint. Each of the four
+controllers observes `AppState` directly (D138). The desktop notifies this
 entity for display changes from IRC events, commands, server and layout
 settings, connection attempts and timers. Subscription bookkeeping and
 polling in `webui` stay silent. Scroll and hover state notify the pane directly.
@@ -1343,8 +1342,12 @@ jump emphasis and the row caches, `CombinedLog` its list and rows. A change of
 that state (a selection drag, a hover, the emphasis fading, a finished preview,
 a scroll) notifies only that view, so the other panes stay cached. The channel
 log reads the selection and messages directly from the shared entity both
-when synchronizing the list and when resolving a visible row. At the start
-of a draw, `ChannelDraw` takes the display settings, status label, localizer,
+when synchronizing the list and when resolving a visible row. It synchronizes
+before drawing, search jumps, revealing a message and scrolling to the end.
+The list keys need no rescan while the selection, revision, status row and
+Reiwa grouping rule match the previous sync and the list still exists.
+The log also observes the window for host settings and menu changes.
+At the start of a draw, `ChannelDraw` takes the display settings, status label, localizer,
 search highlights and avatar preferences from the window. The search bar
 shares its compiled query and reveal target. Each virtual row computes only
 its own matches. The channel log owns the bounded `ReceivedTranslations`
