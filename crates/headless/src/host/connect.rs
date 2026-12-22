@@ -111,7 +111,7 @@ impl Interactive {
             })
             .collect();
         let destinations: Vec<_> = configs.iter().map(|(id, config)| (*id, config)).collect();
-        let (saved, moved) = connection::read_between(&destinations, saved_settings, || {
+        let (saved, moved) = connection::read_between(&destinations, store, saved_settings, || {
             connection::credential_snapshot(startup.iter().copied(), store)
         });
         Self {

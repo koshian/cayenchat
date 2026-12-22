@@ -3283,6 +3283,10 @@ fn write_settings(
     flush: private_file::Flush,
 ) -> Result<(), String> {
     let mut settings = settings.clone().normalize();
+    // Held until the file is replaced: a save that started from an older file
+    // must not put an earlier mark back.
+    let _programs = credentials::ProgramsLock::take(Some(&credentials::lock_file_beside(path)))
+        .map_err(|error| format!("Could not lock settings: {error}"))?;
     // A file that cannot be read gives every profile a new mark.
     let replaced = load_from(path).ok().flatten();
     let changed = std::time::SystemTime::now()
@@ -3368,6 +3372,31 @@ mod tests {
         assert_ne!(second, first);
         let back = save(&settings);
         assert!(back != first && back != second);
+    }
+
+    /// Two saves that overlap would let the one that read the older file put
+    /// an earlier destination mark back (D090).
+    #[test]
+    fn a_save_waits_for_another_program_replacing_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let other =
+            credentials::ProgramsLock::take(Some(&credentials::lock_file_beside(&path))).unwrap();
+        let (done, saved) = std::sync::mpsc::channel();
+        let save = std::thread::spawn({
+            let path = path.clone();
+            move || done.send(save_to(&path, &Settings::default())).unwrap()
+        });
+        assert!(
+            saved
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err()
+        );
+        assert!(!path.exists());
+        drop(other);
+        saved.recv().unwrap().unwrap();
+        save.join().unwrap();
+        assert!(path.exists());
     }
 
     #[test]

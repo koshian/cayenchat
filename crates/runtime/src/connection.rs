@@ -561,7 +561,7 @@ impl ReconnectRead {
             let server = server.filter(|_| !server_carried);
             let sasl = sasl.filter(|_| !sasl_carried);
             let ((server, sasl, keys), moved) =
-                read_between(&[(&profile_id, &config)], load, || {
+                read_between(&[(&profile_id, &config)], store, load, || {
                     (
                         server.map(|key| store.get(&key)),
                         sasl.map(|key| store.get(&key)),
@@ -748,13 +748,16 @@ fn saved_mark(profile_id: &str, config: &ConnectionConfig, saved: &Settings) -> 
 /// copy of it. A new destination is saved before its secrets (D090), with a
 /// new mark: a secret can be for another destination only if the file did not
 /// name this one, or changed its mark, around the read. A missing or
-/// unreadable file vouches for nothing.
+/// unreadable file vouches for nothing. What the store kept from an earlier
+/// read is let go first, so that `read` gets what is stored within that span.
 pub fn read_between<T>(
     destinations: &[(&str, &ConnectionConfig)],
+    store: &CredentialStore,
     load: impl Fn() -> Result<Option<Settings>, String>,
     read: impl FnOnce() -> T,
 ) -> (T, Vec<String>) {
     let before = load();
+    store.forget_reads();
     let value = read();
     let after = load();
     let moved = destinations
@@ -785,7 +788,7 @@ pub fn read_saved_credentials(
     store: &CredentialStore,
     load: impl Fn() -> Result<Option<Settings>, String>,
 ) -> Option<SavedCredentials> {
-    let (credentials, moved) = read_for_profile(profile, load, || SavedCredentials {
+    let (credentials, moved) = read_for_profile(profile, store, load, || SavedCredentials {
         secrets: saved_connection_secrets(profile, store),
         keys: stored_channel_keys(profile, store),
     });
@@ -801,7 +804,8 @@ pub fn read_saved_channel_keys(
     store: &CredentialStore,
     load: impl Fn() -> Result<Option<Settings>, String>,
 ) -> StoredKeys {
-    let (keys, moved) = read_for_profile(profile, load, || stored_channel_keys(profile, store));
+    let (keys, moved) =
+        read_for_profile(profile, store, load, || stored_channel_keys(profile, store));
     if moved && !keys.keys.is_empty() {
         return StoredKeys::default();
     }
@@ -811,6 +815,7 @@ pub fn read_saved_channel_keys(
 /// [`read_between`] for the connection made from `profile`.
 fn read_for_profile<T>(
     profile: &ServerProfile,
+    store: &CredentialStore,
     load: impl Fn() -> Result<Option<Settings>, String>,
     read: impl FnOnce() -> T,
 ) -> (T, bool) {
@@ -820,7 +825,7 @@ fn read_for_profile<T>(
         .iter()
         .map(|config| (profile.id.as_str(), config))
         .collect();
-    let (value, moved) = read_between(&destinations, load, read);
+    let (value, moved) = read_between(&destinations, store, load, read);
     (value, !moved.is_empty())
 }
 
@@ -1193,6 +1198,92 @@ mod tests {
                     "{key:?} {meanwhile:?}"
                 );
             }
+        }
+    }
+
+    /// The operating system's store, which the backends of two programs share.
+    #[derive(Default)]
+    struct SharedEntries(std::sync::Mutex<BTreeMap<String, String>>);
+
+    impl cayenchat_storage::credentials::EntryStore for SharedEntries {
+        fn read(&self, name: &str) -> Result<Option<String>, CredentialError> {
+            Ok(self.0.lock().unwrap().get(name).cloned())
+        }
+
+        fn write(&self, name: &str, value: &str) -> Result<(), CredentialError> {
+            self.0.lock().unwrap().insert(name.into(), value.into());
+            Ok(())
+        }
+
+        fn remove(&self, name: &str) -> Result<(), CredentialError> {
+            self.0.lock().unwrap().remove(name);
+            Ok(())
+        }
+    }
+
+    /// What a backend kept from an earlier read may be for where the profile
+    /// pointed then.
+    #[test]
+    fn a_secret_cached_while_a_server_was_moved_is_not_sent_to_the_old_one() {
+        use cayenchat_storage::credentials::{EntryBackend, VaultBackend};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let load = || cayenchat_storage::load_from(&path);
+        let profile = |id: &str| ServerProfile {
+            id: id.into(),
+            host: "irc.example".into(),
+            username: "me".into(),
+            use_tls: true,
+            server_saved: true,
+            ..Default::default()
+        };
+        let mut original = Settings::default();
+        original.servers = vec![profile("first"), profile("second")];
+        let (first, second) = (&original.servers[0], &original.servers[1]);
+        let mut moved = original.clone();
+        moved.servers[1].host = "moved.example".into();
+        let key = second.server_password_key();
+        let password = |profile: &ServerProfile, store: &CredentialStore| {
+            read_saved_credentials(profile, store, load).map(|read| {
+                let (server, _) = read.secrets.unwrap();
+                server.unwrap().expose().to_owned()
+            })
+        };
+
+        for vault in [false, true] {
+            let entries = std::sync::Arc::new(SharedEntries::default());
+            let open = || {
+                CredentialStore::with_backend(if vault {
+                    let lock = directory.path().join("credentials.lock");
+                    std::sync::Arc::new(VaultBackend::new(entries.clone()).with_lock_file(lock))
+                        as std::sync::Arc<dyn CredentialBackend>
+                } else {
+                    std::sync::Arc::new(EntryBackend::new(entries.clone()))
+                })
+            };
+            let (client, other) = (open(), open());
+            let save = |settings: &Settings, value: &str| {
+                other.delete(&key).unwrap();
+                cayenchat_storage::save_to(&path, settings).unwrap();
+                other.set(&key, &Secret::new(value)).unwrap();
+            };
+            other
+                .set(&first.server_password_key(), &Secret::new("for-first"))
+                .unwrap();
+
+            // Read while the second server is moved, then retried after it is
+            // moved back.
+            save(&moved, "for-b");
+            assert_eq!(password(second, &client), None, "vault: {vault}");
+            save(&original, "for-a");
+            assert_eq!(password(second, &client).as_deref(), Some("for-a"));
+
+            // Loaded with another profile's secret before its own read.
+            save(&moved, "for-b");
+            assert_eq!(password(first, &client).as_deref(), Some("for-first"));
+            client.get(&key).unwrap();
+            save(&original, "for-a");
+            assert_eq!(password(second, &client).as_deref(), Some("for-a"));
         }
     }
 

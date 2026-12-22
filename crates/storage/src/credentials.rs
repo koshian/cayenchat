@@ -17,6 +17,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, fs,
+    io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -224,6 +225,9 @@ pub trait CredentialBackend: Send + Sync {
     fn is_memory(&self) -> bool {
         false
     }
+    /// Lets go of values kept from earlier reads that the store may no longer
+    /// hold, so the next [`get`](Self::get) returns what it holds now (D090).
+    fn forget_reads(&self) {}
     fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError>;
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError>;
     /// Removes the secret; a missing secret is not an error.
@@ -290,6 +294,11 @@ impl CredentialStore {
 
     pub fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
         self.backend.get(key)
+    }
+
+    /// See [`CredentialBackend::forget_reads`].
+    pub fn forget_reads(&self) {
+        self.backend.forget_reads();
     }
 
     pub fn contains(&self, key: &SecretKey) -> Result<bool, CredentialError> {
@@ -502,7 +511,8 @@ fn map_keyring_error(error: keyring::Error) -> CredentialError {
     }
 }
 
-/// One entry per secret, each read from the store at most once per process.
+/// One entry per secret, each read from the store once until
+/// [`forget_reads`](CredentialBackend::forget_reads).
 /// Failed reads are not cached, so a refused prompt can be retried.
 pub struct EntryBackend {
     entries: Arc<dyn EntryStore>,
@@ -521,6 +531,10 @@ impl EntryBackend {
 impl CredentialBackend for EntryBackend {
     fn kind(&self) -> CredentialBackendKind {
         CredentialBackendKind::System
+    }
+
+    fn forget_reads(&self) {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
@@ -561,8 +575,10 @@ impl CredentialBackend for EntryBackend {
 /// Name of the entry that holds every secret for [`VaultBackend`].
 pub const VAULT_ENTRY: &str = "secrets";
 
-/// Every secret in one store entry, read at most once per process, so the
-/// store asks for permission once instead of once per secret. Unchanged
+/// Every secret in one store entry, so the store asks for permission once
+/// instead of once per secret. It is read once, and again only after a write
+/// by another program (noted in the lock file) when
+/// [`forget_reads`](CredentialBackend::forget_reads) asks. Unchanged
 /// values are not written back. Secrets saved as separate entries by earlier
 /// versions move into the vault the first time they are asked for.
 pub struct VaultBackend {
@@ -579,11 +595,27 @@ pub struct VaultBackend {
 /// credentials, released when dropped or when the process ends, so a program
 /// that dies holding it blocks no one. When the file cannot be locked the
 /// write is refused, so nothing is overwritten without it. With no path
-/// there is nothing to lock (a vault without a file of its own).
-struct ProgramsLock(#[allow(dead_code)] Option<fs::File>);
+/// there is nothing to lock (a vault without a file of its own). The settings
+/// file is replaced under one of its own the same way (D090).
+pub(crate) struct ProgramsLock(Option<fs::File>);
 
 impl ProgramsLock {
-    fn take(path: Option<&Path>) -> Result<Self, CredentialError> {
+    /// Leaves a new value in the lock file, for programs that keep what they
+    /// read under it (see [`VaultBackend`]).
+    fn mark_written(&mut self) -> Result<(), CredentialError> {
+        let Some(file) = &mut self.0 else {
+            return Ok(());
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let io = |error: std::io::Error| CredentialError::Io(error.kind().to_string());
+        file.set_len(0).map_err(io)?;
+        file.seek(SeekFrom::Start(0)).map_err(io)?;
+        write!(file, "{stamp} {}", std::process::id()).map_err(io)
+    }
+
+    pub(crate) fn take(path: Option<&Path>) -> Result<Self, CredentialError> {
         let Some(path) = path else {
             return Ok(Self(None));
         };
@@ -603,7 +635,7 @@ impl ProgramsLock {
 }
 
 /// The lock file beside a credential file.
-fn lock_file_beside(path: &Path) -> PathBuf {
+pub(crate) fn lock_file_beside(path: &Path) -> PathBuf {
     path.with_extension("lock")
 }
 
@@ -611,6 +643,8 @@ fn lock_file_beside(path: &Path) -> PathBuf {
 struct VaultState {
     /// `None` until the vault entry has been read.
     secrets: Option<BTreeMap<String, String>>,
+    /// What the lock file held when `secrets` was read or written.
+    stamp: Option<Vec<u8>>,
     /// Names already looked up, or cleared, as separate entries.
     separate_checked: BTreeSet<String>,
 }
@@ -639,6 +673,8 @@ impl VaultBackend {
         state: &'a mut VaultState,
     ) -> Result<&'a mut BTreeMap<String, String>, CredentialError> {
         if state.secrets.is_none() {
+            // Before the entry: a write in between is then seen as newer.
+            state.stamp = self.stamp();
             let secrets = match self.entries.read(VAULT_ENTRY)? {
                 Some(text) => SecretsFile::decode(text.as_bytes(), "the stored credentials")?,
                 None => BTreeMap::new(),
@@ -664,15 +700,23 @@ impl VaultBackend {
         self.loaded(state)
     }
 
+    fn stamp(&self) -> Option<Vec<u8>> {
+        fs::read(self.lock_path.as_ref()?).ok()
+    }
+
     /// Writes `secrets` as the vault; memory changes only after it is stored.
     fn store(
         &self,
+        programs: &mut ProgramsLock,
         state: &mut VaultState,
         secrets: BTreeMap<String, String>,
     ) -> Result<(), CredentialError> {
         let text = SecretsFile::encode(secrets.clone())?;
         self.entries.write(VAULT_ENTRY, &text)?;
         state.secrets = Some(secrets);
+        // After the entry, so no program takes the old one for the new.
+        programs.mark_written()?;
+        state.stamp = self.stamp();
         Ok(())
     }
 
@@ -687,6 +731,14 @@ impl VaultBackend {
 impl CredentialBackend for VaultBackend {
     fn kind(&self) -> CredentialBackendKind {
         CredentialBackendKind::System
+    }
+
+    /// Without a lock file nothing tells of another program's writes.
+    fn forget_reads(&self) {
+        let mut state = self.lock();
+        if self.lock_path.is_none() || self.stamp() != state.stamp {
+            state.secrets = None;
+        }
     }
 
     fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
@@ -705,10 +757,10 @@ impl CredentialBackend for VaultBackend {
             return Ok(None);
         };
         // Without the lock the old entry stays where it is, for a later try.
-        if let Ok(_programs) = ProgramsLock::take(self.lock_path.as_deref()) {
+        if let Ok(mut programs) = ProgramsLock::take(self.lock_path.as_deref()) {
             let mut secrets = self.reload(&mut state)?.clone();
             secrets.insert(name.clone(), value.clone());
-            if self.store(&mut state, secrets).is_ok() {
+            if self.store(&mut programs, &mut state, secrets).is_ok() {
                 self.clear_separate(&mut state, &name);
             }
         }
@@ -718,12 +770,12 @@ impl CredentialBackend for VaultBackend {
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
         let name = key.name();
         let mut state = self.lock();
-        let _programs = ProgramsLock::take(self.lock_path.as_deref())?;
+        let mut programs = ProgramsLock::take(self.lock_path.as_deref())?;
         let secrets = self.reload(&mut state)?;
         if secrets.get(&name).map(String::as_str) != Some(value.expose()) {
             let mut secrets = secrets.clone();
             secrets.insert(name.clone(), value.expose().to_owned());
-            self.store(&mut state, secrets)?;
+            self.store(&mut programs, &mut state, secrets)?;
         }
         self.clear_separate(&mut state, &name);
         Ok(())
@@ -732,12 +784,12 @@ impl CredentialBackend for VaultBackend {
     fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
         let name = key.name();
         let mut state = self.lock();
-        let _programs = ProgramsLock::take(self.lock_path.as_deref())?;
+        let mut programs = ProgramsLock::take(self.lock_path.as_deref())?;
         let secrets = self.reload(&mut state)?;
         if secrets.contains_key(&name) {
             let mut secrets = secrets.clone();
             secrets.remove(&name);
-            self.store(&mut state, secrets)?;
+            self.store(&mut programs, &mut state, secrets)?;
         }
         if state.separate_checked.insert(name.clone()) {
             self.entries.remove(&name)?;

@@ -564,7 +564,8 @@ backends opens another in-memory store and the system store probe succeeds
 without asking the operating system (2026-10-02, #115).
 
 On macOS the system backend keeps every secret in one Keychain item and every
-backend value is cached for the process (2026-09-27). Separate items made the
+backend value is cached for the process (2026-09-27), until a read for
+starting a connection lets it go (D090, "Other clients"). Separate items made the
 legacy Keychain ask for the login password once per secret on each connect and
 again on opening settings, since ad hoc signed builds drop off each item's
 access list on every update. The data protection Keychain would avoid the
@@ -4654,11 +4655,23 @@ otherwise be sent the old host's passwords.
   (`runtime::connection::read_between`). Unless both name the profile with the
   same host, port, TLS, certificate check, plaintext PASS, SASL mechanism and
   account, and the same destination mark, nothing read is sent and no
-  connection is made (a missing or unreadable file counts as changed).
+  connection is made (a missing or unreadable file counts as changed). The
+  credential dialog is the exception: its keys are dropped and the connection
+  goes on without them.
+- **What is read is what is stored then.** The read first lets go of what the
+  process kept from earlier ones (`CredentialBackend::forget_reads`), which
+  could be for where the profile pointed at that time. The per-entry backend
+  asks the OS store again. The macOS vault asks again only when the lock file
+  shows another program's write since its copy was taken, so it prompts no
+  more often than before. A version that does not mark its writes there is not
+  noticed.
 - **Destination mark** (`storage::DestinationMark`, per profile in the file).
   Saving gives a profile a new one when those fields differ from the file it
-  replaces, and keeps the file's otherwise, whatever the client holds. A
-  change undone during a read therefore still shows. Stored entries carry
+  replaces, and keeps the file's otherwise, whatever the client holds. A save
+  holds a lock file beside the settings (as credential writes do) from reading
+  that file to replacing it, so overlapping saves cannot put an earlier mark
+  back; where it cannot be locked, nothing is saved. A change undone during a
+  read therefore still shows. Stored entries carry
   nothing new, so secrets saved by earlier versions keep working. An earlier
   version writing the file drops the mark, which reads as changed unless the
   profile never had one.
