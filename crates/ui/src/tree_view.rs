@@ -6,12 +6,11 @@
 //! grouping go to the [`ChatWindow`] as app commands; which headings are
 //! folded is saved state and stays there too.
 //!
-//! Everything a row shows of the window's state is copied into [`TreeData`]
-//! and the rows are drawn from that copy alone. The window routes state
-//! changes here only when this copy differs, so a new input of a row belongs
-//! in [`TreeData`].
+//! The tree observes the chat state and the window's presentation settings.
+//! It compares the resulting rows once, then draws directly from that copy.
 
 use super::*;
+use cayenchat_app::ViewId;
 use cayenchat_panes::tree;
 use channel_groups::{GroupEditTarget, highlight_icon, tree_icon};
 
@@ -59,9 +58,9 @@ pub(crate) struct TreeData {
 
 impl TreeData {
     /// `naming_new_group` adds the row where a new group is named.
-    fn of(chat: &ChatWindow, naming_new_group: bool, cx: &App) -> Self {
+    fn of(chat: &ChatWindow, view: ViewId, naming_new_group: bool, cx: &App) -> Self {
         let state = chat.state.read(cx);
-        let selection = state.selection();
+        let selection = state.selection_in(view);
         let fonts = chat.appearance.fonts(theme::current(cx).dark);
         let mut data = Self {
             selection: Some(selection),
@@ -97,8 +96,8 @@ impl TreeData {
                         .cloned()
                         .unwrap_or_default()
                 }),
-                unread: state.is_unread(id),
-                highlighted: state.is_highlighted(id),
+                unread: state.is_unread_in(view, id),
+                highlighted: state.is_highlighted_in(view, id),
                 joined: state.is_active_channel(id),
             })
         };
@@ -109,7 +108,7 @@ impl TreeData {
                     Parent::Server(id) => chat.server_collapsed(id),
                     Parent::Group(id) => state.group(id).is_some_and(|g| g.collapsed),
                 };
-                (state.heading_marks(children), folded)
+                (state.heading_marks_in(view, children), folded)
             });
         data.rows.retain(|&row| {
             let look = match row {
@@ -150,6 +149,18 @@ impl TreeData {
             true
         });
         data
+    }
+
+    #[cfg(test)]
+    pub(crate) fn server_status(&self, network: NetworkId) -> Option<&ConnectionStatus> {
+        let at = self
+            .rows
+            .iter()
+            .position(|row| matches!(row, TreeRow::Server(id, _) if *id == network))?;
+        match &self.looks[at] {
+            RowLook::Server { status, .. } => status.as_ref(),
+            _ => None,
+        }
     }
 
     fn selected_row(&self) -> Option<usize> {
@@ -206,8 +217,15 @@ pub(crate) struct KeyCommand {
 /// The tree of servers, groups and conversations.
 pub(crate) struct ChannelTree {
     chat: WeakEntity<ChatWindow>,
+    view: ViewId,
+    _changes: [Subscription; 2],
+    refresh_queued: bool,
+    #[cfg(test)]
+    projections: usize,
+    #[cfg(test)]
+    pub(crate) renders: usize,
     pub(crate) list: LogList<tree::TreeKey>,
-    /// What the last draw showed.
+    /// The projection shared by change detection, drawing and navigation.
     pub(crate) data: TreeData,
     /// The selection the tree last scrolled to; a different one is revealed.
     revealed: Option<Selection>,
@@ -228,9 +246,24 @@ pub(crate) struct ChannelTree {
 }
 
 impl ChannelTree {
-    pub(crate) fn new(chat: &Entity<ChatWindow>, _cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        chat: &Entity<ChatWindow>,
+        state: &Entity<AppState>,
+        view: ViewId,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             chat: chat.downgrade(),
+            view,
+            _changes: [
+                cx.observe(state, |tree, _, cx| tree.queue_refresh(cx)),
+                cx.observe(chat, |tree, _, cx| tree.queue_refresh(cx)),
+            ],
+            refresh_queued: false,
+            #[cfg(test)]
+            projections: 0,
+            #[cfg(test)]
+            renders: 0,
             list: LogList::new_top(),
             data: TreeData::default(),
             revealed: None,
@@ -244,8 +277,37 @@ impl ChannelTree {
         }
     }
 
-    pub(crate) fn needs_redraw(&self, chat: &ChatWindow, cx: &App) -> bool {
-        self.data != TreeData::of(chat, self.naming_new_group(), cx)
+    // A command often changes both the state and the window (e.g. folding
+    // all headings). Wait for both notifications before projecting the rows.
+    fn queue_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.refresh_queued {
+            return;
+        }
+        self.refresh_queued = true;
+        let tree = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = tree.update(cx, |tree, cx| {
+                tree.refresh_queued = false;
+                if let Some(chat) = tree.chat.upgrade()
+                    && tree.refresh(chat.read(cx), cx)
+                {
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    fn refresh(&mut self, chat: &ChatWindow, cx: &App) -> bool {
+        #[cfg(test)]
+        {
+            self.projections += 1;
+        }
+        let data = TreeData::of(chat, self.view, self.naming_new_group(), cx);
+        if self.data == data {
+            return false;
+        }
+        self.data = data;
+        true
     }
 
     fn naming_new_group(&self) -> bool {
@@ -298,6 +360,7 @@ impl ChannelTree {
         });
         window.focus(&handle, cx);
         self.group_edit_reveal = true;
+        self.queue_refresh(cx);
         cx.notify();
     }
 
@@ -305,6 +368,7 @@ impl ChannelTree {
     pub(crate) fn end_group_edit(&mut self, cx: &mut Context<Self>) -> bool {
         let open = self.group_edit.take().is_some();
         if open {
+            self.queue_refresh(cx);
             cx.notify();
         }
         open
@@ -683,7 +747,9 @@ impl tree::TreeSource for ChannelTree {
             return (div(), None);
         };
         #[cfg(test)]
-        chat.update(cx, |chat, _| chat.pane_renders += 1);
+        {
+            self.renders += 1;
+        }
         let theme = theme::current(cx);
         if !cx.has_active_drag() {
             self.dragging_channel = None;
@@ -693,7 +759,9 @@ impl tree::TreeSource for ChannelTree {
         // The tree is virtualized like the logs: it builds only the rows near
         // the viewport. Stable row keys preserve the scroll anchor across
         // moves, even when a server's position changes.
-        self.data = TreeData::of(chat.read(cx), self.naming_new_group(), cx);
+        if self.data.selection.is_none() {
+            self.refresh(chat.read(cx), cx);
+        }
         tree::sync(&mut self.list, &self.data.rows);
         self.reveal(window, cx);
         // The background is the pane's own (see `ChatWindow::render_chat`),
@@ -963,5 +1031,61 @@ impl ChannelTree {
                 }
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChannelTree, Command, NetworkId, Selection, tree};
+    use gpui::{AppContext as _, Entity};
+
+    #[gpui::test]
+    fn folded_trees_project_each_selection_once_and_track_state_without_a_window_notification(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (chat, cx) = crate::support::window(&crate::settings_with_channels("#a,#b"), cx);
+        let network = NetworkId(1);
+        let (first, second, other, a, b) = chat.update(cx, |chat, cx| {
+            let other = chat.state.as_mut(cx).open_view();
+            let first = chat.panes.as_ref().unwrap().channel_tree.clone();
+            let host = cx.entity();
+            let second = cx.new(|cx| ChannelTree::new(&host, &chat.state, other, cx));
+            let state = chat.state.read(cx);
+            let [a, b] = ["#a", "#b"].map(|name| state.channel_id(network, name).unwrap());
+            (first, second, other, a, b)
+        });
+        cx.add_window_view(|_, cx| tree::ChannelTreePane::new(&second, cx));
+        cx.run_until_parked();
+        let counts = |cx: &gpui::TestAppContext| {
+            cx.read(|cx| [first.read(cx).projections, second.read(cx).projections])
+        };
+        let before = counts(cx);
+        chat.update(cx, |chat, cx| {
+            chat.state.as_mut(cx).dispatch(Command::SelectChannel(a));
+            chat.state
+                .as_mut(cx)
+                .dispatch_in(other, Command::SelectChannel(b));
+            chat.toggle_server(network, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(counts(cx), before.map(|n| n + 1));
+        let visible = |tree: &Entity<ChannelTree>, cx: &gpui::TestAppContext| {
+            cx.read(|cx| {
+                let tree = tree.read(cx);
+                assert_eq!(tree.list.state.item_count(), 2);
+                tree.data.rows[1].selection()
+            })
+        };
+        assert_eq!(visible(&first, cx), Some(Selection::Channel(a)));
+        assert_eq!(visible(&second, cx), Some(Selection::Channel(b)));
+
+        chat.update(cx, |chat, cx| {
+            chat.state
+                .as_mut(cx)
+                .dispatch_in(other, Command::SelectChannel(a));
+        });
+        cx.run_until_parked();
+        assert_eq!(visible(&second, cx), Some(Selection::Channel(a)));
+        assert_eq!(visible(&first, cx), Some(Selection::Channel(a)));
     }
 }

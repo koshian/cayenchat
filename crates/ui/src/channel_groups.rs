@@ -166,9 +166,8 @@ impl ChatWindow {
             // The layout is saved once below, not for each effect.
             changed |= !self
                 .state
-                .update(cx, |state, _| {
-                    state.dispatch(Command::SetGroupCollapsed { id, collapsed })
-                })
+                .as_mut(cx)
+                .dispatch(Command::SetGroupCollapsed { id, collapsed })
                 .is_empty();
         }
         let profiles: Vec<String> = self

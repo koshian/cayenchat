@@ -1305,8 +1305,8 @@ typing, IME composition and channel switching slow, most visibly on Linux. The
 two logs, the member list and the channel tree are therefore separate views drawn
 with `AnyView::cached`: a keystroke redraws only the window shell and the input,
 while each pane reuses its previous layout and paint. A router observes
-the window for changes to channel log and tree inputs. The member list and
-combined log observe `AppState` directly (D138). The desktop notifies this
+the window for changes to the channel log. The member list, combined log and
+channel tree observe `AppState` directly (D138). The desktop notifies this
 entity for display changes from IRC events, commands, server and layout
 settings, connection attempts and timers. Subscription bookkeeping and
 polling in `webui` stay silent. Scroll and hover state notify the pane directly.
@@ -1392,8 +1392,12 @@ over the window's own elements) shows in none. A log redraws when what it
 compares with its last draw differs, and each value is of what that log shows
 alone. The channel tree is its own `ChannelTree` entity (#1508): it owns the
 virtual list, row projection, reveal position, drag feedback and group-name
-input. The router compares only the values the tree draws and notifies it when
-those values change. Selection, folding, moving and
+input. It also observes the window for server folding, labels, joined spelling
+and appearance. A deferred comparison coalesces both notifications. The tree
+uses the same projection for drawing and keyboard navigation, with selection,
+unread and highlight marks taken from its own `ViewId`, including on folded
+headings. Shared `panes::tree` still owns row order, keys, list synchronization
+and drawing the common rows. Selection, folding, moving and
 group changes go through the chat window's existing command or saved-layout
 paths. The channel log (`ChannelData`): the selection, the selected
 conversation's revision (or the newest line of the selected server's log), the
