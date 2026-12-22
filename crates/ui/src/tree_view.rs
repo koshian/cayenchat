@@ -59,10 +59,15 @@ pub(crate) struct TreeData {
 
 impl TreeData {
     /// `naming_new_group` adds the row where a new group is named.
-    fn of(chat: &ChatWindow, view: ViewId, naming_new_group: bool, cx: &App) -> Self {
-        let state = chat.state.read(cx);
+    fn of(
+        state: &AppState,
+        view: ViewId,
+        naming_new_group: bool,
+        fonts: &cayenchat_storage::FontSet,
+        server: impl Fn(&Network) -> ServerDisplay,
+        channel_name: impl Fn(&cayenchat_model::Conversation) -> String,
+    ) -> Self {
         let selection = state.selection_in(view);
-        let fonts = chat.appearance.fonts(theme::current(cx).dark);
         let mut data = Self {
             selection: Some(selection),
             font: fonts.channel_tree_font.clone(),
@@ -74,27 +79,23 @@ impl TreeData {
         let display = state.display_tree();
         let conversations: HashMap<ConversationId, _> =
             state.conversations().iter().map(|c| (c.id, c)).collect();
-        let labels: HashMap<NetworkId, String> = state
+        let servers: HashMap<_, _> = state
             .networks()
             .iter()
-            .map(|network| (network.id, chat.network_label(network)))
+            .map(|network| (network.id, server(network)))
             .collect();
         let channel = |id: ConversationId, grouped: bool| {
             let conversation = conversations.get(&id)?;
             Some(RowLook::Channel {
-                name: chat.channel_tree_name(
-                    conversation.network,
-                    conversation.id,
-                    &conversation.name,
-                ),
+                name: channel_name(conversation),
                 network: conversation.network,
                 private: conversation.is_private(),
                 // Channels of one name on several servers are told apart by
                 // the server shown after the name.
                 server_label: grouped.then(|| {
-                    labels
+                    servers
                         .get(&conversation.network)
-                        .cloned()
+                        .map(|server| server.label.clone())
                         .unwrap_or_default()
                 }),
                 unread: state.is_unread_in(view, id),
@@ -106,7 +107,7 @@ impl TreeData {
             tree::visible_rows(&display, selection, naming_new_group, |parent, children| {
                 data.parents.extend(children.iter().map(|&id| (id, parent)));
                 let folded = match parent {
-                    Parent::Server(id) => chat.server_collapsed(id),
+                    Parent::Server(id) => servers.get(&id).is_some_and(|s| s.collapsed),
                     Parent::Group(id) => state.group(id).is_some_and(|g| g.collapsed),
                 };
                 (state.heading_marks_in(view, children), folded)
@@ -124,18 +125,14 @@ impl TreeData {
                 }
                 TreeRow::NewGroup => RowLook::NewGroup,
                 TreeRow::Server(id, _) => {
-                    let Some(label) = labels.get(&id) else {
+                    let Some(server) = servers.get(&id) else {
                         return false;
                     };
-                    let status = state.status(id);
                     RowLook::Server {
-                        label: label.clone(),
-                        status: status.cloned(),
-                        status_tip: match status {
-                            None => chat.i18n.text(Key::StatusNotConnected).into(),
-                            status => chat.status_text(status).into(),
-                        },
-                        collapsed: chat.server_collapsed(id),
+                        label: server.label.clone(),
+                        status: state.status(id).cloned(),
+                        status_tip: server.status_tip.clone(),
+                        collapsed: server.collapsed,
                     }
                 }
                 TreeRow::Channel(id, _) => {
@@ -215,11 +212,120 @@ pub(crate) struct KeyCommand {
     pub(crate) activate: bool,
 }
 
+/// The display choices for one network, shared by its heading and grouped rows.
+struct ServerDisplay {
+    label: String,
+    collapsed: bool,
+    status_tip: SharedString,
+}
+
+enum TreeAction {
+    SelectChannel(ConversationId, bool),
+    SelectServer(NetworkId, bool),
+    Move(Command<'static>),
+    ChannelMenu(ChannelMenu),
+    ServerMenu(ServerMenu),
+    GroupMenu(GroupId, Point<Pixels>),
+    ToggleServer(NetworkId),
+    ToggleGroup(GroupId),
+    CancelEdit,
+}
+
+type Projection = dyn Fn(&AppState, bool, &App) -> Option<TreeData>;
+type ActionHandler = dyn Fn(TreeAction, &mut Window, &mut App);
+
+impl ChatWindow {
+    pub(crate) fn new_channel_tree(
+        chat: &Entity<Self>,
+        state: &Entity<AppState>,
+        view: ViewId,
+        cx: &mut Context<ChannelTree>,
+    ) -> ChannelTree {
+        cx.observe(chat, |tree, _, cx| tree.queue_refresh(cx))
+            .detach();
+        let source = chat.downgrade();
+        let target = chat.downgrade();
+        ChannelTree::new(
+            state,
+            move |state, naming, cx| {
+                let chat = source.upgrade()?;
+                let chat = chat.read(cx);
+                Some(TreeData::of(
+                    state,
+                    view,
+                    naming,
+                    chat.appearance.fonts(theme::current(cx).dark),
+                    |network| ServerDisplay {
+                        label: chat.network_label(network),
+                        collapsed: chat.server_collapsed(network.id),
+                        status_tip: match state.status(network.id) {
+                            None => chat.i18n.text(Key::StatusNotConnected).into(),
+                            status => chat.status_text(status).into(),
+                        },
+                    },
+                    |c| chat.channel_tree_name(c.network, c.id, &c.name),
+                ))
+            },
+            move |action, window, cx| {
+                let _ = target.update(cx, |chat, cx| chat.tree_action(action, window, cx));
+            },
+            cx,
+        )
+    }
+
+    fn tree_action(&mut self, action: TreeAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            TreeAction::SelectChannel(id, activate) => {
+                self.dispatch_keeping_focus(Command::SelectChannel(id), window, cx);
+                if activate {
+                    self.activate_channel_row(id, window, cx);
+                }
+            }
+            TreeAction::SelectServer(id, activate) => {
+                self.dispatch_keeping_focus(Command::SelectServer(id), window, cx);
+                if activate {
+                    self.activate_server_row(id, window, cx);
+                }
+            }
+            TreeAction::Move(command) => {
+                self.run_command(command, cx);
+                cx.notify();
+            }
+            TreeAction::ChannelMenu(menu) => {
+                self.server_menu = None;
+                self.close_member_menu(cx);
+                self.channel_menu = Some(menu);
+                self.group_menu = None;
+                self.log_menu = None;
+                self.member_prompt = None;
+                cx.notify();
+            }
+            TreeAction::ServerMenu(menu) => {
+                self.server_menu = Some(menu);
+                self.close_member_menu(cx);
+                self.channel_menu = None;
+                self.group_menu = None;
+                self.log_menu = None;
+                self.member_prompt = None;
+                cx.notify();
+            }
+            TreeAction::GroupMenu(id, position) => {
+                self.open_group_menu(id, position, window, cx);
+                cx.notify();
+            }
+            TreeAction::ToggleServer(id) => self.toggle_server(id, cx),
+            TreeAction::ToggleGroup(id) => self.toggle_group(id, cx),
+            TreeAction::CancelEdit => self.cancel_group_edit(window, cx),
+        }
+    }
+}
+
 /// The tree of servers, groups and conversations.
 pub(crate) struct ChannelTree {
-    chat: WeakEntity<ChatWindow>,
-    view: ViewId,
-    _changes: [Subscription; 3],
+    state: Entity<AppState>,
+    project: Box<Projection>,
+    act: Rc<ActionHandler>,
+    _changes: [Subscription; 2],
     refresh_queued: bool,
     #[cfg(test)]
     projections: usize,
@@ -247,18 +353,18 @@ pub(crate) struct ChannelTree {
 }
 
 impl ChannelTree {
-    pub(crate) fn new(
-        chat: &Entity<ChatWindow>,
+    fn new(
         state: &Entity<AppState>,
-        view: ViewId,
+        project: impl Fn(&AppState, bool, &App) -> Option<TreeData> + 'static,
+        act: impl Fn(TreeAction, &mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
-            chat: chat.downgrade(),
-            view,
+            state: state.clone(),
+            project: Box::new(project),
+            act: Rc::new(act),
             _changes: [
                 cx.observe(state, |tree, _, cx| tree.queue_refresh(cx)),
-                cx.observe(chat, |tree, _, cx| tree.queue_refresh(cx)),
                 cx.observe_global::<theme::Theme>(|tree, cx| tree.queue_refresh(cx)),
             ],
             refresh_queued: false,
@@ -290,21 +396,21 @@ impl ChannelTree {
         cx.defer(move |cx| {
             let _ = tree.update(cx, |tree, cx| {
                 tree.refresh_queued = false;
-                if let Some(chat) = tree.chat.upgrade()
-                    && tree.refresh(chat.read(cx), cx)
-                {
+                if tree.refresh(cx) {
                     cx.notify();
                 }
             });
         });
     }
 
-    fn refresh(&mut self, chat: &ChatWindow, cx: &App) -> bool {
+    fn refresh(&mut self, cx: &App) -> bool {
         #[cfg(test)]
         {
             self.projections += 1;
         }
-        let data = TreeData::of(chat, self.view, self.naming_new_group(), cx);
+        let Some(data) = (self.project)(self.state.read(cx), self.naming_new_group(), cx) else {
+            return false;
+        };
         if self.data == data {
             return false;
         }
@@ -539,14 +645,13 @@ impl tree::TreeSource for ChannelTree {
         id: ConversationId,
         _: &Context<Self>,
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-        let chat = self.chat.clone();
+        let act = self.act.clone();
         move |event, window, cx| {
-            let _ = chat.update(cx, |chat, cx| {
-                chat.dispatch_keeping_focus(Command::SelectChannel(id), window, cx);
-                if event.click_count() == 2 {
-                    chat.activate_channel_row(id, window, cx);
-                }
-            });
+            act(
+                TreeAction::SelectChannel(id, event.click_count() == 2),
+                window,
+                cx,
+            )
         }
     }
 
@@ -615,7 +720,7 @@ impl tree::TreeSource for ChannelTree {
                     }
                 };
                 let tree = cx.weak_entity();
-                let (drop_chat, menu_chat) = (self.chat.clone(), self.chat.clone());
+                let (drop_on, open_menu) = (self.act.clone(), self.act.clone());
                 row.when(!joined, |d| d.text_color(theme.text_muted))
                     .when(highlighted, |d| d.text_color(theme.panes.highlight))
                     .hover(|d| d.bg(theme.hover_strong))
@@ -673,7 +778,7 @@ impl tree::TreeSource for ChannelTree {
                     ))
                     .on_drop({
                         let tree = cx.weak_entity();
-                        move |dragged: &DraggedChannel, _, cx| {
+                        move |dragged: &DraggedChannel, window, cx| {
                             // The half the pointer was in at the last move.
                             let Ok(after) = tree.update(cx, |tree, cx| {
                                 let after = tree.drop_target == Some(id)
@@ -687,20 +792,18 @@ impl tree::TreeSource for ChannelTree {
                             if !accepts(dragged) {
                                 return;
                             }
-                            let _ = drop_chat.update(cx, |chat, cx| {
-                                if after {
-                                    chat.run_command(
-                                        Command::MoveAfter {
-                                            id: dragged.id,
-                                            other: id,
-                                        },
-                                        cx,
-                                    );
-                                } else {
-                                    chat.move_conversation(dragged.id, MoveTo::Place(id), cx);
+                            let command = if after {
+                                Command::MoveAfter {
+                                    id: dragged.id,
+                                    other: id,
                                 }
-                                cx.notify();
-                            });
+                            } else {
+                                Command::MoveConversation {
+                                    id: dragged.id,
+                                    to: MoveTo::Place(id),
+                                }
+                            };
+                            drop_on(TreeAction::Move(command), window, cx);
                         }
                     })
                     .on_mouse_down(MouseButton::Right, move |event, window, cx| {
@@ -724,15 +827,7 @@ impl tree::TreeSource for ChannelTree {
                             groups_open: false,
                         };
                         cx.stop_propagation();
-                        let _ = menu_chat.update(cx, |chat, cx| {
-                            chat.server_menu = None;
-                            chat.close_member_menu(cx);
-                            chat.channel_menu = Some(menu);
-                            chat.group_menu = None;
-                            chat.log_menu = None;
-                            chat.member_prompt = None;
-                            cx.notify();
-                        });
+                        open_menu(TreeAction::ChannelMenu(menu), window, cx);
                     })
                     .into_any_element()
             }
@@ -745,9 +840,6 @@ impl tree::TreeSource for ChannelTree {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Div, Option<AnyElement>) {
-        let Some(chat) = self.chat.upgrade() else {
-            return (div(), None);
-        };
         #[cfg(test)]
         {
             self.renders += 1;
@@ -762,7 +854,7 @@ impl tree::TreeSource for ChannelTree {
         // the viewport. Stable row keys preserve the scroll anchor across
         // moves, even when a server's position changes.
         if self.data.selection.is_none() {
-            self.refresh(chat.read(cx), cx);
+            self.refresh(cx);
         }
         tree::sync(&mut self.list, &self.data.rows);
         self.reveal(window, cx);
@@ -804,11 +896,11 @@ impl ChannelTree {
             }
             _ => ("unlink", theme.text_muted),
         };
-        let (fold_chat, drop_chat, menu_chat, click_chat) = (
-            self.chat.clone(),
-            self.chat.clone(),
-            self.chat.clone(),
-            self.chat.clone(),
+        let (fold, drop_on, menu, click) = (
+            self.act.clone(),
+            self.act.clone(),
+            self.act.clone(),
+            self.act.clone(),
         );
         let tree = cx.weak_entity();
         row.when(marks.unread, |d| d.font_weight(FontWeight::BOLD))
@@ -843,9 +935,9 @@ impl ChannelTree {
                         },
                     ))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         cx.stop_propagation();
-                        let _ = fold_chat.update(cx, |chat, cx| chat.toggle_server(server_id, cx));
+                        fold(TreeAction::ToggleServer(server_id), window, cx);
                     }),
             )
             .child(
@@ -879,10 +971,15 @@ impl ChannelTree {
                     tree.set_heading_target(HeadingTarget::Server(server_id), inside, cx);
                 }),
             )
-            .on_drop(move |dragged: &DraggedChannel, _, cx| {
+            .on_drop(move |dragged: &DraggedChannel, window, cx| {
                 let _ = tree.update(cx, |tree, cx| tree.clear_drag(cx));
-                let _ =
-                    drop_chat.update(cx, |chat, cx| chat.drop_on_server(dragged, server_id, cx));
+                if dragged.network == server_id {
+                    drop_on(
+                        TreeAction::Move(Command::ReturnToServer(dragged.id)),
+                        window,
+                        cx,
+                    );
+                }
             })
             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 let viewport = window.viewport_size();
@@ -897,28 +994,22 @@ impl ChannelTree {
                         .min((viewport.height - px(76.)).max(px(0.))),
                 );
                 cx.stop_propagation();
-                let _ = menu_chat.update(cx, |chat, cx| {
-                    chat.server_menu = Some(ServerMenu {
+                menu(
+                    TreeAction::ServerMenu(ServerMenu {
                         position,
                         network: server_id,
-                    });
-                    chat.close_member_menu(cx);
-                    chat.channel_menu = None;
-                    chat.group_menu = None;
-                    chat.log_menu = None;
-                    chat.member_prompt = None;
-                    cx.notify();
-                });
+                    }),
+                    window,
+                    cx,
+                );
             })
             .on_click(move |event, window, cx| {
-                let _ = click_chat.update(cx, |chat, cx| {
-                    chat.dispatch_keeping_focus(Command::SelectServer(server_id), window, cx);
-                    // The double click is one gesture: only its second
-                    // click acts, so it cannot connect and then disconnect.
-                    if event.click_count() == 2 {
-                        chat.activate_server_row(server_id, window, cx);
-                    }
-                });
+                // Only the second click activates a row.
+                click(
+                    TreeAction::SelectServer(server_id, event.click_count() == 2),
+                    window,
+                    cx,
+                );
             })
             .into_any_element()
     }
@@ -960,8 +1051,7 @@ impl ChannelTree {
             theme.text
         };
         let tree = cx.weak_entity();
-        let (drop_chat, menu_chat, click_chat) =
-            (self.chat.clone(), self.chat.clone(), self.chat.clone());
+        let (drop_on, menu, click) = (self.act.clone(), self.act.clone(), self.act.clone());
         row.flex()
             .items_center()
             .child(
@@ -989,21 +1079,25 @@ impl ChannelTree {
                     tree.set_heading_target(HeadingTarget::Group(id), inside, cx);
                 }),
             )
-            .on_drop(move |dragged: &DraggedChannel, _, cx| {
+            .on_drop(move |dragged: &DraggedChannel, window, cx| {
                 let _ = tree.update(cx, |tree, cx| tree.clear_drag(cx));
                 if !dragged.private {
-                    let _ = drop_chat.update(cx, |chat, cx| chat.drop_on_group(dragged, id, cx));
+                    drop_on(
+                        TreeAction::Move(Command::MoveToGroup {
+                            id: dragged.id,
+                            group: id,
+                        }),
+                        window,
+                        cx,
+                    );
                 }
             })
             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 cx.stop_propagation();
-                let _ = menu_chat.update(cx, |chat, cx| {
-                    chat.open_group_menu(id, event.position, window, cx);
-                    cx.notify();
-                });
+                menu(TreeAction::GroupMenu(id, event.position), window, cx);
             })
-            .on_click(move |_, _, cx| {
-                let _ = click_chat.update(cx, |chat, cx| chat.toggle_group(id, cx));
+            .on_click(move |_, window, cx| {
+                click(TreeAction::ToggleGroup(id), window, cx);
             })
             .into_any_element()
     }
@@ -1024,11 +1118,11 @@ impl ChannelTree {
 
     /// Enter commits and Escape cancels, wherever the field's key goes.
     fn group_edit_row(&self, row: Stateful<Div>, input: Entity<TextInput>) -> AnyElement {
-        let chat = self.chat.clone();
+        let act = self.act.clone();
         row.child(input)
             .on_key_down(move |event, window, cx| {
                 if event.keystroke.key == "escape" {
-                    let _ = chat.update(cx, |chat, cx| chat.cancel_group_edit(window, cx));
+                    act(TreeAction::CancelEdit, window, cx);
                     cx.stop_propagation();
                 }
             })
@@ -1042,6 +1136,61 @@ mod tests {
     use gpui::{AppContext as _, Entity};
 
     #[gpui::test]
+    fn the_desktop_tree_selects_and_redraws_without_a_chat_window(cx: &mut gpui::TestAppContext) {
+        use super::{ServerDisplay, TreeAction, TreeData, ViewId};
+        crate::support::install_test_globals(cx);
+        let mut state =
+            cayenchat_runtime::host::configured_networks(&crate::settings_with_channels("#a,#b"))
+                .state;
+        let [a, b] = ["#a", "#b"].map(|name| state.channel_id(NetworkId(1), name).unwrap());
+        state.dispatch(Command::SelectChannel(a));
+        let state = cx.new(|_| state);
+        let target = state.clone();
+        let source = cx.new(|cx| {
+            ChannelTree::new(
+                &state,
+                |state, naming, _| {
+                    Some(TreeData::of(
+                        state,
+                        ViewId::PRIMARY,
+                        naming,
+                        &Default::default(),
+                        |network| ServerDisplay {
+                            label: network.name.clone(),
+                            collapsed: false,
+                            status_tip: "Offline".into(),
+                        },
+                        |c| c.name.clone(),
+                    ))
+                },
+                move |action, _, cx| {
+                    let TreeAction::SelectChannel(id, false) = action else {
+                        panic!("expected a single click")
+                    };
+                    target.update(cx, |state, cx| {
+                        state.dispatch(Command::SelectChannel(id));
+                        cx.notify();
+                    });
+                },
+                cx,
+            )
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| tree::ChannelTreePane::new(&source, cx));
+        cx.run_until_parked();
+        let projections = source.read_with(cx, |tree, _| {
+            assert_eq!(tree.data.selection, Some(Selection::Channel(a)));
+            tree.projections
+        });
+        let row = cx.debug_bounds("conversation-2").unwrap();
+        cx.simulate_click(row.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        source.read_with(cx, |tree, _| {
+            assert_eq!(tree.data.selection, Some(Selection::Channel(b)));
+            assert_eq!(tree.projections, projections + 1);
+        });
+    }
+
+    #[gpui::test]
     fn folded_trees_project_each_selection_once_and_track_state_without_a_window_notification(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -1051,7 +1200,8 @@ mod tests {
             let other = chat.state.as_mut(cx).open_view();
             let first = chat.panes.as_ref().unwrap().channel_tree.clone();
             let host = cx.entity();
-            let second = cx.new(|cx| ChannelTree::new(&host, &chat.state, other, cx));
+            let second =
+                cx.new(|cx| crate::ChatWindow::new_channel_tree(&host, &chat.state, other, cx));
             let state = chat.state.read(cx);
             let [a, b] = ["#a", "#b"].map(|name| state.channel_id(network, name).unwrap());
             (first, second, other, a, b)

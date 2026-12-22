@@ -6753,7 +6753,7 @@ impl ChatPanes {
         let chat = cx.entity();
         Self {
             channel_tree: cx.new(|cx| {
-                tree_view::ChannelTree::new(&chat, state, cayenchat_app::ViewId::PRIMARY, cx)
+                ChatWindow::new_channel_tree(&chat, state, cayenchat_app::ViewId::PRIMARY, cx)
             }),
             preview_spinners: cx
                 .new(|_| previews::SpinnerOverlay { slots: spinners })
