@@ -1342,6 +1342,9 @@ handler or send action. On desktop the GPUI entity `DraftInput` in
 focus state, the bounded sent-message history, and paste events. It reads
 the live selection for its `ViewId` when sending, recalling history or binding
 an input handler. It does not mirror the selection at window paint time.
+The window handles draft events after the editor update, without waiting
+for a render. A multiline paste uses the originating editor's conversation.
+Clipboard attachments are accepted only while that editor is still selected.
 `ChatWindow` supplies the existing editor for the current `app::Selection` and owns send
 settings, action routing and the IRC boundary. Ordinary messages still pass
 through `app::Command::SendText` before the host carries out its effect. The

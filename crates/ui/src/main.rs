@@ -692,11 +692,6 @@ struct ChatWindow {
     paste_prompt: Option<paste_dialog::PastePrompt>,
     /// The "translate and send" dialog (#1167).
     translate_dialog: Option<translate_dialog::TranslateDialog>,
-    /// A multi-line paste waiting for the next frame, which has the window to
-    /// ask about it in (the draft inputs are made without one).
-    pending_paste: Option<(Entity<TextInput>, String)>,
-    /// An image paste waiting for the next frame, after its source input update.
-    pending_image_paste: Option<(Entity<TextInput>, gpui::ClipboardItem)>,
     layout_file: Option<std::path::PathBuf>,
     /// The channel order chosen by dragging or the menu, and the file it is
     /// written to (`None` writes nothing, as for `layout_file`).
@@ -1291,8 +1286,6 @@ impl ChatWindow {
             confirm_channel_dblclick_part: saved.confirm_channel_dblclick_part,
             paste_prompt: None,
             translate_dialog: None,
-            pending_paste: None,
-            pending_image_paste: None,
             layout_file: None,
             channel_orders: Default::default(),
             order_file: None,
@@ -1356,10 +1349,6 @@ impl ChatWindow {
             #[cfg(test)]
             window_renders: 0,
         };
-        let chat_window = window
-            .window_handle()
-            .downcast::<ChatWindow>()
-            .expect("the draft belongs to the chat window");
         cx.subscribe_in(
             &this.channel_log,
             window,
@@ -1440,36 +1429,30 @@ impl ChatWindow {
             this.pump_avatars(cx)
         })
         .detach();
-        cx.subscribe(&draft_input, move |this, _, event, cx| {
+        cx.subscribe_in(&draft_input, window, |this, draft, event, window, cx| {
+            let selected = this.state.read(cx).selection();
             match event {
                 draft_input::DraftInputEvent::MultilinePaste(input, text) => {
-                    this.pending_paste = Some((input.clone(), text.clone()));
+                    this.open_paste_prompt(input, text, window, cx);
                 }
                 draft_input::DraftInputEvent::ClipboardImagePaste(input, item) => {
-                    this.pending_image_paste = Some((input.clone(), item.clone()));
+                    if draft.read(cx).input(selected).as_ref() == Some(input) {
+                        this.paste_image(item, window, cx);
+                    }
                 }
                 draft_input::DraftInputEvent::Send(selection, text, notice) => {
-                    let selection = *selection;
-                    let text = text.clone();
-                    let notice = *notice;
-                    cx.spawn(async move |_, cx| {
-                        let _ = chat_window.update(cx, |this, window, cx| {
-                            if this.state.read(cx).selection() == selection {
-                                this.handle_draft_command(
-                                    Command::SendText {
-                                        text: &text,
-                                        notice,
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }
-                        });
-                    })
-                    .detach();
+                    if *selection == selected {
+                        this.handle_draft_command(
+                            Command::SendText {
+                                text,
+                                notice: *notice,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
                 }
             }
-            cx.notify();
         })
         .detach();
         this.update_title(window, cx);
@@ -6670,18 +6653,6 @@ impl ChatWindow {
         let part_prompt = self.render_part_prompt(window, cx);
         let remove_channel_prompt = self.render_remove_channel_prompt(window, cx);
         let disconnect_prompt = self.render_disconnect_prompt(window, cx);
-        if let Some((input, text)) = self.pending_paste.take() {
-            self.open_paste_prompt(&input, &text, window, cx);
-        }
-        if let Some((input, item)) = self.pending_image_paste.take()
-            && self
-                .draft_input
-                .read(cx)
-                .input(self.state.read(cx).selection())
-                .is_some_and(|selected| selected == input)
-        {
-            self.paste_image(&item, window, cx);
-        }
         let paste_prompt = self.render_paste_prompt(window, cx);
         let translate_dialog = self.render_translate_dialog(window, cx);
         let upload_dialog = self.render_upload_dialog(window, cx);
