@@ -214,7 +214,8 @@ pub struct Session {
     pub active_config: Option<ConnectionConfig>,
     /// Whether the last attempt sent a server password.
     pub server_password_used: bool,
-    /// Unsaved credentials held only until registration or disconnect.
+    /// Passwords the last attempt sent, held only until registration or
+    /// disconnect.
     pub sent_secrets: (Option<Secret>, Option<Secret>),
     /// Retry and stale-attempt state for this connection only.
     pub lifecycle: Lifecycle,

@@ -827,6 +827,71 @@ fn a_sasl_failure_asks_for_the_account_and_password_and_sends_the_server_passwor
     );
 }
 
+/// Both saved passwords are wrong and each is corrected without saving: the
+/// next refusal of the other one must not bring the stored value back
+/// (#1868).
+#[gpui::test]
+fn corrections_of_two_wrong_saved_passwords_survive_each_others_refusal(cx: &mut TestAppContext) {
+    for sasl_first in [true, false] {
+        let (chat, store, cx) = open_chat(cx);
+        chat.update(cx, |chat, cx| {
+            let profile = &mut chat.saved.servers[0];
+            profile.set_server_password_saved(true);
+            profile.set_sasl_password_saved(true);
+            store
+                .set(&profile.server_password_key(), &Secret::new("old-server"))
+                .unwrap();
+            store
+                .set(&profile.sasl_password_key(), &Secret::new("old-sasl"))
+                .unwrap();
+            chat.start_reconnect(NET, false, cx);
+        });
+        cx.run_until_parked();
+        chat.update(cx, |chat, _| stop(chat));
+
+        let refuse = |sasl: bool, cx: &mut gpui::VisualTestContext| {
+            let refusal = if sasl {
+                ConnectionRefusal::SaslFailed
+            } else {
+                ConnectionRefusal::ServerPassword
+            };
+            chat.update(cx, |chat, cx| {
+                chat.handle_events(
+                    NET,
+                    vec![Event::Connection(
+                        cayenchat_irc_core::ConnectionEvent::Refused(refusal),
+                    )],
+                    Worker::Running,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        };
+        let answer = |sasl: bool, text: &str, cx: &mut gpui::VisualTestContext| {
+            chat.update_in(cx, |chat, window, cx| {
+                type_password(chat, sasl, text, cx);
+                chat.submit_credential_prompt(NET, window, cx);
+            });
+            cx.run_until_parked();
+        };
+
+        refuse(sasl_first, cx);
+        answer(sasl_first, "first", cx);
+        chat.update(cx, |chat, _| stop(chat));
+        refuse(!sasl_first, cx);
+        answer(!sasl_first, "second", cx);
+        let (server, sasl) = if sasl_first {
+            ("second", "first")
+        } else {
+            ("first", "second")
+        };
+        chat.update(cx, |chat, _| {
+            assert_eq!(sent(chat), (Some(server.into()), Some(sasl.into())));
+            stop(chat);
+        });
+    }
+}
+
 #[gpui::test]
 fn sent_passwords_are_dropped_unless_a_refusal_uses_them(cx: &mut TestAppContext) {
     let (chat, _store, cx) = open_chat(cx);
