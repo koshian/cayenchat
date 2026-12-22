@@ -3,8 +3,8 @@
 //! same for every host (D137).
 //!
 //! A host calls [`begin`] with the complete configuration, then
-//! [`crate::connection::connect`] with it. On success it puts the connection
-//! in [`Session::irc`] and watches it ([`lifecycle`](cayenchat_app::lifecycle));
+//! [`crate::connection::connect`] with it. On success it schedules the
+//! returned receiver and watchdog ([`lifecycle`](cayenchat_app::lifecycle));
 //! on failure it calls [`failed`]. A reconnect first adds what to recover with
 //! [`crate::host::resume_history`]. Wording, dialogs, focus and timers are the
 //! host's.

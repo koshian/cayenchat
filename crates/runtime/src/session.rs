@@ -3,10 +3,14 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
-use cayenchat_app::{AppState, lifecycle::Lifecycle, own_avatar::OwnAvatar};
+use cayenchat_app::{
+    AppState,
+    lifecycle::{self, Lifecycle, Timer},
+    own_avatar::OwnAvatar,
+};
 use cayenchat_irc_core::{
     ChannelEvent, Connection, ConnectionConfig, ConnectionEvent, ConnectionRefusal, Event,
     RosterEvent,
@@ -71,6 +75,18 @@ pub struct SessionEnd {
 }
 
 impl SessionEnd {
+    /// Called once after delivering all events, including a missing disconnect.
+    /// A removed session can still have an outstanding JOIN selection.
+    pub fn finish(
+        self,
+        state: &mut AppState,
+        network: NetworkId,
+        session: Option<&mut Session>,
+    ) -> Option<AfterEnd> {
+        state.set_join_switch(network, None);
+        session.map(|s| s.finish_connection(self.refusal.is_some(), self.password))
+    }
+
     /// `None` for an event that does not end the connection.
     pub fn of(event: &ConnectionEvent, server_password_sent: bool) -> Option<Self> {
         let (reason, refusal) = match event {
@@ -219,7 +235,59 @@ pub struct Session {
     pub peer_avatars: PeerAvatarConnection,
 }
 
+/// The host can start waiting later than the effect that requested it.
+pub struct TimerWait {
+    pub timer: Timer,
+    since: Option<Instant>,
+    after: Duration,
+}
+
+impl TimerWait {
+    pub fn remaining(&self) -> Duration {
+        self.after
+            .saturating_sub(self.since.map_or(Duration::ZERO, |start| start.elapsed()))
+    }
+}
+
 impl Session {
+    /// Hold retries and signal the worker immediately. The OS host owns
+    /// any shared deadline for waiting on the workers after signalling all.
+    pub fn prepare_for_sleep(&mut self) -> lifecycle::Sleep {
+        let action = self.lifecycle.sleep(self.irc.is_some());
+        if let (lifecycle::Sleep::Quit, Some(irc)) = (action, self.irc.as_ref()) {
+            if let Some(config) = &self.active_config {
+                irc.sleep(&config.checked_sleep_quit_message());
+            } else {
+                irc.shutdown();
+            }
+        }
+        action
+    }
+
+    /// A live worker may still be registering. Only a registered connection
+    /// can be probed after wake or used for interactive commands.
+    pub fn registered(&self, state: &AppState, network: NetworkId) -> Option<&Connection> {
+        self.irc
+            .as_ref()
+            .filter(|_| state.status(network) == Some(&cayenchat_app::ConnectionStatus::Online))
+    }
+
+    pub fn timer_wait(&self, timer: Timer, after: Duration) -> Option<TimerWait> {
+        let since = match timer {
+            Timer::Stall { .. } => Some(self.connection_started?),
+            Timer::Retry { .. } => None,
+        };
+        Some(TimerWait {
+            timer,
+            since,
+            after,
+        })
+    }
+
+    pub fn timer_due(&mut self, timer: Timer) -> Vec<lifecycle::Effect> {
+        self.lifecycle.timer_due(timer, self.irc.is_some())
+    }
+
     pub fn new(profile_id: String) -> Self {
         Self {
             profile_id,
@@ -298,7 +366,7 @@ impl Session {
     /// Releases the worker of an ended connection and decides what follows,
     /// once per batch of its last events. `refused` and `password` are those
     /// of the [`SessionEnd`]s seen.
-    pub fn finish_connection(&mut self, refused: bool, password: Option<Refusal>) -> AfterEnd {
+    fn finish_connection(&mut self, refused: bool, password: Option<Refusal>) -> AfterEnd {
         self.irc = None;
         self.filehost = None;
         // Only a refused password uses them again.
@@ -334,6 +402,12 @@ impl Session {
     /// Whether this profile has an active connection or a prior attempt.
     pub fn used(&self) -> bool {
         self.irc.is_some() || self.active_config.is_some()
+    }
+
+    /// Ignore a late batch both after replacement and after the worker's
+    /// final event (the receiver may still report that its queue closed).
+    pub fn accepts_events(&self, generation: u64) -> bool {
+        self.irc.is_some() && self.lifecycle.is_current(generation)
     }
 
     /// Decides whether an ended connection can be retried with its saved
@@ -375,6 +449,38 @@ mod tests {
         assert_eq!(batch.ordered(events, None).count(), 2);
         assert!(batch.missing_disconnect(true).is_none());
         assert_eq!(batch.end().unwrap().password, Some(Refusal::Sasl));
+    }
+
+    #[test]
+    fn late_stall_and_superseded_retry_use_different_clocks() {
+        let mut session = Session::new("profile".into());
+        session.lifecycle.connecting();
+        session.connection_started = Some(Instant::now() - Duration::from_secs(60));
+        let lifecycle::Effect::StartTimer { timer, after } = session.lifecycle.watch() else {
+            panic!("missing watchdog");
+        };
+        assert_eq!(
+            session.timer_wait(timer, after).unwrap().remaining(),
+            Duration::ZERO
+        );
+        assert!(matches!(
+            session.timer_due(timer).as_slice(),
+            [
+                lifecycle::Effect::ReportStall,
+                lifecycle::Effect::StartTimer { .. }
+            ]
+        ));
+        session.ended();
+        let Some(lifecycle::Effect::StartTimer { timer, after }) =
+            session.lifecycle.schedule_retry(true)
+        else {
+            panic!("missing retry");
+        };
+        assert_eq!(session.timer_wait(timer, after).unwrap().remaining(), after);
+        assert_eq!(session.prepare_for_sleep(), lifecycle::Sleep::RetryHeld);
+        assert!(session.timer_due(timer).is_empty());
+        assert_eq!(session.lifecycle.wake(), lifecycle::Wake::Reconnect);
+        assert!(session.timer_due(timer).is_empty());
     }
 
     #[test]

@@ -23,7 +23,7 @@ use cayenchat_runtime::{
     events::{self, DisconnectWording},
     host::{self, Configured},
     logs::{ConversationLogs, LogSource, Notice},
-    session::{AfterEnd, BatchEnd, Delivery},
+    session::{AfterEnd, BatchEnd, Delivery, TimerWait},
     stage_line,
     start::{self, Start},
 };
@@ -256,22 +256,17 @@ impl Host {
                 events,
                 closed,
             } => {
-                let current = self
+                if self
                     .sessions
                     .get(&network)
-                    // Nothing follows the end of a connection, whose worker then
-                    // only closes.
-                    .is_some_and(|session| {
-                        session.irc.is_some() && session.lifecycle.is_current(generation)
-                    });
-                if current {
+                    .is_some_and(|s| s.accepts_events(generation))
+                {
                     self.handle_events(network, events, closed);
                 }
             }
             Message::Timer { network, timer } => {
                 if let Some(session) = self.sessions.get_mut(&network) {
-                    let connected = session.irc.is_some();
-                    let effects = session.lifecycle.timer_due(timer, connected);
+                    let effects = session.timer_due(timer);
                     self.run_lifecycle(network, effects);
                 }
             }
@@ -427,41 +422,37 @@ impl Host {
         self.state
             .append_server_message(network, "Connecting…".into());
         self.report_server(network, "connecting");
-        match connection::connect(config) {
-            Ok(mut irc) => {
-                let events = irc.take_events();
-                irc.set_detailed_version(self.settings.detailed_ctcp_version);
-                let Some(session) = self.sessions.get_mut(&network) else {
-                    return;
-                };
-                session.irc = Some(irc);
-                let generation = session.lifecycle.generation();
-                let watch = session.lifecycle.watch();
-                if let Some(mut events) = events {
-                    let messages = self.messages.clone();
-                    tokio::spawn(async move {
-                        loop {
-                            let batch = connection::receive_batch(&mut events).await;
-                            let closed = batch.closed;
-                            let message = Message::Irc {
-                                network,
-                                generation,
-                                events: batch.events,
-                                closed,
-                            };
-                            if messages.send(message).await.is_err() || closed {
-                                break;
-                            }
+        let Some(session) = self.sessions.get_mut(&network) else {
+            return;
+        };
+        match connection::connect(session, config, |irc| {
+            irc.set_detailed_version(self.settings.detailed_ctcp_version)
+        }) {
+            Ok(connection::Pump {
+                mut events,
+                generation,
+                watch,
+            }) => {
+                let messages = self.messages.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let batch = connection::receive_batch(&mut events).await;
+                        let closed = batch.closed;
+                        let message = Message::Irc {
+                            network,
+                            generation,
+                            events: batch.events,
+                            closed,
+                        };
+                        if messages.send(message).await.is_err() || closed {
+                            break;
                         }
-                    });
-                }
+                    }
+                });
                 self.run_lifecycle(network, [watch]);
             }
             Err(error) => {
-                self.report_server(network, &format!("could not connect: {error}"));
-                let Some(session) = self.sessions.get_mut(&network) else {
-                    return;
-                };
+                let failure = format!("could not connect: {error}");
                 let failed = start::failed(
                     session,
                     &mut self.ids,
@@ -473,6 +464,7 @@ impl Host {
                         window_active: self.interactive,
                     },
                 );
+                self.report_server(network, &failure);
                 self.persist(network, &failed.effects);
                 self.run_lifecycle(network, failed.retry);
             }
@@ -495,15 +487,8 @@ impl Host {
                         self.report_server(network, &line);
                         self.state.append_server_message(network, line);
                     }
-                    self.start_timer(network, timer, after);
-                }
-                lifecycle::Effect::StartStallTimer { timer, since_start } => {
-                    if let Some(started) = session.connection_started {
-                        self.start_timer(
-                            network,
-                            timer,
-                            since_start.saturating_sub(started.elapsed()),
-                        );
+                    if let Some(wait) = session.timer_wait(timer, after) {
+                        self.start_timer(network, wait);
                     }
                 }
                 lifecycle::Effect::Reconnect => self.connect(network, false),
@@ -514,11 +499,16 @@ impl Host {
         }
     }
 
-    fn start_timer(&self, network: NetworkId, timer: lifecycle::Timer, after: std::time::Duration) {
+    fn start_timer(&self, network: NetworkId, wait: TimerWait) {
         let messages = self.messages.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(after).await;
-            let _ = messages.send(Message::Timer { network, timer }).await;
+            tokio::time::sleep(wait.remaining()).await;
+            let _ = messages
+                .send(Message::Timer {
+                    network,
+                    timer: wait.timer,
+                })
+                .await;
         });
     }
 
@@ -536,11 +526,7 @@ impl Host {
         let Some(end) = summary.end() else {
             return;
         };
-        self.state.set_join_switch(network, None);
-        let after = self
-            .sessions
-            .get_mut(&network)
-            .map(|session| session.finish_connection(end.refusal.is_some(), end.password));
+        let after = end.finish(&mut self.state, network, self.sessions.get_mut(&network));
         match after {
             Some(AfterEnd::Retry(retry)) => self.run_lifecycle(network, retry),
             Some(AfterEnd::Refused | AfterEnd::PasswordRefused(_)) => {

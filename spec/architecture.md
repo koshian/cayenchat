@@ -211,7 +211,8 @@ the final roster. Only the final roster updates the application state.
 A key prompt consumes the notice but still clears the pending JOIN.
 `BatchEnd` preserves a refusal across a trailing disconnect and supplies
 a missing disconnect when the worker stops. Once the batch
-is applied, `Session::finish_connection` decides the next step (retry, give up, or ask for a
+is applied, `SessionEnd::finish` clears the JOIN selection, releases the
+worker and decides the next step (retry, give up, or ask for a
 password). Saved channel keys and password completeness are prepared by the
 runtime from the profile and credential store. The desktop's GPUI driver keeps
 dialogs, wording, timers and presentation effects, and uses these runtime
@@ -265,10 +266,12 @@ rosters superseded within a batch and quitting. The WebUI settings start the
 listener through `webui_server::Server::start`.
 
 Both hosts also start connections through `runtime::start` (#1829). With the
-complete configuration a host calls `begin`, then `connection::connect`; on
-success it puts the connection in the session and watches it, on failure it
-calls `failed`, which returns what to log and the retry to run. A reconnect
-first adds `host::resume_history`. `begin` takes which start this is:
+complete configuration a host calls `begin`, then `connection::connect`.
+On success the connection is installed and the host gets a `Pump` with its
+receiver, generation and watchdog. Check `Session::accepts_events` before
+each delivery, including worker closure. On startup failure call `failed`,
+which returns what to log and the retry to run. A reconnect first adds
+`host::resume_history`. `begin` takes which start this is:
 
 - `Fresh` closes what the session had, carries over what the last connection
   learned, restarts the network's conversations from the configured channels,
@@ -1095,7 +1098,16 @@ nothing:
   for the given time, connect again, report a stalled opening, end the
   connection, quit for sleep or check that the server is there.
 - The waits (retries after 3, 6, 12, 24, then 30 s; stall reports 5 and 15 s
-  after a connection starts) are its own. Timers are never cancelled.
+  after a connection starts) are its own. Both hosts use
+  `Session::timer_wait` for a `StartTimer` effect and ask the returned
+  `TimerWait` for the remaining duration when the task starts. A stall
+  counts from the actual connection start, even if the task was delayed.
+  Pass the timer back to `Session::timer_due` after the wait. Timers are
+  never cancelled.
+- Hosts with OS sleep notifications call `Session::prepare_for_sleep` on
+  each network before waiting on the workers under one shared deadline.
+  On wake, follow `Lifecycle::wake`. Reconnect only when requested and
+  use `Session::registered` for a liveness check on an existing connection.
 - Two numbers make late results stale. The **generation** numbers the current
   connection: the event pump, the stall timers, channel-key reads and writes
   and the FILEHOST confirmation compare it, so every path that changes the

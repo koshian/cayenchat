@@ -153,9 +153,29 @@ pub enum PreparationError {
     Invalid(String),
 }
 
-/// Starts an IRC connection through the shared host runtime.
-pub fn connect(config: ConnectionConfig) -> Result<Connection, String> {
-    Connection::connect(config)
+/// A single receiver, tagged with the generation that installed it.
+pub struct Pump {
+    pub events: Events,
+    pub generation: u64,
+    pub watch: cayenchat_app::lifecycle::Effect,
+}
+
+/// Attach a new worker after `start::begin`. The host schedules the receiver
+/// and the opening watchdog on its own executor.
+pub fn connect(
+    session: &mut crate::Session,
+    config: ConnectionConfig,
+    configure: impl FnOnce(&Connection),
+) -> Result<Pump, String> {
+    let mut connection = Connection::connect(config)?;
+    configure(&connection);
+    let events = connection.take_events().ok_or("No IRC event receiver")?;
+    session.irc = Some(connection);
+    Ok(Pump {
+        events,
+        generation: session.lifecycle.generation(),
+        watch: session.lifecycle.watch(),
+    })
 }
 
 /// One bounded read from an IRC worker. A closed batch can still contain the
