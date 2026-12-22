@@ -95,6 +95,7 @@ fn connecting_reads_only_the_keys_that_are_noted() {
     let settings = settings("#a,#b,#c", Some(&["#B"]));
     save_key(&store, &settings, "#a", "other");
     save_key(&store, &settings, "#b", "secret");
+    let _file = settings_file::TestFile::with(&settings);
     let config = connect(&settings, &store);
     assert_eq!(config.channel_keys.len(), 1);
     assert_eq!(config.channel_keys["#b"], "secret");
@@ -106,6 +107,7 @@ fn a_file_without_notes_is_scanned_once_so_saved_keys_survive() {
     let (store, reads) = counting_store();
     let settings = settings("#a,#b", None);
     save_key(&store, &settings, "#b", "secret");
+    let _file = settings_file::TestFile::with(&settings);
     let config = connect(&settings, &store);
     assert_eq!(config.channel_keys["#b"], "secret");
     assert_eq!(reads.load(Ordering::SeqCst), 2);
@@ -119,6 +121,7 @@ fn a_key_saved_outside_the_auto_join_list_before_the_scan_is_read_by_it() {
     // The note made while the first scan was pending (#997).
     let profile = settings.selected_profile_mut().unwrap();
     assert!(profile.note_channel_key("#other", true));
+    let _file = settings_file::TestFile::with(&settings);
     let config = connect(&settings, &store);
     assert_eq!(config.channel_keys["#other"], "secret");
 }

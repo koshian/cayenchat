@@ -136,7 +136,9 @@ fn a_startup_server_is_read_after_the_window_is_drawn(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_server_connected_by_hand_before_the_start_is_left_alone(cx: &mut TestAppContext) {
-    let (chat, watch, cx) = open_chat(cx, settings(true));
+    let settings = settings(true);
+    let _file = crate::settings_file::TestFile::with(&settings);
+    let (chat, watch, cx) = open_chat(cx, settings);
     chat.update_in(cx, |chat, window, cx| {
         chat.connect_at_startup(window, cx);
         chat.reconnect(NET, window, cx);

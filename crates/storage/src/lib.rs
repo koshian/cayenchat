@@ -1663,7 +1663,29 @@ pub struct ServerProfile {
     /// without a version change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub early_keyed_channels: Vec<String>,
+    /// See [`DestinationMark`]. Added without a version change.
+    #[serde(default)]
+    pub destination_mark: DestinationMark,
 }
+
+/// Changes whenever the settings file starts sending a profile's secrets
+/// somewhere else, or under another authentication or transport policy, and
+/// does not return to an earlier value when a later save changes it back. A
+/// reader of the credential store compares it from before and after (D090).
+///
+/// Only saving writes it, from the file it replaces, so what a client holds in
+/// memory does not matter; it is not a setting and compares equal to any.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DestinationMark(pub u64);
+
+impl PartialEq for DestinationMark {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for DestinationMark {}
 
 /// An empty profile, for forms shown before any server exists.
 impl Default for ServerProfile {
@@ -1710,7 +1732,21 @@ impl ServerProfile {
             channel_charsets: Vec::new(),
             keyed_channels: Some(Vec::new()),
             early_keyed_channels: Vec::new(),
+            destination_mark: DestinationMark::default(),
         }
+    }
+
+    /// Whether `other` has the same secrets sent to the same place under the
+    /// same authentication and transport policy (see [`DestinationMark`]).
+    fn same_destination(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.port == other.port
+            && self.use_tls == other.use_tls
+            && self.verify_tls_certificates == other.verify_tls_certificates
+            && self.allow_plaintext_pass == other.allow_plaintext_pass
+            && self.sasl_enabled == other.sasl_enabled
+            && self.sasl_mechanism == other.sasl_mechanism
+            && self.sasl_username == other.sasl_username
     }
 
     /// The channels joined after registration, in order: the enabled
@@ -3246,7 +3282,23 @@ fn write_settings(
     settings: &Settings,
     flush: private_file::Flush,
 ) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(&settings.clone().normalize())
+    let mut settings = settings.clone().normalize();
+    // A file that cannot be read gives every profile a new mark.
+    let replaced = load_from(path).ok().flatten();
+    let changed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+    for server in &mut settings.servers {
+        let kept = replaced
+            .as_ref()
+            .and_then(|replaced| replaced.profile(&server.id))
+            .filter(|old| old.same_destination(server));
+        server.destination_mark = match kept {
+            Some(old) => old.destination_mark,
+            None => DestinationMark(changed),
+        };
+    }
+    let bytes = serde_json::to_vec_pretty(&settings)
         .map_err(|error| format!("Could not serialize settings: {error}"))?;
     private_file::write(path, &bytes, flush)
         .map_err(|error| format!("Could not write settings: {error}"))
@@ -3291,6 +3343,31 @@ mod tests {
         let daemon = translation_daemon_path().unwrap();
         assert_ne!(daemon, cayenslate_ipc_path().unwrap());
         assert!(translation_model_directory().unwrap().ends_with("models"));
+    }
+
+    #[test]
+    fn a_destination_mark_changes_with_the_destination_and_never_comes_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.add_server("irc.example");
+        let save = |settings: &Settings| {
+            save_to(&path, settings).unwrap();
+            load_from(&path).unwrap().unwrap().servers[0]
+                .destination_mark
+                .0
+        };
+        let first = save(&settings);
+        // Other settings, and a copy that has not seen the mark.
+        settings.servers[0].nickname = "me".into();
+        assert_eq!(save(&settings), first);
+
+        let mut moved = settings.clone();
+        moved.servers[0].port += 1;
+        let second = save(&moved);
+        assert_ne!(second, first);
+        let back = save(&settings);
+        assert!(back != first && back != second);
     }
 
     #[test]

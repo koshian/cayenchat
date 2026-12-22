@@ -298,6 +298,10 @@ pub(crate) fn note_upload_token(
 #[cfg(test)]
 pub(crate) struct TestFile;
 
+/// Lets a window test keep the file as long as its app.
+#[cfg(test)]
+impl gpui::Global for TestFile {}
+
 #[cfg(test)]
 impl TestFile {
     pub(crate) fn with(settings: &Settings) -> Self {

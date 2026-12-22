@@ -386,7 +386,10 @@ mod tests {
         let store = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
             CredentialBackendKind::System,
         )));
-        let mut client = Client::open(Settings::default(), &store, &|| Ok(None)).unwrap();
+        let mut client = Client::open(Settings::default(), &store, &|| {
+            Ok(Some(Settings::default()))
+        })
+        .unwrap();
         assert!(!client.drain(&wake).unwrap());
         for n in [17, 1] {
             for _ in 0..n {

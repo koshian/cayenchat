@@ -34,6 +34,8 @@ fn open_chat(
     profile.use_tls = true;
     profile.sasl_enabled = true;
     profile.sasl_username = "acct".into();
+    // Saved passwords are sent only to what the settings file names.
+    cx.update(|cx| cx.set_global(crate::settings_file::TestFile::with(&settings)));
     let (chat, cx) = cx.add_window_view(|window, cx| {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });

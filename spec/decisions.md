@@ -4646,18 +4646,23 @@ otherwise be sent the old host's passwords.
   and a client can hold settings older than the file. Because a new host is
   saved before any secret for it, every read for starting a connection
   (startup, Connect, reconnect, the credential dialog's channel keys) reads
-  the settings file again afterwards
-  (`runtime::connection::saved_destination_matches`). Unless it still has the
-  profile with the same host, port, TLS, certificate check, plaintext PASS,
-  SASL mechanism and account, nothing read is sent and no connection is made
-  (a file that cannot be read counts as changed; no file, as unchanged).
-  Stored entries carry no destination of their own, so secrets saved by
-  earlier versions keep working. The embedded client makes that check for
-  its startup profiles when it takes its copy of the store, not on later
-  retries, which send only the copy.
+  the settings file before and after it
+  (`runtime::connection::read_between`). Unless both name the profile with the
+  same host, port, TLS, certificate check, plaintext PASS, SASL mechanism and
+  account, and the same destination mark, nothing read is sent and no
+  connection is made (a missing or unreadable file counts as changed).
+- **Destination mark** (`storage::DestinationMark`, per profile in the file).
+  Saving gives a profile a new one when those fields differ from the file it
+  replaces, and keeps the file's otherwise, whatever the client holds. A
+  change undone during a read therefore still shows. Stored entries carry
+  nothing new, so secrets saved by earlier versions keep working. An earlier
+  version writing the file drops the mark, which reads as changed unless the
+  profile never had one.
+- **Embedded client.** It makes that check for its startup profiles when it
+  takes its copy of the store, not on later retries, which send only the copy.
 - **Not covered by that check.** The key read for a `/join` on a connection
-  that is already open; a client with old settings that *saves* a password
-  typed for the old host; and a host changed and changed back within one read.
+  that is already open (#1873); and a client with old settings that *saves* a
+  password typed for the old host (#1874).
 - **Accepted limitation.** If some of the entries were deleted before another
   one failed, the notes are not changed; the entries that are gone are
   reported missing at the next connection, as after any outside change.

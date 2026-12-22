@@ -83,13 +83,17 @@ impl Interactive {
             .ordered_servers()
             .filter(|profile| profile.connect_on_startup)
             .collect();
-        let saved = connection::credential_snapshot(startup.iter().copied(), store);
-        // After the store is read (see `SavedSettings`).
-        let moved = startup
+        let configs: Vec<_> = startup
             .iter()
-            .filter(|profile| connection::profile_moved(profile, saved_settings))
-            .map(|profile| profile.id.clone())
+            .filter_map(|profile| {
+                let config = connection::connection_config(profile, None).ok()?;
+                Some((profile.id.as_str(), config))
+            })
             .collect();
+        let destinations: Vec<_> = configs.iter().map(|(id, config)| (*id, config)).collect();
+        let (saved, moved) = connection::read_between(&destinations, saved_settings, || {
+            connection::credential_snapshot(startup.iter().copied(), store)
+        });
         Self {
             saved,
             moved,
@@ -239,8 +243,10 @@ impl Host {
             return self.not_started(network, Failure::Settings);
         };
         // In memory, so there is nothing to wait for. The settings file was
-        // checked when the copy was taken.
-        let secrets = read.job(|| Ok(None))(&client.saved);
+        // checked when the copy was taken, so this client's own settings
+        // stand for it here.
+        let settings = &self.settings;
+        let secrets = read.job(|| Ok(Some(settings.clone())))(&client.saved);
         let Ok(ready) = read.finish(session, Some(profile), Some(secrets)) else {
             return self.not_started(network, Failure::Settings);
         };

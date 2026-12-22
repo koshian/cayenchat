@@ -42,8 +42,9 @@ pub use daemon::run;
 const LOG_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Reads the settings as saved now, where the ones a host was given came
-/// from. Asked after the credential store is read, so that what another
-/// client saved for a server it moved is not sent to the old one.
+/// from. Asked before and after the credential store is read, so that what
+/// another client saved for a server it moved is not sent to the old one. `None`
+/// vouches for nothing.
 pub type SavedSettings<'a> = &'a dyn Fn() -> Result<Option<Settings>, String>;
 
 /// Writes one line of what the daemon does. Text from servers passes through

@@ -82,7 +82,8 @@ async fn a_manual_connection_can_answer_a_refusal_join_chat_and_quit() {
             settings.credential_backend,
         )));
         let key = settings.servers[0].server_password_key();
-        let mut client = Client::open(settings, &store, &|| Ok(None)).unwrap();
+        let saved = settings.clone();
+        let mut client = Client::open(settings, &store, &|| Ok(Some(saved.clone()))).unwrap();
         let net = client.chat().networks()[0].id;
         let (send, events) = mpsc::sync_channel(1);
         let wake = Waker::from(Arc::new(Window(send)));
@@ -242,7 +243,8 @@ async fn a_password_saved_later_is_not_sent_to_the_open_clients_server() {
         let store = CredentialStore::with_backend(Arc::new(backend));
         store.set(&manual, &Secret::new("test-manual")).unwrap();
         store.set(&key, &Secret::new("test-original")).unwrap();
-        let mut client = Client::open(settings, &store, &|| Ok(None)).unwrap();
+        let saved = settings.clone();
+        let mut client = Client::open(settings, &store, &|| Ok(Some(saved.clone()))).unwrap();
         // Another program changes the destination and saves its password.
         store.delete(&key).unwrap();
         store.set(&key, &Secret::new("test-replacement")).unwrap();

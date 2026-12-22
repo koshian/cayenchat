@@ -254,8 +254,8 @@ the startup profiles only, on the calling thread. The store is keyed by
 profile ID alone and shares no transaction with the settings file, so a
 later read could send what another program saved for a new destination
 to the old one. Other profiles therefore never use saved credentials.
-Changes to either need a new client. After taking the copy, `open` reads the
-settings again, and a startup profile moved meanwhile does not connect
+Changes to either need a new client. `open` reads the settings before and
+after taking the copy, and a startup profile moved meanwhile does not connect
 (D090).
 
 After `open`, `connect` and each batch, check `password_request(network)`
@@ -289,11 +289,11 @@ a window or a person. One task owns `AppState` and takes, one at a time, the
 bounded event batches of the IRC workers, lifecycle timers and WebUI requests.
 It connects the profiles marked to connect on startup with the desktop's
 settings and credential store, which it only reads, at startup; the
-passwords stay in the connection configuration it reconnects with. After a
-server's secrets are read the settings are read again, and nothing is sent to
-a server they no longer name (D090). `Client::open` and `host::run` take that
-reader (`SavedSettings`) from their caller, who knows where the settings came
-from. What needs a
+passwords stay in the connection configuration it reconnects with. It reads
+the settings before and after a server's secrets, and nothing is sent to a
+server they do not name both times (D090). `Client::open` and `host::run` take
+that reader (`SavedSettings`) from their caller, who knows where the settings
+came from. What needs a
 person is reported on standard error and not done: a missing SASL secret or a
 refusal is not retried, and a taken nickname gets a suffix instead of a dialog.
 It persists the log effects through `logs::ConversationLogs`, finds no mentions,

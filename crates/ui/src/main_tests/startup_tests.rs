@@ -56,6 +56,8 @@ fn startup_uses_only_saved_credentials() {
         startup_profiles(&settings),
         [settings.selected_server.clone()]
     );
+    // What is read is sent only to what the settings file names.
+    let _file = crate::settings_file::TestFile::with(&settings);
     let (config, missing) = config_of(&settings).unwrap();
     assert!(!missing.any());
     assert_eq!(config.host, "irc.ircnet.com");
@@ -532,6 +534,7 @@ fn the_sasl_key_is_read_only_when_noted_and_a_bad_one_counts_as_missing() {
     let touches = || backend.touches.load(std::sync::atomic::Ordering::SeqCst);
     let mut settings = Settings::default();
     let mut profile = ecdsa_profile(&mut settings);
+    let _file = crate::settings_file::TestFile::with(&settings);
     let key = cayenchat_irc_core::generate_sasl_key().unwrap();
     store
         .set(&profile.sasl_key_key(), &Secret::new(key.as_str()))

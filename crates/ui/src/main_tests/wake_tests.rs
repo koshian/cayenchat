@@ -602,6 +602,9 @@ fn sleep_holds_back_a_retry_that_is_reading_passwords(cx: &mut TestAppContext) {
     backend
         .set(&key, &cayenchat_storage::Secret::new("pass"))
         .unwrap();
+    // The saved password is sent only to what the settings file names.
+    let saved = chat.read_with(cx, |chat, _| chat.saved.clone());
+    let _file = crate::settings_file::TestFile::with(&saved);
     cx.update(|_, cx| {
         cx.set_global(crate::secrets::Worker::start(
             cayenchat_storage::CredentialStore::with_backend(backend.clone()),
