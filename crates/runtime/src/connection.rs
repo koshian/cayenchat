@@ -71,17 +71,14 @@ pub fn uses_sasl_key(config: &ConnectionConfig) -> bool {
     })
 }
 
-/// The passwords `config` sends that the profile does not note as saved:
-/// the ones a refusal of the other password would otherwise lose.
-pub fn unsaved_secrets(
-    profile: Option<&ServerProfile>,
-    config: &ConnectionConfig,
-) -> (Option<Secret>, Option<Secret>) {
+/// The server and SASL passwords `config` sends, which a refusal of the
+/// other one carries over (D068). A saved mark does not mean the store holds
+/// this value: it can be a correction typed without saving.
+pub fn sent_passwords(config: &ConnectionConfig) -> (Option<Secret>, Option<Secret>) {
     let server = config
         .server_password
         .as_deref()
         .filter(|password| !password.is_empty())
-        .filter(|_| !profile.is_some_and(ServerProfile::server_password_saved))
         .map(Secret::new);
     // A key is always in the store; nothing of it is kept for a dialog.
     let sasl = config
@@ -90,7 +87,6 @@ pub fn unsaved_secrets(
         .filter(|_| !uses_sasl_key(config))
         .map(|credentials| credentials.password.as_str())
         .filter(|password| !password.is_empty())
-        .filter(|_| !profile.is_some_and(ServerProfile::sasl_password_saved))
         .map(Secret::new);
     (server, sasl)
 }
@@ -492,9 +488,19 @@ impl ReconnectRead {
     pub fn job(&self) -> impl FnOnce(&CredentialStore) -> ReconnectSecrets + use<> {
         let profile = self.profile.clone();
         let refused = self.refused;
+        // A password carried over from the refused connection wins over the
+        // stored one, so that one is not read.
+        let server_carried = self.config.server_password.is_some();
+        let sasl_carried = self
+            .config
+            .sasl
+            .as_ref()
+            .is_some_and(|credentials| !credentials.password.is_empty());
         move |store| {
             let p = profile.as_ref();
             let (server, sasl) = p.map(|p| credential_keys(p, refused)).unwrap_or_default();
+            let server = server.filter(|_| !server_carried);
+            let sasl = sasl.filter(|_| !sasl_carried);
             ReconnectSecrets {
                 server: server.map(|key| store.get(&key)),
                 sasl: sasl.map(|key| store.get(&key)),

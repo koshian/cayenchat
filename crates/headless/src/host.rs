@@ -241,9 +241,8 @@ impl Host {
         } else {
             Start::Reconnect
         };
-        let saved = self.settings.profile(&session.profile_id);
         // Nothing here shows the conversations the reset reports.
-        start::begin(session, &mut self.state, network, &mut config, saved, kind);
+        start::begin(session, &mut self.state, network, &mut config, kind);
         self.state
             .append_server_message(network, "Connecting…".into());
         self.report_server(network, "connecting");
