@@ -228,8 +228,16 @@ path.
 
 `cayenchat_headless::host::Client` drives the same IRC workers, lifecycle,
 credential loading and log writer as the daemon. Each client owns its
-in-process host and one primary view. It never calls `start_webui`.
-`poll` handles bounded batches. `ChatStateSync` consumes the shared stream
+in-process host and one primary view. Set `default-features = false` on the
+headless dependency to omit the daemon, WebUI server and HTTP listener.
+The default `daemon` feature keeps the usual `cayenchatd` build.
+
+For a GUI, keep the Tokio runtime running independently of the GUI loop and
+enter it for client calls. Call `Client::drain` on the GUI thread once at
+startup and whenever its `Waker` posts a window event. The inbox registers
+the waker when empty. At the 16-message limit the client schedules another
+turn so a burst cannot strand work or starve input. A terminal can instead
+use `poll` to wait for a bounded batch. `ChatStateSync` consumes the shared stream
 for the conversation list and selected detail, replacing the subscription
 when selection changes or the stream falls behind. Unread and attention
 flags come from the view. The desktop and interactive host provide the
