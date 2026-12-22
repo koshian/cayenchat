@@ -145,7 +145,7 @@ use cayenchat_runtime::connection::{
 use cayenchat_runtime::host::startup_profiles;
 use cayenchat_runtime::mentions::notification_rules;
 use cayenchat_runtime::send;
-use cayenchat_runtime::session::{AfterEnd, BatchEnd, Delivery};
+use cayenchat_runtime::session::{AfterEnd, BatchEnd, Delivery, TimerWait};
 use cayenchat_runtime::start::{self, Start};
 use cayenchat_runtime::{charset_command, help_command, input_history};
 use cayenchat_storage::{
@@ -1870,15 +1870,24 @@ impl ChatWindow {
     /// while the connection is idle instead of waking on a timer, and incoming
     /// lines are shown without polling delay. Each server has its own task and
     /// yields after every batch, so a busy server cannot starve the others.
-    fn spawn_event_pump(&mut self, network: NetworkId, cx: &mut Context<Self>) {
-        let Some(session) = self.sessions.get_mut(&network) else {
-            return;
-        };
-        let Some(mut events) = session.irc.as_mut().and_then(Connection::take_events) else {
-            return;
-        };
-        let generation = session.lifecycle.generation();
-        let watch = session.lifecycle.watch();
+    fn start_worker(
+        &mut self,
+        network: NetworkId,
+        config: ConnectionConfig,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let session = self
+            .sessions
+            .get_mut(&network)
+            .ok_or_else(|| self.i18n.text(Key::NotConnected))?;
+        let cayenchat_runtime::connection::Pump {
+            mut events,
+            generation,
+            watch,
+        } = cayenchat_runtime::connection::connect(session, config, |connection| {
+            connection.set_transcript(self.debug_enabled);
+            connection.set_detailed_version(self.detailed_ctcp_version);
+        })?;
         // The worker thread wakes this task. GPUI's test scheduler reports a
         // wake from another thread as a test that is not deterministic unless
         // parking is allowed.
@@ -1894,7 +1903,9 @@ impl ChatWindow {
                 };
                 let keep_going = this
                     .update(cx, |this, cx| {
-                        this.is_current(network, generation)
+                        this.sessions
+                            .get(&network)
+                            .is_some_and(|s| s.accepts_events(generation))
                             && this.handle_events(network, batch.events, worker, cx)
                     })
                     .unwrap_or(false);
@@ -1907,12 +1918,7 @@ impl ChatWindow {
         })
         .detach();
         self.run_lifecycle(network, [watch], cx);
-    }
-
-    fn is_current(&self, network: NetworkId, generation: u64) -> bool {
-        self.sessions
-            .get(&network)
-            .is_some_and(|session| session.lifecycle.is_current(generation))
+        Ok(())
     }
 
     /// Carries out what the lifecycle of `network`'s connection asks for:
@@ -1934,17 +1940,13 @@ impl ChatWindow {
                         );
                         cx.notify();
                     }
-                    self.start_lifecycle_timer(network, timer, None, after, cx);
-                }
-                lifecycle::Effect::StartStallTimer { timer, since_start } => {
-                    let Some(started) = self
+                    if let Some(wait) = self
                         .sessions
                         .get(&network)
-                        .and_then(|session| session.connection_started)
-                    else {
-                        continue;
-                    };
-                    self.start_lifecycle_timer(network, timer, Some(started), since_start, cx);
+                        .and_then(|s| s.timer_wait(timer, after))
+                    {
+                        self.start_lifecycle_timer(network, wait, cx);
+                    }
                 }
                 lifecycle::Effect::Reconnect => self.start_reconnect(network, false, cx),
                 lifecycle::Effect::ReportStall => {
@@ -1961,27 +1963,14 @@ impl ChatWindow {
         }
     }
 
-    /// Waits for `after`, counted from `since` when given: what has passed
-    /// by the time the task runs is taken off.
-    fn start_lifecycle_timer(
-        &self,
-        network: NetworkId,
-        timer: lifecycle::Timer,
-        since: Option<Instant>,
-        after: Duration,
-        cx: &mut Context<Self>,
-    ) {
+    fn start_lifecycle_timer(&self, network: NetworkId, wait: TimerWait, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let passed = since.map_or(Duration::ZERO, |since| since.elapsed());
-            cx.background_executor()
-                .timer(after.saturating_sub(passed))
-                .await;
+            cx.background_executor().timer(wait.remaining()).await;
             let _ = this.update(cx, |this, cx| {
                 let Some(session) = this.sessions.get_mut(&network) else {
                     return;
                 };
-                let connected = session.irc.is_some();
-                let effects = session.lifecycle.timer_due(timer, connected);
+                let effects = session.timer_due(wait.timer);
                 this.run_lifecycle(network, effects, cx);
             });
         })
@@ -2494,15 +2483,9 @@ impl ChatWindow {
             log.lists.remove(&Selection::Server(network));
         });
         self.ensure_inputs(cx);
-        let outcome = match cayenchat_runtime::connection::connect(config) {
-            Ok(connection) => {
-                connection.set_transcript(self.debug_enabled);
-                connection.set_detailed_version(self.detailed_ctcp_version);
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    session.irc = Some(connection);
-                }
+        let outcome = match self.start_worker(network, config, cx) {
+            Ok(()) => {
                 self.prompt_feedback = None;
-                self.spawn_event_pump(network, cx);
                 window.focus(
                     &self
                         .draft_for(self.state.read(cx).selection(), cx)
@@ -2933,18 +2916,8 @@ impl ChatWindow {
         self.prompt_feedback = None;
         // A live connection replaced here never reports that it ended.
         self.expire_member_prompt_of_network(network, cx);
-        match cayenchat_runtime::connection::connect(config) {
-            Ok(connection) => {
-                connection.set_transcript(self.debug_enabled);
-                connection.set_detailed_version(self.detailed_ctcp_version);
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    session.irc = Some(connection);
-                }
-                self.spawn_event_pump(network, cx);
-            }
-            // An automatic retry that fails is only logged; one the user
-            // asked for is announced.
-            Err(error) => self.start_failed(network, error, announce, cx),
+        if let Err(error) = self.start_worker(network, config, cx) {
+            self.start_failed(network, error, announce, cx);
         }
         cx.notify();
     }
@@ -3007,34 +2980,20 @@ impl ChatWindow {
     /// by the user nor retried; [`ChatWindow::check_connections_after_wake`]
     /// reconnects them. Ones the user ended are left alone.
     fn prepare_for_sleep(&mut self, cx: &mut Context<Self>) {
-        let networks: Vec<_> = self.sessions.keys().copied().collect();
         let mut closing = Vec::new();
-        for network in networks {
-            let Some(session) = self.sessions.get_mut(&network) else {
-                continue;
-            };
+        for (&network, session) in &mut self.sessions {
             let generation = session.lifecycle.generation();
-            let note = match session.lifecycle.sleep(session.irc.is_some()) {
+            let note = match session.prepare_for_sleep() {
                 Sleep::LeftAlone { by_user: true } => "left alone, disconnected by the user",
                 Sleep::LeftAlone { by_user: false } => "left alone, already asleep",
                 Sleep::RetryHeld => "retry held until wake-up",
                 Sleep::NoConnection => "no connection",
                 Sleep::Quit => {
-                    let Some(connection) = &session.irc else {
-                        continue;
-                    };
                     closing.push(network);
-                    // The worker closes a connection that is not registered
-                    // yet without QUIT, whatever the queues hold.
-                    match &session.active_config {
-                        Some(config) => {
-                            connection.sleep(&config.checked_sleep_quit_message());
-                            "sending QUIT"
-                        }
-                        None => {
-                            connection.shutdown();
-                            "closing without QUIT"
-                        }
+                    if session.active_config.is_some() {
+                        "sending QUIT"
+                    } else {
+                        "closing without QUIT"
                     }
                 }
             };
@@ -3113,18 +3072,10 @@ impl ChatWindow {
     }
 
     fn registered_connection(&self, network: NetworkId, cx: &App) -> Result<&Connection, String> {
-        match self
-            .sessions
+        self.sessions
             .get(&network)
-            .and_then(|session| session.irc.as_ref())
-        {
-            Some(connection)
-                if self.state.read(cx).status(network) == Some(&ConnectionStatus::Online) =>
-            {
-                Ok(connection)
-            }
-            _ => Err(self.i18n.text(Key::NotConnected)),
-        }
+            .and_then(|session| session.registered(self.state.read(cx), network))
+            .ok_or_else(|| self.i18n.text(Key::NotConnected))
     }
 
     fn request_whois(
@@ -5171,12 +5122,9 @@ impl ChatWindow {
             cx.notify();
         }
         if let Some(end) = summary.end() {
-            self.state
-                .update(cx, |state, _| state.set_join_switch(network, None));
-            let after = self
-                .sessions
-                .get_mut(&network)
-                .map(|session| session.finish_connection(end.refusal.is_some(), end.password));
+            let after = self.state.update(cx, |state, _| {
+                end.finish(state, network, self.sessions.get_mut(&network))
+            });
             self.end_key_tracking(network, cx);
             match after {
                 Some(AfterEnd::PasswordRefused(refusal)) => {

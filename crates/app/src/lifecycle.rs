@@ -37,12 +37,9 @@ pub enum Timer {
 /// What the host does next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
-    /// Call [`Lifecycle::timer_due`] with `timer` once `after` has passed.
+    /// A retry counts from scheduling. A stall check counts from the
+    /// connection start, so a late report never delays the next check.
     StartTimer { timer: Timer, after: Duration },
-    /// Call [`Lifecycle::timer_due`] with `timer` once `since_start` has
-    /// passed since the current connection was started, or at once when it
-    /// already has: a late report does not put off the next one.
-    StartStallTimer { timer: Timer, since_start: Duration },
     /// Connect again with the last configuration.
     Reconnect,
     /// Say that the transport has not answered yet.
@@ -180,12 +177,12 @@ impl Lifecycle {
     }
 
     fn stall_timer(&self, report: usize) -> Effect {
-        Effect::StartStallTimer {
+        Effect::StartTimer {
             timer: Timer::Stall {
                 generation: self.generation,
                 report,
             },
-            since_start: STALL_DEADLINES[report],
+            after: STALL_DEADLINES[report],
         }
     }
 

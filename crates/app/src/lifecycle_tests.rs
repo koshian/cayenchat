@@ -25,11 +25,11 @@ impl Host {
         for effect in effects {
             match effect {
                 Effect::StartTimer { timer, after } => {
-                    self.timers.push((self.now + after, timer));
-                }
-                Effect::StartStallTimer { timer, since_start } => {
-                    let at = (self.started + since_start).max(self.now);
-                    self.timers.push((at, timer));
+                    let since = match timer {
+                        Timer::Retry { .. } => self.now,
+                        Timer::Stall { .. } => self.started,
+                    };
+                    self.timers.push(((since + after).max(self.now), timer));
                 }
                 Effect::Reconnect => {
                     self.reconnects.push(self.now);
@@ -162,7 +162,7 @@ fn an_answered_or_replaced_connection_reports_no_stall() {
 fn a_stall_timer_counts_once() {
     let mut lifecycle = Lifecycle::default();
     lifecycle.connect_anew();
-    let Effect::StartStallTimer { timer, .. } = lifecycle.watch() else {
+    let Effect::StartTimer { timer, .. } = lifecycle.watch() else {
         panic!("no timer");
     };
     assert_eq!(lifecycle.timer_due(timer, true).len(), 2);

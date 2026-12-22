@@ -674,13 +674,13 @@ mod tests {
                 NETWORK,
                 DisconnectWording {
                     diagnostic_reason: end.reason.clone(),
-                    reason: end.reason,
+                    reason: end.reason.clone(),
                     line: "disconnected".into(),
                 },
                 &context,
             );
-            self.session
-                .finish_connection(end.refusal.is_some(), end.password)
+            end.finish(&mut self.state, NETWORK, Some(&mut self.session))
+                .unwrap()
         }
     }
 
