@@ -5,6 +5,7 @@
 use cayenchat_app::ChatState;
 #[cfg(test)]
 use cayenchat_app::ConnectionStatus;
+use cayenchat_app::combined::{COMBINED_LOG_LIMIT, CombinedKey, CombinedOrders};
 use cayenchat_app::stream::{ChatStateSync, MAX_DETAIL_CONVERSATIONS, Omitted};
 use cayenchat_model::ConversationId;
 #[cfg(test)]
@@ -12,29 +13,32 @@ use cayenchat_model::NetworkId;
 use cayenchat_panes::header::Notice;
 use cayenchat_panes::input::InputPane;
 use cayenchat_panes::log::{LogColors, TimeColumn};
-use cayenchat_panes::log_pane::{details_unavailable, sync_changes, sync_snapshot};
 #[cfg(test)]
-use cayenchat_panes::log_pane::{drawn_alike, lines_of};
-use cayenchat_panes::screen::{ChatScreen, Layout};
+use cayenchat_panes::log_pane::drawn_alike;
+use cayenchat_panes::log_pane::{
+    BoundedCombined, OpenLine, ReadLog, details_unavailable, lines_of, sync_changes, sync_snapshot,
+};
+use cayenchat_panes::palette::{DARK, LIGHT, Palette};
+use cayenchat_panes::screen::{ChatScreen, Combined, Layout};
 use cayenchat_panes::selection::{ChatSelection, ConversationTree};
 use cayenchat_ui_common::log_list::LogList;
 #[cfg(any(test, target_arch = "wasm32"))]
 use gpui::AppContext;
-use gpui::{Context, IntoElement, Render, Styled, Window, px, rgb, size};
+use gpui::{
+    Context, InteractiveElement, IntoElement, ListOffset, Render, Styled, Window, WindowAppearance,
+    div, px, rgb, size,
+};
 use std::rc::Rc;
 
 #[cfg(test)]
 mod snapshot;
 
-const BACKGROUND: u32 = 0x17191f;
-const TEXT: u32 = 0xe5e7eb;
-const MUTED: u32 = 0x9ca3af;
-const LINE: u32 = 0x374151;
-const SELECTED: u32 = 0x374151;
 /// The narrowest the right column and the smallest a pane in it can be made.
 const RIGHT_WIDTH_MIN: f32 = 80.;
-const RIGHT_WIDTH: f32 = 200.;
+const RIGHT_WIDTH: f32 = 240.;
 const PANE_HEIGHT_MIN: f32 = 40.;
+/// The text size of the member list, as on the desktop.
+const MEMBER_TEXT_SIZE: f32 = 12.;
 
 /// The values delivered by the subscription. What is selected, how far each
 /// pane is scrolled and how large it is belong to this browser alone; the
@@ -56,6 +60,11 @@ pub struct WebSession {
     /// The live update stream is connected (it reconnects by itself).
     live: bool,
     log: LogList,
+    /// The combined log: what it shows, its scroll state and the cached
+    /// order of the conversations in `chat`.
+    combined_rows: Rc<Vec<(CombinedKey, ConversationId, usize)>>,
+    combined: LogList<CombinedKey>,
+    orders: CombinedOrders,
     tree: Option<gpui::Entity<ConversationTree>>,
     /// The dragged sizes of the right column and of the member list in it.
     right_width: Option<f32>,
@@ -76,7 +85,10 @@ impl WebSession {
             sync: ChatStateSync::default(),
             load_error: false,
             live: true,
-            log: LogList::new_top(),
+            log: LogList::new(),
+            combined_rows: Rc::default(),
+            combined: LogList::new(),
+            orders: CombinedOrders::default(),
             tree: None,
             right_width: None,
             members_height: None,
@@ -114,9 +126,41 @@ impl WebSession {
         }
         if self.selected_conversation != Some(id) {
             self.selected_conversation = Some(id);
-            // A different log starts at its top, as on the first load.
+            // A different log starts at its newest line, as on the first load.
             sync_snapshot(&mut self.log, None, &self.chat, Some(id));
+            self.sync_combined();
             self.request_selected();
+        }
+        true
+    }
+
+    /// The combined log shows the other conversations this browser holds the
+    /// lines of.
+    fn sync_combined(&mut self) {
+        let rows = self.orders.lines(
+            self.chat.conversations(),
+            self.selected_conversation,
+            COMBINED_LOG_LIMIT,
+        );
+        let keys: Vec<_> = rows.iter().map(|(key, ..)| *key).collect();
+        self.combined.sync(0, &keys);
+        self.combined_rows = Rc::new(rows);
+    }
+
+    /// Selects the conversation of a combined log line and shows that line,
+    /// as a double click on the desktop does.
+    fn open_line(&mut self, id: ConversationId, sequence: u64) -> bool {
+        if !self.select_conversation(id) {
+            return false;
+        }
+        if let Some(index) = lines_of(&self.chat, id)
+            .iter()
+            .position(|line| line.sequence == sequence)
+        {
+            self.log.state.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: px(0.),
+            });
         }
         true
     }
@@ -197,6 +241,7 @@ impl WebSession {
         } else {
             sync_snapshot(&mut self.log, None, &self.chat, self.selected_conversation);
         }
+        self.sync_combined();
         self.request_selected();
         true
     }
@@ -215,10 +260,14 @@ impl WebSession {
         );
         if !same_scope {
             self.requested = None;
+            self.combined = LogList::new();
         }
         self.chat = Rc::new(next);
         self.id_space = id_space;
         self.selected_conversation = selected;
+        // A new set of values may count its revisions from the start again.
+        self.orders = CombinedOrders::default();
+        self.sync_combined();
         self.omitted = omitted;
         self.load_error = false;
         // Also after a stream asked for an earlier selection, or after the
@@ -251,33 +300,42 @@ impl WebSession {
         notices
     }
 
-    fn screen_selection(&self) -> ChatSelection {
+    fn screen_selection(&self, palette: &Palette) -> ChatSelection {
         ChatSelection {
             chat: self.chat.clone(),
             selected: self.selected_conversation,
             scope: self.id_space.clone(),
-            muted: rgb(MUTED),
-            highlight: rgb(SELECTED),
+            muted: rgb(palette.text_muted),
+            highlight: rgb(palette.selected),
         }
     }
 }
 
-fn log_style() -> (TimeColumn, LogColors) {
+/// The desktop's default colors for the browser's light or dark appearance.
+/// The desktop's own Appearance settings are not sent to the browser.
+fn palette(appearance: WindowAppearance) -> &'static Palette {
+    match appearance {
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => &DARK,
+        _ => &LIGHT,
+    }
+}
+
+fn log_style(palette: &Palette) -> (TimeColumn, LogColors) {
     (
         TimeColumn {
             font: None,
-            size: Some(px(13.)),
-            color: rgb(MUTED),
+            size: None,
+            color: rgb(palette.time),
         },
         LogColors {
-            nickname: rgb(0x93c5fd),
-            log_link: rgb(0x93c5fd),
+            nickname: rgb(palette.nickname),
+            log_link: rgb(palette.log_link),
             log_link_background: None,
-            highlight: rgb(0xfde68a),
-            selected: rgb(SELECTED),
-            event: rgb(0x86efac),
-            warning: rgb(0xfca5a5),
-            notice: rgb(MUTED),
+            highlight: rgb(palette.highlight),
+            selected: rgb(palette.selected),
+            event: rgb(palette.channel_event),
+            warning: rgb(palette.warning),
+            notice: rgb(palette.notice),
         },
     )
 }
@@ -293,33 +351,79 @@ impl Render for WebSession {
             Some(height),
             PANE_HEIGHT_MIN,
         );
-        let data = self.screen_selection();
+        let palette = palette(window.appearance());
+        let data = self.screen_selection(palette);
         let tree =
             ConversationTree::for_screen(&mut self.tree, &data, cx, |this, id, scope, cx| {
                 if this.id_space == scope && this.select_conversation(id) {
                     cx.notify();
                 }
             });
-        ChatScreen::from_selection(
+        let left_width = px(layout.left_width(width));
+        let (time, colors) = log_style(palette);
+        let mut screen = ChatScreen::from_selection(
             &data,
             tree,
             &self.log,
-            log_style(),
-            size(px(layout.left_width(width)), viewport.height),
+            (time.clone(), colors),
+            size(left_width, viewport.height),
             self.notices(),
-            InputPane::ReadOnly { muted: rgb(MUTED) },
-        )
-        .draw(
-            layout,
-            rgb(LINE),
-            window,
-            cx,
-            |this, width, _| this.right_width = Some(width),
-            |this, height, _| this.members_height = Some(height),
-        )
-        .size_full()
-        .bg(rgb(BACKGROUND))
-        .text_color(rgb(TEXT))
+            InputPane::ReadOnly {
+                muted: rgb(palette.text_muted),
+            },
+        );
+        screen.log_frame.surface = screen.log_frame.surface.bg(rgb(palette.channel_log));
+        screen.member_frame = screen
+            .member_frame
+            .bg(rgb(palette.member_list))
+            .text_size(px(MEMBER_TEXT_SIZE));
+        screen.tree_frame = screen.tree_frame.bg(rgb(palette.channel_tree));
+        let padding = px(8.);
+        let host = cx.weak_entity();
+        let scope = self.id_space.clone();
+        let open: OpenLine = Rc::new(move |id, sequence, cx| {
+            let _ = host.update(cx, |this, cx| {
+                // A new host may give the same number to something else.
+                if this.id_space == scope && this.open_line(id, sequence) {
+                    cx.notify();
+                }
+            });
+        });
+        screen.combined = Some(Combined {
+            log: ReadLog::Combined(BoundedCombined {
+                chat: self.chat.clone(),
+                rows: self.combined_rows.clone(),
+                state: self.combined.state.clone(),
+                time,
+                colors,
+                hover: rgb(palette.hover),
+                line_width: (left_width - padding * 2.).max(px(0.)),
+                open,
+            }),
+            surface: div()
+                .id("combined-log")
+                .debug_selector(|| "pane-combined".into())
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .px(padding)
+                .bg(rgb(palette.combined_log)),
+            grow: 1.,
+            split_handle: div().into_any_element(),
+        });
+        screen
+            .draw(
+                layout,
+                rgb(palette.border),
+                window,
+                cx,
+                |this, width, _| this.right_width = Some(width),
+                |this, height, _| this.members_height = Some(height),
+            )
+            .size_full()
+            .bg(rgb(palette.window))
+            .text_color(rgb(palette.text))
     }
 }
 
@@ -421,8 +525,14 @@ mod web {
                 .expect("load browser UI font");
             let chat = cx.new(|_| WebSession::new());
             CHAT.with(|slot| *slot.borrow_mut() = Some(chat.clone()));
-            cx.open_window(WindowOptions::default(), move |_, _| chat)
-                .expect("open browser chat window");
+            cx.open_window(WindowOptions::default(), move |window, _| {
+                // The colors follow the browser's light or dark appearance.
+                window
+                    .observe_window_appearance(|window, _| window.refresh())
+                    .detach();
+                chat
+            })
+            .expect("open browser chat window");
             // WebPlatform initializes graphics asynchronously. An earlier
             // response could reach update() before the session exists.
             follow_conversation("");
@@ -534,7 +644,7 @@ mod tests {
         assert_eq!(chat.selected_conversation, Some(ALPHA));
         assert!(details_unavailable(&chat.chat, ALPHA));
         assert_eq!(
-            chat.screen_selection().members().heading("Members"),
+            chat.screen_selection(&LIGHT).members().heading("Members"),
             "Members"
         );
     }

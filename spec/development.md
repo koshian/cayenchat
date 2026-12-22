@@ -910,7 +910,9 @@ lists `llama-cpp-2` and `llama-cpp-sys-2`; llama.cpp's own MIT notice is
 `licenses/LLAMA-CPP-MIT.txt`, whose text `about.hbs` also prints at the end
 of the file, since llama.cpp is not a Rust crate)
 (cargo-about, installed at a pinned version like cargo-deb) and it is not
-committed (`.gitignore`). `about.toml` lists the platforms packaged and skips
+committed (`.gitignore`). `about.toml` lists the platforms packaged, plus
+`wasm32-unknown-unknown` for the bundled WebUI (FreeBSD's `--target` flags name
+it too, and each job checks that `gpui-pre-web` is listed), and skips
 dev- and build-dependencies; its `accepted` list repeats `allow` in
 `deny.toml`, so change both together. A `cargo deb` run outside the workflow
 needs the file generated first. Verify with `dpkg-deb -c`, `unzip -l`,
@@ -1697,6 +1699,21 @@ bubble's transparent margin opens nothing, that the visible bubble opens the
 URL it shows, and that moving to another URL (inside or outside the margin)
 replaces the bubble. It waits for the bubble to be drawn, because under Xvfb
 a still pointer can take seconds to show it.
+
+### Desktop WebUI
+
+With the wasm32 target and matching wasm-bindgen CLI described in
+[Headless operation](../HEADLESS.md), run `scripts/webui/package.sh target/debug/webui dev`
+once before starting the debug desktop build. Use a fresh output directory
+beside the executable, including when overriding `CARGO_TARGET_DIR`. Rebuild
+the files together with the host when changing the stream.
+
+The package workflow builds the browser files once for the same commit as
+the native programs. It stages `webui/` beside the Windows executable, under
+`Contents/Resources/` on macOS and under `share/cayenchat/` on Linux and
+FreeBSD. The intermediate artifact is excluded from release downloads.
+The headless archive reuses the same files. Running
+`scripts/headless/package.sh` locally builds them automatically.
 
 ### Visual checks under Xvfb (Linux)
 

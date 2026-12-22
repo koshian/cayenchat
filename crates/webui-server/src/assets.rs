@@ -2,7 +2,10 @@
 //! The browser screen's files, for a host that serves it itself. Only these
 //! fixed paths exist: a request never names a file.
 
-use std::{fs, io, path::Path};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use hyper::body::Bytes;
 
@@ -25,6 +28,22 @@ const FILES: [(&str, &str, &str); 3] = [
 pub struct Assets(Vec<(&'static str, &'static str, Bytes)>);
 
 impl Assets {
+    /// Find the browser files relative to the installed executable, never
+    /// relative to the directory from which the user launched it.
+    pub fn installed_directory() -> Option<PathBuf> {
+        let program = std::env::current_exe().ok()?;
+        let directory = program.parent()?;
+        [
+            #[cfg(target_os = "macos")]
+            directory.join("../Resources/webui"),
+            directory.join("webui"),
+            #[cfg(unix)]
+            directory.join("../share/cayenchat/webui"),
+        ]
+        .into_iter()
+        .find(|candidate| candidate.join("index.html").is_file())
+    }
+
     pub fn load(directory: &Path) -> io::Result<Self> {
         FILES
             .iter()

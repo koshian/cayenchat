@@ -2,13 +2,17 @@
 //! The log reads only the visible rows. Its scroll state belongs to a screen,
 //! independent of where the chat values came from.
 
-use crate::log::{LogColors, TimeColumn, bounded_message_row, history_gap_notice};
+use crate::log::{
+    LogColors, MessageFormat, MessageLine, TimeColumn, bounded_message_row, combined_text,
+    history_gap_notice, message_row,
+};
 use cayenchat_app::ChatState;
-use cayenchat_model::{ConversationId, Message};
+use cayenchat_app::combined::{CombinedKey, combined_key};
+use cayenchat_model::{ConversationId, Message, display};
 use cayenchat_ui_common::log_list::LogList;
 use gpui::{
-    AnyElement, App, Context, Div, List, ListState, Pixels, Render, Stateful, Window, div, list,
-    prelude::*,
+    AnyElement, App, ClickEvent, Context, Div, List, ListState, Pixels, Render, Rgba, Stateful,
+    Window, div, list, prelude::*,
 };
 use std::rc::Rc;
 
@@ -42,7 +46,8 @@ pub fn sync_messages(log: &mut LogList, lines: &[Message], status: bool, shapes:
 }
 
 /// Pass a previous state only for the same conversation in the same ID
-/// space. A new selection or newly available details start at the top.
+/// space. A new selection or newly available details start at the newest line,
+/// as the desktop opens a log.
 pub fn sync_snapshot(
     log: &mut LogList,
     previous: Option<&ChatState>,
@@ -58,7 +63,7 @@ pub fn sync_snapshot(
             !drawn_alike(&before[i], &lines[j])
         });
     } else {
-        *log = LogList::new_top();
+        *log = LogList::new();
         sync_messages(log, lines, false, &[]);
     }
 }
@@ -193,5 +198,90 @@ impl LogSource for BoundedLog {
                 .push(history_gap_notice(colors.warning).into_any_element());
         }
         Some(rows)
+    }
+}
+
+/// Takes the conversation and the sequence of a double clicked combined row.
+pub type OpenLine = Rc<dyn Fn(ConversationId, u64, &mut App)>;
+
+/// Read-only rows of the combined log: the newest lines of every other
+/// conversation, from one screen's current values.
+pub struct BoundedCombined {
+    pub chat: Rc<ChatState>,
+    /// From [`CombinedOrders::lines`](cayenchat_app::combined::CombinedOrders::lines)
+    /// of `chat`.
+    pub rows: Rc<Vec<(CombinedKey, ConversationId, usize)>>,
+    pub state: ListState,
+    pub time: TimeColumn,
+    pub colors: LogColors,
+    pub hover: Rgba,
+    pub line_width: Pixels,
+    pub open: OpenLine,
+}
+
+impl LogSource for BoundedCombined {
+    fn prepare(&self, _: &mut Window, _: &mut App) -> Option<LogRows> {
+        let chat = self.chat.clone();
+        let rows = self.rows.clone();
+        let colors = self.colors;
+        let time = self.time.clone();
+        let (width, hover) = (self.line_width, self.hover);
+        let open = self.open.clone();
+        Some(LogRows::new(self.state.clone(), move |index, _, _| {
+            let row = rows.get(index).and_then(|&(key, id, line)| {
+                let conversation = chat.conversation(id)?;
+                let message = conversation.messages.get(line)?;
+                (combined_key(message) == key).then_some((conversation, message))
+            });
+            let Some((conversation, message)) = row else {
+                return div().into_any_element();
+            };
+            let network = chat
+                .networks()
+                .iter()
+                .find(|n| n.id == conversation.network)
+                .map_or("", |n| n.name.as_str());
+            let line = MessageLine::combined(
+                message,
+                MessageFormat::Bounded,
+                &display::shown_line(&conversation.name, Some(256)),
+                &display::shown_line(network, Some(256)),
+            );
+            let styled = line.styled(&colors, &[], false, None, None);
+            let (id, sequence, open) = (conversation.id, message.sequence, open.clone());
+            message_row()
+                .id(("sub-message", index))
+                .w(width)
+                .cursor_pointer()
+                .hover(move |d| d.bg(hover))
+                .child(time.draw(message.time))
+                .child(
+                    combined_text(message, styled, &colors)
+                        .debug_selector(move || format!("sub-text-{index}"))
+                        .flex_1()
+                        .min_w_0(),
+                )
+                .on_click(move |event: &ClickEvent, _, cx| {
+                    if event.click_count() == 2 {
+                        open(id, sequence, cx);
+                    }
+                })
+                .into_any_element()
+        }))
+    }
+}
+
+/// The two logs of a read-only screen.
+pub enum ReadLog {
+    Channel(BoundedLog),
+    Combined(BoundedCombined),
+}
+
+impl LogSource for ReadLog {
+    fn prepare(&self, window: &mut Window, cx: &mut App) -> Option<LogRows> {
+        match self {
+            Self::Channel(log) => log.prepare(window, cx),
+            Self::Combined(log) => log.prepare(window, cx),
+        }
     }
 }

@@ -1640,11 +1640,15 @@ impl SettingsWindow {
         // cannot be read yet, so subscribe once that update has returned.
         cx.defer_in(window, |this, _, cx| {
             if let Ok(chat) = this.owner.entity(cx) {
+                let mut webui = chat.read(cx).webui.status;
                 this._subscriptions
-                    .push(cx.observe(&chat, |this, chat, cx| {
-                        if this.selected_connected(cx) != this.connected_shown
+                    .push(cx.observe(&chat, move |this, chat, cx| {
+                        let status = chat.read(cx).webui.status;
+                        if status != webui
+                            || this.selected_connected(cx) != this.connected_shown
                             || chat.read(cx).conversation_logs.status() != this.log_status_shown
                         {
+                            webui = status;
                             cx.notify();
                         }
                     }));

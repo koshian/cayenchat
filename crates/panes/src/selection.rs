@@ -4,7 +4,7 @@
 use crate::header::{ConversationHeader, InlineHeader, Notice};
 use crate::input::InputPane;
 use crate::log::{LogColors, TimeColumn};
-use crate::log_pane::{BoundedLog, LogFrame, details_unavailable};
+use crate::log_pane::{BoundedLog, LogFrame, ReadLog, details_unavailable};
 use crate::members::{MemberSource, Participants, conversation_participants};
 use crate::screen::ChatScreen;
 use crate::tree::{self, TreeKey};
@@ -189,9 +189,10 @@ impl ChatSelection {
     }
 }
 
-impl<'a> ChatScreen<'a, ChatSelection, ConversationTree, BoundedLog> {
+impl<'a> ChatScreen<'a, ChatSelection, ConversationTree, ReadLog> {
     /// Populate all four panes from one selection. Hosts with additional
-    /// actions can supply their own sources to the same screen.
+    /// actions can supply their own sources to the same screen, or add the
+    /// combined log.
     pub fn from_selection(
         data: &'a ChatSelection,
         tree: Entity<ConversationTree>,
@@ -216,14 +217,14 @@ impl<'a> ChatScreen<'a, ChatSelection, ConversationTree, BoundedLog> {
                 grow: 1.,
                 overlay: None,
             },
-            log: BoundedLog {
+            log: ReadLog::Channel(BoundedLog {
                 chat: data.chat.clone(),
                 selected: data.selected,
                 state: log.state.clone(),
                 line_width: (column.width - padding * 2.).max(px(0.)),
                 time,
                 colors,
-            },
+            }),
             input,
             combined: None,
             member_frame: div(),

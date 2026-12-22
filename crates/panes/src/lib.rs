@@ -7,6 +7,7 @@ pub mod input;
 pub mod log;
 pub mod log_pane;
 pub mod members;
+pub mod palette;
 mod phrase_wrap;
 pub mod screen;
 pub mod selection;

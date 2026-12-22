@@ -5,6 +5,9 @@ use crate::AppState;
 use cayenchat_model::{ConversationId, NetworkId};
 use std::collections::HashMap;
 
+/// Most lines the combined log keeps on screen.
+pub const COMBINED_LOG_LIMIT: usize = 1_000;
+
 /// What a row of the combined log shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CombinedRow {
@@ -68,6 +71,17 @@ impl CombinedOrders {
     ) -> Vec<(CombinedKey, CombinedRow)> {
         let lines = newest_lines(state.conversations(), excluded, limit, self);
         combined_rows(lines, state.system_messages(), limit)
+    }
+
+    /// [`Self::rows`] without system lines, for a screen that holds only the
+    /// conversations' values, as (key, conversation, message index).
+    pub fn lines(
+        &mut self,
+        conversations: &[cayenchat_model::Conversation],
+        excluded: Option<ConversationId>,
+        limit: usize,
+    ) -> Vec<(CombinedKey, ConversationId, usize)> {
+        newest_lines(conversations, excluded, limit, self)
     }
 
     /// Looks at the conversations that changed since the last call.

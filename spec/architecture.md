@@ -261,12 +261,17 @@ first adds `host::resume_history`. `begin` takes which start this is:
 
 Wording, dialogs, focus and timers stay with the host.
 
-The daemon hands `webui-server` the browser screen's files (`index.html` and
-the wasm-bindgen output under `pkg/`), read once. Only those fixed paths exist,
-under the same Host/Origin and GET-only rules as the API, and their connections
-close after the response. The desktop passes none and serves the API alone.
-`scripts/headless/package.sh` builds the daemon and those files into the
-distributed layout; `HEADLESS.md` is the user's guide.
+Both packages supply the same browser files to `webui-server`. Only the fixed
+paths for `index.html` at `/` and the wasm-bindgen output under `/pkg/` exist,
+under the same Host/Origin and GET-only rules as the API. Connections for
+these files close after the response.
+
+When enabled, the desktop reads the files once in the background. A settings
+change invalidates an outstanding load. The settings page opens the running
+listener's root URL in the default browser. With no usable files (e.g. a
+plain Cargo build), the desktop serves the API and shows the snapshot URL
+without the browser button. The daemon requires the files when enabled and
+also accepts an explicit directory (see [Headless operation](../HEADLESS.md)).
 
 ### Local read-only WebUI HTTP service (#1570)
 
@@ -427,8 +432,8 @@ The WebUI runs in a browser on the same machine as the CayenChat desktop host;
 the desktop host runs on macOS, Windows and Linux, and the headless one is
 distributed for Linux. A browser needs WebAssembly,
 WebGL2 and streaming Fetch support, and must reach the host through the same origin.
-The checked browser path is Chrome for Testing 155 on Linux under Xvfb; other
-browser and OS combinations have not been validated. The host may also be the
+Chrome for Testing 155 and Firefox ESR have been checked on Linux under Xvfb.
+The host may also be the
 headless daemon above. The WebUI does not send
 messages or IRC commands or expose settings.
 Its browser selection and scroll position are local and do not control the
@@ -455,10 +460,28 @@ local profile labels, member counts and known modes. The OS title gate
 still applies. An inline header shows the bounded names, status without
 the disconnection reason, topic and host notices in the browser.
 
-The browser shows four panes on the screen: the selected
-conversation's log (with its server, status and topic) over an input pane on
-the left, and the member list over the channel tree on the right. It is
-read-only: the input pane only says that nothing can be sent. It holds a
+The browser is to look like the desktop app running as it is, without
+changing how the shared components behave. Its screen has the selected
+conversation's log (with its server, status and topic) over an input pane and
+the combined log on the left, and the member list over the channel tree on
+the right. It starts each log at its newest line, and takes the desktop's
+default light or dark colors (`panes::palette`, which the desktop theme also
+falls back to) by the browser's color scheme. It
+differs from the desktop where the plain shared sources write as text what the
+desktop shows elsewhere: each server's status under its name (an icon on the
+desktop) and the member count above the member list (in the desktop's window
+title). Neither is dropped to look closer to the desktop. It is
+read-only: the input pane only says that nothing can be sent.
+
+The browser's combined log (`panes::log_pane::BoundedCombined`) merges the
+conversations whose lines it holds, except the selected one, by the order of
+`app::combined`. A double click selects the conversation and shows the line.
+It does not have the system lines, which the stream does not carry, nor the
+conversations beyond the detail limit (16). The two logs split the height
+evenly; unlike on the desktop, the split cannot be dragged. The desktop's
+Appearance settings (colors, fonts, wallpaper) are not sent to the browser.
+
+The web session holds a
 `ChatState` updated by the shared stream consumer. Values are staged until
 the initial sync completes. Subsequent changes update the state in place.
 The decoder checks frame syntax and sync boundaries before applying a frame.
@@ -468,7 +491,8 @@ The GPL-3.0-only `panes` crate contains chat-specific GPUI components.
 It uses `model`, the tree and selection types from `app`, GPUI and the generic
 splitters from `ui-common`. Desktop and WebUI pass a visible `Message`
 to `panes::log::MessageLine` for the sender prefix, displayed text,
-link and highlight positions, styling and wrapping. The same crate owns
+link and highlight positions, styling and wrapping, in the combined log too
+(`MessageLine::combined`). The same crate owns
 the time column, row layout, link icon spacing and Japanese phrase wrapping.
 `app::compact_urls::Compact` shortens URLs, decodes numeric character
 references and maps source, display and copy ranges. The panes supply
@@ -525,7 +549,7 @@ browser supplies `BoundedLog` with the same selected ID and shared chat
 values as the roster. It does not construct the list or draw individual rows.
 The pane uses `ui-common::log_list::LogList` to reconcile rows by sequence
 and keep their measured heights. A new browser log starts
-at the top. `sync_snapshot` on resync and `sync_changes` on changes follow the
+at its newest line. `sync_snapshot` on resync and `sync_changes` on changes follow the
 end if it was visible and remeasure corrected lines.
 In the same `id_space` the selected conversation stays selected and the line
 being read is found by its `sequence`, never by its text; if it is gone the

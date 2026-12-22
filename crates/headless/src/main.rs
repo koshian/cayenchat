@@ -57,18 +57,6 @@ fn usage_error() -> ExitCode {
     ExitCode::from(2)
 }
 
-/// The assets directory installed with the program, if there is one.
-fn installed_assets() -> Option<PathBuf> {
-    let program = std::env::current_exe().ok()?;
-    let directory = program.parent()?;
-    [
-        directory.join("webui"),
-        directory.join("../share/cayenchat/webui"),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.join("index.html").is_file())
-}
-
 fn start(assets: Option<PathBuf>) -> Result<(), String> {
     let path = cayenchat_storage::settings_path()?;
     let settings = cayenchat_runtime::load_settings()?.ok_or_else(|| {
@@ -79,7 +67,7 @@ fn start(assets: Option<PathBuf>) -> Result<(), String> {
     })?;
     host::report(&format!("settings: {}", path.display()));
     let store = CredentialStore::open(settings.credential_backend);
-    let assets = assets.or_else(installed_assets);
+    let assets = assets.or_else(cayenchat_webui_server::Assets::installed_directory);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

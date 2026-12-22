@@ -2463,3 +2463,26 @@ run was slow in every scenario). `channel_switch`: 1,857 / 1,737,
 `Message` stays 120 bytes. The logs in that test are already in time order, so
 it does not measure the sort of a log that is not (at most 2,000 lines, once
 per change of that conversation while it is not selected).
+
+## WebUI combined log (2026-12-22, PR #1837)
+
+The browser now rebuilds its combined log (at most 1,000 rows) on every
+received update, including member-only ones, and the desktop formats combined
+rows through `panes::log::MessageLine::combined`. Release test builds of
+master (`183ab755`) and of the branch, run alternately nine times each on a
+shared 12-core Linux x86_64 machine at load 8–10, so single runs vary about
+threefold. The numbers below are the median of the nine run medians in µs.
+
+| Step | Master | Branch |
+| --- | ---: | ---: |
+| Desktop `perf_baseline` channel switch | 3,248 | 2,908 |
+| Desktop `perf_baseline` scroll 20 rows | 2,202 | 2,127 |
+| Desktop `perf_baseline` 256-event batch | 2,784 | 2,805 |
+| Browser: apply and draw one message | 993 | 1,011 |
+| Browser: apply and draw one roster change | 976 | 987 |
+
+No difference beyond the spread of the runs, so the receive path is not
+optimized further. The browser rows come from a temporary test (not kept) in
+GPUI's native test window: 16 conversations of 500 lines, then 200 messages
+and 200 member lists of another conversation through the live stream. They do
+not measure wasm or a real browser. `run_baseline.py` was not run.

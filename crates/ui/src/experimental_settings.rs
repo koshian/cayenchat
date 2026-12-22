@@ -135,31 +135,47 @@ impl SettingsWindow {
                 .into_any_element()
         });
         let webui_status = element_item(this, move |this, _, cx| {
+            use crate::webui::Status;
             let status = this
                 .owner
-                .read_with(cx, |chat, _| chat.webui_status())
-                .ok()
-                .flatten();
-            let (text, warning) = if status.is_none() {
-                (this.i18n.text(Key::WebuiStatusDisabled), false)
-            } else if let Some(Ok(url)) = status {
-                (
-                    this.i18n
-                        .format(Key::WebuiStatusListening, &[("url", &url)]),
-                    false,
-                )
-            } else {
-                (this.i18n.text(Key::WebuiStatusFailed), true)
+                .read_with(cx, |chat, _| chat.webui.status)
+                .unwrap_or_default();
+            let text = match status {
+                Status::Disabled => this.i18n.text(Key::WebuiStatusDisabled),
+                Status::Starting => this.i18n.text(Key::WebuiStatusStarting),
+                Status::Failed => this.i18n.text(Key::WebuiStatusFailed),
+                Status::Listening { address, screen } => {
+                    let path = if screen { "/" } else { "/api/snapshot" };
+                    this.i18n.format(
+                        Key::WebuiStatusListening,
+                        &[("url", &format!("http://{address}{path}"))],
+                    )
+                }
             };
             let palette = settings_theme::palette(cx);
-            div()
-                .text_color(if warning {
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_2()
+                .text_color(if status == Status::Failed {
                     palette.warning
                 } else {
                     palette.text_secondary
                 })
-                .child(text)
-                .into_any_element()
+                .child(text);
+            if let Status::Listening {
+                address,
+                screen: true,
+            } = status
+            {
+                row = row.child(
+                    settings_theme::button("open-webui", false, cx)
+                        .child(this.i18n.text(Key::WebuiOpen))
+                        .on_click(move |_, _, cx| cx.open_url(&format!("http://{address}/"))),
+                );
+            }
+            row.into_any_element()
         });
         let mut webui_items = self.kit_table(crate::settings_items::EXPERIMENTAL_WEBUI, this);
         webui_items.push(webui_status);

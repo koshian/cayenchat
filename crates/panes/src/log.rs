@@ -197,6 +197,44 @@ pub fn bounded_message_row(
         .child(message_text(index, message, styled, colors, false))
 }
 
+impl<'a> MessageLine<'a> {
+    /// One row of the combined log. The conversation, network and nickname
+    /// lead the text, so wrapped lines return to the text column. Links are
+    /// drawn as such only when shortened, and are never clickable.
+    pub fn combined(
+        message: &'a Message,
+        format: MessageFormat,
+        name: &str,
+        network: &str,
+    ) -> Self {
+        let mut line = Self::new(message, format);
+        line.prefix = format!(
+            "{} [{network}] {}",
+            display::neutralize_bidi(name),
+            line.prefix
+        );
+        if !matches!(
+            format,
+            MessageFormat::Full {
+                compact_urls: true,
+                ..
+            }
+        ) {
+            line.urls = Cow::Borrowed(&[]);
+        }
+        line
+    }
+}
+
+/// The colored text of a combined log row.
+pub fn combined_text(message: &Message, styled: impl IntoElement, colors: &LogColors) -> Div {
+    div()
+        .when(message.activity, |d| d.text_color(colors.event))
+        .when(message.alert, |d| d.text_color(colors.warning))
+        .when(message.notice, |d| d.text_color(colors.notice))
+        .child(styled)
+}
+
 /// The host can place a wallpaper behind the children or an avatar between them.
 pub fn message_row() -> Div {
     div()
