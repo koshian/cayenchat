@@ -246,6 +246,46 @@ fn delayed_join_key_read_uses_the_registered_connection_and_drops_replaced_conne
 }
 
 #[gpui::test]
+fn a_key_outside_the_auto_join_list_is_still_sent_after_the_first_scan(cx: &mut TestAppContext) {
+    let (chat, store, cx) = open_chat(None, cx);
+    let profile = chat.read_with(cx, |chat, _| chat.sessions[&NET].profile_id.clone());
+    store
+        .set(
+            &SecretKey::channel_key(&profile, "#other"),
+            &Secret::new("saved-key"),
+        )
+        .unwrap();
+    let (connection, config, join_rx) = local_connection();
+    chat.update(cx, |chat, cx| {
+        // Saved before the first scan (#997), which does not look it up at
+        // registration: only the auto-join list is matched there.
+        chat.saved.servers[0].keyed_channels = None;
+        chat.saved.servers[0].early_keyed_channels = vec!["#other".into()];
+        let session = chat.sessions.get_mut(&NET).unwrap();
+        let mut config = config;
+        config.channels = vec!["#Secret".into()];
+        config
+            .channel_keys
+            .insert("#other".into(), "saved-key".into());
+        session.active_config = Some(config);
+        session.irc = Some(connection);
+        event(chat, registered(), cx);
+    });
+    cx.run_until_parked();
+    chat.update(cx, |chat, cx| {
+        assert!(!chat.saved.servers[0].channel_key_scan_pending());
+        chat.join_channels(NET, &["#other".into()], cx).unwrap();
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        join_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap(),
+        Some("JOIN #other saved-key".into())
+    );
+}
+
+#[gpui::test]
 fn delayed_join_key_read_sends_the_key_when_its_connection_is_still_current(
     cx: &mut TestAppContext,
 ) {

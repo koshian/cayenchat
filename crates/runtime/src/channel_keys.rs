@@ -144,19 +144,31 @@ impl KeyScan {
             }
         }
         let scanning = profile.channel_key_scan_pending();
+        let mut early = Vec::new();
         if scanning {
             if !complete {
                 return false;
             }
             profile.keyed_channels = Some(Vec::new());
-            profile.early_keyed_channels.clear();
+            early = std::mem::take(&mut profile.early_keyed_channels);
         }
         let mut changed = scanning;
-        for (name, state) in self.channels {
-            if let Presence::Known(saved) = state
-                && (scanning || profile.channel_key_noted(&name))
+        for (name, state) in &self.channels {
+            if let Presence::Known(saved) = *state
+                && (scanning || profile.channel_key_noted(name))
             {
-                changed |= profile.note_channel_key(&name, saved);
+                changed |= profile.note_channel_key(name, saved);
+            }
+        }
+        // A key saved during the scan that this scan did not look up keeps
+        // its note.
+        for channel in early {
+            if !self
+                .channels
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(&channel))
+            {
+                profile.note_channel_key(&channel, true);
             }
         }
         changed
