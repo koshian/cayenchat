@@ -17,6 +17,7 @@ use cayenchat_irc_core::{ConnectionConfig, valid_channel_key};
 use cayenchat_model::{NetworkId, names::NameRule};
 pub(crate) use cayenchat_runtime::KeyJoin;
 pub(crate) use cayenchat_runtime::connection::StoredKeys;
+use cayenchat_runtime::connection::matches_profile;
 use cayenchat_storage::{CredentialStore, Secret, SecretKey, ServerProfile};
 use gpui::{prelude::*, *};
 
@@ -141,6 +142,46 @@ pub(crate) fn join_keys(
         .collect()
 }
 
+/// [`join_keys`] for a connection that is already open: no saved key unless
+/// the settings file still names `connected`'s destination for `profile`.
+/// Another client may have moved the profile and saved the new server's keys
+/// under the same name (D090), so the file is read before and after the
+/// store, and the store is left alone when it already differs.
+fn join_keys_for_connection(
+    store: &CredentialStore,
+    profile: &str,
+    connected: Option<&ConnectionConfig>,
+    channels: Vec<(String, bool)>,
+) -> Vec<(String, Option<Secret>)> {
+    let still_there = || {
+        let Some(config) = connected else {
+            return false;
+        };
+        let Ok(Some(settings)) = crate::settings_file::load() else {
+            return false;
+        };
+        let Some(mut saved) = settings.profile(profile).cloned() else {
+            return false;
+        };
+        // Without TLS there is no certificate to check, and a saved file
+        // always holds the default.
+        if !config.use_tls {
+            saved.verify_tls_certificates = config.verify_tls_certificates;
+        }
+        matches_profile(&saved, config)
+    };
+    let read = channels.iter().any(|(_, noted)| *noted) && still_there();
+    let channels = channels
+        .into_iter()
+        .map(|(channel, noted)| (channel, noted && read))
+        .collect();
+    let mut keyed = join_keys(store, profile, channels);
+    if read && !still_there() {
+        keyed.iter_mut().for_each(|(_, key)| *key = None);
+    }
+    keyed
+}
+
 impl ChatWindow {
     /// Sends `JOIN` for each channel with its saved key, if there is one.
     /// The keys are read off the UI thread; the JOINs go out when they are in.
@@ -197,10 +238,14 @@ impl ChatWindow {
     /// Starts the saved-key read for a manual JOIN.
     fn spawn_join_read(&mut self, network: NetworkId, request: JoinRead, cx: &mut Context<Self>) {
         let request_id = request.request_id;
+        let connected = self
+            .sessions
+            .get(&network)
+            .and_then(|session| session.active_config.clone());
         let reading = secrets::run(cx, {
             let profile = request.profile.clone();
             let channels = request.channels.clone();
-            move |store| join_keys(store, &profile, channels)
+            move |store| join_keys_for_connection(store, &profile, connected.as_ref(), channels)
         });
         cx.spawn(async move |this, cx| {
             let Some(keyed) = reading.await else {

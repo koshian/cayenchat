@@ -4646,6 +4646,13 @@ otherwise be sent the old host's passwords.
   `connect_auth::matches_profile` compares the host exactly, so a reconnect
   or dialog after the change neither reuses the passwords held in memory nor
   reads the store for the changed profile; it asks to connect again.
+- **Manual JOIN on an open connection (#1873).** Another client can move the
+  profile and save the new server's channel keys under the same names. The
+  desktop reads the settings file before and after reading the keys, and sends
+  none unless both still name the connection's destination and policy
+  (`matches_profile`); a file that is missing or unreadable counts as changed.
+  The JOIN itself is sent without a key. A change made and undone within one
+  read is not noticed, nor is a value the credential backend cached earlier.
 - **Accepted limitation.** If some of the entries were deleted before another
   one failed, the notes are not changed; the entries that are gone are
   reported missing at the next connection, as after any outside change.
