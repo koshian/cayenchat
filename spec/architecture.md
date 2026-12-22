@@ -1883,6 +1883,12 @@ member context menu routes Whois, invite and +o/-o through validated
 IRC commands; private-message composition sends directly to the selected nick.
 While that menu is open, member-row tooltips are hidden so a long nickname
 cannot cover its first item.
+A private-message or invite prompt opened on a member of a channel list stops
+sending, with a note in the prompt, once that channel stops listing the
+nickname (they left or renamed, including in a roster that is skipped without
+being applied, we parted, or the connection ended or was replaced), and stays
+stopped when the nickname is listed again: it may be someone else (#1849). The
+prompt stays open, so typing does not move to the channel's input.
 `Connection::send_member_modes` gives or takes op/voice for several members,
 as `MODE <channel> +ooo a b c` lines of at most the server's announced
 `MODES` (ISUPPORT, read by the worker; 3 when absent or withdrawn by
