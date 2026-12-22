@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The host loop: one task owns the application state and takes, one at a
 //! time, what the IRC workers, the timers and the WebUI ask of it. The shared
-//! work is `cayenchat-runtime`'s, as for the desktop; here there is nobody to
-//! ask and nothing to draw, so what needs a person is only reported.
+//! work is `cayenchat-runtime`'s, as for the desktop. An embedded client can
+//! answer input requests. The daemon only reports them.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -31,6 +31,8 @@ use tokio::sync::mpsc;
 
 mod client;
 pub use client::Client;
+mod connect;
+pub use connect::{Failure, PasswordRequest};
 #[cfg(feature = "daemon")]
 mod daemon;
 #[cfg(feature = "daemon")]
@@ -69,12 +71,10 @@ struct Host {
     state: AppState,
     ids: ConversationIds,
     sessions: HashMap<NetworkId, Session>,
-    /// What each started server connects with, passwords included, read once
-    /// at startup. Never printed.
+    /// The unattended daemon's configurations, made once at startup.
     configs: HashMap<NetworkId, ConnectionConfig>,
     logs: ConversationLogs,
-    interactive: bool,
-    last_failure: Option<&'static str>,
+    interactive: Option<connect::Interactive>,
     notifications: NotificationRules,
     messages: mpsc::Sender<Message>,
 }
@@ -107,8 +107,7 @@ impl Host {
             sessions,
             configs: HashMap::new(),
             logs,
-            interactive: false,
-            last_failure: None,
+            interactive: None,
             notifications: NotificationRules::default(),
             messages,
         }
@@ -173,10 +172,14 @@ impl Host {
                 .find(|(_, session)| session.profile_id == profile_id)
                 .map(|(id, _)| *id);
             let Some(network) = network else { continue };
+            if self.interactive.is_some() {
+                self.authenticate(network, None);
+                continue;
+            }
             match self.prepare(&profile_id, store) {
                 Ok(config) => {
-                    self.configs.insert(network, config);
-                    self.connect(network, true);
+                    self.configs.insert(network, config.clone());
+                    self.start(network, config, true);
                 }
                 Err(error) => {
                     self.report_server(network, &format!("not connected: {error}"));
@@ -224,25 +227,27 @@ impl Host {
     }
 
     /// Connects `network` with its configuration, the first time or again.
-    fn connect(&mut self, network: NetworkId, first: bool) {
-        let (Some(config), Some(session)) =
-            (self.configs.get(&network), self.sessions.get_mut(&network))
-        else {
+    fn start(&mut self, network: NetworkId, mut config: ConnectionConfig, first: bool) {
+        let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
-        let mut config = config.clone();
         host::resume_history(&mut config, session, &self.state, &self.ids, network);
         let kind = if first {
             Start::Fresh {
                 ids: &mut self.ids,
-                // Reconnects and `/join` take them from `configs`.
-                keep_channel_keys: false,
+                keep_channel_keys: self.interactive.is_some(),
             }
         } else {
             Start::Reconnect
         };
-        // Nothing here shows the conversations the reset reports.
+        // Both views read conversation membership from the resulting state.
         start::begin(session, &mut self.state, network, &mut config, kind);
+        if self.interactive.is_some()
+            && !first
+            && let Some(active) = &mut session.active_config
+        {
+            active.channel_keys.clone_from(&config.channel_keys);
+        }
         self.state
             .append_server_message(network, "Connecting…".into());
         self.report_server(network, "connecting");
@@ -285,10 +290,11 @@ impl Host {
                     disconnect_wording(error),
                     &EventContext {
                         notifications: &self.notifications,
-                        window_active: self.interactive,
+                        window_active: self.interactive.is_some(),
                     },
                 );
                 self.report_server(network, &failure);
+                self.failure(network, Failure::Connect);
                 self.persist(network, &failed.effects);
                 self.run_lifecycle(network, failed.retry);
             }
@@ -315,7 +321,13 @@ impl Host {
                         self.start_timer(network, wait);
                     }
                 }
-                lifecycle::Effect::Reconnect => self.connect(network, false),
+                lifecycle::Effect::Reconnect => {
+                    if self.interactive.is_some() {
+                        self.authenticate(network, None);
+                    } else if let Some(config) = self.configs.get(&network) {
+                        self.start(network, config.clone(), false);
+                    }
+                }
                 lifecycle::Effect::ReportStall => {
                     self.report_server(network, "the server has not answered yet");
                 }
@@ -339,7 +351,7 @@ impl Host {
     fn handle_events(&mut self, network: NetworkId, batch: Vec<Event>, closed: bool) {
         let mut summary = BatchEnd::default();
         for item in summary.ordered(batch, self.sessions.get(&network)) {
-            // There are no member selections or prompts in this host.
+            // There are no member selections in this host.
             if let Delivery::Apply(event) = item {
                 self.handle_event(network, event);
             }
@@ -353,11 +365,15 @@ impl Host {
         let after = end.finish(&mut self.state, network, self.sessions.get_mut(&network));
         match after {
             Some(AfterEnd::Retry(retry)) => self.run_lifecycle(network, retry),
+            Some(AfterEnd::PasswordRefused(refusal)) if self.interactive.is_some() => {
+                self.authenticate(network, Some(refusal));
+            }
             Some(AfterEnd::Refused | AfterEnd::PasswordRefused(_)) => {
                 // Nobody here to ask, so the sent passwords are not needed.
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.sent_secrets = (None, None);
                 }
+                self.failure(network, Failure::Refused);
                 self.report_server(
                     network,
                     "refused by the server; not retrying. Fix the settings and restart.",
@@ -387,7 +403,7 @@ impl Host {
                             disconnect_wording(end.reason),
                             &EventContext {
                                 notifications: &self.notifications,
-                                window_active: self.interactive,
+                                window_active: self.interactive.is_some(),
                             },
                         );
                         self.persist(network, &effects);
@@ -404,9 +420,7 @@ impl Host {
             }
             Event::Roster(event) => Some(events::translate_roster_event(event, |channel, _| {
                 self.report_server(network, &format!("could not join {channel}"));
-                if self.interactive {
-                    self.last_failure = Some("Could not join the channel.");
-                }
+                self.failure(network, Failure::Join);
                 false
             })),
             Event::Message(event) => Some(events::translate_message_event(
@@ -428,12 +442,13 @@ impl Host {
                 // A rejection can be unsolicited. Do not repeat a command or
                 // arbitrary server text in the input area.
                 DiagnosticEvent::CommandRejected { .. } | DiagnosticEvent::SendFailed { .. } => {
-                    if self.interactive {
-                        self.last_failure = Some(match event {
-                            DiagnosticEvent::SendFailed { .. } => "Could not send the line.",
-                            _ => "The server reported a command error.",
-                        });
-                    }
+                    self.failure(
+                        network,
+                        match event {
+                            DiagnosticEvent::SendFailed { .. } => Failure::Send,
+                            _ => Failure::Command,
+                        },
+                    );
                     None
                 }
                 DiagnosticEvent::Wire { .. } => None,
@@ -454,7 +469,7 @@ impl Host {
             event,
             &EventContext {
                 notifications: &self.notifications,
-                window_active: self.interactive,
+                window_active: self.interactive.is_some(),
             },
         );
         self.persist(network, &effects);
@@ -545,6 +560,7 @@ impl events::MessageContext for Words<'_> {
     fn attention(&self) -> Option<(&AppState, &NotificationRules)> {
         self.0
             .interactive
+            .is_some()
             .then_some((&self.0.state, &self.0.notifications))
     }
 
@@ -612,8 +628,7 @@ mod tests {
         let (messages, _inbox) = mpsc::channel(64);
         let mut host = Host::new(settings, messages);
         let network = NetworkId(1);
-        host.configs.insert(network, config);
-        host.connect(network, true);
+        host.start(network, config, true);
         let generation = host.sessions[&network].lifecycle.generation();
         let irc = |events, closed| Message::Irc {
             network,
@@ -664,8 +679,7 @@ mod tests {
             let (messages, _inbox) = mpsc::channel(64);
             let mut host = Host::new(settings, messages);
             let network = NetworkId(1);
-            host.configs.insert(network, config);
-            host.connect(network, true);
+            host.start(network, config, true);
             let session = &host.sessions[&network];
             assert!(session.sent_secrets.0.is_some() && session.sent_secrets.1.is_some());
 

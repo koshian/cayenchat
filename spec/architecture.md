@@ -244,6 +244,30 @@ flags come from the view. The desktop and interactive host provide the
 same notification rules to `runtime::events::MessageContext`. The daemon
 opts out. The C ABI is a Cargo example, so the daemon needs no Ruby.
 
+Use the IDs from `client.chat().networks()` for `Client::connect` and
+`Client::disconnect`. The latter shares `Session::disconnect` with desktop,
+including retry cancellation and draining the worker's final events.
+Startup, manual connects and retries use `connection::ReconnectRead` on
+the embedded client's fixed settings and a copy of the saved credentials
+(`connection::credential_snapshot`). `Client::open` takes the copy for
+the startup profiles only, on the calling thread. The store is keyed by
+profile ID alone and shares no transaction with the settings file, so a
+later read could send what another program saved for a new destination
+to the old one. Other profiles therefore never use saved credentials.
+Changes to either need a new client. A change while `open` is reading can
+still be mismatched, as in the daemon's startup; closing that needs
+credentials bound to their destination.
+
+After `open`, `connect` and each batch, check `password_request(network)`
+for each network. Pass the original request to `answer_passwords` with
+only the missing fields, or disconnect to cancel. Requests stay pending
+independently of the latest status error (`take_problem`, or
+`take_failure` for the terminal). An answer goes to one connection attempt
+and is never saved. A SASL private key cannot be asked for, so only a
+startup profile can use one. The daemon retains its startup
+configuration. See the
+[event-driven example test](../crates/headless/tests/interactive.rs).
+
 Both interactive hosts use `runtime::send::typed` to reserve the view's
 JOIN selection before a saved-key lookup. Open an already joined target
 immediately. Otherwise confirmation moves the view only if the user has
@@ -251,7 +275,7 @@ not moved elsewhere. After lookup, `send::join_channels` tracks refusals
 only for queued names and cancels unsent names only for that request.
 The editor records successful submissions against the original peer.
 The desktop reads keys asynchronously and offers a prompt on 475.
-The terminal can only reuse keys loaded at connection time.
+The terminal can only reuse channel keys loaded at connection time.
 The terminal has one draft, so any key gives up the pending selection,
 and it reads keys before each network poll: the destination and masking
 of a draft or paste stay.
