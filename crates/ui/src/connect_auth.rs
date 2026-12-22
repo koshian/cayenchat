@@ -20,10 +20,10 @@ use cayenchat_app::ConnectionStatus;
 use cayenchat_irc_core::ConnectionConfig;
 use cayenchat_model::NetworkId;
 use cayenchat_runtime::connection::{
-    ReadError, ReconnectRead, ReconnectSecrets, use_saved_channel_keys, uses_sasl_key,
-    while_missing_sasl,
+    PasswordSave, ReadError, ReconnectRead, ReconnectSecrets, note_found, use_saved_channel_keys,
+    uses_sasl_key, while_missing_sasl,
 };
-use cayenchat_storage::{Secret, SecretKey, ServerProfile};
+use cayenchat_storage::{Secret, ServerProfile};
 use gpui::{prelude::*, *};
 
 use crate::{
@@ -622,52 +622,37 @@ impl ChatWindow {
             .sessions
             .get(&network)
             .and_then(|session| self.saved.profile(&session.profile_id))
-            .cloned()
         else {
             return;
         };
         // The write is queued on the store thread; the note and the report
         // follow when it is done. The connection does not wait for it.
-        let keys = saved_keys(&profile, server, sasl);
-        let server_key = profile.server_password_key();
-        let writing = secrets::run(cx, move |store| {
-            keys.into_iter()
-                .map(|(key, secret)| (key == server_key, store.set(&key, &secret)))
-                .collect::<Vec<_>>()
-        });
+        let id = profile.id.clone();
+        let writing = secrets::run(cx, PasswordSave::job(profile, server, sasl));
         cx.spawn(async move |this, cx| {
-            let written = writing
-                .await
-                .unwrap_or_else(|| vec![(true, Err(secrets::stopped()))]);
+            let written = writing.await;
             let _ = this.update(cx, |this, cx| {
-                this.prompted_secrets_saved(network, &profile.id, written, cx);
+                this.prompted_secrets_saved(network, &id, written, cx);
             });
         })
         .detach();
     }
 
-    /// The store thread wrote the passwords of `save_prompted_secrets`
-    /// (each tagged with whether it is the server password).
     fn prompted_secrets_saved(
         &mut self,
         network: NetworkId,
         profile_id: &str,
-        written: Vec<(bool, Result<(), cayenchat_storage::CredentialError>)>,
+        written: Option<PasswordSave>,
         cx: &mut Context<Self>,
     ) {
-        let mut first = Ok(());
-        let mut saved = (None, None);
-        for (is_server, result) in written {
-            match result {
-                Ok(()) if is_server => saved.0 = Some(true),
-                Ok(()) => saved.1 = Some(true),
-                Err(error) => first = first.and(Err(error)),
-            }
-        }
-        // The store was written: the file notes it at once.
-        self.note_stored_passwords(profile_id, saved.0, saved.1);
+        let error = if let Some(saved) = written {
+            self.update_profile_note(profile_id, |profile| saved.record(profile));
+            saved.error
+        } else {
+            Some(secrets::stopped())
+        };
         self.write_pending_notes();
-        if let Err(error) = first {
+        if let Some(error) = error {
             let text = self
                 .i18n
                 .credential_save_failed(&secrets::error_text(&self.i18n, &error));
@@ -887,38 +872,6 @@ impl ChatWindow {
 }
 
 /// The store keys and values to write for the checked boxes.
-/// Sets the profile's notes of stored passwords to what a read found.
-/// Returns whether anything changed.
-pub(crate) fn note_found(
-    profile: &mut ServerProfile,
-    server: Option<bool>,
-    sasl: Option<bool>,
-) -> bool {
-    let before = (profile.server_password_saved(), profile.sasl_secret_saved());
-    if let Some(found) = server.filter(|found| *found != before.0) {
-        profile.set_server_password_saved(found);
-    }
-    if let Some(found) = sasl.filter(|found| *found != before.1) {
-        profile.set_sasl_secret_saved(found);
-    }
-    before != (profile.server_password_saved(), profile.sasl_secret_saved())
-}
-
-fn saved_keys(
-    profile: &ServerProfile,
-    server: Option<Secret>,
-    sasl: Option<Secret>,
-) -> Vec<(SecretKey, Secret)> {
-    let mut keys = Vec::new();
-    if let Some(secret) = server {
-        keys.push((profile.server_password_key(), secret));
-    }
-    if let Some(secret) = sasl {
-        keys.push((profile.sasl_password_key(), secret));
-    }
-    keys
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Missing, apply_secrets, matches_profile, note_found, rebuild_config};

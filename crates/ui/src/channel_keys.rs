@@ -22,7 +22,7 @@ use gpui::{prelude::*, *};
 
 use crate::{ChatWindow, button_order, dialog, input::TextInput, secrets, settings_theme, theme};
 
-use cayenchat_runtime::channel_keys::StoreChange;
+use cayenchat_runtime::channel_keys::{KeyScan, StoreChange};
 
 // The `generation` captured by the structs below is the connection an
 // asynchronous key operation started on. A profile can reconnect to a
@@ -33,21 +33,11 @@ pub(super) struct KeyStoreWrite {
     pub(super) profile: String,
     pub(super) generation: u64,
     pub(super) revision: u64,
-    /// Place in the order the writes were queued (`key_write_clock`); the
+    /// Place in the order the writes were queued; the
     /// store thread runs them in this order.
     pub(super) order: u64,
     pub(super) channel: String,
     pub(super) key: Option<String>,
-}
-
-/// What a channel's note needs while its store writes are in flight: an older
-/// success arriving late must not undo a newer one. Dropped with the last
-/// write, as no older success can arrive then.
-#[derive(Default)]
-pub(super) struct KeyNoteOrder {
-    in_flight: usize,
-    /// `KeyStoreWrite::order` of the newest success noted, 0 for none.
-    noted: u64,
 }
 
 pub(super) struct JoinRead {
@@ -313,14 +303,19 @@ impl ChatWindow {
             .iter()
             .map(|channel| KeyJoin::untyped(channel, config.channel_keys.contains_key(channel)))
             .collect();
-        let (read, found) = (config.channels.clone(), config.channel_keys.clone());
+        let scan = self
+            .saved
+            .profile(&session.profile_id)
+            .map(|profile| KeyScan::new(session, profile, &config.channels, &config.channel_keys));
         for join in joins {
             session.track_key_join(join);
         }
         // What the connection was configured with is what the store held for
         // the channels it was read for: correct the notes to it, and finish
         // the first scan of a file without notes.
-        self.correct_key_notes(network, &read, &found, cx);
+        if let Some(scan) = scan {
+            self.correct_key_notes(network, scan, cx);
+        }
     }
 
     /// The connection ended: its JOINs will never be answered.
@@ -419,7 +414,7 @@ impl ChatWindow {
             StoreChange::Save(typed) => Some(typed.expose().to_owned()),
             StoreChange::Forget => None,
         };
-        let order = self.queue_key_note(&profile, &channel);
+        let order = self.key_note_orders.queue(&profile, &channel);
         let failure = match &change {
             StoreChange::Save(_) => Key::ChannelKeySaveFailed,
             StoreChange::Forget => Key::ChannelKeyForgetFailed,
@@ -455,15 +450,6 @@ impl ChatWindow {
         .detach();
     }
 
-    /// Counts a store write about to be queued and gives its place in the
-    /// order. `key_store_written` must take in its result.
-    pub(super) fn queue_key_note(&mut self, profile: &str, channel: &str) -> u64 {
-        let key = (profile.to_owned(), channel.to_ascii_lowercase());
-        self.key_note_orders.entry(key).or_default().in_flight += 1;
-        self.key_write_clock += 1;
-        self.key_write_clock
-    }
-
     /// The store answered a save or removal.
     pub(super) fn key_store_written(
         &mut self,
@@ -485,16 +471,12 @@ impl ChatWindow {
         // became of its connection, so the note follows it (CRED-4); only a
         // newer success that already arrived wins over it. The running
         // connection is touched only when this is still its write.
-        let key = (write.profile.clone(), write.channel.to_ascii_lowercase());
-        let order = self.key_note_orders.entry(key.clone()).or_default();
-        order.in_flight = order.in_flight.saturating_sub(1);
-        let noted = result.is_ok() && order.noted < write.order;
-        if noted {
-            order.noted = write.order;
-        }
-        if order.in_flight == 0 {
-            self.key_note_orders.remove(&key);
-        }
+        let noted = self.key_note_orders.complete(
+            &write.profile,
+            &write.channel,
+            write.order,
+            result.is_ok(),
+        );
         if noted {
             // The store holds the key now (or no longer): note it, so the
             // next connection reads it (or leaves the store alone). A note
@@ -621,152 +603,40 @@ impl ChatWindow {
         if !session.key_refresh_current(&profile.id, generation, revision) {
             return;
         }
-        let found = stored.keys.clone();
+        let scan = self
+            .saved
+            .profile(&profile.id)
+            .map(|current| KeyScan::new(session, current, read, &stored.keys));
         if let Some(config) = session.active_config.as_mut() {
             update_keys_if_valid(config, stored);
         }
-        self.correct_key_notes(network, read, &found, cx);
+        if let Some(scan) = scan {
+            self.correct_key_notes(network, scan, cx);
+        }
     }
 
-    /// Corrects the notes of which of `read` (channels whose key was looked
-    /// up) have a key in `found`, when that differs from the note; the first
-    /// scan of a file without notes ends here too. The file follows with the
-    /// next settings save; a note lost before that is corrected at the next
-    /// connection.
-    ///
-    /// A key missing from `found` may be missing because the store could not
-    /// be read (`stored_channel_keys` cannot tell), so a note is cleared only
-    /// after a read of that key succeeds and finds none. A failed read leaves
-    /// the note, and a first scan unfinished, and is not repeated in this
-    /// session (`key_read_failed`): the user is asked for the key when the
-    /// server refuses it, and saves it again.
-    pub(crate) fn correct_key_notes(
-        &mut self,
-        network: NetworkId,
-        read: &[String],
-        found: &BTreeMap<String, String>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(session) = self.sessions.get(&network) else {
-            return;
-        };
-        let profile_id = session.profile_id.clone();
-        let Some(profile) = self.saved.profile(&profile_id) else {
-            return;
-        };
-        let scanning = profile.channel_key_scan_pending();
-        let mut unsure: Vec<String> = read
-            .iter()
-            .filter(|channel| scanning || profile.channel_key_noted(channel))
-            .filter(|channel| !found.keys().any(|name| name.eq_ignore_ascii_case(channel)))
-            .cloned()
-            .collect();
-        // A read that failed in this session is not repeated: the note stays
-        // and the channel is unknown, as after the failure itself.
-        let (skipped, rest): (Vec<String>, Vec<String>) = unsure.drain(..).partition(|channel| {
-            session
-                .key_read_failed
-                .contains(&channel.to_ascii_lowercase())
-        });
-        let unsure = rest;
-        if unsure.is_empty() {
-            self.apply_key_notes(&profile_id, read, found, &skipped);
+    /// Only an ambiguous read needs a trip back to the store worker.
+    fn correct_key_notes(&mut self, network: NetworkId, scan: KeyScan, cx: &mut Context<Self>) {
+        if !scan.needs_read() {
+            self.finish_key_scan(network, scan);
             return;
         }
-        let (generation, revision) = (session.lifecycle.generation(), session.channel_key_revision);
-        let (found, read) = (found.clone(), read.to_vec());
-        let checking = secrets::run(cx, {
-            let (profile_id, unsure) = (profile_id.clone(), unsure.clone());
-            move |store| {
-                unsure
-                    .into_iter()
-                    .map(|channel| {
-                        let got = store.get(&SecretKey::channel_key(&profile_id, &channel));
-                        let key = match got {
-                            Ok(Some(key)) if valid_channel_key(key.expose()) => {
-                                Some(Some(key.expose().to_owned()))
-                            }
-                            Ok(_) => None,
-                            Err(_) => Some(None),
-                        };
-                        (channel, key)
-                    })
-                    .collect::<Vec<_>>()
-            }
-        });
+        let checking = secrets::run(cx, move |store| scan.check(store));
         cx.spawn(async move |this, cx| {
-            let Some(checked) = checking.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, _| {
-                let Some(session) = this.sessions.get_mut(&network) else {
-                    return;
-                };
-                if !session.key_refresh_current(&profile_id, generation, revision) {
-                    return;
-                }
-                let mut found = found;
-                let mut unknown = skipped;
-                for (channel, got) in checked {
-                    match got {
-                        // Not there (read succeeded): the note is cleared.
-                        None => {}
-                        Some(Some(key)) => {
-                            found.insert(channel, key);
-                        }
-                        Some(None) => {
-                            session.key_read_failed.insert(channel.to_ascii_lowercase());
-                            unknown.push(channel);
-                        }
-                    }
-                }
-                this.apply_key_notes(&profile_id, &read, &found, &unknown);
-            });
+            if let Some(scan) = checking.await {
+                let _ = this.update(cx, |this, _| this.finish_key_scan(network, scan));
+            }
         })
         .detach();
     }
 
-    /// Notes each of `read` as keyed or not by `found`, except the `unknown`
-    /// ones, whose read failed. A first scan with an unknown channel waits.
-    fn apply_key_notes(
-        &mut self,
-        profile_id: &str,
-        read: &[String],
-        found: &BTreeMap<String, String>,
-        unknown: &[String],
-    ) {
-        self.update_profile_note(profile_id, |profile| {
-            let scanning = profile.channel_key_scan_pending();
-            if scanning && !unknown.is_empty() {
-                return false;
-            }
-            let mut early = Vec::new();
-            if scanning {
-                profile.keyed_channels = Some(Vec::new());
-                early = std::mem::take(&mut profile.early_keyed_channels);
-            }
-            let mut changed = scanning;
-            for channel in read {
-                if unknown
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(channel))
-                {
-                    continue;
-                }
-                if scanning || profile.channel_key_noted(channel) {
-                    let saved = found.keys().any(|name| name.eq_ignore_ascii_case(channel));
-                    changed |= profile.note_channel_key(channel, saved);
-                }
-            }
-            // A key saved during the scan that this scan did not look up
-            // keeps its note.
-            for channel in early {
-                if !read.iter().any(|name| name.eq_ignore_ascii_case(&channel)) {
-                    profile.note_channel_key(&channel, true);
-                }
-            }
-            changed
-        });
+    fn finish_key_scan(&mut self, network: NetworkId, scan: KeyScan) {
+        if let Some(session) = self.sessions.get_mut(&network)
+            && let Some(profile) = self.saved.profile_mut(&session.profile_id)
+            && scan.finish(session, profile)
+        {
+            self.pending_notes.insert(profile.id.clone());
+        }
     }
 
     /// Applies `change` to the profile in the copy this window keeps. The

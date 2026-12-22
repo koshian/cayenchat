@@ -1147,7 +1147,7 @@ fn finished_key_writes_leave_no_note_order(cx: &mut TestAppContext) {
         let profile = chat.sessions[&NET].profile_id.clone();
         for channel in ["#a", "#b", "#c"] {
             for (key, result) in [(Some("k"), Ok(())), (None, Ok(())), (None, store_refused())] {
-                let order = chat.queue_key_note(&profile, channel);
+                let order = chat.key_note_orders.queue(&profile, channel);
                 let mut write = written(chat, order, key, 0);
                 write.channel = channel.into();
                 chat.key_store_written(NET, write, result, cx);
@@ -1160,7 +1160,7 @@ fn finished_key_writes_leave_no_note_order(cx: &mut TestAppContext) {
 /// Queues a write of `#Secret` and gives its order.
 fn queued(chat: &mut ChatWindow) -> u64 {
     let profile = chat.sessions[&NET].profile_id.clone();
-    chat.queue_key_note(&profile, "#Secret")
+    chat.key_note_orders.queue(&profile, "#Secret")
 }
 
 /// A forget that failed leaves the key in the store, so the note stays.

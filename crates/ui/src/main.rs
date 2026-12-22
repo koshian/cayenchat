@@ -630,11 +630,8 @@ struct ChatWindow {
     /// settings window writes them, or a first scan after a restart
     /// corrects them again.
     pending_notes: std::collections::BTreeSet<String>,
-    /// Channel key store writes, counted in the order they were queued, and
-    /// the note order of each (profile, lowercase channel) with a write in
-    /// flight.
-    key_write_clock: u64,
-    key_note_orders: std::collections::BTreeMap<(String, String), channel_keys::KeyNoteOrder>,
+    /// Store writes may finish after their connection has gone away.
+    key_note_orders: cayenchat_runtime::channel_keys::KeyNoteOrders,
     /// JOIN key reads waiting for the credential worker's current writes.
     pending_join_reads: HashMap<NetworkId, Vec<channel_keys::PendingJoinRead>>,
     server_menu: Option<ServerMenu>,
@@ -1327,7 +1324,6 @@ impl ChatWindow {
             search: None,
             saved,
             pending_notes: Default::default(),
-            key_write_clock: 0,
             key_note_orders: Default::default(),
             pending_join_reads: Default::default(),
             i18n,
