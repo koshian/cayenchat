@@ -201,6 +201,9 @@ pub enum CredentialError {
     Io(String),
     /// Stored data is not in the expected format.
     Format(String),
+    /// The saved settings no longer send this entry where the secret was
+    /// typed for, so it was not stored (#1874).
+    DestinationChanged,
 }
 
 impl fmt::Display for CredentialError {
@@ -210,6 +213,7 @@ impl fmt::Display for CredentialError {
             Self::Access(detail) => write!(f, "Credential storage refused access: {detail}"),
             Self::Io(detail) => write!(f, "Could not access the credential file: {detail}"),
             Self::Format(detail) => write!(f, "Stored credentials are unreadable: {detail}"),
+            Self::DestinationChanged => f.write_str("The server settings were changed elsewhere"),
         }
     }
 }

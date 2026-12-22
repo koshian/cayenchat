@@ -628,7 +628,8 @@ impl ChatWindow {
         // The write is queued on the store thread; the note and the report
         // follow when it is done. The connection does not wait for it.
         let id = profile.id.clone();
-        let writing = secrets::run(cx, PasswordSave::job(profile, server, sasl));
+        let job = PasswordSave::job(profile, server, sasl, settings_file::load);
+        let writing = secrets::run(cx, job);
         cx.spawn(async move |this, cx| {
             let written = writing.await;
             let _ = this.update(cx, |this, cx| {

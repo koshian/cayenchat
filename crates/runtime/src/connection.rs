@@ -10,7 +10,7 @@ use cayenchat_irc_core::{
 };
 use cayenchat_storage::{
     CredentialBackendKind, CredentialError, CredentialStore, SaslMechanism, Secret, SecretKey,
-    ServerProfile, credentials::CredentialBackend,
+    ServerProfile, Settings, credentials::CredentialBackend,
 };
 
 /// Saved channel keys for a profile's marked auto-join channels.
@@ -636,22 +636,74 @@ pub struct PasswordSave {
     pub error: Option<CredentialError>,
 }
 
+/// Stores a secret typed for `typed_for` only while the saved settings
+/// (`load`) still send it to the same place (D090).
+///
+/// Entries are named by profile ID, so another client may have moved the
+/// profile since this copy was taken, and the secret would overwrite the new
+/// server's and be sent there. There is no transaction over the settings file
+/// and the store, so the settings are read again after the write, which can
+/// wait for the user to unlock the store; an entry written for a destination
+/// that moved meanwhile is deleted. A missing or unreadable file vouches for
+/// nothing.
+pub fn set_secret_for<L>(
+    store: &CredentialStore,
+    typed_for: &ServerProfile,
+    key: &SecretKey,
+    secret: &Secret,
+    load: L,
+) -> Result<(), CredentialError>
+where
+    L: Fn() -> Result<Option<Settings>, String>,
+{
+    let unchanged = || {
+        let Ok(Some(saved)) = load() else {
+            return false;
+        };
+        saved.profile(&typed_for.id).is_some_and(|now| {
+            // The manual FILEHOST credentials go to an endpoint of their own.
+            let (new, old) = (&now.filehost, &typed_for.filehost);
+            now.same_destination(typed_for)
+                && (!matches!(
+                    key,
+                    SecretKey::FileHostBasic { .. } | SecretKey::FileHostBearer { .. }
+                ) || (&new.url, new.auth, &new.username) == (&old.url, old.auth, &old.username))
+        })
+    };
+    if !unchanged() {
+        return Err(CredentialError::DestinationChanged);
+    }
+    store.set(key, secret)?;
+    if !unchanged() {
+        store.delete(key)?;
+        return Err(CredentialError::DestinationChanged);
+    }
+    Ok(())
+}
+
 impl PasswordSave {
-    pub fn job(
+    pub fn job<L>(
         profile: &ServerProfile,
         server: Option<Secret>,
         sasl: Option<Secret>,
-    ) -> impl FnOnce(&CredentialStore) -> Self + use<> {
-        let server_key = profile.server_password_key();
-        let sasl_key = profile.sasl_password_key();
+        load: L,
+    ) -> impl FnOnce(&CredentialStore) -> Self + use<L>
+    where
+        L: Fn() -> Result<Option<Settings>, String>,
+    {
+        let profile = profile.clone();
         move |store| {
+            let server_key = profile.server_password_key();
+            let sasl_key = profile.sasl_password_key();
             let mut error = None;
             let mut save = |key, value: Option<Secret>| {
-                value.is_some_and(|secret| match store.set(key, &secret) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        error.get_or_insert(e);
-                        false
+                value.is_some_and(|secret| {
+                    match set_secret_for(store, &profile, key, &secret, &load) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            error.get_or_insert(e);
+                            false
+                        }
                     }
                 })
             };
@@ -729,7 +781,10 @@ mod tests {
             CredentialBackendKind::System,
         )));
         let mut profile = ServerProfile::default();
-        let save = PasswordSave::job(&profile, None, Some(Secret::new("test-value")));
+        let mut settings = Settings::default();
+        settings.servers = vec![profile.clone()];
+        let load = move || Ok(Some(settings.clone()));
+        let save = PasswordSave::job(&profile, None, Some(Secret::new("test-value")), load);
         profile.sasl_mechanism = SaslMechanism::EcdsaNist256pChallenge;
         let result = save(&store);
         assert!(result.error.is_none());
@@ -738,6 +793,72 @@ mod tests {
         assert!(!profile.sasl_secret_saved());
         assert!(store.get(&profile.sasl_password_key()).unwrap().is_some());
         assert!(store.get(&profile.sasl_key_key()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_secret_is_stored_only_while_the_settings_send_it_where_it_was_typed_for() {
+        use cayenchat_storage::{CredentialBackendKind, credentials::MemoryBackend};
+        use std::cell::Cell;
+        let store = CredentialStore::with_backend(std::sync::Arc::new(MemoryBackend::new(
+            CredentialBackendKind::System,
+        )));
+        let typed_for = ServerProfile {
+            host: "a.example".into(),
+            ..Default::default()
+        };
+        let moved = ServerProfile {
+            host: "b.example".into(),
+            ..typed_for.clone()
+        };
+        let saved = |profile: &ServerProfile| {
+            let mut settings = Settings::default();
+            settings.servers = vec![profile.clone()];
+            Ok(Some(settings))
+        };
+        let key = typed_for.server_password_key();
+        let new = Secret::new("for-a");
+        let refused = Err(CredentialError::DestinationChanged);
+        let stored = || {
+            store
+                .get(&key)
+                .unwrap()
+                .map(|secret| secret.expose().to_owned())
+        };
+
+        // Moved before the write: the new server's entry stays.
+        store.set(&key, &Secret::new("for-b")).unwrap();
+        let write = set_secret_for(&store, &typed_for, &key, &new, || saved(&moved));
+        assert_eq!(write, refused);
+        assert_eq!(stored().as_deref(), Some("for-b"));
+        for load in [Ok(None), Err("unreadable".to_owned())] {
+            let write = set_secret_for(&store, &typed_for, &key, &new, || load.clone());
+            assert_eq!(write, refused);
+            assert_eq!(stored().as_deref(), Some("for-b"));
+        }
+        // Moved while the store was writing: nothing is left to send.
+        let reads = Cell::new(0);
+        let write = set_secret_for(&store, &typed_for, &key, &new, || {
+            reads.set(reads.get() + 1);
+            saved(if reads.get() == 1 { &typed_for } else { &moved })
+        });
+        assert_eq!(write, refused);
+        assert_eq!(stored(), None);
+
+        set_secret_for(&store, &typed_for, &key, &new, || saved(&typed_for)).unwrap();
+        assert_eq!(stored().as_deref(), Some("for-a"));
+
+        // The manual FILEHOST endpoint matters to its own credentials only.
+        let mut endpoint = typed_for.clone();
+        endpoint.filehost.url = "https://b.example/upload".into();
+        set_secret_for(&store, &typed_for, &key, &new, || saved(&endpoint)).unwrap();
+        for key in [
+            typed_for.filehost_basic_key(),
+            typed_for.filehost_bearer_key(),
+        ] {
+            let write = set_secret_for(&store, &typed_for, &key, &new, || saved(&endpoint));
+            assert_eq!(write, refused);
+            assert!(store.get(&key).unwrap().is_none());
+        }
     }
 
     #[test]

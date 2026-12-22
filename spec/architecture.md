@@ -201,7 +201,10 @@ the newest successful write per profile and channel in store queue order.
 `KeyScan` reconciles saved marks using channel names and presence alone.
 On the credential worker, `connection::PasswordSave::job` writes the selected
 passwords. Record each success on its original profile as a password even
-if the SASL mechanism now uses a key. A host
+if the SASL mechanism now uses a key. Passwords and SASL keys typed for a
+registered server are written only through `connection::set_secret_for`,
+which checks that the saved settings still name the same destination (D090).
+A host
 passes every resulting `app::Effect` to `logs::ConversationLogs::persist`, which
 alone decides what is written, held for the server's confirmation or dropped,
 and then acts on the effects that concern its frontend. An ended connection is
