@@ -9,7 +9,10 @@ use cayenchat_app::{
 use cayenchat_model::ConversationId;
 use cayenchat_runtime::{input_history::InputHistory, mentions, send};
 use cayenchat_storage::{CredentialStore, Settings};
-use std::time::Duration;
+use std::{
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
 use tokio::sync::mpsc;
 
 pub struct Client {
@@ -49,12 +52,42 @@ impl Client {
         let Ok(Some(message)) = tokio::time::timeout(wait, self.inbox.recv()).await else {
             return Ok(false);
         };
-        self.host.handle(message);
-        for _ in 1..16 {
-            let Ok(message) = self.inbox.try_recv() else {
+        self.batch(Some(message), Waker::noop())
+    }
+
+    /// Process queued updates without waiting. Call once after opening, then
+    /// whenever the waker posts an event to your GUI thread. Returns true if
+    /// a batch was handled. The waker may run on any thread and must only
+    /// schedule a later drain, never call back into the client synchronously.
+    ///
+    /// Enter a running Tokio runtime for each call. Use this instead of
+    /// `poll`: the receiver remembers only the most recent waker.
+    pub fn drain(&mut self, wake: &Waker) -> Result<bool, String> {
+        self.batch(None, wake)
+    }
+
+    fn batch(&mut self, first: Option<Message>, wake: &Waker) -> Result<bool, String> {
+        const LIMIT: usize = 16;
+        let mut cx = Context::from_waker(wake);
+        let mut count = 0;
+        if let Some(message) = first {
+            self.host.handle(message);
+            count += 1;
+        }
+        while count < LIMIT {
+            let Poll::Ready(Some(message)) = self.inbox.poll_recv(&mut cx) else {
                 break;
             };
             self.host.handle(message);
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(false);
+        }
+        if count == LIMIT {
+            // No pending receive registered the waker. Yield to user input
+            // and continue even if this burst is the last thing sent.
+            wake.wake_by_ref();
         }
         self.host.report_log_notice();
         self.refresh()?;
@@ -270,5 +303,43 @@ fn send_error(error: send::Error) -> String {
         send::Error::NotJoined => "Waiting for JOIN".into(),
         send::Error::NoTarget => "Select a conversation".into(),
         send::Error::Irc(reason) => reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cayenchat_storage::{CredentialBackendKind, credentials::MemoryBackend};
+    use std::{sync::Arc, task::Wake};
+
+    #[tokio::test]
+    async fn an_idle_client_wakes_and_drains_a_burst_without_a_timer() {
+        struct Window(tokio::sync::Notify);
+        impl Wake for Window {
+            fn wake(self: Arc<Self>) {
+                self.0.notify_one();
+            }
+        }
+        let window = Arc::new(Window(tokio::sync::Notify::new()));
+        let wake = Waker::from(window.clone());
+        let store = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
+            CredentialBackendKind::System,
+        )));
+        let mut client = Client::open(Settings::default(), &store).unwrap();
+        assert!(!client.drain(&wake).unwrap());
+        for n in [17, 1] {
+            for _ in 0..n {
+                client.host.messages.try_send(Message::LogNotice).unwrap();
+            }
+            let mut batches = 0;
+            while !client.inbox.is_empty() {
+                tokio::time::timeout(Duration::from_secs(1), window.0.notified())
+                    .await
+                    .unwrap();
+                assert!(client.drain(&wake).unwrap());
+                batches += 1;
+            }
+            assert_eq!(batches, if n == 17 { 2 } else { 1 });
+        }
     }
 }

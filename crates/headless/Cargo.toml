@@ -6,9 +6,14 @@ rust-version = "1.89"
 publish.workspace = true
 license = "MPL-2.0"
 
+[features]
+default = ["daemon"]
+daemon = ["dep:cayenchat-webui-server", "tokio/signal"]
+
 [[bin]]
 name = "cayenchatd"
 path = "src/main.rs"
+required-features = ["daemon"]
 
 [[example]]
 name = "cayenchat_ffi"
@@ -20,8 +25,8 @@ cayenchat-irc-core.workspace = true
 cayenchat-model.workspace = true
 cayenchat-runtime.workspace = true
 cayenchat-storage = { path = "../storage" }
-cayenchat-webui-server = { path = "../webui-server" }
-tokio = { workspace = true, features = ["rt", "macros", "signal", "sync", "time"] }
+cayenchat-webui-server = { path = "../webui-server", optional = true }
+tokio.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

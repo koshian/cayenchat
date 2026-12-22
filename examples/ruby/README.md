@@ -11,7 +11,7 @@ Use the project's Rust toolchain, Ruby with development headers and Bundler.
 If the platform needs to compile the ffi gem, install its build dependencies.
 
 ```sh
-cargo build --locked -p cayenchat-headless --example cayenchat_ffi
+cargo build --locked -p cayenchat-headless --no-default-features --example cayenchat_ffi
 export BUNDLE_GEMFILE="$PWD/examples/ruby/Gemfile"
 bundle install
 bundle exec ruby examples/ruby/terminal.rb
@@ -78,11 +78,13 @@ export TMPDIR="$PWD/target/tmp"
 bundle exec ruby examples/ruby/test.rb
 bundle exec ruby examples/ruby/terminal_test.rb
 cargo test --locked -p cayenchat-headless -p cayenchat-runtime
-cargo tree --locked -p cayenchat-headless -e normal,build
+cargo tree --locked -p cayenchat-headless --no-default-features -e normal,build
 ```
 
 Run these after building the library and setting `BUNDLE_GEMFILE` as above.
-The dependency tree should contain no GPUI crate. Both Ruby tests use
+Disabling the default `daemon` feature excludes the WebUI server. The
+dependency tree should contain neither GPUI nor `cayenchat-webui-server`.
+Both Ruby tests use
 temporary profiles and loopback TCP. The first checks repeated open and
 close, errors, IRCv3 echo confirmation across a selection change, members,
 mentions, unread state, unsafe control characters, JOIN refusal, drafts,
