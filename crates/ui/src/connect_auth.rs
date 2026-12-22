@@ -19,6 +19,10 @@ use crate::localization::Key;
 use cayenchat_app::ConnectionStatus;
 use cayenchat_irc_core::ConnectionConfig;
 use cayenchat_model::NetworkId;
+use cayenchat_runtime::connection::{
+    ReadError, ReconnectRead, ReconnectSecrets, use_saved_channel_keys, uses_sasl_key,
+    while_missing_sasl,
+};
 use cayenchat_storage::{Secret, SecretKey, ServerProfile};
 use gpui::{prelude::*, *};
 
@@ -37,23 +41,6 @@ pub(crate) fn apply_secrets(
     sasl: Option<&Secret>,
 ) {
     cayenchat_runtime::connection::fill_secrets(config, server, sasl, false);
-}
-
-/// Puts the passwords into `config` and says which ones it still lacks.
-/// `server_needed`: the server password is asked for if it is missing.
-pub(crate) fn fill(
-    config: &mut ConnectionConfig,
-    server: Option<&Secret>,
-    sasl: Option<&Secret>,
-    server_needed: bool,
-) -> Missing {
-    cayenchat_runtime::connection::fill_secrets(config, server, sasl, server_needed)
-}
-
-/// Whether the SASL mechanism of `config` signs with a key (its "password"
-/// is then the stored key, which no dialog asks for).
-pub(crate) fn uses_key(config: &ConnectionConfig) -> bool {
-    cayenchat_runtime::connection::uses_sasl_key(config)
 }
 
 pub(crate) use cayenchat_runtime::connection::matches_profile;
@@ -76,16 +63,6 @@ pub(crate) fn rebuild_config(
         crate::shared_peer_avatar(profile),
     )
     .map_err(|error| crate::configuration_error(error, language))
-}
-
-/// Runs `check` on `config` as if the SASL password it lacks were there, so
-/// a validation that needs a complete configuration can run before the
-/// dialog. The placeholder is removed again.
-pub(crate) fn while_incomplete<R>(
-    config: &mut ConnectionConfig,
-    check: impl FnOnce(&mut ConnectionConfig) -> R,
-) -> R {
-    cayenchat_runtime::connection::while_missing_sasl(config, check)
 }
 
 pub(crate) use cayenchat_runtime::session::Refusal;
@@ -200,87 +177,16 @@ impl ChatWindow {
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
-        // A newer attempt, Disconnect or Connect makes this one stale.
-        let attempt = session.lifecycle.new_attempt();
-        let profile = self.saved.profile(&session.profile_id).cloned();
-        // The settings changed after this connection was made: the stored
-        // secrets are those of the new settings. Reconnecting with them
-        // would mix the two, so the user connects again with the new ones.
-        if profile
-            .as_ref()
-            .is_some_and(|profile| !matches_profile(profile, &config))
-        {
-            let text = self.i18n.text(Key::ReconnectSettingsChanged);
-            self.state
-                .as_mut(cx)
-                .append_server_message(network, text.clone());
-            self.raise_error(Some(network), text, crate::notices::Origin::Background, cx);
-            return;
-        }
-        // After a refusal the read never connects, it ends in the dialog or
-        // an error, so the sleep notice has nothing to hold.
-        if refused.is_none()
-            && let Some(session) = self.sessions.get_mut(&network)
-        {
-            session.lifecycle.connect_after_read();
-        }
-        // The store is read only for what the profile notes as saved, on the
-        // store thread; the connection goes on when the passwords are in.
-        let server_refused = matches!(refused, Some(Refusal::Server { .. }));
-        let sasl_refused = refused == Some(Refusal::Sasl);
-        let wanted = profile.as_ref().map(|profile| {
-            (
-                (!server_refused && profile.server_password_saved())
-                    .then(|| profile.server_password_key()),
-                (profile.sasl_enabled && profile.sasl_secret_saved() && !sasl_refused)
-                    .then(|| profile.sasl_secret_key()),
-            )
-        });
-        let read = secrets::run(cx, move |store| match wanted {
-            None => (Ok(None), Ok(None)),
-            Some((server, sasl)) => (
-                server.map_or(Ok(None), |key| store.get(&key)),
-                sasl.map_or(Ok(None), |key| store.get(&key)),
-            ),
-        });
-        // The keys of the last connection may be missing (the store could not
-        // be read then), so what the store holds now is added to them.
-        let keys = profile
-            .as_ref()
-            .map(|profile| crate::channel_keys::read_stored_keys(cx, profile));
+        let profile = self.saved.profile(&session.profile_id);
+        let request = match ReconnectRead::begin(session, profile, config, refused) {
+            Ok(request) => request,
+            Err(error) => return self.reconnect_read_error(network, error, cx),
+        };
+        let reading = secrets::run(cx, request.job());
         cx.spawn(async move |this, cx| {
-            let Some(read) = read.await else {
-                // The store thread is gone or the job panicked. Only the
-                // attempt this read belongs to hears of it, and nothing is
-                // retried.
-                let _ = this.update(cx, |this, cx| {
-                    this.stored_secrets_unavailable(network, attempt, cx);
-                });
-                return;
-            };
-            let mut config = config;
-            if let Some(keys) = keys {
-                let mut stored = keys.await;
-                // Add only: forgetting a key is a complete refresh's job.
-                stored.complete = false;
-                crate::channel_keys::update_keys_if_valid(&mut config, stored);
-            }
+            let result = reading.await;
             let _ = this.update(cx, |this, cx| {
-                let current = this
-                    .sessions
-                    .get(&network)
-                    .is_some_and(|session| session.lifecycle.is_latest_attempt(attempt));
-                if let Some(profile) = profile.as_ref().filter(|_| current) {
-                    let found = |result: &Result<Option<Secret>, _>| {
-                        result.as_ref().ok().map(Option::is_some)
-                    };
-                    let noted = (
-                        found(&read.0).filter(|_| !server_refused),
-                        found(&read.1).filter(|_| profile.sasl_enabled && !sasl_refused),
-                    );
-                    this.note_stored_passwords(&profile.id, noted.0, noted.1);
-                }
-                this.stored_secrets_read(network, attempt, config, refused, announce, read, cx);
+                this.stored_secrets_read(network, request, result, refused, announce, cx);
             });
         })
         .detach();
@@ -315,36 +221,21 @@ impl ChatWindow {
         }
     }
 
-    /// The read of the stored passwords failed as a whole (`secrets::stopped`).
-    /// The reconnect ends here with the error shown on its network, if it is
-    /// still the current attempt; a stale one changes nothing.
-    fn stored_secrets_unavailable(
+    fn reconnect_read_error(
         &mut self,
         network: NetworkId,
-        attempt: u64,
+        error: ReadError,
         cx: &mut Context<Self>,
     ) {
-        if !self.end_reconnect_read(network, attempt) {
-            return;
-        }
-        let text = secrets::error_text(&self.i18n, &secrets::stopped());
+        let text = match error {
+            ReadError::Stale => return,
+            ReadError::Stopped => secrets::error_text(&self.i18n, &secrets::stopped()),
+            ReadError::SettingsChanged => self.i18n.text(Key::ReconnectSettingsChanged),
+        };
         self.state
             .as_mut(cx)
             .append_server_message(network, text.clone());
         self.raise_error(Some(network), text, crate::notices::Origin::Background, cx);
-    }
-
-    /// The stored-password read of the reconnect `attempt` is over. `false`:
-    /// that attempt is stale and changes nothing.
-    fn end_reconnect_read(&mut self, network: NetworkId, attempt: u64) -> bool {
-        let Some(session) = self.sessions.get_mut(&network) else {
-            return false;
-        };
-        if !session.lifecycle.attempt_wanted(attempt) {
-            return false;
-        }
-        session.lifecycle.read_done();
-        true
     }
 
     /// Like `follow_credential_note`, for the SASL key the settings window
@@ -355,44 +246,32 @@ impl ChatWindow {
         }
     }
 
-    #[allow(clippy::too_many_arguments)] // One attempt's state and the read result.
     fn stored_secrets_read(
         &mut self,
         network: NetworkId,
-        attempt: u64,
-        mut config: ConnectionConfig,
+        request: ReconnectRead,
+        result: Option<ReconnectSecrets>,
         refused: Option<Refusal>,
         announce: bool,
-        (server, sasl): (
-            Result<Option<Secret>, cayenchat_storage::CredentialError>,
-            Result<Option<Secret>, cayenchat_storage::CredentialError>,
-        ),
         cx: &mut Context<Self>,
     ) {
-        if !self.end_reconnect_read(network, attempt) {
+        let Some(session) = self.sessions.get_mut(&network) else {
             return;
-        }
-        // An unreadable store is the same as an empty one here: the dialog
-        // takes the password, and the failure is reported.
-        let mut read = |result: Result<Option<Secret>, _>| match result {
-            Ok(secret) => secret,
-            Err(error) => {
-                let text = secrets::error_text(&self.i18n, &error);
-                self.state.as_mut(cx).append_server_message(network, text);
-                None
-            }
         };
-        let (server, sasl) = (read(server), read(sasl));
-        // A stored key that cannot sign counts as missing.
-        let sasl = sasl.filter(|secret| {
-            !uses_key(&config) || cayenchat_irc_core::sasl_key_is_valid(secret.expose())
-        });
-        let server_needed = matches!(refused, Some(Refusal::Server { .. }))
-            || self
-                .sessions
-                .get(&network)
-                .is_some_and(|session| session.server_password_used);
-        let missing = fill(&mut config, server.as_ref(), sasl.as_ref(), server_needed);
+        let profile = self.saved.profile(&session.profile_id);
+        let ready = match request.finish(session, profile, result) {
+            Ok(ready) => ready,
+            Err(error) => return self.reconnect_read_error(network, error, cx),
+        };
+        if let Some(profile) = profile {
+            let id = profile.id.clone();
+            self.note_stored_passwords(&id, ready.server_found, ready.sasl_found);
+        }
+        for error in ready.errors {
+            let text = secrets::error_text(&self.i18n, &error);
+            self.state.as_mut(cx).append_server_message(network, text);
+        }
+        let (config, missing) = (ready.config, ready.missing);
         if missing.key {
             // No key to sign with: say so instead of connecting.
             let text = self.i18n.text(Key::SaslKeyRequired);
@@ -424,17 +303,10 @@ impl ChatWindow {
         refusal: Refusal,
         cx: &mut Context<Self>,
     ) {
-        let (server, sasl) = self
-            .sessions
-            .get_mut(&network)
-            .map(|session| std::mem::take(&mut session.sent_secrets))
-            .unwrap_or_default();
-        if let Some(mut config) = self.reconnect_config(network, cx) {
-            match refusal {
-                Refusal::Server { .. } => apply_secrets(&mut config, None, sasl.as_ref()),
-                Refusal::Sasl => apply_secrets(&mut config, server.as_ref(), None),
-            }
+        if let Some(config) = self.reconnect_config(network, cx) {
             self.reconnect_with_stored_secrets(network, config, Some(refusal), false, cx);
+        } else if let Some(session) = self.sessions.get_mut(&network) {
+            session.sent_secrets = (None, None);
         }
     }
 
@@ -631,7 +503,7 @@ impl ChatWindow {
         // A password the dialog did not ask for, and that could not be
         // carried over, is not there to send.
         if changed
-            && !uses_key(&config)
+            && !uses_sasl_key(&config)
             && config.sasl.as_ref().is_some_and(|c| c.password.is_empty())
         {
             self.credential_prompts[index].error =
@@ -681,8 +553,8 @@ impl ChatWindow {
         if !std::mem::take(&mut self.credential_prompts[index].submitting) {
             return;
         }
-        let validated = crate::connect_auth::while_incomplete(&mut config, |config| {
-            crate::channel_keys::use_keys(config, keys);
+        let validated = while_missing_sasl(&mut config, |config| {
+            use_saved_channel_keys(config, keys);
             config.validate()
         });
         if let Err(error) = validated {
@@ -1049,11 +921,12 @@ fn saved_keys(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Missing, apply_secrets, fill, matches_profile, note_found, rebuild_config, while_incomplete,
-    };
+    use super::{Missing, apply_secrets, matches_profile, note_found, rebuild_config};
     use cayenchat_irc_core::{ConnectionConfig, SaslCredentials};
     use cayenchat_runtime::connection::unsaved_secrets;
+    use cayenchat_runtime::connection::{
+        fill_secrets as fill, while_missing_sasl as while_incomplete,
+    };
     use cayenchat_storage::Secret;
 
     fn config(sasl: bool) -> ConnectionConfig {

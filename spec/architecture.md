@@ -283,6 +283,16 @@ which returns what to log and the retry to run. A reconnect first adds
   logs and the kept configuration, which may have changed since the
   configuration in use was made.
 
+An interactive reconnect uses `runtime::connection::ReconnectRead::begin`
+with the last configuration and an optional refusal. Run its `job()` on
+the store worker and pass the result to `finish` with the current session
+and profile. A replaced attempt, a disconnect or a changed destination
+must not supply credentials or update the saved marks. The refused secret
+is skipped. A different unsaved password is kept for the retry. Only a
+successful store lookup can correct a saved mark. Report read errors and
+ask for the missing passwords. A missing SASL signing key requires settings
+instead of a password prompt.
+
 Wording, dialogs, focus and timers stay with the host.
 
 Both packages supply the same browser files to `webui-server`. Only the fixed
