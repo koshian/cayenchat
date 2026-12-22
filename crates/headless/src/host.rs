@@ -14,8 +14,8 @@ use cayenchat_app::{
     stream::SubscriptionId,
 };
 use cayenchat_irc_core::{
-    ChannelActivityKind, ConnectionConfig, ConnectionEvent, DiagnosticEvent, Event, NickCollision,
-    OpRegainStatus, RealNameFailure, RosterEvent,
+    ConnectionConfig, ConnectionEvent, DiagnosticEvent, Event, NickCollision, OpRegainStatus,
+    RealNameFailure,
 };
 use cayenchat_model::{NetworkId, display};
 use cayenchat_runtime::{
@@ -23,7 +23,7 @@ use cayenchat_runtime::{
     events::{self, DisconnectWording},
     host::{self, Configured},
     logs::{ConversationLogs, LogSource, Notice},
-    session::{AfterEnd, BatchEnd},
+    session::{AfterEnd, BatchEnd, Delivery},
     stage_line,
     start::{self, Start},
 };
@@ -524,15 +524,11 @@ impl Host {
 
     fn handle_events(&mut self, network: NetworkId, batch: Vec<Event>, closed: bool) {
         let mut summary = BatchEnd::default();
-        let superseded = host::superseded_rosters(&batch);
-        for (index, event) in batch.into_iter().enumerate() {
-            if superseded.contains(&index) {
-                continue;
+        for item in summary.ordered(batch, self.sessions.get(&network)) {
+            // There are no member selections or prompts in this host.
+            if let Delivery::Apply(event) = item {
+                self.handle_event(network, event);
             }
-            if let Event::Connection(event) = &event {
-                summary.observe(event, self.sessions.get(&network));
-            }
-            self.handle_event(network, event);
         }
         if let Some(event) = summary.missing_disconnect(closed) {
             self.handle_event(network, event);
@@ -592,20 +588,13 @@ impl Host {
                 }
                 events::translate_channel_event(event, &Words(self))
             }
-            Event::Roster(event) => {
-                if let RosterEvent::ChannelActivity {
-                    channel,
-                    kind: ChannelActivityKind::JoinFailed { .. },
-                    ..
-                } = &event
-                {
-                    self.report_server(network, &format!("could not join {channel}"));
-                    if self.interactive {
-                        self.last_failure = Some("Could not join the channel.");
-                    }
+            Event::Roster(event) => Some(events::translate_roster_event(event, |channel, _| {
+                self.report_server(network, &format!("could not join {channel}"));
+                if self.interactive {
+                    self.last_failure = Some("Could not join the channel.");
                 }
-                Some(events::translate_roster_event(event))
-            }
+                false
+            })),
             Event::Message(event) => Some(events::translate_message_event(
                 network,
                 event,

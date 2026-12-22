@@ -125,8 +125,8 @@ use cayenchat_app::{
 #[cfg(test)]
 use cayenchat_app::{Kind, MessageMeta, timeline::TimelineLine};
 use cayenchat_irc_core::{
-    CaseMapping, ChannelActivityKind, Connection, ConnectionConfig, Event, MemberCommand,
-    MessageReference, OpRegainStatus, RealNameFailure, WhoisInfo, WireDirection, valid_channel,
+    CaseMapping, Connection, ConnectionConfig, Event, MemberCommand, MessageReference,
+    OpRegainStatus, RealNameFailure, WhoisInfo, WireDirection, valid_channel,
 };
 use cayenchat_model::{
     ConversationId, Member, Network, NetworkId, TimeOfDay, Timestamp, display, names,
@@ -142,10 +142,10 @@ use cayenchat_runtime::connection::{
     channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options, nick_collision,
     saved_connection_secrets,
 };
-use cayenchat_runtime::host::{startup_profiles, superseded_rosters};
+use cayenchat_runtime::host::startup_profiles;
 use cayenchat_runtime::mentions::notification_rules;
 use cayenchat_runtime::send;
-use cayenchat_runtime::session::AfterEnd;
+use cayenchat_runtime::session::{AfterEnd, BatchEnd, Delivery};
 use cayenchat_runtime::start::{self, Start};
 use cayenchat_runtime::{charset_command, help_command, input_history};
 use cayenchat_storage::{
@@ -5091,7 +5091,7 @@ impl ChatWindow {
         let worker_closed = worker == Worker::Closed;
         let changed = !batch.is_empty();
         self.announce_conversation_log(cx);
-        let mut summary = cayenchat_runtime::session::BatchEnd::default();
+        let mut summary = BatchEnd::default();
         // The IRCv3 settings tab shows our own avatar and whether it can
         // be published; it is redrawn only when that may have changed.
         let own_avatar_changed = batch.iter().any(|event| {
@@ -5107,39 +5107,28 @@ impl ChatWindow {
                     | Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatarFailed { .. })
             )
         });
-        let superseded = superseded_rosters(&batch);
-        for (index, event) in batch.into_iter().enumerate() {
-            if superseded.contains(&index)
-                && let Event::Roster(cayenchat_irc_core::RosterEvent::Names { channel, users }) =
-                    &event
-            {
-                // A later roster of the channel in this batch replaces this
-                // one (large channels republish on every JOIN and PART);
-                // only who left in between still matters.
-                if let Some(id) =
-                    self.conversation_ids
-                        .joined_channel(self.state.read(cx), network, channel)
-                {
-                    let rule = self.state.read(cx).name_rule(network);
-                    self.member_list.update(cx, |list, cx| {
-                        if list.retain_present(rule, id, users) {
-                            cx.notify();
-                        }
-                    });
-                    self.expire_member_prompt(network, id, users, cx);
+        for item in summary.ordered(batch, self.sessions.get(&network)) {
+            match item {
+                Delivery::RetainPresent { channel, users } => {
+                    let state = self.state.read(cx);
+                    if let Some(id) = self
+                        .conversation_ids
+                        .joined_channel(state, network, &channel)
+                    {
+                        let rule = state.name_rule(network);
+                        self.member_list.update(cx, |list, cx| {
+                            if list.retain_present(rule, id, &users) {
+                                cx.notify();
+                            }
+                        });
+                        self.expire_member_prompt(network, id, &users, cx);
+                    }
                 }
-                continue;
+                Delivery::Apply(event) => {
+                    self.handle_connection_batch_event(network, &event, cx);
+                    self.handle_event(network, event, cx);
+                }
             }
-            // These side effects run before translation and preserve event
-            // order; the batch still owns its disconnect/retry summary.
-            self.handle_connection_batch_event(network, &event, cx);
-            if let Event::Connection(event) = &event {
-                summary.observe(event, self.sessions.get(&network));
-            }
-            if self.handle_join_batch_event(network, &event, cx) {
-                continue;
-            }
-            self.handle_event(network, event, cx);
         }
         for (network, info, requested) in std::mem::take(&mut self.whois_replies) {
             self.show_whois(network, info, requested, cx);
