@@ -2333,6 +2333,10 @@ registers a draft writes its checked "save password" boxes (`store_marked_passwo
 or Connect deletes the secrets of removed servers. Saving adds,
 renames or removes networks: a removed server is
 disconnected and its conversations, drafts and scroll state are dropped.
+Server removal and starting a fresh session both clear that network's
+nickname, credential, member, part, channel removal, disconnect, paste
+and translation prompts. More than one can be open. Other networks retain
+their prompts. Channel key requests have separate retry handling.
 Connecting a server replaces only that server's conversations with its
 configured channels; the other servers keep their logs. All servers marked
 Connect when the app starts connect at launch. Servers not used in this run
