@@ -3,8 +3,10 @@
 //! The host owns the credential store and its asynchronous I/O.
 
 use crate::{KeyJoin, Session};
+use cayenchat_irc_core::valid_channel_key;
 use cayenchat_model::names::NameRule;
-use cayenchat_storage::Secret;
+use cayenchat_storage::{CredentialStore, Secret, SecretKey, ServerProfile};
+use std::collections::BTreeMap;
 
 /// JOINs tracked per server, so a long auto-join list does not grow it
 /// without bound.
@@ -14,6 +16,151 @@ const MAX_TRACKED: usize = 256;
 pub enum StoreChange {
     Save(Secret),
     Forget,
+}
+
+/// The store executes writes in queue order, but the host may receive their
+/// results in any order. Keep this alongside the profiles across reconnects.
+#[derive(Default)]
+pub struct KeyNoteOrders {
+    next: u64,
+    pending: BTreeMap<(String, String), Writes>,
+}
+
+#[derive(Default)]
+struct Writes {
+    outstanding: usize,
+    last_success: u64,
+}
+
+impl KeyNoteOrders {
+    /// Pair every queue operation with one completion, including failures.
+    pub fn queue(&mut self, profile: &str, channel: &str) -> u64 {
+        let id = (profile.to_owned(), channel.to_ascii_lowercase());
+        self.pending.entry(id).or_default().outstanding += 1;
+        self.next += 1;
+        self.next
+    }
+
+    /// Should the profile record this result? Only a later successful write
+    /// supersedes it. Session::finish_key_write separately checks the connection.
+    pub fn complete(&mut self, profile: &str, channel: &str, order: u64, success: bool) -> bool {
+        let id = (profile.to_owned(), channel.to_ascii_lowercase());
+        let Some(writes) = self.pending.get_mut(&id) else {
+            return success;
+        };
+        let record = success && order > writes.last_success;
+        if record {
+            writes.last_success = order;
+        }
+        writes.outstanding -= 1;
+        if writes.outstanding == 0 {
+            self.pending.remove(&id);
+        }
+        record
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
+/// Reconcile a profile's saved marks after a read. Only channel names and
+/// presence travel back from the credential worker, never copies of keys.
+pub struct KeyScan {
+    profile: String,
+    generation: u64,
+    revision: u64,
+    channels: Vec<(String, Presence)>,
+}
+
+enum Presence {
+    Known(bool),
+    Check,
+    Unknown,
+}
+
+impl KeyScan {
+    pub fn new(
+        session: &Session,
+        profile: &ServerProfile,
+        read: &[String],
+        found: &BTreeMap<String, String>,
+    ) -> Self {
+        let channels = read
+            .iter()
+            .filter(|name| profile.channel_key_noted(name))
+            .map(|name| {
+                let state = if found.keys().any(|key| key.eq_ignore_ascii_case(name)) {
+                    Presence::Known(true)
+                } else if session.key_read_failed.contains(&name.to_ascii_lowercase()) {
+                    Presence::Unknown
+                } else {
+                    Presence::Check
+                };
+                (name.clone(), state)
+            })
+            .collect();
+        Self {
+            profile: profile.id.clone(),
+            generation: session.lifecycle.generation(),
+            revision: session.channel_key_revision,
+            channels,
+        }
+    }
+
+    pub fn needs_read(&self) -> bool {
+        self.channels
+            .iter()
+            .any(|(_, state)| matches!(state, Presence::Check))
+    }
+
+    /// Run on the store thread only if a missing key could be a read error.
+    pub fn check(mut self, store: &CredentialStore) -> Self {
+        for (name, state) in &mut self.channels {
+            if matches!(state, Presence::Check) {
+                *state = match store.get(&SecretKey::channel_key(&self.profile, name)) {
+                    Ok(key) => Presence::Known(key.is_some_and(|k| valid_channel_key(k.expose()))),
+                    Err(_) => Presence::Unknown,
+                };
+            }
+        }
+        self
+    }
+
+    /// Returns whether to mark the profile dirty. An incomplete first scan
+    /// must not hide unverified keys on subsequent connections.
+    pub fn finish(self, session: &mut Session, profile: &mut ServerProfile) -> bool {
+        if profile.id != self.profile
+            || !session.key_refresh_current(&self.profile, self.generation, self.revision)
+            || self.needs_read()
+        {
+            return false;
+        }
+        let mut complete = true;
+        for (name, state) in &self.channels {
+            if matches!(state, Presence::Unknown) {
+                session.key_read_failed.insert(name.to_ascii_lowercase());
+                complete = false;
+            }
+        }
+        let scanning = profile.channel_key_scan_pending();
+        if scanning {
+            if !complete {
+                return false;
+            }
+            profile.keyed_channels = Some(Vec::new());
+            profile.early_keyed_channels.clear();
+        }
+        let mut changed = scanning;
+        for (name, state) in self.channels {
+            if let Presence::Known(saved) = state
+                && (scanning || profile.channel_key_noted(&name))
+            {
+                changed |= profile.note_channel_key(&name, saved);
+            }
+        }
+        changed
+    }
 }
 
 impl Session {
@@ -102,6 +249,53 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_follow_the_last_success_per_store_key_in_queue_order() {
+        let mut notes = KeyNoteOrders::default();
+        for success in [true, false] {
+            let old = notes.queue("a", "#room");
+            let other = notes.queue("b", "#room");
+            let new = notes.queue("a", "#ROOM");
+            assert_eq!(notes.complete("a", "#Room", new, success), success);
+            assert!(notes.complete("b", "#room", other, true));
+            assert_eq!(notes.complete("a", "#room", old, true), !success);
+            assert!(notes.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_stale_or_incomplete_scan_cannot_clear_a_saved_key() {
+        use cayenchat_storage::{CredentialBackendKind, credentials::MemoryBackend};
+        let mut profile = ServerProfile {
+            keyed_channels: None,
+            ..Default::default()
+        };
+        let mut session = Session::new(profile.id.clone());
+        let read = ["#Room".to_owned()];
+        let scan = |session: &Session, profile: &ServerProfile| {
+            KeyScan::new(session, profile, &read, &BTreeMap::new())
+        };
+        let store = CredentialStore::with_backend(std::sync::Arc::new(MemoryBackend::unavailable(
+            CredentialBackendKind::System,
+        )));
+        let late = scan(&session, &profile).check(&store);
+        session.lifecycle.connecting();
+        assert!(!late.finish(&mut session, &mut profile));
+        assert!(session.key_read_failed.is_empty());
+        assert!(
+            !scan(&session, &profile)
+                .check(&store)
+                .finish(&mut session, &mut profile)
+        );
+        assert!(!scan(&session, &profile).needs_read());
+        assert!(profile.channel_key_scan_pending());
+        session.key_read_failed.clear();
+        let found = BTreeMap::from([("#ROOM".into(), "test".into())]);
+        let known = KeyScan::new(&session, &profile, &read, &found);
+        assert!(known.finish(&mut session, &mut profile));
+        assert_eq!(profile.keyed_channels, Some(read.to_vec()));
+    }
 
     #[test]
     fn only_the_matching_join_and_latest_write_can_change_a_key() {

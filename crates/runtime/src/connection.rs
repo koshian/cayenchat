@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! GPUI-free IRC connection configuration and credential reads.
+//! GPUI-free IRC connection configuration and credential handling.
 
 use crate::{Session, session::Refusal};
 use std::collections::BTreeMap;
@@ -562,6 +562,71 @@ impl ReconnectRead {
     }
 }
 
+/// Reconcile a current read with the active mechanism. Unread fields and
+/// errors leave the corresponding marks alone.
+pub fn note_found(profile: &mut ServerProfile, server: Option<bool>, sasl: Option<bool>) -> bool {
+    let server = server.filter(|&value| value != profile.server_password_saved());
+    let sasl = sasl.filter(|&value| value != profile.sasl_secret_saved());
+    if let Some(value) = server {
+        profile.set_server_password_saved(value);
+    }
+    if let Some(value) = sasl {
+        profile.set_sasl_secret_saved(value);
+    }
+    server.is_some() || sasl.is_some()
+}
+
+/// Outcome of storing the passwords selected in a prompt. Keep partial
+/// successes even if another write failed.
+#[derive(Default)]
+pub struct PasswordSave {
+    server: bool,
+    sasl: bool,
+    pub error: Option<CredentialError>,
+}
+
+impl PasswordSave {
+    pub fn job(
+        profile: &ServerProfile,
+        server: Option<Secret>,
+        sasl: Option<Secret>,
+    ) -> impl FnOnce(&CredentialStore) -> Self + use<> {
+        let server_key = profile.server_password_key();
+        let sasl_key = profile.sasl_password_key();
+        move |store| {
+            let mut error = None;
+            let mut save = |key, value: Option<Secret>| {
+                value.is_some_and(|secret| match store.set(key, &secret) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        error.get_or_insert(e);
+                        false
+                    }
+                })
+            };
+            Self {
+                server: save(&server_key, server),
+                sasl: save(&sasl_key, sasl),
+                error,
+            }
+        }
+    }
+
+    /// A prompt never writes a SASL private key, even if the user switched
+    /// mechanisms before the worker finished.
+    pub fn record(&self, profile: &mut ServerProfile) -> bool {
+        let server = self.server && !profile.server_password_saved();
+        let sasl = self.sasl && !profile.sasl_password_saved();
+        if server {
+            profile.set_server_password_saved(true);
+        }
+        if sasl {
+            profile.set_sasl_password_saved(true);
+        }
+        server || sasl
+    }
+}
+
 /// Reads only credentials whose saved marks are set. Invalid SASL keys are
 /// treated as missing and never returned to the connection builder.
 pub fn saved_connection_secrets(
@@ -607,6 +672,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_prompt_saves_a_password_even_if_the_profile_now_uses_a_key() {
+        use cayenchat_storage::{CredentialBackendKind, credentials::MemoryBackend};
+        let store = CredentialStore::with_backend(std::sync::Arc::new(MemoryBackend::new(
+            CredentialBackendKind::System,
+        )));
+        let mut profile = ServerProfile::default();
+        let save = PasswordSave::job(&profile, None, Some(Secret::new("test-value")));
+        profile.sasl_mechanism = SaslMechanism::EcdsaNist256pChallenge;
+        let result = save(&store);
+        assert!(result.error.is_none());
+        assert!(result.record(&mut profile));
+        assert!(profile.sasl_password_saved());
+        assert!(!profile.sasl_secret_saved());
+        assert!(store.get(&profile.sasl_password_key()).unwrap().is_some());
+        assert!(store.get(&profile.sasl_key_key()).unwrap().is_none());
+    }
+
+    #[test]
     fn reconnect_ignores_a_replaced_attempt_and_a_changed_destination() {
         let mut profile = ServerProfile {
             host: "irc.example".into(),
@@ -638,6 +721,30 @@ mod tests {
             session.prepare_for_sleep(),
             cayenchat_app::lifecycle::Sleep::NoConnection
         );
+    }
+
+    #[test]
+    fn a_new_generation_or_changed_saved_mark_invalidates_even_a_stopped_read() {
+        let mut profile = ServerProfile {
+            host: "irc.example".into(),
+            username: "me".into(),
+            server_saved: true,
+            ..Default::default()
+        };
+        let config = connection_config(&profile, None).unwrap();
+        let mut session = Session::new(profile.id.clone());
+        let old = ReconnectRead::begin(&mut session, Some(&profile), config.clone(), None).unwrap();
+        session.lifecycle.connecting();
+        assert!(matches!(
+            old.finish(&mut session, Some(&profile), None),
+            Err(ReadError::Stale)
+        ));
+        let current = ReconnectRead::begin(&mut session, Some(&profile), config, None).unwrap();
+        profile.set_server_password_saved(false);
+        assert!(matches!(
+            current.finish(&mut session, Some(&profile), None),
+            Err(ReadError::SettingsChanged)
+        ));
     }
 
     #[test]
