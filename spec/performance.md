@@ -160,6 +160,28 @@ session in which someone keeps the window visible. Record the machine, OS,
 compiler, commit and whether the build was clean (`run_baseline.py` stores
 these; `git_dirty` also counts uncommitted script changes).
 
+## Ordered IRC delivery (#1854, 2026-12-22)
+
+Linux x86_64, rustc 1.99.1, shared host. Compared c233c376 (the UI
+before e5e3332b, whose last patch only changed Ruby) and the working
+tree based on e5e3332b. Ran the exact headless release test
+`perf_baseline::perf_baseline` in 18 alternating pairs (6 then 12).
+Medians of run medians in µs, with medians of run p95 in parentheses.
+
+| Operation | Before | After | Median paired change in median |
+|---|---:|---:|---:|
+| 256 events | 1583 (1838) | 1566 (1806) | −1.7% |
+| 2000 members | 659 (735) | 664 (741) | +0.8% |
+| 32 rosters | 1455 (1599) | 1438 (1604) | −0.3% |
+| Typing after events | 219 (260) | 219 (261) | +0.3% |
+| Channel switch | 1658 (1894) | 1664 (2113) | +0.7% |
+| Resize | 1985 (2196) | 2032 (2224) | +2.4% |
+
+The mixed batch was slower in 7 of 18 pairs. Channel switch p95
+was higher in 11 of 18 pairs (median paired change +7.7%). The switch
+does not deliver a new IRC batch. This test cannot establish the cause
+of that variation or measure visible-window latency.
+
 ## Draft input entity extraction (#1510, 2026-12-14)
 
 Three headless release runs of the exact `perf_baseline` UI test on the parent

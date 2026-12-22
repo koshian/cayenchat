@@ -8,7 +8,8 @@ use std::{
 
 use cayenchat_app::{AppState, lifecycle::Lifecycle, own_avatar::OwnAvatar};
 use cayenchat_irc_core::{
-    ChannelEvent, Connection, ConnectionConfig, ConnectionEvent, ConnectionRefusal,
+    ChannelEvent, Connection, ConnectionConfig, ConnectionEvent, ConnectionRefusal, Event,
+    RosterEvent,
 };
 use cayenchat_model::NetworkId;
 use cayenchat_model::names::NameRule;
@@ -92,9 +93,46 @@ impl SessionEnd {
 #[derive(Default)]
 pub struct BatchEnd(Option<SessionEnd>);
 
+/// Deliver each item before asking for the next. An intermediate member list
+/// still invalidates selections even though it will not replace the roster.
+pub enum Delivery {
+    RetainPresent {
+        channel: String,
+        users: Vec<cayenchat_model::Member>,
+    },
+    Apply(Event),
+}
+
 impl BatchEnd {
-    pub fn observe(&mut self, event: &ConnectionEvent, session: Option<&Session>) {
-        if let Some(end) = SessionEnd::of(event, session.is_some_and(|s| s.server_password_used))
+    /// The password flag is fixed at connection start. No session or view
+    /// borrow survives into a host's handling of the returned event.
+    pub fn ordered<'a>(
+        &'a mut self,
+        batch: Vec<Event>,
+        session: Option<&Session>,
+    ) -> impl Iterator<Item = Delivery> + use<'a> {
+        let password_sent = session.is_some_and(|s| s.server_password_used);
+        let superseded = crate::host::superseded_rosters(&batch);
+        batch
+            .into_iter()
+            .enumerate()
+            .map(move |(index, event)| match event {
+                Event::Roster(RosterEvent::Names { channel, users })
+                    if superseded.contains(&index) =>
+                {
+                    Delivery::RetainPresent { channel, users }
+                }
+                event => {
+                    if let Event::Connection(connection) = &event {
+                        self.observe(connection, password_sent);
+                    }
+                    Delivery::Apply(event)
+                }
+            })
+    }
+
+    fn observe(&mut self, event: &ConnectionEvent, password_sent: bool) {
+        if let Some(end) = SessionEnd::of(event, password_sent)
             && (self.0.is_none() || end.refusal.is_some())
         {
             self.0 = Some(end);
@@ -330,11 +368,11 @@ mod tests {
         assert!(batch.end().unwrap().refusal.is_none());
 
         let mut batch = BatchEnd::default();
-        batch.observe(
-            &ConnectionEvent::Refused(ConnectionRefusal::SaslFailed),
-            None,
-        );
-        batch.observe(&ConnectionEvent::Disconnected("lost".into()), None);
+        let events = vec![
+            Event::Connection(ConnectionEvent::Refused(ConnectionRefusal::SaslFailed)),
+            Event::Connection(ConnectionEvent::Disconnected("lost".into())),
+        ];
+        assert_eq!(batch.ordered(events, None).count(), 2);
         assert!(batch.missing_disconnect(true).is_none());
         assert_eq!(batch.end().unwrap().password, Some(Refusal::Sasl));
     }

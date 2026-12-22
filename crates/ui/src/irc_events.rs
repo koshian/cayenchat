@@ -43,37 +43,6 @@ impl ChatWindow {
         }
     }
 
-    /// Handles JOIN key bookkeeping before normal translation. A key prompt
-    /// consumes the refusal notice, which must not also enter the channel log.
-    pub(crate) fn handle_join_batch_event(
-        &mut self,
-        network: NetworkId,
-        event: &Event,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        match event {
-            Event::Channel(cayenchat_irc_core::ChannelEvent::Joined { channel }) => {
-                self.key_join_succeeded(network, channel, cx);
-            }
-            Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
-                channel,
-                kind: ChannelActivityKind::JoinFailed { bad_key, .. },
-                ..
-            }) if self.key_join_refused(network, channel, *bad_key, cx) => {
-                self.apply_event(
-                    network,
-                    app::Event::JoinRefusedQuietly {
-                        channel: channel.clone(),
-                    },
-                    cx,
-                );
-                return true;
-            }
-            _ => {}
-        }
-        false
-    }
-
     /// Applies an event to the application state and does what it asks for.
     pub(crate) fn apply_event(&mut self, network: NetworkId, event: app::Event, cx: &mut App) {
         let context = EventContext {
@@ -241,8 +210,16 @@ impl ChatWindow {
     ) -> Option<app::Event> {
         match event {
             Event::Connection(event) => self.connection_event(network, event, cx),
-            Event::Channel(event) => self.channel_event(network, event, cx),
-            Event::Roster(event) => Some(cayenchat_runtime::events::translate_roster_event(event)),
+            Event::Channel(event) => {
+                if let cayenchat_irc_core::ChannelEvent::Joined { channel } = &event {
+                    self.key_join_succeeded(network, channel, cx);
+                }
+                self.channel_event(network, event, cx)
+            }
+            Event::Roster(event) => Some(cayenchat_runtime::events::translate_roster_event(
+                event,
+                |channel, bad_key| self.key_join_refused(network, channel, bad_key, cx),
+            )),
             Event::Message(event) => Some(cayenchat_runtime::events::translate_message_event(
                 network,
                 event,

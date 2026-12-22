@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::superseded_rosters;
 use cayenchat_irc_core::{CaseMapping, Event};
+use cayenchat_runtime::host::superseded_rosters;
 
 fn names(channel: &str) -> Event {
     Event::Roster(cayenchat_irc_core::RosterEvent::Names {

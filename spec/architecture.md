@@ -202,8 +202,15 @@ alone decides what is written, held for the server's confirmation or dropped,
 and then acts on the effects that concern its frontend. An ended connection is
 given to `Session::observe_connection_event` (records a close of ours and
 classifies a refusal) and `events::apply_session_end` (state). Both hosts use
-`session::BatchEnd` to preserve a refusal across a trailing disconnect and
-supply a missing disconnect when the worker stops. Once the batch
+`session::BatchEnd::ordered` to deliver one event at a time. The iterator
+borrows only the summary while the host applies each event and its effects.
+An intermediate roster is delivered as `RetainPresent`: a desktop selection
+or prompt expires if its member left, even when the same nick returns in
+the final roster. Only the final roster updates the application state.
+`events::translate_roster_event` consults the host once on JOIN refusal.
+A key prompt consumes the notice but still clears the pending JOIN.
+`BatchEnd` preserves a refusal across a trailing disconnect and supplies
+a missing disconnect when the worker stops. Once the batch
 is applied, `Session::finish_connection` decides the next step (retry, give up, or ask for a
 password). Saved channel keys and password completeness are prepared by the
 runtime from the profile and credential store. The desktop's GPUI driver keeps

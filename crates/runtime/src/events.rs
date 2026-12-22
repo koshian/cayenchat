@@ -268,7 +268,12 @@ pub fn translate_history_event(
 }
 
 /// Converts IRC roster events and channel activity into shared app values.
-pub fn translate_roster_event(event: cayenchat_irc_core::RosterEvent) -> app::Event {
+/// When the host handles a refusal with a prompt, clear the request without
+/// also writing the ordinary refusal line.
+pub fn translate_roster_event(
+    event: cayenchat_irc_core::RosterEvent,
+    on_refusal: impl FnOnce(&str, bool) -> bool,
+) -> app::Event {
     use cayenchat_irc_core::{ChannelActivityKind, RosterEvent as E};
 
     match event {
@@ -307,7 +312,14 @@ pub fn translate_roster_event(event: cayenchat_irc_core::RosterEvent) -> app::Ev
                     reason,
                     own,
                 },
-                ChannelActivityKind::JoinFailed { banned, reason, .. } => {
+                ChannelActivityKind::JoinFailed {
+                    banned,
+                    reason,
+                    bad_key,
+                } => {
+                    if on_refusal(&channel, bad_key) {
+                        return app::Event::JoinRefusedQuietly { channel };
+                    }
                     ActivityChange::JoinFailed { banned, reason }
                 }
             };
@@ -669,6 +681,77 @@ mod tests {
             );
             self.session
                 .finish_connection(end.refusal.is_some(), end.password)
+        }
+    }
+
+    #[test]
+    fn intermediate_roster_then_refusal_then_one_roster_update() {
+        use crate::session::{BatchEnd, Delivery};
+        use cayenchat_irc_core::{ChannelActivityKind, Event, RosterEvent};
+        let names = |users| {
+            Event::Roster(RosterEvent::Names {
+                channel: "#room".into(),
+                users,
+            })
+        };
+        for prompt in [false, true] {
+            let mut host = Host::new();
+            let id = host
+                .ids
+                .joined_channel(&host.state, NETWORK, "#room")
+                .unwrap();
+            host.state.expect_join(NETWORK, "#locked");
+            let refusal = Event::Roster(RosterEvent::ChannelActivity {
+                channel: "#locked".into(),
+                actor: String::new(),
+                kind: ChannelActivityKind::JoinFailed {
+                    bad_key: true,
+                    banned: false,
+                    reason: "bad key".into(),
+                },
+                server_time: None,
+                replayed: false,
+                members: Vec::new(),
+            });
+            let events = vec![
+                names(vec![]),
+                refusal,
+                names(vec![cayenchat_model::Member::plain("alice")]),
+            ];
+            let mut end = BatchEnd::default();
+            let mut trace = Vec::new();
+            for item in end.ordered(events, Some(&host.session)) {
+                match item {
+                    Delivery::RetainPresent { channel, users } => {
+                        assert_eq!(channel, "#room");
+                        assert!(users.is_empty());
+                        trace.push("left");
+                    }
+                    Delivery::Apply(Event::Roster(event)) => {
+                        let translated = translate_roster_event(event, |name, bad_key| {
+                            assert_eq!(name, "#locked");
+                            assert!(bad_key);
+                            trace.push("refusal");
+                            prompt
+                        });
+                        if !matches!(translated, app::Event::Members { .. }) {
+                            assert_eq!(
+                                matches!(translated, app::Event::JoinRefusedQuietly { .. }),
+                                prompt
+                            );
+                        }
+                        for effect in host.apply(translated) {
+                            assert!(
+                                matches!(effect, app::Effect::MembersChanged(actual) if actual == id)
+                            );
+                            trace.push("members");
+                        }
+                    }
+                    _ => panic!("unexpected delivery"),
+                }
+            }
+            assert_eq!(trace, ["left", "refusal", "members"]);
+            assert!(end.end().is_none());
         }
     }
 
