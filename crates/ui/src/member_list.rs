@@ -185,6 +185,29 @@ impl MemberList {
                 .is_some_and(|member| member.nickname == nickname)
     }
 
+    /// Whoever left (or renamed) is no longer chosen, and the menu opened on
+    /// them alone closes, so a later user of that nickname is not acted on.
+    /// Called with every roster of a channel, including ones never applied.
+    /// A group menu stays open: it acts on who is still chosen.
+    pub(crate) fn retain_present(
+        &mut self,
+        mapping: names::NameRule,
+        conversation: ConversationId,
+        members: &[Member],
+    ) -> bool {
+        let unchosen = self
+            .selection
+            .retain_present(mapping, conversation, members);
+        let closed = self.menu.take_if(|menu| {
+            menu.conversation == conversation
+                && menu.group.is_empty()
+                && !members
+                    .iter()
+                    .any(|member| mapping.same(&member.nickname, &menu.nickname))
+        });
+        unchosen || closed.is_some()
+    }
+
     /// Applies a click on row `index` of the selected channel's list.
     fn click(&mut self, state: &AppState, index: usize, click: Click) {
         let Some(channel) = state.selected_channel_in(self.view) else {
