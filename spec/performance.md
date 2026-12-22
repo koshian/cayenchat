@@ -177,6 +177,25 @@ and 354 / 307 µs respectively. These differences are within the observed
 run-to-run spread. The edit path adds no pane redraw: the existing
 `typing_reuses_panes_and_new_messages_redraw_them` test still passes.
 
+## Combined log observation (#1843, 2026-12-22)
+
+Headless release test on the same Linux host as the member list below.
+Compared f16549f3 and 759cf8d5 with the same fixture (including the user's
+own URL when avatars are on). Each pair ran on CPU 6 in alternating order.
+All 16 pairs per mode are included. Each cell shows the median across pairs
+of the percentage change in run medians. Positive values mean slower.
+
+| Avatars | typing | channel_switch | select_same | event_batch_256 | roster_2000 | roster_burst_32 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| off | +1.5% | −6.6% | +2.3% | −1.0% | −2.6% | −3.5% |
+| on  | +1.4% | −6.1% | −3.1% | +7.6% | +4.9% | +1.5% |
+
+Shared vCPU load varied substantially. With avatars the mixed batch was
+slower in 11 of 16 pairs, with run medians spanning 1697–3849 µs before
+and 1716–7570 µs after. Recheck on an idle machine before attributing a
+change to the observer. Typing was slower in eight pairs in each mode.
+The pane tests check redraws and contents independently of timing.
+
 ## Member list observation (#1843, 2026-12-22)
 
 Eight alternating pairs of headless release runs of `perf_baseline::perf_baseline`

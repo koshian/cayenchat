@@ -16,7 +16,8 @@
 //! between samples (`run_until_parked`), outside the timed sections; the
 //! test dispatcher runs background work on the test thread, so only the
 //! UI-side cost is timed. `perf_baseline_avatars` turns user avatars on
-//! instead: every member has an avatar (one URL each, served by the same
+//! instead: the local user has a configured URL and every member has an
+//! avatar (one URL each, served by the same
 //! fetcher and cropped to a 32×32 square), so message and member rows draw
 //! avatar slots. All
 //! variants also time scrolling the channel log and member list changes in a
@@ -332,6 +333,9 @@ fn run_with(
     settings.appearance.image_previews = images;
     for server in &mut settings.servers {
         server.user_avatars = avatars;
+        if avatars {
+            server.avatar_url = "https://avatars.load.example/me/{size}".into();
+        }
     }
     settings.appearance.compact_urls = short_urls;
     settings.experimental.auto_phrase = auto_phrase;
