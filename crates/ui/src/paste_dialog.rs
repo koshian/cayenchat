@@ -120,6 +120,11 @@ impl PastePrompt {
     }
 
     #[cfg(test)]
+    pub(crate) fn conversation(&self) -> ConversationId {
+        self.conversation
+    }
+
+    #[cfg(test)]
     pub(crate) fn body(&self) -> &Entity<TextInput> {
         &self.body
     }

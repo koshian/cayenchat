@@ -1412,18 +1412,7 @@ mod tests {
         ));
         chat.update_in(cx, |chat, window, cx| chat.paste_image(&item, window, cx));
         cx.run_until_parked();
-        let (text, prompt_open) = chat.read_with(cx, |chat, _| {
-            (
-                chat.paste_prompt
-                    .as_ref()
-                    .map(|prompt| prompt.quote.clone()),
-                chat.pending_paste.is_some(),
-            )
-        });
-        assert!(
-            text.is_some() || prompt_open,
-            "the multi-line paste is deferred"
-        );
+        assert!(chat.read_with(cx, |chat, _| chat.paste_prompt.is_some()));
         assert_eq!(draft(&draft_input, cx), "");
     }
 
