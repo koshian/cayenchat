@@ -24,6 +24,15 @@ def lines(handle)
   Array.new(C.cc_line_count(handle)) { |i| C.cc_line(handle, i, false).force_encoding("UTF-8") }
 end
 
+def confirm_join(peer, handle, name)
+  peer.write(":me!me@host JOIN #{name}\r\n")
+  wait_for(handle, "joined #{name}") do
+    (0..).lazy.map { |i| C.cc_conversation(handle, i) }.take_while(&:positive?).any? do |id|
+      C.cc_name(handle, id) == name && (C.cc_flags(handle, id) & 4) != 0
+    end
+  end
+end
+
 def read_until(peer, pattern)
   loop do
     raise "No response to #{pattern}" unless IO.select([peer], nil, nil, 5)
@@ -117,6 +126,12 @@ Dir.mktmpdir("cayenchat-") do |root|
       check(C.cc_selected(h) == two, "refused JOIN moved selection")
       check(C.cc_recall(h, true, "draft") == 1 && C.cc_result(h) == "hello from Ruby", "unsafe history")
       check(C.cc_recall(h, false, "hello from Ruby") == 1 && C.cc_result(h) == "draft", "draft lost")
+      C.check(h, C.cc_submit(h, "/join #late test-key", 0))
+      check(read_until(peer, /^JOIN /) == "JOIN #late test-key", "wrong keyed JOIN")
+      C.check(h, C.cc_select(h, one))
+      confirm_join(peer, h, "#late")
+      check(C.cc_selected(h) == one, "late JOIN overrode manual selection")
+      C.check(h, C.cc_select(h, two))
       peer.close
       wait_for(h, "retry") { IO.select([server], nil, nil, 0) }
       peer = server.accept

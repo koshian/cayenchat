@@ -142,6 +142,35 @@ fn local_connection_with_timeout(
 }
 
 #[gpui::test]
+fn typed_join_selects_only_after_the_server_confirms(cx: &mut TestAppContext) {
+    let (chat, _store, cx) = open_chat(None, cx);
+    let (connection, config, join_rx) = local_connection();
+    chat.update_in(cx, |chat, window, cx| {
+        let session = chat.sessions.get_mut(&NET).unwrap();
+        session.active_config = Some(config);
+        session.irc = Some(connection);
+        event(chat, registered(), cx);
+        event(chat, joined("#Secret"), cx);
+        chat.send_text("/join #new", false, window, cx).unwrap();
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        join_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap(),
+        Some("JOIN #new".into())
+    );
+    chat.update(cx, |chat, cx| {
+        assert_eq!(
+            chat.state.read(cx).selected_channel().unwrap().name,
+            "#Secret"
+        );
+        event(chat, joined("#new"), cx);
+        assert_eq!(chat.state.read(cx).selected_channel().unwrap().name, "#new");
+    });
+}
+
+#[gpui::test]
 fn only_475_for_our_own_join_opens_the_dialog(cx: &mut TestAppContext) {
     let (chat, _store, cx) = open_chat(None, cx);
     chat.update(cx, |chat, cx| {
