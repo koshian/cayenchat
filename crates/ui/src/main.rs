@@ -144,7 +144,7 @@ use cayenchat_runtime::connection::{
 };
 use cayenchat_runtime::host::{startup_profiles, superseded_rosters};
 use cayenchat_runtime::mentions::notification_rules;
-use cayenchat_runtime::send::{self, join_command_channels};
+use cayenchat_runtime::send;
 use cayenchat_runtime::session::AfterEnd;
 use cayenchat_runtime::start::{self, Start};
 use cayenchat_runtime::{charset_command, help_command, input_history};
@@ -3942,70 +3942,6 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// Remembers the channels of a `/join` command just sent, so a refusal of
-    /// one that has no conversation yet can still be shown. Bounded.
-    fn note_join_request(&mut self, network: NetworkId, command: &str, cx: &mut App) {
-        for channel in join_command_channels(command) {
-            self.note_join(network, channel, false, cx);
-        }
-    }
-
-    /// A `/join` the user typed was sent: its channel is selected once it is
-    /// joined.
-    fn note_join_switch(
-        &mut self,
-        network: NetworkId,
-        command: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<u64> {
-        let channels: Vec<String> = join_command_channels(command)
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        self.note_join_switch_channels(network, &channels, window, cx)
-    }
-
-    fn note_join_switch_channels(
-        &mut self,
-        network: NetworkId,
-        names: &[String],
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<u64> {
-        if names.is_empty() {
-            return None;
-        }
-        // The adapter's own answer for what is joined: a spelling shared by
-        // two rows must not be looked up by name again.
-        let channels: Vec<_> = names
-            .iter()
-            .map(|name| {
-                (
-                    name.as_str(),
-                    self.conversation_ids
-                        .joined_channel(self.state.read(cx), network, name),
-                )
-            })
-            .collect();
-        let (effects, request_id) = self.state.update(cx, |state, _| {
-            let effects = state.dispatch(Command::ExpectJoins {
-                network,
-                channels: &channels,
-            });
-            (
-                effects,
-                state.join_switch(network).map(|switch| switch.request_id),
-            )
-        });
-        for effect in effects {
-            if let CommandEffect::Select(id) = effect {
-                self.dispatch(Command::SelectChannel(id), window, cx);
-            }
-        }
-        request_id
-    }
-
     fn join_channel(
         &mut self,
         network: NetworkId,
@@ -4396,9 +4332,12 @@ impl ChatWindow {
             return;
         }
         // A channel list without a key joins with the saved keys.
+        let join_line = format!("/join {}", value.trim());
         let plain_join = matches!(kind, MemberPromptKind::Join)
-            .then(|| send::plain_join_channels(&format!("/join {}", value.trim())))
+            .then(|| send::plain_join_channels(&join_line))
             .flatten();
+        // An explicitly keyed JOIN's channels, once it is sent.
+        let mut keyed_joins = Vec::new();
         let result = if let Some(channels) = &plain_join {
             self.join_channels(network, channels, cx)
         } else {
@@ -4419,9 +4358,12 @@ impl ChatWindow {
                     MemberPromptKind::Join if value.trim().is_empty() => {
                         Err(self.i18n.text(Key::ChannelJoinRequired))
                     }
-                    MemberPromptKind::Join => {
-                        connection.send_command(&format!("/join {}", value.trim()), None)
-                    }
+                    MemberPromptKind::Join => self
+                        .state
+                        .update(cx, |state, _| {
+                            send::join_command(state, network, connection, &join_line)
+                        })
+                        .map(|joins| keyed_joins = joins),
                     MemberPromptKind::Nick if value.trim().is_empty() => {
                         Err(self.i18n.text(Key::NicknameChangeRequired))
                     }
@@ -4444,13 +4386,11 @@ impl ChatWindow {
         };
         match result {
             Ok(()) => {
-                if let Some(prompt) = self
-                    .member_prompt
-                    .take()
-                    .filter(|prompt| matches!(prompt.kind, MemberPromptKind::Join))
-                    && plain_join.is_none()
-                {
-                    self.note_join_request(prompt.network, &format!("/join {}", value.trim()), cx);
+                self.member_prompt = None;
+                if let Some(session) = self.sessions.get_mut(&network) {
+                    for channel in keyed_joins {
+                        session.track_key_join(channel_keys::KeyJoin::untyped(channel, false));
+                    }
                 }
                 self.prompt_feedback = None;
                 window.focus(
@@ -5322,6 +5262,7 @@ impl ChatWindow {
                     |id| self.sessions.get(&id)?.irc.as_ref(),
                     text,
                     notice,
+                    Some(&mut self.reply_guess),
                 )
             })
             .map_err(|err| self.send_error(err))?;
@@ -5333,8 +5274,11 @@ impl ChatWindow {
                     cx,
                 )?;
             }
-            send::Outcome::Join(network, channels) => {
-                let request_id = self.note_join_switch_channels(network, &channels, window, cx);
+            send::Outcome::Join(network, channels, selection) => {
+                if let Some(id) = selection.select {
+                    self.dispatch(Command::SelectChannel(id), window, cx);
+                }
+                let request_id = selection.request_id;
                 if let Err(error) =
                     self.join_channels_for_request(network, &channels, request_id, cx)
                 {
@@ -5342,10 +5286,19 @@ impl ChatWindow {
                     return Err(error);
                 }
             }
-            send::Outcome::Sent(network) => {
-                self.note_join_request(network, text, cx);
-                let _ = self.note_join_switch(network, text, window, cx);
-                self.reply_guess.note(network, [text], Instant::now());
+            send::Outcome::Sent {
+                network,
+                joins,
+                select,
+            } => {
+                if let Some(session) = self.sessions.get_mut(&network) {
+                    for channel in joins {
+                        session.track_key_join(channel_keys::KeyJoin::untyped(channel, false));
+                    }
+                }
+                if let Some(id) = select {
+                    self.dispatch(Command::SelectChannel(id), window, cx);
+                }
             }
         }
         self.draft_input

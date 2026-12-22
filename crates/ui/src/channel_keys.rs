@@ -217,22 +217,10 @@ impl ChatWindow {
 
     /// Starts the saved-key read for a manual JOIN.
     fn spawn_join_read(&mut self, network: NetworkId, request: JoinRead, cx: &mut Context<Self>) {
-        let JoinRead {
-            profile,
-            generation,
-            revision,
-            channels,
-            request_id,
-        } = request;
-        let request = JoinRead {
-            profile: profile.clone(),
-            generation,
-            revision,
-            channels: channels.clone(),
-            request_id,
-        };
+        let request_id = request.request_id;
         let reading = secrets::run(cx, {
-            let profile = profile.clone();
+            let profile = request.profile.clone();
+            let channels = request.channels.clone();
             move |store| join_keys(store, &profile, channels)
         });
         cx.spawn(async move |this, cx| {
@@ -258,96 +246,51 @@ impl ChatWindow {
         keyed: Vec<(String, Option<Secret>)>,
         cx: &mut Context<Self>,
     ) {
-        let JoinRead {
-            profile,
-            generation,
-            revision,
-            channels,
-            request_id,
-        } = request;
-        let Some(session) = self.sessions.get(&network) else {
+        let request_id = request.request_id;
+        let Some(session) = self.sessions.get_mut(&network).filter(|session| {
+            session.profile_id == request.profile
+                && session.lifecycle.generation() == request.generation
+        }) else {
             self.cancel_join_request(network, request_id, cx);
             return;
         };
-        if session.profile_id != profile || session.lifecycle.generation() != generation {
-            self.cancel_join_request(network, request_id, cx);
+        if session.channel_key_writes_pending > 0 {
+            self.pending_join_reads
+                .entry(network)
+                .or_default()
+                .push(PendingJoinRead { request, keyed });
             return;
         }
-        if !session.key_refresh_current(&profile, generation, revision) {
-            let Some(session) = self.sessions.get(&network) else {
+        if session.channel_key_revision != request.revision {
+            let names: Vec<_> = request.channels.into_iter().map(|(name, _)| name).collect();
+            if let Err(error) = self.join_channels_for_request(network, &names, request_id, cx) {
                 self.cancel_join_request(network, request_id, cx);
-                return;
-            };
-            if session.profile_id != profile || session.lifecycle.generation() != generation {
-                self.cancel_join_request(network, request_id, cx);
-                return;
+                self.raise_error(Some(network), error, crate::notices::Origin::User, cx);
             }
-            if session.channel_key_writes_pending > 0 {
-                self.pending_join_reads
-                    .entry(network)
-                    .or_default()
-                    .push(PendingJoinRead {
-                        request: JoinRead {
-                            profile,
-                            generation,
-                            revision,
-                            channels,
-                            request_id,
-                        },
-                        keyed,
-                    });
-                return;
-            }
-            let channels = channels
-                .into_iter()
-                .map(|(channel, _)| {
-                    let noted = self
-                        .saved
-                        .profile(&profile)
-                        .is_some_and(|saved| saved.channel_key_noted(&channel));
-                    (channel, noted)
-                })
-                .collect();
-            self.spawn_join_read(
+            return;
+        }
+        let result = self.state.update(cx, |state, _| {
+            let online = state.status(network) == Some(&cayenchat_app::ConnectionStatus::Online);
+            cayenchat_runtime::send::join_channels(
+                state,
+                cayenchat_app::ViewId::PRIMARY,
                 network,
-                JoinRead {
-                    profile: profile.to_owned(),
-                    generation: session.lifecycle.generation(),
-                    revision: session.channel_key_revision,
-                    channels,
-                    request_id,
+                request_id,
+                &keyed,
+                |channel, saved| {
+                    let connection = session
+                        .irc
+                        .as_ref()
+                        .filter(|_| online)
+                        .ok_or_else(|| self.i18n.text(Key::NotConnected))?;
+                    connection.join_channel(channel, saved.as_ref().map(Secret::expose))?;
+                    session.track_key_join(KeyJoin::untyped(channel, saved.is_some()));
+                    Ok(())
                 },
-                cx,
-            );
-            return;
-        }
-        let rule = self.state.read(cx).name_rule(network);
-        let mut sent = Vec::new();
-        for (index, (channel, saved)) in keyed.iter().enumerate() {
-            let result = self
-                .registered_connection(network, cx)
-                .and_then(|connection| {
-                    connection.join_channel(channel, saved.as_ref().map(Secret::expose))
-                });
-            match result {
-                Ok(()) => {
-                    sent.push(channel.as_str());
-                    self.note_join(network, channel, saved.is_some(), cx)
-                }
-                Err(error) => {
-                    if let Some(request_id) = request_id {
-                        for (unsent, _) in &keyed[index..] {
-                            if !sent.iter().any(|sent| rule.same(sent, unsent)) {
-                                self.state.update(cx, |state, _| {
-                                    state.cancel_join_channel(network, request_id, unsent);
-                                });
-                            }
-                        }
-                    }
-                    self.raise_error(Some(network), error, crate::notices::Origin::User, cx);
-                    break;
-                }
-            }
+            )
+        });
+        if let Err(error) = result {
+            self.raise_error(Some(network), error, crate::notices::Origin::User, cx);
         }
         cx.notify();
     }
@@ -363,24 +306,6 @@ impl ChatWindow {
                 .update(cx, |state, _| state.cancel_join_switch(network, request_id));
         }
         cx.notify();
-    }
-
-    /// Remembers a JOIN just sent: a refusal of a channel with no conversation
-    /// yet can be shown, and a 475 for it asks for the key. `stale` says a
-    /// saved key was sent.
-    pub(crate) fn note_join(
-        &mut self,
-        network: NetworkId,
-        channel: &str,
-        stale: bool,
-        cx: &mut App,
-    ) {
-        let Some(session) = self.sessions.get_mut(&network) else {
-            return;
-        };
-        self.state
-            .update(cx, |state, _| state.expect_join(network, channel));
-        session.track_key_join(KeyJoin::untyped(channel, stale));
     }
 
     /// A new connection registered: its auto-join JOINs (with the saved keys
@@ -652,42 +577,7 @@ impl ChatWindow {
             return;
         };
         for pending in requests {
-            let request = pending.request;
-            let current = self.sessions.get(&network).is_some_and(|session| {
-                session.profile_id == request.profile
-                    && session.lifecycle.generation() == request.generation
-            });
-            if !current {
-                self.cancel_join_request(network, request.request_id, cx);
-                continue;
-            }
-            if self.sessions[&network].channel_key_revision == request.revision {
-                self.send_joins(network, request, pending.keyed, cx);
-                continue;
-            }
-            let revision = self.sessions[&network].channel_key_revision;
-            let channels = request
-                .channels
-                .into_iter()
-                .map(|(channel, _)| {
-                    let noted = self
-                        .saved
-                        .profile(&request.profile)
-                        .is_some_and(|saved| saved.channel_key_noted(&channel));
-                    (channel, noted)
-                })
-                .collect();
-            self.spawn_join_read(
-                network,
-                JoinRead {
-                    profile: request.profile,
-                    generation: request.generation,
-                    revision,
-                    channels,
-                    request_id: request.request_id,
-                },
-                cx,
-            );
+            self.send_joins(network, pending.request, pending.keyed, cx);
         }
     }
 

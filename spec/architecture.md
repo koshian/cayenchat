@@ -223,6 +223,20 @@ flags come from the view. The desktop and interactive host provide the
 same notification rules to `runtime::events::MessageContext`. The daemon
 opts out. The C ABI is a Cargo example, so the daemon needs no Ruby.
 
+Both interactive hosts use `runtime::send::typed` to reserve the view's
+JOIN selection before a saved-key lookup. Open an already joined target
+immediately. Otherwise confirmation moves the view only if the user has
+not moved elsewhere. After lookup, `send::join_channels` tracks refusals
+only for queued names and cancels unsent names only for that request.
+The editor records successful submissions against the original peer.
+The desktop reads keys asynchronously and offers a prompt on 475.
+The terminal can only reuse keys loaded at connection time.
+The terminal has one draft, so any key gives up the pending selection,
+and it reads keys before each network poll: the destination and masking
+of a draft or paste stay.
+A host composing a `/join` for a chosen network, such as the desktop's
+join dialog, sends it with `send::join_command`.
+
 ### Headless host (#1721)
 
 `headless` (binary `cayenchatd`) is the second host: the desktop's work without

@@ -692,7 +692,15 @@ mod tests {
         // Local requests, even malformed ones, must not try a connection.
         for text in ["/help", "/charset nonsense"] {
             assert!(matches!(
-                send::typed(&mut host.state, view, &host.ids, |_| panic!(), text, false),
+                send::typed(
+                    &mut host.state,
+                    view,
+                    &host.ids,
+                    |_| panic!(),
+                    text,
+                    false,
+                    None
+                ),
                 Ok(Outcome::Help(_) | Outcome::Charset(Err(_)))
             ));
         }
@@ -726,6 +734,7 @@ mod tests {
             connection,
             "first line",
             false,
+            None,
         )
         .unwrap();
         host.apply(app::Event::Joined {
@@ -751,6 +760,7 @@ mod tests {
             connection,
             "/notice :second line",
             false,
+            None,
         )
         .unwrap();
         send::paste(

@@ -142,6 +142,35 @@ fn local_connection_with_timeout(
 }
 
 #[gpui::test]
+fn typed_join_selects_only_after_the_server_confirms(cx: &mut TestAppContext) {
+    let (chat, _store, cx) = open_chat(None, cx);
+    let (connection, config, join_rx) = local_connection();
+    chat.update_in(cx, |chat, window, cx| {
+        let session = chat.sessions.get_mut(&NET).unwrap();
+        session.active_config = Some(config);
+        session.irc = Some(connection);
+        event(chat, registered(), cx);
+        event(chat, joined("#Secret"), cx);
+        chat.send_text("/join #new", false, window, cx).unwrap();
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        join_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap(),
+        Some("JOIN #new".into())
+    );
+    chat.update(cx, |chat, cx| {
+        assert_eq!(
+            chat.state.read(cx).selected_channel().unwrap().name,
+            "#Secret"
+        );
+        event(chat, joined("#new"), cx);
+        assert_eq!(chat.state.read(cx).selected_channel().unwrap().name, "#new");
+    });
+}
+
+#[gpui::test]
 fn only_475_for_our_own_join_opens_the_dialog(cx: &mut TestAppContext) {
     let (chat, _store, cx) = open_chat(None, cx);
     chat.update(cx, |chat, cx| {
@@ -413,7 +442,12 @@ fn join_beside_a_key_write(cx: &mut TestAppContext, write_first: bool) {
         if write_first {
             chat.key_join_succeeded(NET, "#keyed", cx);
         }
-        chat.send_text("/join #other", false, window, cx).unwrap();
+        event(chat, joined("#first"), cx);
+        event(chat, joined("#manual"), cx);
+        chat.send_text("/ join #other", false, window, cx).unwrap();
+        assert!(chat.state.read(cx).join_switch(NET).is_some());
+        let manual = chat.state.read(cx).channel_id(NET, "#manual").unwrap();
+        chat.dispatch(cayenchat_app::Command::SelectChannel(manual), window, cx);
         if !write_first {
             chat.key_join_succeeded(NET, "#keyed", cx);
         }
@@ -425,6 +459,13 @@ fn join_beside_a_key_write(cx: &mut TestAppContext, write_first: bool) {
             .unwrap(),
         Some("JOIN #other".into())
     );
+    chat.update(cx, |chat, cx| {
+        event(chat, joined("#other"), cx);
+        assert_eq!(
+            chat.state.read(cx).selected_channel().unwrap().name,
+            "#manual"
+        );
+    });
 }
 
 #[gpui::test]
@@ -882,12 +923,57 @@ fn prompt_headings_use_the_display_name_without_bidi_controls(cx: &mut TestAppCo
     });
 }
 
+/// What a sent JOIN leaves behind: its refusal is expected.
+fn note_join(chat: &mut ChatWindow, channel: &str, cx: &mut gpui::Context<ChatWindow>) {
+    chat.state
+        .update(cx, |state, _| state.expect_join(NET, channel));
+    chat.sessions
+        .get_mut(&NET)
+        .unwrap()
+        .track_key_join(KeyJoin::untyped(channel, false));
+}
+
+#[gpui::test]
+fn the_join_dialog_tracks_a_refusal_of_a_keyed_join(cx: &mut TestAppContext) {
+    let (chat, _store, cx) = open_chat(None, cx);
+    let (connection, config, join_rx) = local_connection();
+    chat.update_in(cx, |chat, window, cx| {
+        let session = chat.sessions.get_mut(&NET).unwrap();
+        session.active_config = Some(config);
+        session.irc = Some(connection);
+        event(chat, registered(), cx);
+        chat.show_member_prompt(
+            NET,
+            "me".into(),
+            crate::MemberPromptKind::Join,
+            gpui::Point::default(),
+            window,
+            cx,
+        );
+        let input = chat.member_prompt.as_ref().unwrap().input.clone();
+        input.update(cx, |input, cx| input.set_text("#other wrong", cx));
+        chat.submit_member_prompt(window, cx);
+        assert!(chat.member_prompt.is_none());
+        assert!(chat.state.read(cx).join_switch(NET).is_none());
+    });
+    assert_eq!(
+        join_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap(),
+        Some("JOIN #other wrong".into())
+    );
+    chat.update(cx, |chat, cx| {
+        event(chat, refused("#other", true), cx);
+        assert_eq!(chat.key_prompts.len(), 1);
+    });
+}
+
 #[gpui::test]
 fn a_475_that_opens_the_dialog_is_not_logged_in_the_channel(cx: &mut TestAppContext) {
     let (chat, _store, cx) = open_chat(None, cx);
     chat.update(cx, |chat, cx| {
         event(chat, registered(), cx);
-        chat.note_join(NET, "#Other", false, cx);
+        note_join(chat, "#Other", cx);
         event(chat, refused("#Other", true), cx);
         assert_eq!(chat.key_prompts.len(), 1);
         assert!(chat.state.read(cx).channel_id(NET, "#Other").is_none());
@@ -904,7 +990,7 @@ fn a_refusal_that_a_key_cannot_cure_is_still_logged(cx: &mut TestAppContext) {
     let (chat, _store, cx) = open_chat(None, cx);
     chat.update(cx, |chat, cx| {
         event(chat, registered(), cx);
-        chat.note_join(NET, "#Other", false, cx);
+        note_join(chat, "#Other", cx);
         event(chat, refused("#Other", false), cx);
         assert!(chat.key_prompts.is_empty());
         assert!(chat.state.read(cx).channel_id(NET, "#Other").is_some());
