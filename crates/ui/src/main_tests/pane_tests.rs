@@ -1102,12 +1102,9 @@ fn delayed_pane_input_stays_with_its_draft_without_taking_focus(cx: &mut TestApp
             .find(|c| Selection::Channel(c.id) != chat.state.read(cx).selection())
             .unwrap()
             .id;
-        chat.state
-            .as_mut(cx)
-            .dispatch(cayenchat_app::Command::SelectChannel(channel));
+        chat.dispatch_keeping_focus(cayenchat_app::Command::SelectChannel(channel), window, cx);
+        // The previous handler can commit before the next paint.
         let selection = chat.state.read(cx).selection();
-        chat.draft_input
-            .update(cx, |draft, cx| draft.select(selection, cx));
         let current = chat.draft_for(selection, cx);
         assert_ne!(original, current);
         pane.replace_text_in_range(None, "元", window, cx);
@@ -1157,9 +1154,12 @@ fn pane_input_ignores_a_forgotten_draft_and_its_replacement(cx: &mut TestAppCont
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
     chat.update_in(cx, |chat, window, cx| {
-        let selection = Selection::Channel(chat.state.read(cx).conversations()[0].id);
+        let channel = chat.state.read(cx).conversations()[0].id;
+        chat.state
+            .as_mut(cx)
+            .dispatch(cayenchat_app::Command::SelectChannel(channel));
+        let selection = Selection::Channel(channel);
         let drafts = &chat.draft_input;
-        drafts.update(cx, |draft, cx| draft.select(selection, cx));
         // Keep the old editor alive as a cached frame might.
         let old = chat.draft_for(selection, cx);
         let mut pane = PaneInput::new(drafts, &chat.log_focus, Default::default(), cx).unwrap();

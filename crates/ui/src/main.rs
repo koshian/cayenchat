@@ -1170,8 +1170,15 @@ impl ChatWindow {
             .collect();
         let placeholder = draft_placeholder(&i18n, saved.send_key);
         let selection = state.selection();
-        let draft_input =
-            cx.new(|cx| DraftInput::new(selection, draft_selections(&state), &placeholder, cx));
+        let state = cx.new(|_| state);
+        let draft_input = cx.new(|cx| {
+            DraftInput::new(
+                state.clone(),
+                cayenchat_app::ViewId::PRIMARY,
+                &placeholder,
+                cx,
+            )
+        });
         window.focus(
             &draft_input
                 .read(cx)
@@ -1200,7 +1207,6 @@ impl ChatWindow {
         );
         let mut webui = webui::WebuiService::default();
         webui.apply(&saved.experimental, cx);
-        let state = cx.new(|_| state);
         let mut this = Self {
             state: state.clone(),
             conversation_ids,
@@ -5256,9 +5262,6 @@ impl ChatWindow {
     }
 
     fn send_draft(&mut self, notice: bool, _window: &mut Window, cx: &mut Context<Self>) {
-        let selection = self.state.read(cx).selection();
-        self.draft_input
-            .update(cx, |draft, cx| draft.select(selection, cx));
         self.draft_input
             .update(cx, |draft, cx| draft.request_send(notice, cx));
     }
@@ -5860,8 +5863,6 @@ impl ChatWindow {
         self.search_reveal_step(window, cx);
         let search_bar = self.render_search_bar(cx);
         let selection = self.state.read(cx).selection();
-        self.draft_input
-            .update(cx, |draft, cx| draft.select(selection, cx));
         let mut origin = decorations::content_origin(window);
         origin.y += self.menu_bar.height();
         if self.toolbar_shown {

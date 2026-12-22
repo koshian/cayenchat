@@ -107,6 +107,11 @@ fn select_b_follows_bottom(
         assert_eq!(chat.state.read(cx).is_unread(b), unread);
         chat.dispatch(Command::SelectChannel(b), window, cx);
         let list = &chat.channel_log.read(cx).lists[&Selection::Channel(b)];
+        if unread && chat.unread_log_position == UnreadLogPosition::Latest {
+            // The jump must include the new row before the next paint.
+            let selected = chat.state.read(cx).selected_channel().unwrap();
+            assert_eq!(list.state.item_count(), selected.messages.len());
+        }
         list.state.logical_scroll_top().item_ix >= list.state.item_count()
     })
 }

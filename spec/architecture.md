@@ -1315,7 +1315,9 @@ polling in `webui` stay silent. Scroll and hover state notify the pane directly.
 upload controls or a read-only notice. The latter has no editor, file drop
 handler or send action. On desktop the GPUI entity `DraftInput` in
 `ui/src/draft_input.rs` owns the per-selection editors, their editing and
-focus state, the bounded sent-message history, and paste events.
+focus state, the bounded sent-message history, and paste events. It reads
+the live selection for its `ViewId` when sending, recalling history or binding
+an input handler. It does not mirror the selection at window paint time.
 `ChatWindow` supplies the existing editor for the current `app::Selection` and owns send
 settings, action routing and the IRC boundary. Ordinary messages still pass
 through `app::Command::SendText` before the host carries out its effect. The
@@ -1330,6 +1332,9 @@ the log, member list and channel tree to the draft shown when the handler
 was registered (D040). The window chooses the panes and the selection.
 On X11, GPUI captures a weak input target for an editor at key press (D114).
 `PaneInput` checks that the same draft still belongs to the conversation.
+A late commit stays with the original editor, but focus can follow it only
+while the same conversation is selected and the source pane still has focus.
+This check also covers a switch before the next paint.
 `TextInput` can use the original selection for a delayed edit while its
 content revision matches. Subsequent edits follow the live marked range or
 caret. A field that lost focus accepts late commits and ignores late
