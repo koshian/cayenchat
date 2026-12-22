@@ -254,6 +254,7 @@ fn a_typed_join_selects_what_is_already_joined_and_waits_for_the_rest() {
     assert_eq!(
         switch(&state),
         Some(JoinSwitch {
+            request_id: 1,
             channels: HashSet::from(["#new".to_owned()]),
             expected: Selection::Channel(b),
         })
@@ -269,4 +270,39 @@ fn a_typed_join_selects_what_is_already_joined_and_waits_for_the_rest() {
             .is_empty()
     );
     assert!(switch(&state).is_some());
+}
+
+#[test]
+fn cancelling_a_delayed_join_does_not_clear_a_newer_join_reservation() {
+    let mut state = state(&["#a"]);
+    let request = |state: &mut AppState, channel| {
+        state.dispatch(Command::ExpectJoins {
+            network: NET,
+            channels: &[(channel, None)],
+        });
+        state.join_switch(NET).unwrap().request_id
+    };
+    let old = request(&mut state, "#old");
+    let current = request(&mut state, "#new");
+    assert_ne!(old, current);
+
+    state.cancel_join_switch(NET, old);
+    assert_eq!(state.join_switch(NET).unwrap().request_id, current);
+    assert!(state.join_switch(NET).unwrap().channels.contains("#new"));
+}
+
+#[test]
+fn a_failed_channel_can_be_removed_without_clearing_sent_channels() {
+    let mut state = state(&["#a"]);
+    state.dispatch(Command::ExpectJoins {
+        network: NET,
+        channels: &[("#sent", None), ("#failed", None)],
+    });
+    let request_id = state.join_switch(NET).unwrap().request_id;
+
+    state.cancel_join_channel(NET, request_id, "#FAILED");
+    let switch = state.join_switch(NET).unwrap();
+    assert_eq!(switch.request_id, request_id);
+    assert!(switch.channels.contains("#sent"));
+    assert!(!switch.channels.contains("#failed"));
 }

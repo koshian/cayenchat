@@ -952,6 +952,7 @@ fn a_typed_join_selects_its_channel_once() {
     let mut state = state();
     online(&mut state);
     let switch = JoinSwitch {
+        request_id: 1,
         channels: ["#b".to_owned()].into(),
         expected: state.selection(),
     };
@@ -983,6 +984,7 @@ fn a_typed_join_does_not_override_a_later_choice() {
     let a = id(&state, "#a");
     state.dispatch(Command::SelectChannel(a));
     let switch = JoinSwitch {
+        request_id: 1,
         channels: ["#b".to_owned()].into(),
         expected: state.selection(),
     };

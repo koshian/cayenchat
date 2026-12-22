@@ -163,6 +163,7 @@ fn a_joined_channel_is_selected_only_by_the_view_that_asked() {
             view,
             NET,
             Some(JoinSwitch {
+                request_id: 1,
                 channels: ["#c".to_owned()].into(),
                 expected: Selection::Channel(a),
             }),

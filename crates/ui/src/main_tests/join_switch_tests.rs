@@ -33,7 +33,7 @@ fn typed(
     command: &str,
 ) {
     chat.update_in(cx, |chat, window, cx| {
-        chat.note_join_switch(network, command, window, cx);
+        let _ = chat.note_join_switch(network, command, window, cx);
     });
 }
 
@@ -172,6 +172,36 @@ fn a_view_the_user_chose_meanwhile_is_kept(cx: &mut TestAppContext) {
     });
     events(&chat, cx, NetworkId(1), vec![joined("#new")]);
     assert_eq!(selected_name(&chat, cx).as_deref(), Some("#b"));
+}
+
+#[gpui::test]
+fn a_command_without_parsed_join_channels_does_not_reuse_an_earlier_request_id(
+    cx: &mut TestAppContext,
+) {
+    let (chat, cx) = setup(cx, "#a");
+    typed(&chat, cx, NetworkId(1), "/join #earlier");
+    let earlier = chat.update(cx, |chat, cx| {
+        chat.state
+            .read(cx)
+            .join_switch(NetworkId(1))
+            .unwrap()
+            .request_id
+    });
+
+    chat.update_in(cx, |chat, window, cx| {
+        assert_eq!(
+            chat.note_join_switch(NetworkId(1), "/ join #other", window, cx),
+            None
+        );
+        assert_eq!(
+            chat.state
+                .read(cx)
+                .join_switch(NetworkId(1))
+                .unwrap()
+                .request_id,
+            earlier
+        );
+    });
 }
 
 #[gpui::test]

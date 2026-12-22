@@ -635,6 +635,8 @@ struct ChatWindow {
     /// flight.
     key_write_clock: u64,
     key_note_orders: std::collections::BTreeMap<(String, String), channel_keys::KeyNoteOrder>,
+    /// JOIN key reads waiting for the credential worker's current writes.
+    pending_join_reads: HashMap<NetworkId, Vec<channel_keys::PendingJoinRead>>,
     server_menu: Option<ServerMenu>,
     channel_menu: Option<ChannelMenu>,
     /// The menu of a right click on a group heading (D075).
@@ -1327,6 +1329,7 @@ impl ChatWindow {
             pending_notes: Default::default(),
             key_write_clock: 0,
             key_note_orders: Default::default(),
+            pending_join_reads: Default::default(),
             i18n,
             log_focus,
             tree_focus: cx.focus_handle(),
@@ -3955,29 +3958,52 @@ impl ChatWindow {
         command: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<u64> {
+        let channels: Vec<String> = join_command_channels(command)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        self.note_join_switch_channels(network, &channels, window, cx)
+    }
+
+    fn note_join_switch_channels(
+        &mut self,
+        network: NetworkId,
+        names: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        if names.is_empty() {
+            return None;
+        }
         // The adapter's own answer for what is joined: a spelling shared by
         // two rows must not be looked up by name again.
-        let channels: Vec<_> = join_command_channels(command)
-            .into_iter()
+        let channels: Vec<_> = names
+            .iter()
             .map(|name| {
                 (
-                    name,
+                    name.as_str(),
                     self.conversation_ids
                         .joined_channel(self.state.read(cx), network, name),
                 )
             })
             .collect();
-        for effect in self.state.update(cx, |state, _| {
-            state.dispatch(Command::ExpectJoins {
+        let (effects, request_id) = self.state.update(cx, |state, _| {
+            let effects = state.dispatch(Command::ExpectJoins {
                 network,
                 channels: &channels,
-            })
-        }) {
+            });
+            (
+                effects,
+                state.join_switch(network).map(|switch| switch.request_id),
+            )
+        });
+        for effect in effects {
             if let CommandEffect::Select(id) = effect {
                 self.dispatch(Command::SelectChannel(id), window, cx);
             }
         }
+        request_id
     }
 
     fn join_channel(
@@ -5222,7 +5248,7 @@ impl ChatWindow {
                 .sessions
                 .get_mut(&network)
                 .map(|session| session.finish_connection(end.refusal.is_some(), end.password));
-            self.end_key_tracking(network);
+            self.end_key_tracking(network, cx);
             match after {
                 Some(AfterEnd::PasswordRefused(refusal)) => {
                     self.password_refused(network, refusal, cx);
@@ -5308,12 +5334,17 @@ impl ChatWindow {
                 )?;
             }
             send::Outcome::Join(network, channels) => {
-                self.join_channels(network, &channels, cx)?;
-                self.note_join_switch(network, text, window, cx);
+                let request_id = self.note_join_switch_channels(network, &channels, window, cx);
+                if let Err(error) =
+                    self.join_channels_for_request(network, &channels, request_id, cx)
+                {
+                    self.cancel_join_request(network, request_id, cx);
+                    return Err(error);
+                }
             }
             send::Outcome::Sent(network) => {
                 self.note_join_request(network, text, cx);
-                self.note_join_switch(network, text, window, cx);
+                let _ = self.note_join_switch(network, text, window, cx);
                 self.reply_guess.note(network, [text], Instant::now());
             }
         }

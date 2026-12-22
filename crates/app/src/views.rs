@@ -39,6 +39,9 @@ pub(crate) struct ViewState {
     pub(crate) attention: VecDeque<(ConversationId, u64)>,
     /// The typed joins of each network that wait to select a channel.
     pub(crate) join_switches: HashMap<NetworkId, JoinSwitch>,
+    /// IDs are scoped to a network so a delayed join can cancel only its own
+    /// selection reservation.
+    pub(crate) join_request_ids: HashMap<NetworkId, u64>,
     /// The user is looking at this view. The primary view takes it from
     /// [`crate::events::EventContext::window_active`] instead.
     pub(crate) in_front: bool,
@@ -53,6 +56,7 @@ impl ViewState {
             highlighted: HashSet::new(),
             attention: VecDeque::new(),
             join_switches: HashMap::new(),
+            join_request_ids: HashMap::new(),
             in_front: false,
         }
     }
@@ -164,6 +168,54 @@ impl AppState {
             Some(switch) => state.join_switches.insert(network, switch),
             None => state.join_switches.remove(&network),
         };
+    }
+
+    /// Clears a typed-join reservation only if it is still the request that
+    /// was captured by the delayed operation.
+    pub fn cancel_join_switch(&mut self, network: NetworkId, request_id: u64) {
+        self.cancel_join_switch_in(ViewId::PRIMARY, network, request_id);
+    }
+
+    pub fn cancel_join_switch_in(&mut self, view: ViewId, network: NetworkId, request_id: u64) {
+        let Some(state) = self.views.get_mut(&view) else {
+            return;
+        };
+        if state
+            .join_switches
+            .get(&network)
+            .is_some_and(|switch| switch.request_id == request_id)
+        {
+            state.join_switches.remove(&network);
+        }
+    }
+
+    /// Removes one channel from a delayed typed-join reservation, if it is
+    /// still the request that sent it.
+    pub fn cancel_join_channel(&mut self, network: NetworkId, request_id: u64, channel: &str) {
+        self.cancel_join_channel_in(ViewId::PRIMARY, network, request_id, channel);
+    }
+
+    pub fn cancel_join_channel_in(
+        &mut self,
+        view: ViewId,
+        network: NetworkId,
+        request_id: u64,
+        channel: &str,
+    ) {
+        let folded = self.name_rule(network).fold(channel);
+        let Some(state) = self.views.get_mut(&view) else {
+            return;
+        };
+        let Some(switch) = state.join_switches.get_mut(&network) else {
+            return;
+        };
+        if switch.request_id != request_id {
+            return;
+        }
+        switch.channels.remove(&folded);
+        if switch.channels.is_empty() {
+            state.join_switches.remove(&network);
+        }
     }
 }
 

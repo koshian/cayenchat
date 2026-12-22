@@ -712,6 +712,7 @@
   "key_prompt_rejected": "The key was not accepted. Enter it again.",
   "key_prompt_stale": "The saved key no longer works.",
   "channel_key_save_failed": "Joined {channel}, but the channel key could not be saved: {error}",
+  "channel_key_read_failed": "Could not read saved channel keys; the JOIN was not sent.",
   "channel_key_forget_failed": "Joined {channel}, but the old saved channel key could not be removed: {error}",
   "event_nick_rejected": "The server rejected nickname {nickname} (in use or invalid). Enter another nickname.",
   "event_nick_retry": "Retrying registration as {nickname}.",

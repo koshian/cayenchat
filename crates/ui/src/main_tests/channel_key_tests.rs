@@ -101,14 +101,22 @@ fn local_connection() -> (
     ConnectionConfig,
     mpsc::Receiver<Option<String>>,
 ) {
+    local_connection_with_timeout(std::time::Duration::from_millis(500))
+}
+
+fn local_connection_with_timeout(
+    read_timeout: std::time::Duration,
+) -> (
+    cayenchat_irc_core::Connection,
+    ConnectionConfig,
+    mpsc::Receiver<Option<String>>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (join_tx, join_rx) = mpsc::channel();
     std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_millis(500)))
-            .unwrap();
+        stream.set_read_timeout(Some(read_timeout)).unwrap();
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         loop {
@@ -382,6 +390,189 @@ fn successful_key_writes_for_different_channels_both_update_the_config(cx: &mut 
     );
 }
 
+fn join_beside_a_key_write(cx: &mut TestAppContext, write_first: bool) {
+    let (chat, _store, cx) = open_chat(None, cx);
+    let (connection, config, join_rx) = local_connection();
+    chat.update_in(cx, |chat, window, cx| {
+        let session = chat.sessions.get_mut(&NET).unwrap();
+        let mut config = config;
+        config.channels.clear();
+        session.active_config = Some(config);
+        session.irc = Some(connection);
+        event(chat, registered(), cx);
+        chat.sessions
+            .get_mut(&NET)
+            .unwrap()
+            .key_joins
+            .push(KeyJoin {
+                channel: "#keyed".into(),
+                typed: Some(Secret::new("k")),
+                remember: true,
+                stale: false,
+            });
+        if write_first {
+            chat.key_join_succeeded(NET, "#keyed", cx);
+        }
+        chat.send_text("/join #other", false, window, cx).unwrap();
+        if !write_first {
+            chat.key_join_succeeded(NET, "#keyed", cx);
+        }
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        join_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap(),
+        Some("JOIN #other".into())
+    );
+}
+
+#[gpui::test]
+fn a_join_typed_during_another_channels_key_write_is_sent(cx: &mut TestAppContext) {
+    join_beside_a_key_write(cx, true);
+}
+
+#[gpui::test]
+fn a_join_whose_key_read_meets_another_key_write_is_sent(cx: &mut TestAppContext) {
+    join_beside_a_key_write(cx, false);
+}
+
+#[gpui::test]
+fn a_partial_join_failure_keeps_a_sent_duplicate_reserved(cx: &mut TestAppContext) {
+    let (chat, _store, cx) = open_chat(None, cx);
+    let (connection, config, join_rx) = local_connection();
+    let too_long = format!("#{}", "x".repeat(520));
+    let channels = vec!["#sent".to_owned(), too_long.clone(), "#SENT".to_owned()];
+    chat.update(cx, |chat, cx| {
+        let session = chat.sessions.get_mut(&NET).unwrap();
+        session.active_config = Some(config);
+        session.irc = Some(connection);
+        event(chat, registered(), cx);
+        chat.state.update(cx, |state, _| {
+            state.dispatch(cayenchat_app::Command::ExpectJoins {
+                network: NET,
+                channels: &[("#sent", None), (&too_long, None), ("#SENT", None)],
+            });
+        });
+        let request_id = chat.state.read(cx).join_switch(NET).unwrap().request_id;
+        let session = &chat.sessions[&NET];
+        chat.send_joins(
+            NET,
+            crate::channel_keys::JoinRead {
+                profile: session.profile_id.clone(),
+                generation: session.lifecycle.generation(),
+                revision: session.channel_key_revision,
+                channels: channels
+                    .iter()
+                    .cloned()
+                    .map(|channel| (channel, false))
+                    .collect(),
+                request_id: Some(request_id),
+            },
+            channels
+                .into_iter()
+                .map(|channel| (channel, None))
+                .collect(),
+            cx,
+        );
+        let switch = chat.state.read(cx).join_switch(NET).unwrap();
+        let rule = chat.state.read(cx).name_rule(NET);
+        assert!(switch.channels.iter().any(|name| rule.same(name, "#sent")));
+        assert!(
+            !switch
+                .channels
+                .iter()
+                .any(|name| rule.same(name, &too_long))
+        );
+    });
+    assert_eq!(
+        join_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap(),
+        Some("JOIN #sent".into())
+    );
+}
+
+#[gpui::test]
+fn an_ended_connection_drops_join_reads_waiting_for_key_writes(cx: &mut TestAppContext) {
+    let (chat, _store, cx) = open_chat(None, cx);
+    let (connection, config, _join_rx) = local_connection();
+    chat.update(cx, |chat, cx| {
+        let session = chat.sessions.get_mut(&NET).unwrap();
+        session.active_config = Some(config);
+        session.irc = Some(connection);
+        event(chat, registered(), cx);
+        chat.state.update(cx, |state, _| {
+            state.dispatch(cayenchat_app::Command::ExpectJoins {
+                network: NET,
+                channels: &[("#other", None)],
+            });
+        });
+        let request_id = chat.state.read(cx).join_switch(NET).unwrap().request_id;
+        let session = chat.sessions.get_mut(&NET).unwrap();
+        session.channel_key_writes_pending = 1;
+        let request = crate::channel_keys::JoinRead {
+            profile: session.profile_id.clone(),
+            generation: session.lifecycle.generation(),
+            revision: session.channel_key_revision,
+            channels: vec![("#other".into(), false)],
+            request_id: Some(request_id),
+        };
+        chat.send_joins(NET, request, vec![("#other".into(), None)], cx);
+        assert_eq!(chat.pending_join_reads[&NET].len(), 1);
+        chat.end_key_tracking(NET, cx);
+        assert!(!chat.pending_join_reads.contains_key(&NET));
+        assert!(chat.state.read(cx).join_switch(NET).is_none());
+    });
+}
+
+#[gpui::test]
+fn a_join_rereads_its_key_when_that_channel_changes_during_the_read(cx: &mut TestAppContext) {
+    let (chat, store, cx) = open_chat(None, cx);
+    let (connection, config, join_rx) = local_connection();
+    let (profile, generation, revision) = chat.read_with(cx, |chat, _| {
+        let session = &chat.sessions[&NET];
+        (
+            session.profile_id.clone(),
+            session.lifecycle.generation(),
+            session.channel_key_revision,
+        )
+    });
+    store
+        .set(
+            &SecretKey::channel_key(&profile, "#Secret"),
+            &Secret::new("new-key"),
+        )
+        .unwrap();
+    chat.update(cx, |chat, cx| {
+        chat.saved.servers[0].keyed_channels = Some(vec!["#Secret".into()]);
+        let session = chat.sessions.get_mut(&NET).unwrap();
+        session.active_config = Some(config);
+        session.irc = Some(connection);
+        session.channel_key_revision = revision.wrapping_add(1);
+        event(chat, registered(), cx);
+        chat.send_joins(
+            NET,
+            crate::channel_keys::JoinRead {
+                profile: profile.clone(),
+                generation,
+                revision,
+                channels: vec![("#Secret".into(), true)],
+                request_id: None,
+            },
+            vec![("#Secret".into(), Some(Secret::new("old-key")))],
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        join_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap(),
+        Some("JOIN #Secret new-key".into())
+    );
+}
+
 #[test]
 fn join_targets_match_only_the_same_generation() {
     let mut session = crate::session::ServerSession::new("profile".into());
@@ -406,7 +597,7 @@ fn a_dialog_does_not_survive_the_connection(cx: &mut TestAppContext) {
         event(chat, registered(), cx);
         event(chat, refused("#secret", true), cx);
         assert_eq!(chat.key_prompts.len(), 1);
-        chat.end_key_tracking(NET);
+        chat.end_key_tracking(NET, cx);
         assert!(chat.key_prompts.is_empty());
         assert!(chat.sessions[&NET].key_joins.is_empty());
         // The late answer of the old connection asks for nothing.
@@ -866,6 +1057,7 @@ struct SlowWrites {
     inner: cayenchat_storage::credentials::MemoryBackend,
     gate: std::sync::Mutex<mpsc::Receiver<()>>,
     refuse_delete: std::sync::atomic::AtomicBool,
+    reads: std::sync::atomic::AtomicUsize,
 }
 
 impl cayenchat_storage::credentials::CredentialBackend for SlowWrites {
@@ -878,6 +1070,7 @@ impl cayenchat_storage::credentials::CredentialBackend for SlowWrites {
     }
 
     fn get(&self, key: &SecretKey) -> Result<Option<Secret>, cayenchat_storage::CredentialError> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.get(key)
     }
 
@@ -925,6 +1118,7 @@ fn open_chat_with_worker(
         ),
         gate: std::sync::Mutex::new(gate),
         refuse_delete: Default::default(),
+        reads: Default::default(),
     });
     let (chat, _store, cx) = open_chat(None, cx);
     cx.update(|_, cx| {
@@ -970,6 +1164,96 @@ fn wait_for_key_writes(chat: &gpui::Entity<ChatWindow>, cx: &mut gpui::VisualTes
         std::thread::sleep(std::time::Duration::from_millis(10));
         cx.run_until_parked();
     }
+}
+
+#[gpui::test]
+fn a_join_waits_for_an_in_flight_key_write_without_reloading_repeatedly(cx: &mut TestAppContext) {
+    let (chat, release, backend, cx) = open_chat_with_worker(cx);
+    let profile = chat.read_with(cx, |chat, _| chat.sessions[&NET].profile_id.clone());
+    let target_key = SecretKey::channel_key(&profile, "#Secret");
+    backend
+        .inner
+        .set(&target_key, &Secret::new("target-key"))
+        .unwrap();
+    let (connection, config, join_rx) =
+        local_connection_with_timeout(std::time::Duration::from_secs(5));
+    chat.update(cx, |chat, cx| {
+        chat.saved.servers[0].keyed_channels = Some(Vec::new());
+        let session = chat.sessions.get_mut(&NET).unwrap();
+        let mut config = config;
+        config.channels.clear();
+        session.active_config = Some(config);
+        session.irc = Some(connection);
+        event(chat, registered(), cx);
+        chat.saved.servers[0].keyed_channels = Some(vec!["#Secret".into()]);
+        chat.sessions
+            .get_mut(&NET)
+            .unwrap()
+            .key_joins
+            .push(KeyJoin {
+                channel: "#keyed".into(),
+                typed: Some(Secret::new("other-key")),
+                remember: true,
+                stale: false,
+            });
+        chat.key_join_succeeded(NET, "#keyed", cx);
+        chat.join_channels(NET, &["#Secret".into()], cx).unwrap();
+    });
+    release.send(()).unwrap();
+    wait_for_key_writes(&chat, cx);
+    let started = std::time::Instant::now();
+    let received = loop {
+        cx.run_until_parked();
+        match join_rx.try_recv() {
+            Ok(received) => break received,
+            Err(mpsc::TryRecvError::Disconnected) => break None,
+            Err(mpsc::TryRecvError::Empty) => {
+                assert!(started.elapsed().as_secs() < 2, "the JOIN was sent");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    };
+    let target_reads = backend.reads.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        received,
+        Some("JOIN #Secret target-key".into()),
+        "reads={target_reads}"
+    );
+    assert_eq!(target_reads, 2, "one initial read and one final-state read");
+}
+
+#[gpui::test]
+fn a_stopped_store_reports_the_join_failure_and_cancels_its_selection(cx: &mut TestAppContext) {
+    let (chat, _store, cx) = open_chat(None, cx);
+    let (connection, config, join_rx) =
+        local_connection_with_timeout(std::time::Duration::from_secs(5));
+    chat.update(cx, |chat, cx| {
+        let session = chat.sessions.get_mut(&NET).unwrap();
+        let mut config = config;
+        config.channels.clear();
+        session.active_config = Some(config);
+        session.irc = Some(connection);
+        event(chat, registered(), cx);
+    });
+    cx.update(|_, cx| crate::secrets::install_stopped_worker(cx));
+    chat.update_in(cx, |chat, window, cx| {
+        chat.send_text("/join #other", false, window, cx).unwrap();
+    });
+    cx.run_until_parked();
+    chat.update(cx, |chat, cx| {
+        let error = chat.i18n.text(Key::ChannelKeyReadFailed);
+        assert!(chat.notices.all().iter().any(|notice| {
+            notice.detail.contains(&error) && !notice.detail.contains("target-key")
+        }));
+        assert!(chat.state.read(cx).join_switch(NET).is_none());
+        let before = chat.state.read(cx).selection();
+        event(chat, joined("#other"), cx);
+        assert_eq!(chat.state.read(cx).selection(), before);
+    });
+    assert!(matches!(
+        join_rx.recv_timeout(std::time::Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
 }
 
 fn secret_key(chat: &gpui::Entity<ChatWindow>, cx: &mut gpui::VisualTestContext) -> SecretKey {
@@ -1098,6 +1382,7 @@ fn a_move_asked_for_during_a_key_save_takes_the_key_along(cx: &mut TestAppContex
         ),
         gate: std::sync::Mutex::new(gate),
         refuse_delete: Default::default(),
+        reads: Default::default(),
     });
     let mut settings = crate::settings_with_channels("#Secret");
     settings.servers[0].keyed_channels = Some(Vec::new());
