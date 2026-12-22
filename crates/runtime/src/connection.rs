@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! GPUI-free IRC connection configuration and credential reads.
 
+use crate::{Session, session::Refusal};
 use std::collections::BTreeMap;
 
 use cayenchat_irc_core::{
@@ -408,22 +409,169 @@ pub fn ircv3_options(preferences: cayenchat_storage::Ircv3Preferences) -> Ircv3O
     }
 }
 
+/// One rule for startup and reconnect. Never retrieve a refused secret.
+fn credential_keys(
+    profile: &ServerProfile,
+    refused: Option<Refusal>,
+) -> (Option<SecretKey>, Option<SecretKey>) {
+    let server =
+        profile.server_password_saved() && !matches!(refused, Some(Refusal::Server { .. }));
+    let sasl =
+        profile.sasl_enabled && profile.sasl_secret_saved() && refused != Some(Refusal::Sasl);
+    (
+        server.then(|| profile.server_password_key()),
+        sasl.then(|| profile.sasl_secret_key()),
+    )
+}
+
+/// A reconnect keeps its original destination and authentication policy.
+/// The store job runs on the host's credential worker, without a session borrow.
+pub struct ReconnectRead {
+    attempt: u64,
+    generation: u64,
+    profile_id: String,
+    profile: Option<ServerProfile>,
+    config: ConnectionConfig,
+    refused: Option<Refusal>,
+}
+
+pub struct ReconnectSecrets {
+    server: Option<Result<Option<Secret>, CredentialError>>,
+    sasl: Option<Result<Option<Secret>, CredentialError>>,
+    keys: StoredKeys,
+}
+
+pub struct ReconnectCredentials {
+    pub config: ConnectionConfig,
+    pub missing: MissingCredentials,
+    pub server_found: Option<bool>,
+    pub sasl_found: Option<bool>,
+    pub errors: Vec<CredentialError>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadError {
+    Stale,
+    SettingsChanged,
+    Stopped,
+}
+
+impl ReconnectRead {
+    pub fn begin(
+        session: &mut Session,
+        profile: Option<&ServerProfile>,
+        mut config: ConnectionConfig,
+        refused: Option<Refusal>,
+    ) -> Result<Self, ReadError> {
+        let attempt = session.lifecycle.new_attempt();
+        if let Some(rejection) = refused {
+            let (server, sasl) = std::mem::take(&mut session.sent_secrets);
+            config.forget_secrets();
+            match rejection {
+                Refusal::Server { .. } => fill_secrets(&mut config, None, sasl.as_ref(), false),
+                Refusal::Sasl => fill_secrets(&mut config, server.as_ref(), None, false),
+            };
+        }
+        if profile.is_some_and(|p| p.id != session.profile_id || !matches_profile(p, &config)) {
+            return Err(ReadError::SettingsChanged);
+        }
+        // Sleep holds an attempt that could connect without a dialog.
+        if refused.is_none() {
+            session.lifecycle.connect_after_read();
+        }
+        Ok(Self {
+            attempt,
+            generation: session.lifecycle.generation(),
+            profile_id: session.profile_id.clone(),
+            profile: profile.cloned(),
+            config,
+            refused,
+        })
+    }
+
+    pub fn job(&self) -> impl FnOnce(&CredentialStore) -> ReconnectSecrets + use<> {
+        let profile = self.profile.clone();
+        let refused = self.refused;
+        move |store| {
+            let p = profile.as_ref();
+            let (server, sasl) = p.map(|p| credential_keys(p, refused)).unwrap_or_default();
+            ReconnectSecrets {
+                server: server.map(|key| store.get(&key)),
+                sasl: sasl.map(|key| store.get(&key)),
+                keys: p.map(|p| stored_channel_keys(p, store)).unwrap_or_default(),
+            }
+        }
+    }
+
+    /// Never apply an old result or its saved marks to a replacement attempt.
+    pub fn finish(
+        mut self,
+        session: &mut Session,
+        current: Option<&ServerProfile>,
+        result: Option<ReconnectSecrets>,
+    ) -> Result<ReconnectCredentials, ReadError> {
+        if self.profile_id != session.profile_id
+            || self.generation != session.lifecycle.generation()
+            || !session.lifecycle.attempt_wanted(self.attempt)
+        {
+            return Err(ReadError::Stale);
+        }
+        session.lifecycle.read_done();
+        if current.map(|p| credential_keys(p, self.refused))
+            != self
+                .profile
+                .as_ref()
+                .map(|p| credential_keys(p, self.refused))
+            || current.is_some_and(|p| p.id != self.profile_id || !matches_profile(p, &self.config))
+        {
+            return Err(ReadError::SettingsChanged);
+        }
+        let mut read = result.ok_or(ReadError::Stopped)?;
+        // Reconnect can recover a key missing from the last read. Only a
+        // complete refresh may remove a key from the running configuration.
+        read.keys.complete = false;
+        update_keys_if_valid(&mut self.config, read.keys);
+        let server_refused = matches!(self.refused, Some(Refusal::Server { .. }));
+        let mut errors = Vec::new();
+        let mut unpack = |read: Option<Result<Option<Secret>, _>>| match read {
+            Some(Ok(secret)) => (Some(secret.is_some()), secret),
+            Some(Err(error)) => {
+                errors.push(error);
+                (None, None)
+            }
+            None => (None, None),
+        };
+        let (server_found, server) = unpack(read.server);
+        let (sasl_found, sasl) = unpack(read.sasl);
+        let sasl = sasl.filter(|s| {
+            !uses_sasl_key(&self.config) || cayenchat_irc_core::sasl_key_is_valid(s.expose())
+        });
+        let missing = fill_secrets(
+            &mut self.config,
+            server.as_ref(),
+            sasl.as_ref(),
+            server_refused || session.server_password_used,
+        );
+        Ok(ReconnectCredentials {
+            config: self.config,
+            missing,
+            server_found,
+            sasl_found,
+            errors,
+        })
+    }
+}
+
 /// Reads only credentials whose saved marks are set. Invalid SASL keys are
 /// treated as missing and never returned to the connection builder.
 pub fn saved_connection_secrets(
     profile: &ServerProfile,
     store: &CredentialStore,
 ) -> Result<(Option<Secret>, Option<Secret>), CredentialError> {
-    let server = if profile.server_password_saved() {
-        store.get(&profile.server_password_key())?
-    } else {
-        None
-    };
-    let sasl = if profile.sasl_enabled && profile.sasl_secret_saved() {
-        store.get(&profile.sasl_secret_key())?
-    } else {
-        None
-    };
+    let (server, sasl) = credential_keys(profile, None);
+    let load = |key| store.get(&key);
+    let server = server.map(load).transpose()?.flatten();
+    let sasl = sasl.map(load).transpose()?.flatten();
     let sasl = sasl.filter(|secret| {
         !profile.sasl_mechanism.uses_key() || cayenchat_irc_core::sasl_key_is_valid(secret.expose())
     });
@@ -457,6 +605,78 @@ pub fn prepare_saved_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_ignores_a_replaced_attempt_and_a_changed_destination() {
+        let mut profile = ServerProfile {
+            host: "irc.example".into(),
+            username: "me".into(),
+            server_saved: true,
+            ..Default::default()
+        };
+        let config = connection_config(&profile, None).unwrap();
+        let mut session = Session::new(profile.id.clone());
+        let old = ReconnectRead::begin(&mut session, Some(&profile), config.clone(), None).unwrap();
+        let current = ReconnectRead::begin(&mut session, Some(&profile), config, None).unwrap();
+        let read = || {
+            Some(ReconnectSecrets {
+                server: Some(Ok(Some(Secret::new("test-value")))),
+                sasl: None,
+                keys: StoredKeys::default(),
+            })
+        };
+        assert!(matches!(
+            old.finish(&mut session, Some(&profile), read()),
+            Err(ReadError::Stale)
+        ));
+        profile.host = "elsewhere.example".into();
+        assert!(matches!(
+            current.finish(&mut session, Some(&profile), read()),
+            Err(ReadError::SettingsChanged)
+        ));
+        assert_eq!(
+            session.prepare_for_sleep(),
+            cayenchat_app::lifecycle::Sleep::NoConnection
+        );
+    }
+
+    #[test]
+    fn rejection_discards_only_the_refused_password_and_skips_its_saved_mark() {
+        use cayenchat_storage::{CredentialBackendKind, credentials::MemoryBackend};
+        let profile = ServerProfile {
+            host: "irc.example".into(),
+            username: "me".into(),
+            sasl_enabled: true,
+            sasl_username: "account".into(),
+            server_saved: true,
+            ..Default::default()
+        };
+        let store = CredentialStore::with_backend(std::sync::Arc::new(MemoryBackend::new(
+            CredentialBackendKind::System,
+        )));
+        store
+            .set(&profile.server_password_key(), &Secret::new("rejected"))
+            .unwrap();
+        let mut session = Session::new(profile.id.clone());
+        session.sent_secrets = (None, Some(Secret::new("unsaved")));
+        let request = ReconnectRead::begin(
+            &mut session,
+            Some(&profile),
+            connection_config(&profile, None).unwrap(),
+            Some(Refusal::Server { sent: true }),
+        )
+        .unwrap();
+        let result = request.job()(&store);
+        assert!(result.server.is_none());
+        let ready = request
+            .finish(&mut session, Some(&profile), Some(result))
+            .unwrap();
+        assert!(ready.missing.server && !ready.missing.sasl);
+        assert!(ready.server_found.is_none() && ready.sasl_found.is_none());
+        assert!(ready.config.server_password.is_none());
+        assert!(ready.config.sasl.is_some_and(|s| s.password == "unsaved"));
+        assert!(session.sent_secrets.1.is_none());
+    }
 
     #[test]
     fn old_secrets_require_the_same_destination_policy_and_sasl_identity() {

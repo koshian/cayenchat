@@ -75,12 +75,7 @@ pub struct KeyPrompt {
     focus_pending: bool,
 }
 
-/// Gives `config` the saved keys read for it (`read_stored_keys`). A saved
-/// key the connection cannot send just means no key: the 475 then asks for
-/// it.
-pub fn use_keys(config: &mut ConnectionConfig, keys: BTreeMap<String, String>) {
-    cayenchat_runtime::connection::use_saved_channel_keys(config, keys);
-}
+pub(crate) use cayenchat_runtime::connection::stored_channel_keys;
 
 /// The saved keys of the auto-join channels `profile` notes as keyed, read on
 /// the store thread. The store is not touched when no channel is noted (#643).
@@ -134,12 +129,6 @@ pub fn keyed_channel_added(before: &[String], profile: &ServerProfile) -> bool {
         .channels_to_read_keys_for()
         .iter()
         .any(|channel| !before.iter().any(|name| name.eq_ignore_ascii_case(channel)))
-}
-
-/// The saved keys of the channels `profile` notes as keyed. The store is not
-/// touched when there are none (#643).
-pub(crate) fn stored_channel_keys(profile: &ServerProfile, store: &CredentialStore) -> StoredKeys {
-    cayenchat_runtime::connection::stored_channel_keys(profile, store)
 }
 
 /// The saved key of each channel flagged as noted; the store is not read for
