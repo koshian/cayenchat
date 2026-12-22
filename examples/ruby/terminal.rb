@@ -22,6 +22,8 @@ class Terminal
       draw
       loop do
         input = IO.select([STDIN], nil, nil, 0)
+        # A draft stays with its conversation when a JOIN is confirmed.
+        C.cc_hold_selection(@h) unless @draft.empty?
         status = C.check(@h, C.cc_poll(@h, input ? 0 : 40))
         @note = C.cc_result(@h) if status == 2 && !@overflow
         changed = status.positive?

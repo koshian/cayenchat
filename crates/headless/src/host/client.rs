@@ -137,6 +137,16 @@ impl Client {
         self.refresh()
     }
 
+    /// Keep the current selection when a pending JOIN is confirmed. The
+    /// editor calls this while it holds a draft, which belongs here.
+    pub fn hold_selection(&mut self) {
+        for &network in self.host.sessions.keys() {
+            self.host
+                .state
+                .set_join_switch_in(ViewId::PRIMARY, network, None);
+        }
+    }
+
     pub fn recall(&mut self, previous: bool, draft: &str) -> Option<String> {
         let scope = match self.host.state.selection() {
             Selection::Channel(id) => u64::from(id.0),

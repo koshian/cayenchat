@@ -128,6 +128,11 @@ extern "C" fn cc_next_unread(h: &mut Handle) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn cc_hold_selection(h: &mut Handle) {
+    h.client.hold_selection();
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn cc_submit(h: &mut Handle, line: *const c_char, paste_to: u32) -> i32 {
     if line.is_null() {
         return h.result(Err("Missing line".into()));

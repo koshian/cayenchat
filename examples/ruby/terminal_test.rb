@@ -58,6 +58,28 @@ Timeout.timeout(25) do
         peer.write(":irc 417 me :Do not repeat this reason\r\n")
         feedback = screen_until(out, "The server reported a command error.")
         raise "server text in status" if feedback.include?("Do not repeat this reason")
+        # A JOIN confirmed during editing leaves the draft where it began.
+        peer.write(":NickServ!s@host PRIVMSG me :identify now\r\n")
+        screen_until(out, "Test/NickServ")
+        input.write("\t")
+        screen_until(out, "[Test/NickServ")
+        input.write("/join #public\r")
+        raise "missing JOIN" unless peer.each_line.find { |line| line.start_with?("JOIN #public") }
+        # Every NickServ draft is hidden: wait for a frame drawn after the
+        # command left the editor before looking for the next draft.
+        peer.write(":NickServ!s@host PRIVMSG me :command sent\r\n")
+        screen_until(out, "command sent")
+        input.write("IDENTIFY dummy-example")
+        screen_until(out, "> [hidden]")
+        peer.write(":me!me@host JOIN #public\r\n")
+        joined = screen_until(out, "Test/#public")
+        raise "secret shown" if joined.include?("dummy-example".b)
+        input.write("\r")
+        secret = peer.each_line.find { |line| line.start_with?("PRIVMSG ") }
+        raise "draft moved: #{secret.inspect}" unless secret&.chomp == "PRIVMSG NickServ :IDENTIFY dummy-example"
+        input.write("\u0010")
+        screen_until(out, "> /join #public")
+        input.write("\u0015")
         input.write("\u0004")
         raise "missing QUIT" unless peer.each_line.any? { |line| line.start_with?("QUIT") }
         _, status = Process.wait2(pid)

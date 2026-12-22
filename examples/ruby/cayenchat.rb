@@ -15,6 +15,7 @@ module CayenChat
   attach_function :cc_result, [:pointer], :string
   attach_function :cc_select, [:pointer, :uint32], :int
   attach_function :cc_next_unread, [:pointer], :int
+  attach_function :cc_hold_selection, [:pointer], :void
   attach_function :cc_submit, [:pointer, :string, :uint32], :int
   attach_function :cc_recall, [:pointer, :bool, :string], :int
   attach_function :cc_selected, [:pointer], :uint32
