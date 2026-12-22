@@ -9,7 +9,8 @@ use cayenchat_irc_core::{
     SaslCredentials,
 };
 use cayenchat_storage::{
-    CredentialError, CredentialStore, SaslMechanism, Secret, SecretKey, ServerProfile,
+    CredentialBackendKind, CredentialError, CredentialStore, SaslMechanism, Secret, SecretKey,
+    ServerProfile, credentials::CredentialBackend,
 };
 
 /// Saved channel keys for a profile's marked auto-join channels.
@@ -422,6 +423,56 @@ fn credential_keys(
         server.then(|| profile.server_password_key()),
         sasl.then(|| profile.sasl_secret_key()),
     )
+}
+
+/// A read-only copy of what connections with `profiles` would read from
+/// `store` now, for a host whose settings stay as they are. The store names
+/// its entries by profile ID alone, so a later read could return what another
+/// program saved for a new destination. Failed reads stay failed in the copy.
+pub fn credential_snapshot<'a>(
+    profiles: impl IntoIterator<Item = &'a ServerProfile>,
+    store: &CredentialStore,
+) -> CredentialStore {
+    let entries = profiles
+        .into_iter()
+        .flat_map(|profile| {
+            let (server, sasl) = credential_keys(profile, None);
+            let channels = profile.channels_to_read_keys_for().into_iter();
+            server
+                .into_iter()
+                .chain(sasl)
+                .chain(channels.map(|name| SecretKey::channel_key(&profile.id, &name)))
+        })
+        .map(|key| (key.name(), store.get(&key)))
+        .collect();
+    CredentialStore::with_backend(std::sync::Arc::new(Snapshot {
+        kind: store.kind(),
+        entries,
+    }))
+}
+
+struct Snapshot {
+    kind: CredentialBackendKind,
+    entries: BTreeMap<String, Result<Option<Secret>, CredentialError>>,
+}
+
+impl CredentialBackend for Snapshot {
+    fn kind(&self) -> CredentialBackendKind {
+        self.kind
+    }
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+        self.entries.get(&key.name()).cloned().unwrap_or(Ok(None))
+    }
+    fn set(&self, _: &SecretKey, _: &Secret) -> Result<(), CredentialError> {
+        Err(read_only())
+    }
+    fn delete(&self, _: &SecretKey) -> Result<(), CredentialError> {
+        Err(read_only())
+    }
+}
+
+fn read_only() -> CredentialError {
+    CredentialError::Access("the copy is read-only".into())
 }
 
 /// A reconnect keeps its original destination and authentication policy.

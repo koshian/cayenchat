@@ -871,7 +871,6 @@ impl ChatWindow {
     }
 }
 
-/// The store keys and values to write for the checked boxes.
 #[cfg(test)]
 mod tests {
     use super::{Missing, apply_secrets, matches_profile, note_found, rebuild_config};

@@ -399,6 +399,17 @@ impl Session {
         state.append_diagnostic_message(network, stage_line(elapsed, &text));
     }
 
+    /// Stop a live worker or cancel a pending attempt. Keep the worker
+    /// attached until its final events (including our QUIT) are delivered.
+    pub fn disconnect(&mut self) -> Result<lifecycle::Stop, String> {
+        self.sent_secrets = (None, None);
+        let stop = self.lifecycle.disconnect(self.irc.is_some());
+        if let Some(irc) = &self.irc {
+            irc.disconnect()?;
+        }
+        Ok(stop)
+    }
+
     /// Whether this profile has an active connection or a prior attempt.
     pub fn used(&self) -> bool {
         self.irc.is_some() || self.active_config.is_some()

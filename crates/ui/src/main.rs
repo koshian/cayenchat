@@ -2537,22 +2537,19 @@ impl ChatWindow {
         let Some(session) = self.sessions.get_mut(&network) else {
             return false;
         };
-        let mut requested = true;
-        session.sent_secrets = (None, None);
-        match session.lifecycle.disconnect(session.irc.is_some()) {
-            Stop::Disconnect => {
-                if let Some(Err(error)) = session.irc.as_ref().map(Connection::disconnect) {
-                    requested = false;
-                    self.raise_error(Some(network), error, notices::Origin::User, cx);
-                }
+        let result = session.disconnect();
+        let requested = result.is_ok();
+        match result {
+            Err(error) => {
+                self.raise_error(Some(network), error, notices::Origin::User, cx);
             }
-            Stop::RetryCancelled => {
+            Ok(Stop::RetryCancelled) => {
                 let message = self.i18n.text(Key::EventRetryCancelled);
                 self.state
                     .as_mut(cx)
                     .append_server_message(network, message);
             }
-            Stop::Nothing => {}
+            Ok(Stop::Disconnect | Stop::Nothing) => {}
         }
         cx.notify();
         requested
