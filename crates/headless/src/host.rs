@@ -32,7 +32,7 @@ use tokio::sync::mpsc;
 mod client;
 pub use client::Client;
 mod connect;
-pub use connect::{Failure, PasswordRequest};
+pub use connect::{ChannelKeyRequest, Failure, NicknameRequest, PasswordRequest};
 #[cfg(feature = "daemon")]
 mod daemon;
 #[cfg(feature = "daemon")]
@@ -363,6 +363,9 @@ impl Host {
         let Some(end) = summary.end() else {
             return;
         };
+        if let Some(client) = &mut self.interactive {
+            client.clear_inputs(network);
+        }
         let after = end.finish(&mut self.state, network, self.sessions.get_mut(&network));
         match after {
             Some(AfterEnd::Retry(retry)) => self.run_lifecycle(network, retry),
@@ -383,6 +386,21 @@ impl Host {
     fn handle_event(&mut self, network: NetworkId, event: Event) {
         let translated = match event {
             Event::Connection(event) => {
+                if let Some(client) = &mut self.interactive
+                    && let Some(session) = self.sessions.get_mut(&network)
+                    && !session.lifecycle.manual_disconnect()
+                {
+                    match &event {
+                        ConnectionEvent::Registered { .. } => {
+                            client.clear_inputs(network);
+                            session.track_auto_joins();
+                        }
+                        ConnectionEvent::NicknameRejected { nickname } => {
+                            client.ask_nickname(network, nickname);
+                        }
+                        _ => {}
+                    }
+                }
                 if let ConnectionEvent::Registered { nickname } = &event {
                     self.report_server(network, &format!("connected as {nickname}"));
                 }
@@ -410,16 +428,35 @@ impl Host {
                 }
             }
             Event::Channel(event) => {
+                if let cayenchat_irc_core::ChannelEvent::Joined { channel } = &event
+                    && let Some(client) = &mut self.interactive
+                    && let Some(session) = self.sessions.get_mut(&network)
+                {
+                    let rule = self.state.name_rule(network);
+                    session.take_key_join(rule, channel);
+                    client.clear_key(network, channel, rule);
+                }
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.observe_channel_event(&event, self.state.name_rule(network));
                 }
                 events::translate_channel_event(event, &Words(self))
             }
-            Event::Roster(event) => Some(events::translate_roster_event(event, |channel, _| {
-                self.report_server(network, &format!("could not join {channel}"));
-                self.failure(network, Failure::Join);
-                false
-            })),
+            Event::Roster(event) => {
+                Some(events::translate_roster_event(event, |channel, bad_key| {
+                    self.report_server(network, &format!("could not join {channel}"));
+                    self.failure(network, Failure::Join);
+                    if let Some(client) = &mut self.interactive
+                        && let Some(session) = self.sessions.get_mut(&network)
+                        && !session.lifecycle.manual_disconnect()
+                    {
+                        let rule = self.state.name_rule(network);
+                        if let Some(join) = session.refused_key_join(rule, channel, bad_key) {
+                            return client.ask_key(network, join.channel, rule);
+                        }
+                    }
+                    false
+                }))
+            }
             Event::Message(event) => Some(events::translate_message_event(
                 network,
                 event,
