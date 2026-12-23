@@ -201,6 +201,9 @@ pub enum CredentialError {
     Io(String),
     /// Stored data is not in the expected format.
     Format(String),
+    /// The saved settings no longer send this entry where the secret was
+    /// typed for, so it was not stored (#1874).
+    DestinationChanged,
 }
 
 impl fmt::Display for CredentialError {
@@ -210,6 +213,7 @@ impl fmt::Display for CredentialError {
             Self::Access(detail) => write!(f, "Credential storage refused access: {detail}"),
             Self::Io(detail) => write!(f, "Could not access the credential file: {detail}"),
             Self::Format(detail) => write!(f, "Stored credentials are unreadable: {detail}"),
+            Self::DestinationChanged => f.write_str("The server settings were changed elsewhere"),
         }
     }
 }
@@ -228,6 +232,12 @@ pub trait CredentialBackend: Send + Sync {
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError>;
     /// Removes the secret; a missing secret is not an error.
     fn delete(&self, key: &SecretKey) -> Result<(), CredentialError>;
+    /// The lock file [`CredentialStore`] holds around each write and delete,
+    /// and across the steps of [`CredentialStore::set_if`]. `None` when no
+    /// other program shares this backend.
+    fn write_lock_file(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// The application's credential store.
@@ -298,15 +308,69 @@ impl CredentialStore {
 
     /// Stores `value`, or deletes the secret when `value` is empty.
     pub fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
+        let _writes = self.lock_writes()?;
+        self.put(key, value)
+    }
+
+    pub fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
+        let _writes = self.lock_writes()?;
+        self.counted(self.backend.delete(key))
+    }
+
+    /// Deletes the secret only if `wanted` holds, asked under the lock of
+    /// [`Self::set_if`].
+    pub fn delete_if(
+        &self,
+        key: &SecretKey,
+        wanted: impl Fn() -> bool,
+    ) -> Result<(), CredentialError> {
+        let _writes = self.lock_writes()?;
+        if !wanted() {
+            return self.refused();
+        }
+        self.counted(self.backend.delete(key))
+    }
+
+    /// Stores `value` only if `wanted` holds, asked before and again after
+    /// the write (which can wait for the user to unlock the store); an entry
+    /// no longer wanted is deleted. No other write or delete through a
+    /// `CredentialStore`, of this program or another, comes between these
+    /// steps, so the delete cannot remove a later writer's secret.
+    pub fn set_if(
+        &self,
+        key: &SecretKey,
+        value: &Secret,
+        wanted: impl Fn() -> bool,
+    ) -> Result<(), CredentialError> {
+        let _writes = self.lock_writes()?;
+        if !wanted() {
+            return self.refused();
+        }
+        self.put(key, value)?;
+        if !wanted() {
+            self.counted(self.backend.delete(key))?;
+            return self.refused();
+        }
+        Ok(())
+    }
+
+    /// A write or delete turned away by its condition is a failed write too
+    /// ([`Self::write_failures`]).
+    fn refused(&self) -> Result<(), CredentialError> {
+        self.counted(Err(CredentialError::DestinationChanged))
+    }
+
+    fn lock_writes(&self) -> Result<ProgramsLock, CredentialError> {
+        ProgramsLock::take(self.backend.write_lock_file().as_deref())
+            .inspect_err(|_| _ = self.write_failures.fetch_add(1, Ordering::SeqCst))
+    }
+
+    fn put(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
         self.counted(if value.is_empty() {
             self.backend.delete(key)
         } else {
             self.backend.set(key, value)
         })
-    }
-
-    pub fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
-        self.counted(self.backend.delete(key))
     }
 }
 
@@ -460,14 +524,21 @@ impl SystemBackend {
         SHARED
             .get_or_init(|| {
                 let entries: Arc<dyn EntryStore> = Arc::new(KeyringEntries);
+                let lock = local_credentials_path()
+                    .ok()
+                    .map(|path| lock_file_beside(&path));
                 if cfg!(target_os = "macos") {
                     let vault = VaultBackend::new(entries);
-                    Arc::new(match local_credentials_path() {
-                        Ok(path) => vault.with_lock_file(lock_file_beside(&path)),
-                        Err(_) => vault,
+                    Arc::new(match lock {
+                        Some(lock) => vault.with_lock_file(lock),
+                        None => vault,
                     })
                 } else {
-                    Arc::new(EntryBackend::new(entries))
+                    let own = EntryBackend::new(entries);
+                    Arc::new(match lock {
+                        Some(lock) => own.with_lock_file(lock),
+                        None => own,
+                    })
                 }
             })
             .clone()
@@ -507,6 +578,8 @@ fn map_keyring_error(error: keyring::Error) -> CredentialError {
 pub struct EntryBackend {
     entries: Arc<dyn EntryStore>,
     cache: Mutex<BTreeMap<String, Option<String>>>,
+    /// See [`VaultBackend::with_lock_file`].
+    lock_path: Option<PathBuf>,
 }
 
 impl EntryBackend {
@@ -514,7 +587,14 @@ impl EntryBackend {
         Self {
             entries,
             cache: Mutex::new(BTreeMap::new()),
+            lock_path: None,
         }
+    }
+
+    /// Writes through a [`CredentialStore`] take a lock file beside `path`.
+    pub fn with_lock_file(mut self, path: PathBuf) -> Self {
+        self.lock_path = Some(path);
+        self
     }
 }
 
@@ -555,6 +635,10 @@ impl CredentialBackend for EntryBackend {
         self.entries.remove(&name)?;
         cache.insert(name, None);
         Ok(())
+    }
+
+    fn write_lock_file(&self) -> Option<PathBuf> {
+        self.lock_path.as_deref().map(write_lock_beside)
     }
 }
 
@@ -605,6 +689,13 @@ impl ProgramsLock {
 /// The lock file beside a credential file.
 fn lock_file_beside(path: &Path) -> PathBuf {
     path.with_extension("lock")
+}
+
+/// The lock file of [`CredentialBackend::write_lock_file`]. It is not the
+/// [`lock_file_beside`] one, which a backend takes inside each call while
+/// the store already holds this one.
+fn write_lock_beside(path: &Path) -> PathBuf {
+    path.with_extension("write.lock")
 }
 
 #[derive(Default)]
@@ -743,6 +834,10 @@ impl CredentialBackend for VaultBackend {
             self.entries.remove(&name)?;
         }
         Ok(())
+    }
+
+    fn write_lock_file(&self) -> Option<PathBuf> {
+        self.lock_path.as_deref().map(write_lock_beside)
     }
 }
 
@@ -896,6 +991,10 @@ impl CredentialBackend for LocalFileBackend {
             self.write(secrets)?;
         }
         Ok(())
+    }
+
+    fn write_lock_file(&self) -> Option<PathBuf> {
+        (!self.path.as_os_str().is_empty()).then(|| write_lock_beside(&self.path))
     }
 }
 
@@ -1213,13 +1312,20 @@ mod tests {
         store.delete(&key).unwrap();
         assert!(store.get(&key).unwrap().is_none());
         assert!(!fs::read_to_string(&path).unwrap().contains("local-secret"));
-        // No temporary files are left behind: the file and its lock file.
+        // No temporary files are left behind: the file and its lock files.
         let mut names: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
         names.sort();
-        assert_eq!(names, ["credentials.json", "credentials.lock"]);
+        assert_eq!(
+            names,
+            [
+                "credentials.json",
+                "credentials.lock",
+                "credentials.write.lock"
+            ]
+        );
     }
 
     #[test]

@@ -110,8 +110,8 @@ ABI can change with the source. Build both from the same revision.
 - `cc_poll` pumps the host for at most the supplied wait in milliseconds
   (capped at 1,000) before processing a bounded batch. It returns 1 for an
   update, 2 for an update with an asynchronous error in `cc_result`,
-  and 0 for a timeout. Continue polling during editing. Shared data
-  comes from a bounded stream subscription for the selected conversation.
+  and 0 for a timeout. Continue polling during editing. The binding reads
+  the in-process host's chat state directly after each batch.
 - `cc_conversation(index)` and `cc_selected` return an ID or 0. IDs last
   for this instance. `cc_name` and `cc_network` take an ID. `cc_flags` bits
   1, 2 and 4 are unread, highlighted and active. Selection and unread marks
@@ -121,10 +121,11 @@ ABI can change with the source. Build both from the same revision.
   handle pending input before polling.
 - `cc_member(index)`, `cc_line_count` and `cc_line(index, sender)` read the
   selection, with zero-based indexes. Read the sender with true and the
-  body with false. Read each frame before the next poll or selection change.
+  body with false. Lines are the latest 100 in chronological order, even
+  during live updates. Read each frame before the next poll or selection change.
 - `cc_submit(handle, line, paste_to)` takes a single line up to 8,192 bytes.
   Use 0 for typed input, the captured conversation ID for a confirmed paste.
-  Success means accepted locally. Wait for the stream to show the message.
+  Success means accepted locally. Keep polling for the message.
   `cc_result` holds any local reply. `cc_sensitive` checks for sensitive input.
   `cc_recall(handle, older, draft)` returns 1 with a replacement in
   `cc_result`, or 0 to leave the draft unchanged.

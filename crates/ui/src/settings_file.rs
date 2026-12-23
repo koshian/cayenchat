@@ -1279,6 +1279,40 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_stale_window_does_not_overwrite_the_password_of_a_moved_server(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let profile = settings.selected_profile().unwrap();
+        let (id, key) = (profile.id.clone(), profile.server_password_key());
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let store = cx.update(|_, cx| secrets::store(cx));
+
+        // Another client moves the server and saves the new one's password.
+        let mut theirs = settings.clone();
+        let moved = theirs.profile_mut(&id).unwrap();
+        moved.host = "b.example".into();
+        moved.set_server_password_saved(true);
+        super::save(&theirs).unwrap();
+        store.set(&key, &Secret::new("for-b")).unwrap();
+
+        form.update_in(cx, |form, window, cx| {
+            form.settings
+                .server_password
+                .update(cx, |field, cx| field.set_text("for-a", cx));
+            form.save_credential(Credential::Server, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "for-b");
+        form.update(cx, |form, _| {
+            let refused = form.i18n.text(Key::CredentialDestinationChanged);
+            assert!(form.feedback.as_ref().unwrap().contains(&refused));
+        });
+        // Nothing of the old server is written back either.
+        assert_eq!(super::load().unwrap().unwrap(), theirs);
+        drop(file);
+    }
+
+    #[gpui::test]
     fn the_window_stays_on_its_server_while_the_store_is_written(cx: &mut TestAppContext) {
         let mut settings = connectable("#a");
         let a_id = settings.selected_server.clone();
