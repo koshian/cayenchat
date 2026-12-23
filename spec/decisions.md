@@ -1903,12 +1903,14 @@ D021 that stored typed passwords with Save of the server.
   connection changed meanwhile. An import clears the notes (and the upload token note, #970), as the passwords
   do not travel. A note can differ from the store (a store emptied
   elsewhere); Connect then asks for the password. A correction made by a
-  read (a connection's or a channel-key read) changes only the chat window's
-  copy of the settings and marks the profile pending; the file is not written
-  on a read. Recording a write to the store (a password saved in the dialog, a
+  read changes only the chat window's copy of the settings; the file is not
+  written on a read. A channel-key read also marks the profile pending. A
+  connection's password read does not (#1912): another client sharing the file
+  may save the password again before this one writes its settings, and the old
+  correction would remove that client's note. Recording a write to the store (a password saved in the dialog, a
   key saved on JOIN) is written at once, with the pending notes. The settings
   window lays the pending notes over what it reads from the file, and its next
-  save (`commit_settings`) writes them, and after a restart that never saved, the notes are corrected again
+  save (`commit_settings`) writes them, and after a restart the notes are corrected again
   by the next read (channel keys: the first scan). Removing a server deletes
   the passwords noted as saved.
 - **The store is touched only when the note says saved, or on request.**
