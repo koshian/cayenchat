@@ -15,6 +15,7 @@ pub mod chatlog;
 pub mod credentials;
 pub mod filehost;
 pub mod layout;
+pub mod merge;
 pub mod order;
 mod private_file;
 pub mod theme_file;
@@ -1723,6 +1724,47 @@ impl ServerProfile {
             && self.sasl_enabled == other.sasl_enabled
             && self.sasl_mechanism == other.sasl_mechanism
             && self.sasl_username == other.sasl_username
+    }
+
+    /// Whether secrets, the manual FILEHOST ones too, go to the same place as
+    /// with `other`. See [`Self::take_destination`].
+    pub fn sends_secrets_like(&self, other: &Self) -> bool {
+        let mut same = self.clone();
+        same.take_destination(other);
+        same == *self
+    }
+
+    /// Takes over everything that decides where secrets are sent and with
+    /// which account: the settings of [`Self::same_destination`] and the
+    /// manual FILEHOST ones.
+    pub fn take_destination(&mut self, from: &Self) {
+        self.host.clone_from(&from.host);
+        self.port = from.port;
+        self.use_tls = from.use_tls;
+        self.verify_tls_certificates = from.verify_tls_certificates;
+        self.allow_plaintext_pass = from.allow_plaintext_pass;
+        self.sasl_enabled = from.sasl_enabled;
+        self.sasl_mechanism = from.sasl_mechanism;
+        self.sasl_username.clone_from(&from.sasl_username);
+        self.filehost.mode = from.filehost.mode;
+        self.filehost.url.clone_from(&from.filehost.url);
+        self.filehost.auth = from.filehost.auth;
+        self.filehost.username.clone_from(&from.filehost.username);
+    }
+
+    /// Takes over the notes of what the credential store holds, and the
+    /// FILEHOST approval, which is given at upload time.
+    pub fn take_secret_notes(&mut self, from: &Self) {
+        self.remember_passwords = from.remember_passwords;
+        self.server_saved = from.server_saved;
+        self.sasl_saved = from.sasl_saved;
+        self.sasl_key_saved = from.sasl_key_saved;
+        self.keyed_channels.clone_from(&from.keyed_channels);
+        self.early_keyed_channels
+            .clone_from(&from.early_keyed_channels);
+        self.filehost.basic_saved = from.filehost.basic_saved;
+        self.filehost.bearer_saved = from.filehost.bearer_saved;
+        self.filehost.approval.clone_from(&from.filehost.approval);
     }
 
     /// The channels joined after registration, in order: the enabled
