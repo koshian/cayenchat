@@ -193,6 +193,32 @@ The sequential slowdown remains unexplained. Recheck on an idle machine
 before attributing a timing change to this patch. In all 124 runs the
 cached panes preserved their render counts during repeated typing.
 
+### Avatar recheck on the same host (2026-12-23)
+
+Reused the two release binaries above on CPU 6. After a warm-up pair,
+ran 20 sequential pairs, alternating which binary ran first. To check
+for CPU contention, also compared pairs where CPU 6 was less than 10%
+busy in the preceding second and process CPU time was at least 98% of
+elapsed time for **both** runs. Fourteen pairs qualified. Added six
+qualifying pairs to reach ten in each order. The two sets overlap.
+The host was shared throughout.
+
+Changes are medians of the within-pair differences and percentage
+changes in run medians. The middle half uses the medians of the lower
+and upper ten percentage changes.
+
+| Pairs | Operation | Difference | Change | Middle half | Slower / 20 |
+|---|---|---:|---:|---:|---:|
+| First 20 | typing | +7 µs | +2.8% | −11.2% to +16.4% | 11 |
+| First 20 | channel_switch | +279 µs | +13.8% | −4.4% to +26.3% | 13 |
+| Lower contention | typing | −9 µs | −3.0% | −16.2% to +9.5% | 8 |
+| Lower contention | channel_switch | +265 µs | +11.6% | −8.4% to +19.3% | 12 |
+
+The earlier typing slowdown did not repeat consistently. All 26 complete
+pairs passed the cached-pane assertions. Switching still tended to take
+longer, with substantial variation in both directions. Profile switching
+on a dedicated host before drawing a conclusion about the log change.
+
 ## Ordered IRC delivery (#1854, 2026-12-22)
 
 Linux x86_64, rustc 1.99.1, shared host. Compared c233c376 (the UI
