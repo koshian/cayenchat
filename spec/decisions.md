@@ -4706,7 +4706,10 @@ otherwise be sent the old host's passwords.
   `connection::delete_secret_for`: the same destination check against the
   window's saved copy, under the same lock (`CredentialStore::delete_if`). A
   refusal keeps the entry and the saved note. A destination only shown, not yet
-  saved, does not refuse a delete: the entry belongs to the saved one.
+  saved, does not refuse a delete: the entry belongs to the saved one. The
+  deletion on a host change (#1888) goes the same way, compared with the profile
+  the change was found against: a server moved while the dialog was open keeps
+  its entries, and the window goes back to its saved host, as on a cancel.
 - **Saves from a stale settings window (#1901).** The window writes the whole
   file, so before a save or a reload it takes over, per server, the destination settings
   the file holds (`ServerProfile::follow_destination`: those of
