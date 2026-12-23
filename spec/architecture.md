@@ -3763,6 +3763,10 @@ are not value by value:
   did (D090).
 - Notes of stored secrets and the FILEHOST approval are always the file's.
 
+Another client's selection does not switch the server the window shows. The
+window then keeps the file's selection when it saves
+(`SettingsForm::selected_elsewhere`), until the user picks or adds a server.
+
 Fields still showing the old value show the merged one; text being typed stays.
 The form discards drafts for removed servers. It clears typed secrets whose
 destination changed and shows a notice. Moving only the manual FILEHOST

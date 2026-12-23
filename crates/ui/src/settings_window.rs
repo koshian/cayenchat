@@ -51,6 +51,10 @@ impl Draft {
 
 pub(crate) struct SettingsForm {
     pub(crate) values: Settings,
+    /// The server shown is not the one the file selects: another client
+    /// selected a different one. Saves then keep the file's selection, until
+    /// the user picks a server here.
+    selected_elsewhere: bool,
     server_list_open: bool,
     encoding_list_open: bool,
     sasl_list_open: bool,
@@ -272,6 +276,7 @@ impl SettingsForm {
             changing_filehost_bearer: false,
             sasl_public_key: None,
             drafts: HashMap::new(),
+            selected_elsewhere: false,
             member_list_background: field(
                 "#FFFFFF",
                 &values.appearance.member_list_background,
@@ -970,6 +975,8 @@ impl SettingsForm {
         self.stash_typed_passwords(cx);
         change(&mut settings);
         self.values = settings;
+        // Picked here, so it is saved.
+        self.selected_elsewhere = false;
         self.show_selected(i18n, cx);
         Ok(())
     }
@@ -1967,11 +1974,16 @@ impl SettingsWindow {
         if file == self.saved {
             return Ok(());
         }
-        let mut merged = merge(&self.saved, &self.settings.values, &file)?;
+        let mut edited = self.settings.values.clone();
+        self.keep_selection_elsewhere(&mut edited);
+        let mut merged = merge(&self.saved, &edited, &file)?;
         let base = std::mem::replace(&mut self.saved, file);
         let shown = self.settings.values.selected_server.clone();
-        // Another client's selection does not switch the server shown here.
-        if merged.profile(&shown).is_some() {
+        // Another client's selection does not switch the server shown here,
+        // and showing this one is not an edit.
+        let kept = merged.profile(&shown).is_some();
+        self.settings.selected_elsewhere = kept && merged.selected_server != shown;
+        if kept {
             merged.selected_server = shown;
         }
         let mine = std::mem::replace(&mut self.settings.values, merged);
@@ -1992,6 +2004,16 @@ impl SettingsWindow {
         }
         cx.notify();
         Ok(())
+    }
+
+    /// Puts the file's selection into `settings`, taken from the form, when
+    /// the server shown here was not picked over it.
+    fn keep_selection_elsewhere(&self, settings: &mut Settings) {
+        if self.settings.selected_elsewhere {
+            settings
+                .selected_server
+                .clone_from(&self.saved.selected_server);
+        }
     }
 
     /// Compare the two file versions, so a local edit does not discard input.
@@ -2489,9 +2511,10 @@ impl SettingsWindow {
     /// registered server are saved as they are made, so they are never
     /// pending for long.
     pub(crate) fn servers_unsaved(&self, cx: &App) -> bool {
-        let Ok(settings) = self.settings.snapshot(cx) else {
+        let Ok(mut settings) = self.settings.snapshot(cx) else {
             return true;
         };
+        self.keep_selection_elsewhere(&mut settings);
         settings.servers != self.saved.servers
             || settings.selected_server != self.saved.selected_server
     }
@@ -2574,14 +2597,15 @@ impl SettingsWindow {
             if settings.servers.iter().any(|server| server.host.is_empty()) {
                 return Err(self.i18n.text(Key::ServerRequired));
             }
-            if settings.profile(&settings.selected_server).is_none() {
-                let kept = &self.saved.selected_server;
-                settings.selected_server = settings
-                    .profile(kept)
-                    .or(settings.servers.first())
-                    .map(|server| server.id.clone())
-                    .unwrap_or_default();
-            }
+        }
+        self.keep_selection_elsewhere(&mut settings);
+        if settings.profile(&settings.selected_server).is_none() {
+            let kept = &self.saved.selected_server;
+            settings.selected_server = settings
+                .profile(kept)
+                .or(settings.servers.first())
+                .map(|server| server.id.clone())
+                .unwrap_or_default();
         }
         let host_changes = self.host_changes(&settings);
         if !host_changes.is_empty() {
@@ -6916,6 +6940,76 @@ mod host_change_tests {
         crate::settings_file::fail_loads(false);
         let file = crate::settings_file::load().unwrap().unwrap();
         assert_eq!(file, settings);
+    }
+
+    /// Showing a server is not selecting it: another client's selection is
+    /// kept until the user picks a server here (#1928).
+    #[gpui::test]
+    fn a_selection_saved_elsewhere_is_kept_until_one_is_picked_here(cx: &mut TestAppContext) {
+        let mut settings = crate::settings_with_channels("#a");
+        let a = settings.selected_server.clone();
+        let b = settings.add_server("irc.b.example").id.clone();
+        settings.selected_server.clone_from(&a);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings.clone());
+        let elsewhere = || {
+            let mut file = crate::settings_file::load().unwrap().unwrap();
+            file.selected_server.clone_from(&b);
+            crate::settings_file::save(&file).unwrap();
+        };
+        let selected = || {
+            let file = crate::settings_file::load().unwrap().unwrap();
+            file.selected_server
+        };
+        let pause = |cx: &mut gpui::VisualTestContext| {
+            cx.executor().advance_clock(super::AUTOSAVE_DELAY);
+            cx.run_until_parked();
+        };
+
+        elsewhere();
+        form.update(cx, |form, cx| form.reload_changed_settings(cx));
+        pause(cx);
+        assert_eq!(selected(), b);
+        form.read_with(cx, |form, cx| {
+            assert_eq!(form.settings.values.selected_server, a);
+            assert!(!form.servers_unsaved(cx));
+        });
+
+        // Saving an edit of the shown server, and reloading again.
+        rename_server(&form, cx, "Renamed");
+        form.update(cx, |form, cx| form.reload_changed_settings(cx));
+        pause(cx);
+        assert_eq!(selected(), b);
+        let file = crate::settings_file::load().unwrap().unwrap();
+        assert_eq!(file.profile(&a).unwrap().display_name, "Renamed");
+
+        // Picking the server already shown is a choice like any other.
+        form.update(cx, |form, cx| form.select_server(a.clone(), cx));
+        pause(cx);
+        assert_eq!(selected(), a);
+
+        // So is registering a new one.
+        elsewhere();
+        let added = form.update(cx, |form, cx| {
+            form.add_server("irc.c.example", cx);
+            form.save_servers(cx);
+            form.settings.values.selected_server.clone()
+        });
+        cx.run_until_parked();
+        assert_eq!(selected(), added);
+
+        // Removing the shown server leaves the other client's selection.
+        elsewhere();
+        form.update(cx, |form, cx| {
+            form.reload_changed_settings(cx);
+            form.settings.values.remove_selected_server();
+            form.show_selected_server(cx);
+            form.autosave_now(None, cx);
+        });
+        pause(cx);
+        assert_eq!(selected(), b);
+        let file = crate::settings_file::load().unwrap().unwrap();
+        assert!(file.profile(&added).is_none());
     }
 
     /// A server added or removed elsewhere stays so after a save here, and
