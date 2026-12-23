@@ -8,7 +8,7 @@ use cayenchat_model::names::NameRule;
 use cayenchat_storage::{
     CredentialError, CredentialStore, Secret, SecretKey, ServerProfile, Settings,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// JOINs tracked per server, so a long auto-join list does not grow it
 /// without bound.
@@ -130,10 +130,11 @@ impl KeyScan {
         if !profile.channel_key_scan_pending() {
             return None;
         }
+        let found: HashSet<String> = found.keys().map(|key| key.to_ascii_lowercase()).collect();
         let channels = read
             .iter()
             .map(|name| {
-                let state = if found.keys().any(|key| key.eq_ignore_ascii_case(name)) {
+                let state = if found.contains(&name.to_ascii_lowercase()) {
                     Presence::Known(true)
                 } else if session.key_read_failed.contains(&name.to_ascii_lowercase()) {
                     Presence::Unknown
@@ -190,17 +191,12 @@ impl KeyScan {
         if !complete {
             return false;
         }
-        let early = std::mem::take(&mut profile.early_keyed_channels);
-        profile.keyed_channels = Some(Vec::new());
-        for (name, state) in &self.channels {
-            if matches!(state, Presence::Known(true)) {
-                profile.note_channel_key(name, true);
-            }
-        }
-        // Keys saved while the scan was pending keep their marks.
-        for channel in early {
-            profile.note_channel_key(&channel, true);
-        }
+        profile.finish_channel_key_scan(
+            self.channels
+                .into_iter()
+                .filter(|(_, state)| matches!(state, Presence::Known(true)))
+                .map(|(name, _)| name),
+        );
         true
     }
 }

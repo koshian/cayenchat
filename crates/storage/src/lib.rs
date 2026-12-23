@@ -1850,18 +1850,32 @@ impl ServerProfile {
     /// connecting: the enabled auto-join channels noted as keyed, or all of
     /// them once for a file from before the note existed.
     pub fn channels_to_read_keys_for(&self) -> Vec<String> {
-        let mut read: Vec<String> = self
-            .channels()
-            .into_iter()
-            .filter(|channel| self.channel_key_noted(channel))
-            .collect();
-        // Keys saved during the pending scan are read by the scan too (#997).
-        for channel in &self.early_keyed_channels {
-            if !read.iter().any(|name| name.eq_ignore_ascii_case(channel)) {
-                read.push(channel.clone());
-            }
+        // Sets, not searches of the lists: the notes have no limit.
+        let noted: Option<HashSet<String>> = self
+            .keyed_channels
+            .as_ref()
+            .map(|noted| noted.iter().map(|name| name.to_ascii_lowercase()).collect());
+        let mut read = self.channels();
+        if let Some(noted) = noted {
+            read.retain(|channel| noted.contains(&channel.to_ascii_lowercase()));
         }
+        // Keys saved during the pending scan are read by the scan too (#997).
+        let mut seen: HashSet<String> = read.iter().map(|name| name.to_ascii_lowercase()).collect();
+        read.extend(
+            self.early_keyed_channels
+                .iter()
+                .filter(|channel| seen.insert(channel.to_ascii_lowercase()))
+                .cloned(),
+        );
         read
+    }
+
+    /// Ends the first scan: the notes are the channels it `found` a key for
+    /// and those whose key was saved while it was pending.
+    pub fn finish_channel_key_scan(&mut self, found: impl IntoIterator<Item = String>) {
+        let early = std::mem::take(&mut self.early_keyed_channels);
+        self.keyed_channels = Some(found.into_iter().chain(early).collect());
+        self.clean_keyed_channels();
     }
 
     /// The store entries that may hold this profile's channel keys: the noted
@@ -3508,6 +3522,28 @@ mod tests {
         let profile = loaded.profile(&id).unwrap();
         assert!(profile.channel_key_noted("#demo"));
         assert_eq!(profile.channel_key_secret_keys().len(), 257);
+    }
+
+    /// Every note saved while the first scan was pending survives it, once
+    /// each, however many there are.
+    #[test]
+    fn many_early_channel_key_notes_survive_the_first_scan() {
+        let mut profile = ServerProfile {
+            keyed_channels: None,
+            channels: "#A,#b".into(),
+            early_keyed_channels: (0..20_000).map(|n| format!("#early{n}")).collect(),
+            ..Default::default()
+        };
+        profile.early_keyed_channels.push("#a".into());
+        profile.early_keyed_channels.push("#Early0".into());
+        let read = profile.channels_to_read_keys_for();
+        assert_eq!(read.len(), 20_002);
+        assert_eq!(read[..3], ["#A", "#b", "#early0"]);
+        profile.finish_channel_key_scan(["#A".to_owned()]);
+        let noted = profile.keyed_channels.as_ref().unwrap();
+        assert_eq!(noted.len(), 20_001);
+        assert_eq!(noted[..2], ["#A", "#early0"]);
+        assert!(profile.early_keyed_channels.is_empty());
     }
 
     #[test]
