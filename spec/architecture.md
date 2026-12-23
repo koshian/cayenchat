@@ -361,7 +361,8 @@ and profile. A replaced attempt, a disconnect or a changed destination
 must not supply credentials or update the saved marks. The refused secret
 is skipped. The other password the refused connection sent is kept for the
 retry and not read from the store. Only a
-successful store lookup can correct a saved mark. Report read errors and
+successful store lookup can correct a saved mark, and a connection's
+correction stays in memory (D068). Report read errors and
 ask for the missing passwords. A missing SASL signing key requires settings
 instead of a password prompt.
 
@@ -3649,7 +3650,7 @@ bytes, are dropped. The settings file records only the backend choice
 store (`server_saved`, `sasl_saved`, and `sasl_key_saved` for the SASL key;
 the old `remember_passwords` counts as both passwords). Settings shows the saved state from the note, so opening it, picking or
 adding a server never reads the store (D068); a connection reads the store and
-corrects the note. The manual FILEHOST Basic password and Bearer token have
+corrects the note in memory only (#1912). The manual FILEHOST Basic password and Bearer token have
 the same kind of notes (`filehost.basic_saved`, `filehost.bearer_saved`) and
 the same Save, Change and Delete buttons on the Connection tab, without the
 "save password" box: they are not used to connect, so only a registered
