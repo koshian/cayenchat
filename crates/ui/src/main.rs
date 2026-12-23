@@ -2662,16 +2662,8 @@ impl ChatWindow {
             .saved
             .profile(&profile_id)
             .ok_or_else(|| self.i18n.text(Key::NotConnected))?;
-        let sasl = profile.sasl_enabled;
-        let (config, missing, readable) =
+        let (config, missing, _) =
             saved_connection_config_read(profile, self.saved.language, stored)?;
-        if readable {
-            self.note_stored_passwords(
-                &profile_id,
-                Some(config.server_password.is_some()),
-                sasl.then_some(!missing.sasl_secret()),
-            );
-        }
         // Without its key the connection is not started; the error opens the
         // server's settings, where the key is made.
         if missing.key {

@@ -20,7 +20,7 @@ use cayenchat_app::ConnectionStatus;
 use cayenchat_irc_core::ConnectionConfig;
 use cayenchat_model::NetworkId;
 use cayenchat_runtime::connection::{
-    PasswordSave, ReadError, ReconnectRead, ReconnectSecrets, note_found, use_saved_channel_keys,
+    PasswordSave, ReadError, ReconnectRead, ReconnectSecrets, use_saved_channel_keys,
     uses_sasl_key, while_missing_sasl,
 };
 use cayenchat_storage::{Secret, ServerProfile};
@@ -192,21 +192,6 @@ impl ChatWindow {
         .detach();
     }
 
-    /// A read of the credential store showed which passwords of the profile
-    /// it holds (`None`: not read). The note in the settings file, which
-    /// lets the settings window show the state without reading the store,
-    /// is corrected when it differs, in this window's copy only: the file is
-    /// written by the settings window's next save, and a note lost before
-    /// that is corrected again by the next read.
-    pub(crate) fn note_stored_passwords(
-        &mut self,
-        profile_id: &str,
-        server: Option<bool>,
-        sasl: Option<bool>,
-    ) {
-        self.update_profile_note(profile_id, |profile| note_found(profile, server, sasl));
-    }
-
     /// The settings window saved or deleted a password and wrote the note to
     /// the settings file. This window's copy follows, so that a reconnect
     /// reads the store even when no other setting changed.
@@ -263,10 +248,6 @@ impl ChatWindow {
             Ok(ready) => ready,
             Err(error) => return self.reconnect_read_error(network, error, cx),
         };
-        if let Some(profile) = profile {
-            let id = profile.id.clone();
-            self.note_stored_passwords(&id, ready.server_found, ready.sasl_found);
-        }
         for error in ready.errors {
             let text = secrets::error_text(&self.i18n, &error);
             self.state.as_mut(cx).append_server_message(network, text);
@@ -874,7 +855,7 @@ impl ChatWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{Missing, apply_secrets, matches_profile, note_found, rebuild_config};
+    use super::{Missing, apply_secrets, matches_profile, rebuild_config};
     use cayenchat_irc_core::{ConnectionConfig, SaslCredentials};
     use cayenchat_runtime::connection::{
         fill_secrets as fill, sent_passwords, while_missing_sasl as while_incomplete,
@@ -1078,26 +1059,5 @@ mod tests {
             (sasl.username.as_str(), sasl.password.as_str()),
             ("acct", "")
         );
-    }
-
-    #[test]
-    fn a_read_corrects_the_note_of_stored_passwords() {
-        let mut settings = cayenchat_storage::Settings::default();
-        let mut profile = settings.add_server("irc.example").clone();
-        // Nothing read, nothing changed.
-        assert!(!note_found(&mut profile, None, None));
-        // The store holds a password the note lacks.
-        assert!(note_found(&mut profile, Some(true), Some(false)));
-        assert!(profile.server_password_saved() && !profile.sasl_password_saved());
-        // Reading the same again changes nothing.
-        assert!(!note_found(&mut profile, Some(true), Some(false)));
-        // A noted password that is gone is cleared; the other stays.
-        assert!(note_found(&mut profile, Some(false), None));
-        assert!(!profile.server_password_saved());
-        // The old choice counts as both and changes one at a time.
-        profile.remember_passwords = true;
-        assert!(profile.server_password_saved() && profile.sasl_password_saved());
-        assert!(note_found(&mut profile, None, Some(false)));
-        assert!(profile.server_password_saved() && !profile.sasl_password_saved());
     }
 }

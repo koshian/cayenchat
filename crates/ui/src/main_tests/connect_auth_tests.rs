@@ -1222,26 +1222,42 @@ fn a_dialog_left_open_does_not_outlive_a_reconnect_by_another_path(cx: &mut Test
     assert_eq!(store.get(&key).unwrap().unwrap().expose(), "saved");
 }
 
+/// #1912: another client sharing the settings file and the store may save
+/// the password again before this one quits, so finding it gone must leave
+/// nothing that would later be written over that client's note.
 #[gpui::test]
-fn a_reconnect_that_notes_a_password_does_not_rewrite_the_settings_file(cx: &mut TestAppContext) {
-    let (chat, store, cx) = open_chat(cx);
-    let _file =
-        crate::settings_file::TestFile::with(&chat.read_with(cx, |chat, _| chat.saved.clone()));
-    let before = crate::settings_file::load().unwrap().unwrap();
-    // Noted as saved, but the store holds nothing: the note is wrong.
-    let key = chat.read_with(cx, |chat, _| chat.saved.servers[0].sasl_password_key());
-    assert!(store.get(&key).unwrap().is_none());
-    chat.update(cx, |chat, cx| {
-        chat.saved.servers[0].set_sasl_password_saved(true);
-        chat.start_reconnect(NET, false, cx);
-    });
-    cx.run_until_parked();
-    chat.update(cx, |chat, _| {
-        assert!(!chat.saved.servers[0].sasl_secret_saved(), "corrected here");
-        assert_eq!(chat.pending_notes.len(), 1);
-        stop(chat);
-    });
-    assert_eq!(crate::settings_file::load().unwrap().unwrap(), before);
+fn a_password_found_gone_leaves_its_note_alone(cx: &mut TestAppContext) {
+    for reconnect in [true, false] {
+        let (chat, store, cx) = open_chat(cx);
+        let _file =
+            crate::settings_file::TestFile::with(&chat.read_with(cx, |chat, _| chat.saved.clone()));
+        let before = crate::settings_file::load().unwrap().unwrap();
+        // Noted as saved, but the store holds nothing.
+        let profile = chat.read_with(cx, |chat, _| chat.saved.servers[0].clone());
+        for key in [profile.server_password_key(), profile.sasl_password_key()] {
+            assert!(store.get(&key).unwrap().is_none());
+        }
+        chat.update_in(cx, |chat, window, cx| {
+            chat.saved.servers[0].set_server_password_saved(true);
+            chat.saved.servers[0].set_sasl_password_saved(true);
+            if reconnect {
+                chat.start_reconnect(NET, false, cx);
+            } else {
+                // The first connection of the run.
+                chat.sessions.get_mut(&NET).unwrap().active_config = None;
+                chat.connect_saved(NET, window, cx);
+            }
+        });
+        cx.run_until_parked();
+        chat.update(cx, |chat, _| {
+            assert!(chat.credential_prompts[0].sasl.is_some(), "asked for");
+            assert!(chat.saved.servers[0].server_password_saved());
+            assert!(chat.saved.servers[0].sasl_password_saved());
+            assert!(chat.pending_notes.is_empty());
+            stop(chat);
+        });
+        assert_eq!(crate::settings_file::load().unwrap().unwrap(), before);
+    }
 }
 
 #[gpui::test]

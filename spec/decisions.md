@@ -1890,20 +1890,23 @@ D021 that stored typed passwords with Save of the server.
   changed), never from reading the store: opening settings, picking a server
   or adding one must not read the credential store, since a system store may
   ask the user for permission then. The note is set by Save and Delete and by
-  the dialog's save box, and corrected when a connection reads a noted
-  password and finds it gone. A stored value the note lacks is not looked
+  the dialog's save box. A connection that reads a noted password and finds
+  it gone leaves the note alone (#1912): another client sharing the file and
+  the store may save the password again before this one writes its settings,
+  and the old correction would then remove that client's note. A note left on
+  only costs a read and the password dialog. A stored value the note lacks is not looked
   for (see the next rule). An open settings window takes over the notes in
   the file before it saves, so a save made there never writes back a note a
   connection changed meanwhile. An import clears the notes (and the upload token note, #970), as the passwords
   do not travel. A note can differ from the store (a store emptied
   elsewhere); Connect then asks for the password. A correction made by a
-  read (a connection's or a channel-key read) changes only the chat window's
+  channel-key read changes only the chat window's
   copy of the settings and marks the profile pending; the file is not written
   on a read. Recording a write to the store (a password saved in the dialog, a
   key saved on JOIN) is written at once, with the pending notes. The settings
   window lays the pending notes over what it reads from the file, and its next
-  save (`commit_settings`) writes them, and after a restart that never saved, the notes are corrected again
-  by the next read (channel keys: the first scan). Removing a server deletes
+  save (`commit_settings`) writes them, and after a restart that never saved, the channel key notes are corrected again
+  by the first scan. Removing a server deletes
   the passwords noted as saved.
 - **The store is touched only when the note says saved, or on request.**
   A connection (launch, tree, reconnect, Connect in settings) reads the server
