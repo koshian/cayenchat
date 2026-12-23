@@ -4311,8 +4311,14 @@ the tab being shown: a page found drawn calls `follow_kit_page`, and
 `show_tab` gives the Kit a new state (`kit_generation`) that opens on it.
 Pages are built by `settings_kit::page`, which puts a line above every group
 after the first in the Kit theme's `border` color (a top border on the
-`SettingGroup`, nothing of our own); the reset footer's button and status
-message sit at the left, apart from the right-aligned controls of the rows.
+`SettingGroup`, nothing of our own); the reset footer's button sits at the
+left, apart from the right-aligned controls of the rows.
+
+The settings window's status message (`status_message`: the latest action's
+feedback, or why edits are not being saved) is one line under the Kit's page,
+outside what scrolls, so it is seen on every tab wherever the page is scrolled
+(#1904). Pages do not draw it themselves. A very long one scrolls inside the
+line's limited height.
 
 Where the settings list the panes one by one (pane colors, opacities, fonts,
 wallpapers) the order is channel log, combined log, member list, channel tree,
