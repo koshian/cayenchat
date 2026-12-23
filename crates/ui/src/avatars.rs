@@ -45,29 +45,16 @@ use crate::{
     default_avatar,
 };
 
-/// Inputs shared by the member list and channel log for one draw. Fetches
-/// and lookups still run lazily for the rows GPUI asks for.
+/// Inputs shared by the member list and channel log for one draw, resolved by
+/// the host for the selected channel. Fetches and lookups still run lazily
+/// for the rows GPUI asks for.
 pub(crate) struct AvatarDraw {
     pub(crate) lookups: gpui::Entity<crate::avatar_diagnostics::UserLog>,
-    own: Option<Arc<str>>,
+    /// Our saved icon on that channel's server, shown for our nickname.
+    pub(crate) own: Option<Arc<str>>,
 }
 
 impl AvatarDraw {
-    pub(crate) fn selected(chat: &ChatWindow, state: &crate::AppState) -> Option<Self> {
-        let network = state.selected_channel()?.network;
-        if !chat.avatars_shown(network) {
-            return None;
-        }
-        let own = state
-            .own_nickname(network)
-            .and_then(|nickname| chat.own_avatar_for(network, nickname, state))
-            .flatten();
-        Some(Self {
-            lookups: chat.avatar_lookups.clone(),
-            own,
-        })
-    }
-
     /// Members show the current avatar. A message may belong to an earlier
     /// occupant of the same nickname.
     pub(crate) fn url(
