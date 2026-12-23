@@ -16,13 +16,16 @@ use cayenchat_irc_core::{ConnectionConfig, KeyError};
 use cayenchat_model::display;
 use cayenchat_runtime::connection::{same_secret_destination, set_secret_for};
 use cayenchat_storage::{
-    Appearance, AutoJoinEntry, CredentialBackendKind, DarkColors, FileHostAuth, FileHostMode,
-    FontSet, Language, NickCollision, SaslMechanism, Secret, SecretKey, ServerProfile, Settings,
-    TextEncoding, color_value,
+    Appearance, AutoJoinEntry, Bound, CredentialBackendKind, CredentialError, DarkColors,
+    Destination, FileHostAuth, FileHostMode, FontSet, Language, NickCollision, SaslMechanism,
+    Secret, SecretKey, ServerProfile, Settings, TextEncoding, color_value,
 };
 use gpui::{prelude::*, *};
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 mod connection;
 
@@ -1153,13 +1156,23 @@ struct HostChange {
     id: String,
     old: String,
     new: String,
+    /// The new host and port, as asked about.
+    shown: String,
+    /// Where secrets used for the new host are bound.
+    destination: Destination,
     /// The store entries sent to the server as they are.
     keys: Vec<SecretKey>,
-    /// Some of them are noted as saved, so the change is asked about.
-    ask: bool,
 }
 
-/// What follows once a host change's old passwords are deleted (#973).
+/// The answer to whether the saved secrets are used for a new host (D090).
+#[derive(Clone, Copy)]
+enum HostAnswer {
+    Use,
+    Keep,
+    Cancel,
+}
+
+/// What follows once a host change is settled (#973).
 #[derive(Clone, Copy)]
 enum AfterHostChange {
     /// Save the new host in the background.
@@ -1432,9 +1445,12 @@ pub(crate) struct SettingsWindow {
     /// Secrets of removed servers that could not be deleted yet; every save
     /// tries them again.
     forget_pending: Vec<SecretKey>,
-    /// A host change waits for its confirmation or for the deletion of the
-    /// passwords that belong to the old host (#973).
+    /// A host change waits for its confirmation or for the secrets to be
+    /// moved (#973).
     host_change_open: bool,
+    /// Server and new host of a change that goes on with the secrets left as
+    /// they are, until it is saved.
+    kept_hosts: HashSet<(String, String)>,
     /// Credential writes, deletions and moves of the store thread that this
     /// window waits for (passwords, SASL keys, a switch of the store). While
     /// any is pending the window neither closes nor shows another server:
@@ -1752,6 +1768,7 @@ impl SettingsWindow {
             autosave_error: None,
             forget_pending: Vec::new(),
             host_change_open: false,
+            kept_hosts: Default::default(),
             store_waits: 0,
             leave_prompt_open: false,
             field_error: None,
@@ -2071,29 +2088,34 @@ impl SettingsWindow {
     }
 
     /// The saved servers whose host `settings` changes while passwords sent
-    /// as they are may still be stored for the old one (#973).
+    /// as they are may still be stored for another one (#973, D090), unless
+    /// the user already chose to leave them.
     fn host_changes(&self, settings: &Settings) -> Vec<HostChange> {
         settings
             .servers
             .iter()
             .filter_map(|server| {
                 let saved = self.saved.profile(&server.id)?;
+                let kept = (server.id.clone(), server.host.clone());
                 (saved.host_differs(&server.host)
+                    && !self.kept_hosts.contains(&kept)
                     && (saved.has_host_bound_secrets() || saved.channel_key_scan_pending()))
                 .then(|| HostChange {
                     id: saved.id.clone(),
                     old: saved.host.clone(),
                     new: server.host.clone(),
+                    shown: format!("{}:{}", server.host, server.port),
+                    destination: server.destination(),
                     keys: saved.host_bound_secret_keys(),
-                    ask: saved.has_host_bound_secrets(),
                 })
             })
             .collect()
     }
 
-    /// Asks (when passwords are saved), deletes the old host's passwords and
-    /// then saves again, which writes the new host. Cancelling, or a password
-    /// that cannot be deleted, keeps the old host.
+    /// Looks for secrets saved for another server than the new one and asks
+    /// whether to use them there too, then saves again, which writes the new
+    /// host. Cancelling, or a secret that cannot be read or moved, keeps the
+    /// old host. Nothing is deleted.
     fn start_host_change(
         &mut self,
         changes: Vec<HostChange>,
@@ -2105,137 +2127,186 @@ impl SettingsWindow {
         }
         let window = self.window;
         let title = self.i18n.text(Key::HostChangeTitle);
-        let confirm = self.i18n.text(Key::HostChangeConfirm);
+        let use_them = self.i18n.text(Key::HostChangeConfirm);
+        let keep = self.i18n.text(Key::HostChangeKeep);
         let cancel = self.i18n.text(Key::Cancel);
-        // A change whose notes do not tell yet (first channel key scan
-        // pending) is asked about when the store holds one of its entries.
-        let probe: Vec<Vec<SecretKey>> = changes
-            .iter()
-            .filter(|change| !change.ask)
-            .map(|change| change.keys.clone())
-            .collect();
-        let detail_of = |i18n: &Localizer, change: &HostChange| {
-            i18n.host_change_detail(&change.old, &change.new)
-        };
-        let asked = changes
-            .iter()
-            .find(|change| change.ask)
-            .map(|change| detail_of(&self.i18n, change));
-        let probed_detail: Vec<String> = changes
-            .iter()
-            .filter(|change| !change.ask)
-            .map(|change| detail_of(&self.i18n, change))
-            .collect();
+        let i18n = self.i18n.clone();
         self.store_wait(cx);
-        cx.spawn(async move |this, cx| {
-            let mut detail = asked;
-            if detail.is_none() && !probe.is_empty() {
-                let found = this
-                    .update(cx, |_, cx| {
-                        secrets::run(cx, move |store| {
-                            probe.into_iter().position(|keys| {
-                                // A key that cannot be read counts as saved.
-                                keys.iter().any(|key| !matches!(store.get(key), Ok(None)))
-                            })
-                        })
-                    })
-                    .ok();
-                if let Some(found) = found {
-                    // The store thread stopped: nothing is deleted, so ask.
-                    let at = found.await.unwrap_or(Some(0));
-                    detail = at.and_then(|at| probed_detail.get(at).cloned());
+        let probe: Vec<_> = changes
+            .iter()
+            .map(|change| (change.keys.clone(), change.destination.host.clone()))
+            .collect();
+        let found = secrets::run(cx, move |store| {
+            let mut elsewhere = Vec::new();
+            for (at, (keys, host)) in probe.into_iter().enumerate() {
+                for key in keys {
+                    if let Some(bound) = store.binding(&key)?
+                        && bound.destination.host != host
+                    {
+                        elsewhere.push((at, key, bound));
+                    }
                 }
             }
-            let confirmed = match detail {
-                None => true,
-                Some(detail) => {
+            Ok(elsewhere)
+        });
+        cx.spawn(async move |this, cx| {
+            let found: Result<Vec<(usize, SecretKey, Bound)>, _> =
+                found.await.unwrap_or_else(|| Err(secrets::stopped()));
+            let answer = match &found {
+                Ok(found) if !found.is_empty() => {
+                    let detail = changes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(at, change)| {
+                            let mine = || found.iter().filter(move |item| item.0 == at);
+                            let mut hosts: Vec<&str> = mine()
+                                .map(|item| item.2.destination.host.as_str())
+                                .collect();
+                            hosts.dedup();
+                            (!hosts.is_empty()).then(|| {
+                                let neutral = cayenchat_model::display::neutralize_bidi;
+                                i18n.host_change_detail(
+                                    &neutral(&hosts.join(&i18n.text(Key::ListSeparator))),
+                                    &neutral(&change.shown),
+                                    &i18n.secret_kinds(mine().map(|item| &item.1)),
+                                )
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
                     let answer = cx
                         .update_window(window, |_, window, cx| {
                             window.os_prompt(
                                 PromptLevel::Warning,
                                 &title,
                                 Some(&detail),
-                                &[PromptButton::ok(confirm), PromptButton::cancel(cancel)],
+                                &[
+                                    PromptButton::ok(use_them),
+                                    PromptButton::new(keep),
+                                    PromptButton::cancel(cancel),
+                                ],
                                 cx,
                             )
                         })
                         .ok();
                     match answer {
-                        Some(answer) => answer.await == Ok(0),
-                        None => false,
+                        Some(answer) => match answer.await {
+                            Ok(0) => HostAnswer::Use,
+                            Ok(1) => HostAnswer::Keep,
+                            _ => HostAnswer::Cancel,
+                        },
+                        None => HostAnswer::Cancel,
                     }
                 }
+                // Nothing to ask about.
+                _ => HostAnswer::Keep,
             };
-            let keys: Vec<SecretKey> = changes
-                .iter()
-                .flat_map(|change| change.keys.clone())
-                .collect();
-            let deleting = if confirmed {
-                this.update(cx, |_, cx| {
-                    secrets::run(cx, move |store| delete_secrets(keys, store))
-                })
-                .ok()
-            } else {
-                None
-            };
-            let failed =
-                match deleting {
-                    Some(deleting) => Some(deleting.await.unwrap_or_else(|| {
-                        vec![(SecretKey::server_password(""), secrets::stopped())]
-                    })),
-                    None => None,
-                };
             let _ = cx.update_window(window, |_, _, cx| {
-                this.update(cx, |this, cx| {
-                    this.store_done(cx);
-                    this.host_change_done(&changes, confirmed, failed, then, cx);
+                this.update(cx, |this, cx| match found {
+                    Ok(found) => this.host_change_answered(changes, found, answer, then, cx),
+                    Err(error) => this.host_change_done(&changes, Err(Some(error)), then, cx),
                 })
             });
         })
         .detach();
     }
 
-    /// The end of [`Self::start_host_change`].
-    fn host_change_done(
+    /// Moves the secrets the user agreed to use for the new server, while the
+    /// form and the file are still as they were shown.
+    fn host_change_answered(
         &mut self,
-        changes: &[HostChange],
-        confirmed: bool,
-        failed: Option<Vec<(SecretKey, cayenchat_storage::CredentialError)>>,
+        changes: Vec<HostChange>,
+        found: Vec<(usize, SecretKey, Bound)>,
+        answer: HostAnswer,
         then: AfterHostChange,
         cx: &mut Context<Self>,
     ) {
-        self.host_change_open = false;
-        let failure = failed.and_then(|failed| failed.into_iter().next());
-        if confirmed && failure.is_none() {
-            for change in changes {
-                let forget = |profile: &mut ServerProfile| profile.forget_host_bound_secrets();
-                if let Some(profile) = self.settings.values.profile_mut(&change.id) {
-                    forget(profile);
-                }
-                if let Some(profile) = self.saved.profile_mut(&change.id) {
-                    forget(profile);
-                }
-                let _ = self.owner.update(cx, |owner, _, _| {
-                    owner.update_profile_note(&change.id, |profile| {
-                        forget(profile);
-                        true
-                    });
-                });
-            }
-            // Written at once: a restart must not find notes of passwords
-            // that are gone.
-            let _ = self
-                .owner
-                .update(cx, |owner, _, _| owner.write_pending_notes());
-            self.autosave_error = None;
-            match then {
-                AfterHostChange::Save => self.save_servers(cx),
-                AfterHostChange::Autosave => {
-                    self.autosave_committed(cx);
-                }
-            }
-            return;
+        match answer {
+            HostAnswer::Cancel => return self.host_change_done(&changes, Err(None), then, cx),
+            HostAnswer::Keep => return self.host_change_done(&changes, Ok(()), then, cx),
+            HostAnswer::Use => {}
         }
+        // Edited while the question was open: ask about what is there now.
+        // Compared with what the save that follows would write.
+        let now = self
+            .settings
+            .snapshot_with(cx, matches!(then, AfterHostChange::Save))
+            .ok();
+        let unchanged = now.is_some_and(|now| {
+            changes.iter().all(|change| {
+                now.profile(&change.id)
+                    .is_some_and(|server| server.destination() == change.destination)
+            })
+        });
+        if !unchanged {
+            return self.host_change_retry(then, cx);
+        }
+        let moves: Vec<_> = found
+            .into_iter()
+            .map(|(at, key, bound)| {
+                let change = &changes[at];
+                let (id, old) = (change.id.clone(), change.old.clone());
+                (key, bound, change.destination.clone(), id, old)
+            })
+            .collect();
+        let moving = secrets::run(cx, move |store| {
+            moves
+                .into_iter()
+                .try_for_each(|(key, bound, destination, id, old)| {
+                    store.rebind(&key, &bound, &destination, || {
+                        // Another program may have moved the server.
+                        settings_file::load().ok().flatten().is_some_and(|saved| {
+                            saved
+                                .profile(&id)
+                                .is_some_and(|server| !server.host_differs(&old))
+                        })
+                    })
+                })
+        });
+        cx.spawn(async move |this, cx| {
+            let moved = moving.await.unwrap_or_else(|| Err(secrets::stopped()));
+            let _ = this.update(cx, |this, cx| {
+                this.host_change_done(&changes, moved.map_err(Some), then, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn host_change_retry(&mut self, then: AfterHostChange, cx: &mut Context<Self>) {
+        self.host_change_open = false;
+        self.store_done(cx);
+        self.autosave_error = None;
+        match then {
+            AfterHostChange::Save => self.save_servers(cx),
+            AfterHostChange::Autosave => {
+                self.autosave_committed(cx);
+            }
+        }
+    }
+
+    /// The end of [`Self::start_host_change`]. `Ok`: the new host is saved.
+    /// `Err`: the old host stays, for the given reason or because the user
+    /// cancelled.
+    fn host_change_done(
+        &mut self,
+        changes: &[HostChange],
+        outcome: Result<(), Option<CredentialError>>,
+        then: AfterHostChange,
+        cx: &mut Context<Self>,
+    ) {
+        let failure = match outcome {
+            Ok(()) => {
+                self.kept_hosts.extend(
+                    changes
+                        .iter()
+                        .map(|change| (change.id.clone(), change.new.clone())),
+                );
+                return self.host_change_retry(then, cx);
+            }
+            Err(failure) => failure,
+        };
+        self.host_change_open = false;
+        self.store_done(cx);
         // The old host stays, in the form too.
         for change in changes {
             if let Some(profile) = self.settings.values.profile_mut(&change.id) {
@@ -2249,7 +2320,7 @@ impl SettingsWindow {
         }
         self.autosave_error = None;
         self.feedback = Some(match failure {
-            Some((_, error)) => self
+            Some(error) => self
                 .i18n
                 .host_change_failed(&secrets::error_text(&self.i18n, &error)),
             None => self.i18n.text(Key::HostChangeCancelled),
@@ -2524,7 +2595,7 @@ impl SettingsWindow {
         }
         let host_changes = self.host_changes(&settings);
         if !host_changes.is_empty() {
-            // The old host's passwords go first; the host is written after.
+            // Asked first; the host is written after the answer.
             let then = if explicit {
                 AfterHostChange::Save
             } else {
@@ -2550,6 +2621,8 @@ impl SettingsWindow {
         };
         // Written: what follows does not depend on the file read above.
         drop(writing);
+        // The next change of host asks again.
+        self.kept_hosts.clear();
         if explicit {
             self.saved = saved.clone();
         }
@@ -3093,10 +3166,17 @@ impl SettingsWindow {
         let shown = self.settings.values.selected_server.clone();
         self.store_wait(cx);
         let keys: Vec<_> = marked.iter().map(|(which, _)| which.key(&shown)).collect();
+        // Bound to the server as it is shown, which the save writes next.
+        let mut typed = self.settings.values.clone();
+        let _ = self.settings.read_server_text(&mut typed, cx);
+        let destination = typed.profile(&shown).map_or_else(
+            || Destination::new("", true, true),
+            ServerProfile::destination,
+        );
         let writing = secrets::run(cx, move |store| {
             let mut written = Vec::new();
             for ((which, secret), key) in marked.iter().zip(&keys) {
-                let result = store.set(key, secret);
+                let result = store.set_for(key, secret, &destination);
                 let failed = result.is_err();
                 written.push((*which, result));
                 if failed {
@@ -6334,7 +6414,8 @@ mod escape_tests {
 mod host_change_tests {
     use super::{Settings, SettingsWindow};
     use crate::localization::Key;
-    use cayenchat_storage::{Secret, SecretKey};
+    use crate::support::TestSecrets as _;
+    use cayenchat_storage::{Destination, Secret, SecretKey, Stored};
     use gpui::TestAppContext;
 
     /// A saved server with every kind of secret stored, and its settings.
@@ -6356,15 +6437,41 @@ mod host_change_tests {
         id: &str,
     ) -> cayenchat_storage::CredentialStore {
         let store = cx.update(|_, cx| crate::secrets::store(cx));
-        for key in [
-            SecretKey::server_password(id),
-            SecretKey::sasl_password(id),
-            SecretKey::sasl_key(id),
-            SecretKey::channel_key(id, "#a"),
-        ] {
-            store.set(&key, &Secret::new("secret")).unwrap();
+        for key in sent_as_is(id).into_iter().chain([SecretKey::sasl_key(id)]) {
+            store
+                .set_for(&key, &Secret::new("secret"), &old_server())
+                .unwrap();
         }
         store
+    }
+
+    fn sent_as_is(id: &str) -> [SecretKey; 3] {
+        [
+            SecretKey::server_password(id),
+            SecretKey::sasl_password(id),
+            SecretKey::channel_key(id, "#a"),
+        ]
+    }
+
+    fn old_server() -> Destination {
+        Destination::new("irc.old.example", true, true)
+    }
+
+    /// The host `key` is saved for.
+    fn saved_for(store: &cayenchat_storage::CredentialStore, key: &SecretKey) -> String {
+        store.binding(key).unwrap().unwrap().destination.host
+    }
+
+    fn answer(cx: &mut gpui::VisualTestContext, form: &gpui::Entity<SettingsWindow>, key: Key) {
+        assert!(cx.has_pending_prompt());
+        let label = form.read_with(cx, |form, _| form.i18n.text(key));
+        cx.simulate_prompt_answer(&label);
+        cx.run_until_parked();
+    }
+
+    fn host_on_file(id: &str) -> String {
+        let file = crate::settings_file::load().unwrap().unwrap();
+        file.profile(id).unwrap().host.clone()
     }
 
     fn edit_host(
@@ -6428,7 +6535,7 @@ mod host_change_tests {
     }
 
     #[gpui::test]
-    fn changing_the_host_asks_then_deletes_what_is_sent_as_is(cx: &mut TestAppContext) {
+    fn changing_the_host_asks_then_uses_the_saved_secrets_there(cx: &mut TestAppContext) {
         let (settings, id) = saved_secrets(cx);
         let _file = crate::settings_file::TestFile::with(&settings);
         let (form, cx, _app) = super::escape_tests::open(cx, settings);
@@ -6450,8 +6557,9 @@ mod host_change_tests {
                 .to_owned()),
             "irc.old.example"
         );
-        assert!(store.contains(&SecretKey::server_password(&id)).unwrap());
-        assert!(store.contains(&SecretKey::channel_key(&id, "#a")).unwrap());
+        for key in sent_as_is(&id) {
+            assert_eq!(saved_for(&store, &key), "irc.old.example");
+        }
         // The reason is in view without scrolling to the end of the page
         // (#1904).
         let bounds = cx.debug_bounds("settings-status").expect("status is drawn");
@@ -6461,40 +6569,100 @@ mod host_change_tests {
             "{bounds:?} {viewport:?}"
         );
 
-        // Confirming deletes them, keeps the SASL key and notes it all.
+        // Confirming moves them to the new host, value and note kept.
         edit_host(&form, cx, "irc.new.example");
-        let confirm = form.read_with(cx, |form, _| form.i18n.text(Key::HostChangeConfirm));
-        cx.simulate_prompt_answer(&confirm);
-        cx.run_until_parked();
+        answer(cx, &form, Key::HostChangeConfirm);
         assert_eq!(saved_host(&form, cx), "irc.new.example");
-        for key in [
-            SecretKey::server_password(&id),
-            SecretKey::sasl_password(&id),
-            SecretKey::channel_key(&id, "#a"),
-        ] {
-            assert!(!store.contains(&key).unwrap());
+        assert_eq!(host_on_file(&id), "irc.new.example");
+        for key in sent_as_is(&id) {
+            assert_eq!(saved_for(&store, &key), "irc.new.example");
+            assert_eq!(store.value_of(&key).as_deref(), Some("secret"));
         }
-        assert!(store.contains(&SecretKey::sasl_key(&id)).unwrap());
         let file = crate::settings_file::load().unwrap().unwrap();
-        let profile = file.profile(&id).unwrap();
-        assert_eq!(profile.host, "irc.new.example");
-        assert!(!profile.has_host_bound_secrets());
-        assert!(profile.sasl_key_saved);
-        form.read_with(cx, |form, _| {
-            assert!(!form.saved.profile(&id).unwrap().has_host_bound_secrets());
-            assert!(
-                !form
-                    .settings
-                    .values
-                    .profile(&id)
-                    .unwrap()
-                    .has_host_bound_secrets()
-            );
-        });
+        assert!(file.profile(&id).unwrap().has_host_bound_secrets());
     }
 
     #[gpui::test]
-    fn a_password_that_cannot_be_deleted_keeps_the_old_host(cx: &mut TestAppContext) {
+    fn not_using_them_saves_the_host_and_keeps_them_for_the_old_one(cx: &mut TestAppContext) {
+        let (settings, id) = saved_secrets(cx);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings);
+        let store = fill_store(cx, &id);
+
+        edit_host(&form, cx, "irc.new.example");
+        answer(cx, &form, Key::HostChangeKeep);
+        assert!(!cx.has_pending_prompt(), "asked once");
+        assert_eq!(host_on_file(&id), "irc.new.example");
+        let new = Destination::new("irc.new.example", true, true);
+        for key in sent_as_is(&id) {
+            assert_eq!(saved_for(&store, &key), "irc.old.example");
+            assert_eq!(store.get_for(&key, &new).unwrap(), Stored::Elsewhere);
+        }
+
+        // Going back asks nothing: they are for this host.
+        edit_host(&form, cx, "irc.old.example");
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(host_on_file(&id), "irc.old.example");
+    }
+
+    #[gpui::test]
+    fn an_approval_is_not_applied_to_a_secret_saved_while_asking(cx: &mut TestAppContext) {
+        let (settings, id) = saved_secrets(cx);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings);
+        let store = fill_store(cx, &id);
+        edit_host(&form, cx, "irc.new.example");
+
+        let key = SecretKey::server_password(&id);
+        store
+            .set_for(&key, &Secret::new("newer"), &old_server())
+            .unwrap();
+        answer(cx, &form, Key::HostChangeConfirm);
+        assert_eq!(saved_for(&store, &key), "irc.old.example");
+        assert_eq!(host_on_file(&id), "irc.old.example");
+        form.read_with(cx, |form, _| assert!(form.feedback.is_some()));
+    }
+
+    #[gpui::test]
+    fn an_approval_is_not_applied_after_another_client_moved_the_server(cx: &mut TestAppContext) {
+        let (settings, id) = saved_secrets(cx);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings.clone());
+        let store = fill_store(cx, &id);
+        edit_host(&form, cx, "irc.new.example");
+
+        let mut theirs = settings;
+        theirs.profile_mut(&id).unwrap().host = "irc.other.example".into();
+        crate::settings_file::save(&theirs).unwrap();
+        answer(cx, &form, Key::HostChangeConfirm);
+        for key in sent_as_is(&id) {
+            assert_eq!(saved_for(&store, &key), "irc.old.example");
+        }
+        assert_eq!(host_on_file(&id), "irc.other.example");
+    }
+
+    #[gpui::test]
+    fn an_answer_for_a_host_edited_since_asks_again(cx: &mut TestAppContext) {
+        let (settings, id) = saved_secrets(cx);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings);
+        let store = fill_store(cx, &id);
+        edit_host(&form, cx, "irc.new.example");
+
+        edit_host(&form, cx, "irc.newer.example");
+        answer(cx, &form, Key::HostChangeConfirm);
+        for key in sent_as_is(&id) {
+            assert_eq!(saved_for(&store, &key), "irc.old.example");
+        }
+        answer(cx, &form, Key::HostChangeConfirm);
+        assert_eq!(host_on_file(&id), "irc.newer.example");
+        for key in sent_as_is(&id) {
+            assert_eq!(saved_for(&store, &key), "irc.newer.example");
+        }
+    }
+
+    #[gpui::test]
+    fn a_store_that_cannot_be_read_keeps_the_old_host(cx: &mut TestAppContext) {
         use cayenchat_storage::{
             CredentialBackendKind, CredentialStore, credentials::MemoryBackend,
         };
@@ -6508,9 +6676,7 @@ mod host_change_tests {
         });
 
         edit_host(&form, cx, "irc.new.example");
-        let confirm = form.read_with(cx, |form, _| form.i18n.text(Key::HostChangeConfirm));
-        cx.simulate_prompt_answer(&confirm);
-        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt(), "nothing to ask about");
         assert_eq!(saved_host(&form, cx), "irc.old.example");
         form.read_with(cx, |form, cx| {
             assert_eq!(form.settings.custom_host.read(cx).text(), "irc.old.example");
@@ -6536,9 +6702,9 @@ mod host_change_tests {
         });
         cx.run_until_parked();
         assert!(!cx.has_pending_prompt());
-        assert!(store.contains(&SecretKey::server_password(&id)).unwrap());
-        assert!(store.contains(&SecretKey::sasl_password(&id)).unwrap());
-        assert!(store.contains(&SecretKey::channel_key(&id, "#a")).unwrap());
+        for key in sent_as_is(&id) {
+            assert_eq!(saved_for(&store, &key), "irc.old.example");
+        }
         assert_eq!(
             form.read_with(cx, |form, _| form.saved.selected_profile().unwrap().port),
             6670
@@ -6585,24 +6751,19 @@ mod host_change_tests {
                 .host,
             "irc.old.example"
         );
-        assert!(store.contains(&SecretKey::server_password(&id)).unwrap());
-        assert!(store.contains(&SecretKey::channel_key(&id, "#a")).unwrap());
+        for key in sent_as_is(&id) {
+            assert_eq!(saved_for(&store, &key), "irc.old.example");
+        }
 
-        // Confirming deletes them before the new host is saved.
+        // Confirming moves them before the new host is saved.
         type_host(&form, cx, "127.0.0.1");
         form.update(cx, |form, cx| form.save_servers(cx));
         cx.run_until_parked();
-        let confirm = form.read_with(cx, |form, _| form.i18n.text(Key::HostChangeConfirm));
-        cx.simulate_prompt_answer(&confirm);
-        cx.run_until_parked();
-        for key in [
-            SecretKey::server_password(&id),
-            SecretKey::sasl_password(&id),
-            SecretKey::channel_key(&id, "#a"),
-        ] {
-            assert!(!store.contains(&key).unwrap());
+        answer(cx, &form, Key::HostChangeConfirm);
+        assert_eq!(host_on_file(&id), "127.0.0.1");
+        for key in sent_as_is(&id) {
+            assert_eq!(saved_for(&store, &key), "127.0.0.1");
         }
-        assert!(store.contains(&SecretKey::sasl_key(&id)).unwrap());
     }
 
     #[gpui::test]
@@ -6622,14 +6783,13 @@ mod host_change_tests {
         cx.simulate_prompt_answer(&cancel);
         cx.run_until_parked();
         assert_eq!(saved_host(&form, cx), "irc.old.example");
-        assert!(store.contains(&SecretKey::channel_key(&id, "#a")).unwrap());
+        let key = SecretKey::channel_key(&id, "#a");
+        assert_eq!(saved_for(&store, &key), "irc.old.example");
 
         edit_host(&form, cx, "irc.new.example");
-        let confirm = form.read_with(cx, |form, _| form.i18n.text(Key::HostChangeConfirm));
-        cx.simulate_prompt_answer(&confirm);
-        cx.run_until_parked();
+        answer(cx, &form, Key::HostChangeConfirm);
         assert_eq!(saved_host(&form, cx), "irc.new.example");
-        assert!(!store.contains(&SecretKey::channel_key(&id, "#a")).unwrap());
+        assert_eq!(saved_for(&store, &key), "irc.new.example");
     }
 
     #[gpui::test]
@@ -6644,22 +6804,19 @@ mod host_change_tests {
         let (form, cx, _app) = super::escape_tests::open(cx, settings);
         let store = cx.update(|_, cx| crate::secrets::store(cx));
         let key = SecretKey::channel_key(&id, "#b");
-        store.set(&key, &Secret::new("secret")).unwrap();
+        store
+            .set_for(&key, &Secret::new("secret"), &old_server())
+            .unwrap();
 
         edit_host(&form, cx, "irc.new.example");
-        assert!(cx.has_pending_prompt());
-        let cancel = form.read_with(cx, |form, _| form.i18n.text(Key::Cancel));
-        cx.simulate_prompt_answer(&cancel);
-        cx.run_until_parked();
+        answer(cx, &form, Key::Cancel);
         assert_eq!(saved_host(&form, cx), "irc.old.example");
-        assert!(store.contains(&key).unwrap());
+        assert_eq!(saved_for(&store, &key), "irc.old.example");
 
         edit_host(&form, cx, "irc.new.example");
-        let confirm = form.read_with(cx, |form, _| form.i18n.text(Key::HostChangeConfirm));
-        cx.simulate_prompt_answer(&confirm);
-        cx.run_until_parked();
+        answer(cx, &form, Key::HostChangeConfirm);
         assert_eq!(saved_host(&form, cx), "irc.new.example");
-        assert!(!store.contains(&key).unwrap());
+        assert_eq!(saved_for(&store, &key), "irc.new.example");
     }
 
     #[gpui::test]

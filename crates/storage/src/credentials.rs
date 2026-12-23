@@ -24,7 +24,10 @@ use std::{
     },
 };
 
+mod bound;
 pub mod leftovers;
+
+pub use bound::{Bound, Destination, Stored};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -108,9 +111,28 @@ pub enum SecretKey {
     /// holds (D131). It is the service's own entry: the two products' older
     /// keys are never read in its place, only copied on the user's choice.
     TranslationServiceKey,
+    /// The entry that keeps a secret together with the server it was saved
+    /// for (D090). Only [`Self::is_host_bound`] keys have one.
+    Bound(Box<SecretKey>),
 }
 
 impl SecretKey {
+    /// Whether the secret is sent to a server as it is, so that it is stored
+    /// with that server (D090).
+    pub fn is_host_bound(&self) -> bool {
+        matches!(
+            self,
+            Self::ServerPassword { .. } | Self::SaslPassword { .. } | Self::ChannelKey { .. }
+        )
+    }
+
+    /// The name of the bound entry. Reading it as it is skips the destination
+    /// check, so only moving or copying secrets may do that; connections use
+    /// [`CredentialStore::get_for`].
+    pub fn bound(&self) -> Self {
+        Self::Bound(Box::new(self.clone()))
+    }
+
     pub fn server_password(profile: &str) -> Self {
         Self::ServerPassword {
             profile: profile.to_owned(),
@@ -176,6 +198,8 @@ impl SecretKey {
             Self::TranslationServerKey => "translation/server/api-key".to_owned(),
             Self::CayenslateServerKey => "cayenslate/server/api-key".to_owned(),
             Self::TranslationServiceKey => "translation-service/server/api-key".to_owned(),
+            // A prefix, since a channel name may hold `/`.
+            Self::Bound(key) => format!("bound/{}", key.name()),
         }
     }
 }
@@ -232,6 +256,9 @@ pub trait CredentialBackend: Send + Sync {
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError>;
     /// Removes the secret; a missing secret is not an error.
     fn delete(&self, key: &SecretKey) -> Result<(), CredentialError>;
+    /// Drops what was read earlier about `key`, so that the next read and
+    /// delete ask the underlying store.
+    fn forget(&self, _: &SecretKey) {}
     /// The lock file [`CredentialStore`] holds around each write and delete,
     /// and across the steps of [`CredentialStore::set_if`]. `None` when no
     /// other program shares this backend.
@@ -312,9 +339,28 @@ impl CredentialStore {
         self.put(key, value)
     }
 
+    /// Removes the secret, with its bound entry when it has one.
     pub fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
         let _writes = self.lock_writes()?;
+        self.remove(key)
+    }
+
+    /// The bound entry goes first: a failure must not leave a value that
+    /// is still sent.
+    fn remove(&self, key: &SecretKey) -> Result<(), CredentialError> {
+        if key.is_host_bound() {
+            self.forget(key);
+            self.counted(self.backend.delete(&key.bound()))?;
+        }
         self.counted(self.backend.delete(key))
+    }
+
+    /// Drops the cached reads of `key` and of its bound entry.
+    fn forget(&self, key: &SecretKey) {
+        self.backend.forget(key);
+        if key.is_host_bound() {
+            self.backend.forget(&key.bound());
+        }
     }
 
     /// Deletes the secret only if `wanted` holds, asked under the lock of
@@ -328,7 +374,7 @@ impl CredentialStore {
         if !wanted() {
             return self.refused();
         }
-        self.counted(self.backend.delete(key))
+        self.remove(key)
     }
 
     /// Stores `value` only if `wanted` holds, asked before and again after
@@ -348,7 +394,7 @@ impl CredentialStore {
         }
         self.put(key, value)?;
         if !wanted() {
-            self.counted(self.backend.delete(key))?;
+            self.remove(key)?;
             return self.refused();
         }
         Ok(())
@@ -366,11 +412,11 @@ impl CredentialStore {
     }
 
     fn put(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
-        self.counted(if value.is_empty() {
-            self.backend.delete(key)
+        if value.is_empty() {
+            self.remove(key)
         } else {
-            self.backend.set(key, value)
-        })
+            self.counted(self.backend.set(key, value))
+        }
     }
 }
 
@@ -425,9 +471,14 @@ pub fn copy_secrets(
     to: &CredentialStore,
     keys: &[SecretKey],
 ) -> Result<Copied, CredentialError> {
+    // A secret moves with the server it is bound to.
+    let keys = keys.iter().flat_map(|key| {
+        let bound = key.is_host_bound().then(|| key.bound());
+        std::iter::once(key.clone()).chain(bound)
+    });
     let mut found = Vec::new();
     for key in keys {
-        match from.get(key) {
+        match from.get(&key) {
             Ok(Some(value)) => found.push((key, value)),
             Ok(None) => {}
             Err(CredentialError::Unavailable(_)) => {
@@ -637,6 +688,11 @@ impl CredentialBackend for EntryBackend {
         Ok(())
     }
 
+    fn forget(&self, key: &SecretKey) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.remove(&key.name());
+    }
+
     fn write_lock_file(&self) -> Option<PathBuf> {
         self.lock_path.as_deref().map(write_lock_beside)
     }
@@ -786,7 +842,8 @@ impl CredentialBackend for VaultBackend {
         if let Some(value) = self.loaded(&mut state)?.get(&name) {
             return Ok(Some(Secret::new(value.clone())));
         }
-        if state.separate_checked.contains(&name) {
+        // Bound entries never existed outside the vault.
+        if matches!(key, SecretKey::Bound(_)) || state.separate_checked.contains(&name) {
             return Ok(None);
         }
         // Looking up a missing entry does not prompt, so this costs nothing
@@ -816,7 +873,9 @@ impl CredentialBackend for VaultBackend {
             secrets.insert(name.clone(), value.expose().to_owned());
             self.store(&mut state, secrets)?;
         }
-        self.clear_separate(&mut state, &name);
+        if !matches!(key, SecretKey::Bound(_)) {
+            self.clear_separate(&mut state, &name);
+        }
         Ok(())
     }
 
@@ -830,10 +889,15 @@ impl CredentialBackend for VaultBackend {
             secrets.remove(&name);
             self.store(&mut state, secrets)?;
         }
-        if state.separate_checked.insert(name.clone()) {
+        if !matches!(key, SecretKey::Bound(_)) && state.separate_checked.insert(name.clone()) {
             self.entries.remove(&name)?;
         }
         Ok(())
+    }
+
+    /// The whole vault is one entry, so it is all read again.
+    fn forget(&self, _: &SecretKey) {
+        self.lock().secrets = None;
     }
 
     fn write_lock_file(&self) -> Option<PathBuf> {

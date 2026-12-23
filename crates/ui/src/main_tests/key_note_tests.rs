@@ -3,6 +3,7 @@
 //! others (#643).
 use super::{ChatWindow, Worker, saved_connection_config, settings_file};
 use crate::channel_keys::KeyJoin;
+use crate::support::TestSecrets as _;
 use cayenchat_irc_core::{ConnectionConfig, Event};
 use cayenchat_model::NetworkId;
 use cayenchat_storage::{
@@ -62,10 +63,8 @@ fn settings(channels: &str, noted: Option<&[&str]>) -> Settings {
 }
 
 fn save_key(store: &CredentialStore, settings: &Settings, channel: &str, key: &str) {
-    let id = &settings.selected_profile().unwrap().id;
-    store
-        .set(&SecretKey::channel_key(id, channel), &Secret::new(key))
-        .unwrap();
+    let profile = settings.selected_profile().unwrap();
+    store.seed(profile, &SecretKey::channel_key(&profile.id, channel), key);
 }
 
 fn connect(settings: &Settings, store: &CredentialStore) -> ConnectionConfig {
@@ -98,7 +97,8 @@ fn connecting_reads_only_the_keys_that_are_noted() {
     let config = connect(&settings, &store);
     assert_eq!(config.channel_keys.len(), 1);
     assert_eq!(config.channel_keys["#b"], "secret");
-    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    // "#b" alone, for the connection and for an entry to approve.
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -108,7 +108,9 @@ fn a_file_without_notes_is_scanned_once_so_saved_keys_survive() {
     save_key(&store, &settings, "#b", "secret");
     let config = connect(&settings, &store);
     assert_eq!(config.channel_keys["#b"], "secret");
-    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    // Twice over (connection, entry to approve): "#b" as saved, and "#a"
+    // under both names.
+    assert_eq!(reads.load(Ordering::SeqCst), 6);
 }
 
 #[test]
@@ -272,8 +274,9 @@ fn the_first_connection_of_an_old_file_writes_the_notes_down(cx: &mut TestAppCon
         assert_eq!(noted(chat), Some(vec!["#b".to_owned()]));
     });
     cx.run_until_parked();
-    // Only "#a", which the connection found no key for, is checked.
-    assert_eq!(opened.reads.load(Ordering::SeqCst), 1);
+    // Only "#a", which the connection found no key for, is checked (under
+    // both names it may be stored under).
+    assert_eq!(opened.reads.load(Ordering::SeqCst), 2);
 }
 
 #[gpui::test]
@@ -349,8 +352,7 @@ fn saving_a_key_notes_it_and_forgetting_it_removes_the_note(cx: &mut TestAppCont
         assert!(
             opened
                 .store
-                .get(&SecretKey::channel_key(&id, "#a"))
-                .unwrap()
+                .value_of(&SecretKey::channel_key(&id, "#a"))
                 .is_some()
         );
     });
@@ -426,11 +428,14 @@ fn a_join_reads_the_store_only_for_a_noted_channel() {
     save_key(&store, &settings, "#a", "secret");
     save_key(&store, &settings, "#b", "unnoted");
     reads.store(0, Ordering::SeqCst);
-    let id = &settings.selected_profile().unwrap().id;
-    let found = crate::channel_keys::join_keys(&store, id, vec![("#b".into(), false)]);
+    let profile = settings.selected_profile().unwrap();
+    let id = &profile.id;
+    let connected = cayenchat_runtime::connection::connection_config(profile, None).unwrap();
+    let join = |channels| crate::channel_keys::join_keys(&store, id, Some(&connected), channels);
+    let found = join(vec![("#b".into(), false)]);
     assert!(found[0].1.is_none());
     assert_eq!(reads.load(Ordering::SeqCst), 0);
-    let found = crate::channel_keys::join_keys(&store, id, vec![("#a".into(), true)]);
+    let found = join(vec![("#a".into(), true)]);
     assert_eq!(found[0].1.as_ref().map(|k| k.expose()), Some("secret"));
     assert_eq!(reads.load(Ordering::SeqCst), 1);
 }

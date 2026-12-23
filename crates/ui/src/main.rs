@@ -137,8 +137,8 @@ use cayenchat_panes::log::{
 };
 use cayenchat_panes::screen::{ChatScreen, Layout};
 use cayenchat_runtime::connection::{
-    channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options, nick_collision,
-    saved_connection_secrets,
+    SavedSecrets, channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options,
+    nick_collision, saved_connection_secrets, unbound_secrets,
 };
 use cayenchat_runtime::host::startup_profiles;
 use cayenchat_runtime::mentions::notification_rules;
@@ -302,8 +302,10 @@ struct Navigate {
 /// What the credential store holds for a connection made from a profile:
 /// its saved passwords, and the saved keys of its auto-join channels.
 struct StoredConnection {
-    secrets: Result<(Option<Secret>, Option<Secret>), CredentialError>,
+    secrets: Result<SavedSecrets, CredentialError>,
     keys: channel_keys::StoredKeys,
+    /// Saved by an earlier version, to be approved before they are sent.
+    unbound: Vec<(SecretKey, Secret)>,
     /// The profile the secrets were read for. What was read fits the
     /// mechanism, the saved marks and the channels of that profile only, so
     /// a profile changed while the read was queued needs a new read (the
@@ -318,6 +320,7 @@ impl StoredConnection {
         Self {
             secrets: saved_connection_secrets(profile, store),
             keys: channel_keys::stored_channel_keys(profile, store),
+            unbound: unbound_secrets(profile, store),
             read_for: Some(profile.clone()),
         }
     }
@@ -325,8 +328,9 @@ impl StoredConnection {
     /// A profile made just now has nothing saved: the store is not read.
     fn nothing() -> Self {
         Self {
-            secrets: Ok((None, None)),
+            secrets: Ok(SavedSecrets::default()),
             keys: Default::default(),
+            unbound: Vec::new(),
             read_for: None,
         }
     }
@@ -336,6 +340,7 @@ impl StoredConnection {
         Self {
             secrets: Err(secrets::stopped()),
             keys: Default::default(),
+            unbound: Vec::new(),
             read_for: None,
         }
     }
@@ -2331,7 +2336,7 @@ impl ChatWindow {
         let network = self
             .network_of_profile(profile_id)
             .ok_or_else(|| self.i18n.text(Key::NotConnected))?;
-        let outcome = self.connect_fresh(network, config, missing, window, cx);
+        let outcome = self.connect_fresh(network, config, missing, Vec::new(), window, cx);
         let target = self
             .state
             .read(cx)
@@ -2664,13 +2669,19 @@ impl ChatWindow {
             .profile(&profile_id)
             .ok_or_else(|| self.i18n.text(Key::NotConnected))?;
         let sasl = profile.sasl_enabled;
+        let mut stored = stored;
+        let unbound = std::mem::take(&mut stored.unbound);
+        // A secret saved for another server says nothing about its mark.
+        let (server_held, sasl_held) = stored.secrets.as_ref().map_or((false, false), |secrets| {
+            (secrets.server_held, secrets.sasl_held)
+        });
         let (config, missing, readable) =
             saved_connection_config_read(profile, self.saved.language, stored)?;
         if readable {
             self.note_stored_passwords(
                 &profile_id,
-                Some(config.server_password.is_some()),
-                sasl.then_some(!missing.sasl_secret()),
+                (!server_held).then_some(config.server_password.is_some()),
+                (sasl && !sasl_held).then_some(!missing.sasl_secret()),
             );
         }
         // Without its key the connection is not started; the error opens the
@@ -2679,7 +2690,7 @@ impl ChatWindow {
             return Err(self.i18n.text(Key::SaslKeyRequired));
         }
         Ok(self
-            .connect_fresh(network, config, missing, window, cx)
+            .connect_fresh(network, config, missing, unbound, window, cx)
             .is_err())
     }
 

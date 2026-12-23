@@ -3,6 +3,7 @@
 //! is saved, and what a session keeps (#635).
 use super::{ChatWindow, Worker};
 use crate::localization::Key;
+use crate::support::TestSecrets as _;
 use cayenchat_irc_core::{ConnectionConfig, ConnectionRefusal, Event, SaslCredentials};
 use cayenchat_model::NetworkId;
 use cayenchat_storage::{CredentialStore, Secret};
@@ -41,6 +42,14 @@ fn open_chat(
         chat.sessions.get_mut(&NET).unwrap().active_config = Some(config(true));
     });
     (chat, store, cx)
+}
+
+/// Stores a secret saved for the server of [`open_chat`].
+fn seed_saved(store: &CredentialStore, key: &cayenchat_storage::SecretKey, value: &str) {
+    let destination = cayenchat_storage::Destination::new("127.0.0.1", true, true);
+    store
+        .set_for(key, &Secret::new(value), &destination)
+        .unwrap();
 }
 
 /// What a session keeps: the account, no password.
@@ -181,9 +190,7 @@ fn a_reconnect_of_an_ecdsa_session_after_a_change_to_plain_uses_no_stored_secret
         let profile = &mut chat.saved.servers[0];
         profile.sasl_mechanism = cayenchat_storage::SaslMechanism::Plain;
         profile.set_sasl_password_saved(true);
-        store
-            .set(&profile.sasl_password_key(), &Secret::new("plain-secret"))
-            .unwrap();
+        seed_saved(&store, &profile.sasl_password_key(), "plain-secret");
         chat.start_reconnect(NET, false, cx);
     });
     cx.run_until_parked();
@@ -213,7 +220,7 @@ fn a_dialog_open_while_the_host_changes_connects_to_the_new_host_with_the_typed_
                     sasl: true,
                     ..Default::default()
                 };
-                chat.connect_fresh(NET, config(true), missing, window, cx)
+                chat.connect_fresh(NET, config(true), missing, Vec::new(), window, cx)
                     .unwrap();
             } else {
                 chat.start_reconnect(NET, false, cx);
@@ -240,7 +247,7 @@ fn a_dialog_open_while_the_host_changes_connects_to_the_new_host_with_the_typed_
             assert_eq!(used.host, "127.0.0.2", "fresh: {fresh}");
             stop(chat);
         });
-        assert!(!store.contains(&key).unwrap(), "fresh: {fresh}");
+        assert!(!store.holds(&key).unwrap(), "fresh: {fresh}");
     }
 }
 
@@ -256,7 +263,8 @@ fn a_dialog_does_not_carry_passwords_to_a_host_changed_while_it_was_open(cx: &mu
             sasl: true,
             ..Default::default()
         };
-        chat.connect_fresh(NET, old, missing, window, cx).unwrap();
+        chat.connect_fresh(NET, old, missing, Vec::new(), window, cx)
+            .unwrap();
     });
     cx.run_until_parked();
     chat.update_in(cx, |chat, window, cx| {
@@ -279,7 +287,7 @@ fn a_dialog_keeps_the_account_saved_while_it_was_open(cx: &mut TestAppContext) {
             sasl: true,
             ..Default::default()
         };
-        chat.connect_fresh(NET, config(true), missing, window, cx)
+        chat.connect_fresh(NET, config(true), missing, Vec::new(), window, cx)
             .unwrap();
     });
     cx.run_until_parked();
@@ -318,7 +326,7 @@ fn a_corrected_account_keeps_what_another_client_saved(cx: &mut TestAppContext) 
                 sasl: true,
                 ..Default::default()
             };
-            chat.connect_fresh(NET, config(true), missing, window, cx)
+            chat.connect_fresh(NET, config(true), missing, Vec::new(), window, cx)
                 .unwrap();
         });
         cx.run_until_parked();
@@ -342,7 +350,7 @@ fn a_dialog_uses_the_nickname_saved_while_it_was_open(cx: &mut TestAppContext) {
             sasl: true,
             ..Default::default()
         };
-        chat.connect_fresh(NET, config(true), missing, window, cx)
+        chat.connect_fresh(NET, config(true), missing, Vec::new(), window, cx)
             .unwrap();
     });
     cx.run_until_parked();
@@ -365,18 +373,17 @@ fn a_connection_started_from_the_dialog_reads_the_noted_channel_keys(cx: &mut Te
     chat.update_in(cx, |chat, window, cx| {
         let profile = &mut chat.saved.servers[0];
         profile.keyed_channels = Some(vec!["#a".into()]);
-        store
-            .set(
-                &cayenchat_storage::SecretKey::channel_key(&profile.id, "#a"),
-                &Secret::new("key"),
-            )
-            .unwrap();
+        seed_saved(
+            &store,
+            &cayenchat_storage::SecretKey::channel_key(&profile.id, "#a"),
+            "key",
+        );
         let missing = crate::connect_auth::Missing {
             sasl: true,
             ..Default::default()
         };
         // The configuration the dialog opened with holds no key.
-        chat.connect_fresh(NET, config(true), missing, window, cx)
+        chat.connect_fresh(NET, config(true), missing, Vec::new(), window, cx)
             .unwrap();
     });
     cx.run_until_parked();
@@ -421,7 +428,7 @@ fn a_password_typed_in_the_dialog_is_used_but_not_saved_or_kept(cx: &mut TestApp
         assert_eq!(sasl.password, "", "the session keeps no password");
         stop(chat);
     });
-    assert!(!store.contains(&key).unwrap(), "unchecked: not saved");
+    assert!(!store.holds(&key).unwrap(), "unchecked: not saved");
 }
 
 #[gpui::test]
@@ -439,7 +446,7 @@ fn a_checked_password_is_saved_and_then_not_asked_for_again(cx: &mut TestAppCont
         chat.submit_credential_prompt(NET, window, cx);
     });
     cx.run_until_parked();
-    assert_eq!(store.get(&key).unwrap().unwrap().expose(), "typed");
+    assert_eq!(store.value_of(&key).as_deref(), Some("typed"));
     chat.update(cx, |chat, cx| {
         stop(chat);
         chat.start_reconnect(NET, false, cx);
@@ -461,7 +468,7 @@ fn a_connection_that_needs_nothing_shows_no_dialog(cx: &mut TestAppContext) {
             chat.saved.servers[0].server_password_key(),
         )
     });
-    store.set(&sasl_key, &Secret::new("saved")).unwrap();
+    seed_saved(&store, &sasl_key, "saved");
     chat.update(cx, |chat, cx| {
         chat.saved.servers[0].set_sasl_password_saved(true);
         // The server password was never used, so it is not asked for.
@@ -474,14 +481,14 @@ fn a_connection_that_needs_nothing_shows_no_dialog(cx: &mut TestAppContext) {
         assert!(chat.sessions[&NET].irc.is_some());
         stop(chat);
     });
-    assert!(!store.contains(&server_key).unwrap());
+    assert!(!store.holds(&server_key).unwrap());
 }
 
 #[gpui::test]
 fn a_server_password_used_before_is_asked_for_when_it_is_not_saved(cx: &mut TestAppContext) {
     let (chat, store, cx) = open_chat(cx);
     let sasl_key = chat.read_with(cx, |chat, _| chat.saved.servers[0].sasl_password_key());
-    store.set(&sasl_key, &Secret::new("saved")).unwrap();
+    seed_saved(&store, &sasl_key, "saved");
     chat.update(cx, |chat, cx| {
         chat.saved.servers[0].set_sasl_password_saved(true);
         chat.sessions.get_mut(&NET).unwrap().server_password_used = true;
@@ -600,7 +607,7 @@ fn a_464_after_sending_a_password_says_it_seems_wrong(cx: &mut TestAppContext) {
 fn a_sasl_failure_asks_for_the_sasl_password_without_reading_the_store(cx: &mut TestAppContext) {
     let (chat, store, cx) = open_chat(cx);
     let sasl_key = chat.read_with(cx, |chat, _| chat.saved.servers[0].sasl_password_key());
-    store.set(&sasl_key, &Secret::new("saved")).unwrap();
+    seed_saved(&store, &sasl_key, "saved");
     chat.update(cx, |chat, cx| {
         chat.saved.servers[0].set_sasl_password_saved(true);
         chat.handle_events(
@@ -709,7 +716,8 @@ fn a_reconnect_reads_only_the_passwords_noted_as_saved(cx: &mut TestAppContext) 
     let (chat, _store, cx) = open_chat(cx);
     let (watch, store) = cx.update(|_, cx| crate::secrets::PasswordWatch::install(cx));
     let key = chat.read_with(cx, |chat, _| chat.saved.servers[0].sasl_password_key());
-    store.set(&key, &Secret::new("stored")).unwrap();
+    seed_saved(&store, &key, "stored");
+    watch.reset_counts();
 
     // Not noted: the store is left alone and the dialog asks.
     chat.update(cx, |chat, cx| chat.start_reconnect(NET, false, cx));
@@ -739,7 +747,9 @@ fn a_reconnect_reads_only_the_passwords_noted_as_saved(cx: &mut TestAppContext) 
         chat.start_reconnect(NET, false, cx);
     });
     cx.run_until_parked();
-    assert_eq!(watch.touches(), 1);
+    // For the connection, then for an entry to approve (cached by the real
+    // backends).
+    assert_eq!(watch.touches(), 2);
     chat.update(cx, |chat, _| {
         assert!(chat.credential_prompts.is_empty());
         stop(chat);
@@ -875,12 +885,8 @@ fn corrections_of_two_wrong_saved_passwords_survive_each_others_refusal(cx: &mut
             let profile = &mut chat.saved.servers[0];
             profile.set_server_password_saved(true);
             profile.set_sasl_password_saved(true);
-            store
-                .set(&profile.server_password_key(), &Secret::new("old-server"))
-                .unwrap();
-            store
-                .set(&profile.sasl_password_key(), &Secret::new("old-sasl"))
-                .unwrap();
+            seed_saved(&store, &profile.server_password_key(), "old-server");
+            seed_saved(&store, &profile.sasl_password_key(), "old-sasl");
             chat.start_reconnect(NET, false, cx);
         });
         cx.run_until_parked();
@@ -1066,7 +1072,7 @@ fn dialog_left_open_by_a_reconnect_that_registers(
         assert_eq!(chat.credential_prompts.len(), 1);
         // The password is saved by another path, then Reconnect uses it.
         let key = chat.saved.servers[0].sasl_password_key();
-        store.set(&key, &Secret::new("stored")).unwrap();
+        seed_saved(store, &key, "stored");
         chat.saved.servers[0].set_sasl_password_saved(true);
         chat.start_reconnect(NET, false, cx);
         key
@@ -1124,7 +1130,7 @@ fn submitting_a_leftover_dialog_does_not_overwrite_the_store(cx: &mut TestAppCon
         chat.submit_credential_prompt(NET, window, cx);
     });
     cx.run_until_parked();
-    assert_eq!(store.get(&key).unwrap().unwrap().expose(), "stored", "#722");
+    assert_eq!(store.value_of(&key).as_deref(), Some("stored"), "#722");
     chat.update(cx, |chat, _| stop(chat));
 }
 
@@ -1138,7 +1144,7 @@ fn a_dialog_connects_with_the_settings_saved_while_it_was_open(cx: &mut TestAppC
             sasl: true,
             ..Default::default()
         };
-        chat.connect_fresh(NET, config(true), missing, window, cx)
+        chat.connect_fresh(NET, config(true), missing, Vec::new(), window, cx)
             .unwrap();
     });
     cx.run_until_parked();
@@ -1172,7 +1178,8 @@ fn a_dialog_sends_the_channels_and_avatar_saved_after_it_opened(cx: &mut TestApp
         let mut old = config(true);
         old.channels = vec!["#a".into()];
         old.shared_avatar = Some("https://example.invalid/old.png".into());
-        chat.connect_fresh(NET, old, missing, window, cx).unwrap();
+        chat.connect_fresh(NET, old, missing, Vec::new(), window, cx)
+            .unwrap();
     });
     cx.run_until_parked();
     chat.update_in(cx, |chat, window, cx| {
@@ -1199,12 +1206,11 @@ fn a_dialog_keeps_the_channel_key_when_the_spelling_changes_while_it_is_open(
     chat.update_in(cx, |chat, window, cx| {
         let profile = &mut chat.saved.servers[0];
         profile.keyed_channels = Some(vec!["#a".into()]);
-        store
-            .set(
-                &cayenchat_storage::SecretKey::channel_key(&profile.id, "#a"),
-                &Secret::new("key"),
-            )
-            .unwrap();
+        seed_saved(
+            &store,
+            &cayenchat_storage::SecretKey::channel_key(&profile.id, "#a"),
+            "key",
+        );
         let missing = crate::connect_auth::Missing {
             sasl: true,
             ..Default::default()
@@ -1212,7 +1218,8 @@ fn a_dialog_keeps_the_channel_key_when_the_spelling_changes_while_it_is_open(
         let mut old = config(true);
         old.channels = vec!["#a".into()];
         old.channel_keys.insert("#a".into(), "key".into());
-        chat.connect_fresh(NET, old, missing, window, cx).unwrap();
+        chat.connect_fresh(NET, old, missing, Vec::new(), window, cx)
+            .unwrap();
     });
     cx.run_until_parked();
     chat.update_in(cx, |chat, window, cx| {
@@ -1242,7 +1249,7 @@ fn a_dialog_left_open_does_not_outlive_a_reconnect_by_another_path(cx: &mut Test
     cx.run_until_parked();
     chat.update(cx, |chat, _| assert_eq!(chat.credential_prompts.len(), 1));
     // The password reaches the store while the dialog is open.
-    store.set(&key, &Secret::new("saved")).unwrap();
+    seed_saved(&store, &key, "saved");
     chat.update(cx, |chat, cx| {
         chat.saved.servers[0].set_sasl_password_saved(true);
         chat.start_reconnect(NET, false, cx);
@@ -1256,7 +1263,7 @@ fn a_dialog_left_open_does_not_outlive_a_reconnect_by_another_path(cx: &mut Test
         assert!(!chat.sessions[&NET].lifecycle.manual_disconnect());
         stop(chat);
     });
-    assert_eq!(store.get(&key).unwrap().unwrap().expose(), "saved");
+    assert_eq!(store.value_of(&key).as_deref(), Some("saved"));
 }
 
 #[gpui::test]
@@ -1267,7 +1274,7 @@ fn a_reconnect_that_notes_a_password_does_not_rewrite_the_settings_file(cx: &mut
     let before = crate::settings_file::load().unwrap().unwrap();
     // Noted as saved, but the store holds nothing: the note is wrong.
     let key = chat.read_with(cx, |chat, _| chat.saved.servers[0].sasl_password_key());
-    assert!(store.get(&key).unwrap().is_none());
+    assert!(store.value_of(&key).is_none());
     chat.update(cx, |chat, cx| {
         chat.saved.servers[0].set_sasl_password_saved(true);
         chat.start_reconnect(NET, false, cx);
@@ -1483,4 +1490,99 @@ fn a_reconnect_whose_credential_read_fails_tells_only_its_own_current_attempt(
         assert!(chat.sessions[&NET].irc.is_none());
     });
     assert_eq!(lines(&chat, other, cx), other_before);
+}
+
+/// A SASL password noted as saved, stored as an earlier version did.
+fn open_chat_with_an_unbound_password(
+    cx: &mut TestAppContext,
+) -> (
+    gpui::Entity<ChatWindow>,
+    CredentialStore,
+    cayenchat_storage::SecretKey,
+    &mut gpui::VisualTestContext,
+) {
+    let (chat, store, cx) = open_chat(cx);
+    let key = chat.update(cx, |chat, _| {
+        let profile = &mut chat.saved.servers[0];
+        profile.set_sasl_password_saved(true);
+        profile.sasl_password_key()
+    });
+    store.set(&key, &Secret::new("legacy")).unwrap();
+    (chat, store, key, cx)
+}
+
+fn approval_shown(chat: &ChatWindow) -> bool {
+    chat.credential_prompts
+        .iter()
+        .any(|prompt| prompt.approval.is_some())
+}
+
+// #1870: a password with no record of its server is sent only once approved.
+#[gpui::test]
+fn an_approved_password_of_an_earlier_version_is_bound_and_sent(cx: &mut TestAppContext) {
+    let (chat, store, key, cx) = open_chat_with_an_unbound_password(cx);
+    // Approving writes only while the file still sends it there.
+    let saved = chat.read_with(cx, |chat, _| chat.saved.clone());
+    let _file = crate::settings_file::TestFile::with(&saved);
+    chat.update(cx, |chat, cx| chat.start_reconnect(NET, true, cx));
+    cx.run_until_parked();
+    chat.update_in(cx, |chat, window, cx| {
+        assert!(approval_shown(chat));
+        assert!(chat.sessions[&NET].irc.is_none(), "nothing is sent yet");
+        chat.approve_stored_secrets(NET, window, cx);
+    });
+    cx.run_until_parked();
+    let bound = store.binding(&key).unwrap().unwrap();
+    assert_eq!(bound.destination.host, "127.0.0.1");
+    assert_eq!(store.get(&key).unwrap(), None, "the old entry is gone");
+    chat.update(cx, |chat, _| {
+        assert!(chat.credential_prompts.is_empty());
+        assert_eq!(sent(chat).1.as_deref(), Some("legacy"));
+        stop(chat);
+    });
+}
+
+#[gpui::test]
+fn a_password_not_approved_is_kept_and_not_sent(cx: &mut TestAppContext) {
+    let (chat, store, key, cx) = open_chat_with_an_unbound_password(cx);
+    chat.update(cx, |chat, cx| chat.start_reconnect(NET, true, cx));
+    cx.run_until_parked();
+    chat.update_in(cx, |chat, window, cx| {
+        chat.skip_stored_secrets(NET, window, cx);
+        assert!(!approval_shown(chat));
+        assert_eq!(chat.credential_prompts.len(), 1, "the password is asked");
+        assert!(chat.sessions[&NET].irc.is_none());
+    });
+    cx.run_until_parked();
+    assert!(store.binding(&key).unwrap().is_none());
+    assert_eq!(store.get(&key).unwrap(), Some(Secret::new("legacy")));
+}
+
+#[gpui::test]
+fn an_approval_for_a_server_changed_since_is_not_applied(cx: &mut TestAppContext) {
+    let (chat, store, key, cx) = open_chat_with_an_unbound_password(cx);
+    chat.update(cx, |chat, cx| chat.start_reconnect(NET, true, cx));
+    cx.run_until_parked();
+    chat.update_in(cx, |chat, window, cx| {
+        assert!(approval_shown(chat));
+        chat.saved.servers[0].host = "127.0.0.2".into();
+        chat.approve_stored_secrets(NET, window, cx);
+        assert!(chat.credential_prompts.is_empty());
+    });
+    cx.run_until_parked();
+    assert!(store.binding(&key).unwrap().is_none());
+    assert_eq!(store.get(&key).unwrap(), Some(Secret::new("legacy")));
+    chat.update(cx, |chat, _| assert!(chat.sessions[&NET].irc.is_none()));
+}
+
+#[gpui::test]
+fn a_retry_does_not_ask_to_approve_or_send(cx: &mut TestAppContext) {
+    let (chat, store, key, cx) = open_chat_with_an_unbound_password(cx);
+    chat.update(cx, |chat, cx| chat.start_reconnect(NET, false, cx));
+    cx.run_until_parked();
+    chat.update(cx, |chat, _| {
+        assert!(!approval_shown(chat));
+        assert!(chat.sessions[&NET].irc.is_none());
+    });
+    assert!(store.binding(&key).unwrap().is_none());
 }

@@ -2,8 +2,11 @@
 //! A channel key is eligible for storage only after the matching JOIN.
 //! The host owns the credential store and its asynchronous I/O.
 
-use crate::{KeyJoin, Session, connection::matches_profile};
-use cayenchat_irc_core::{ConnectionConfig, valid_channel_key};
+use crate::{
+    KeyJoin, Session,
+    connection::{destination, matches_profile},
+};
+use cayenchat_irc_core::ConnectionConfig;
 use cayenchat_model::names::NameRule;
 use cayenchat_storage::{
     CredentialError, CredentialStore, Secret, SecretKey, ServerProfile, Settings,
@@ -40,7 +43,7 @@ impl StoreChange {
         let key = SecretKey::channel_key(profile, channel);
         let unchanged = || still_names(&load, profile, joined);
         match self {
-            Self::Save(typed) => store.set_if(&key, &typed, unchanged),
+            Self::Save(typed) => store.set_for_if(&key, &typed, &destination(joined), unchanged),
             Self::Forget => store.delete_if(&key, unchanged),
         }
     }
@@ -175,8 +178,9 @@ impl KeyScan {
     pub fn check(mut self, store: &CredentialStore) -> Self {
         for (name, state) in &mut self.channels {
             if matches!(state, Presence::Check) {
-                *state = match store.get(&SecretKey::channel_key(&self.profile, name)) {
-                    Ok(key) => Presence::Known(key.is_some_and(|k| valid_channel_key(k.expose()))),
+                // For whatever server: the note says that an entry exists.
+                *state = match store.holds(&SecretKey::channel_key(&self.profile, name)) {
+                    Ok(held) => Presence::Known(held),
                     Err(_) => Presence::Unknown,
                 };
             }

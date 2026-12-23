@@ -24,6 +24,9 @@ pub enum Failure {
     Settings,
     Store,
     SaslKeyRequired,
+    /// Credentials saved by an earlier version wait for the user to approve
+    /// them in CayenChat.
+    StoredApproval,
     PasswordRequired,
     Nickname,
     InvalidKey,
@@ -44,6 +47,9 @@ impl Failure {
             Self::Settings => "Check the server and authentication settings.",
             Self::Store => "Could not read the credential store.",
             Self::SaslKeyRequired => "A saved SASL key is required.",
+            Self::StoredApproval => {
+                "Approve the credentials saved by an earlier version in CayenChat."
+            }
             Self::PasswordRequired => "A password is required.",
             Self::Nickname => "Choose another nickname.",
             Self::InvalidKey => "Invalid channel key.",
@@ -355,6 +361,10 @@ impl Host {
         };
         if !ready.errors.is_empty() {
             client.failure = Some((network, Failure::Store));
+        }
+        // No way to ask here, so the connection is held.
+        if !ready.unbound.is_empty() {
+            return self.not_started(network, Failure::StoredApproval);
         }
         let mut config = ready.config;
         if connection::while_missing_sasl(&mut config, |c| c.validate()).is_err() {

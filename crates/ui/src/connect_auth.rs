@@ -20,10 +20,10 @@ use cayenchat_app::ConnectionStatus;
 use cayenchat_irc_core::ConnectionConfig;
 use cayenchat_model::NetworkId;
 use cayenchat_runtime::connection::{
-    PasswordSave, ReadError, ReconnectRead, ReconnectSecrets, note_found, use_saved_channel_keys,
-    uses_sasl_key, while_missing_sasl,
+    PasswordSave, ReadError, ReconnectRead, ReconnectSecrets, approve_unbound, note_found,
+    use_saved_channel_keys, uses_sasl_key, while_missing_sasl,
 };
-use cayenchat_storage::{Secret, ServerProfile};
+use cayenchat_storage::{CredentialError, Secret, SecretKey, ServerProfile};
 use gpui::{prelude::*, *};
 
 use crate::{
@@ -101,6 +101,18 @@ pub(crate) struct CredentialPrompt {
     focus_pending: bool,
     /// The channel keys are being read for the submission; a second one waits.
     submitting: bool,
+    /// Set for the dialog about secrets saved without a server, which has no
+    /// fields.
+    pub(crate) approval: Option<Approval>,
+}
+
+/// Secrets saved by an earlier version, waiting for the user to approve them.
+pub(crate) struct Approval {
+    /// The server shown, as it was when the dialog opened.
+    profile: ServerProfile,
+    unbound: Vec<(SecretKey, Secret)>,
+    /// What the connection lacks without them.
+    missing: Missing,
 }
 
 /// What `submit_credential_prompt` hands on once the channel keys are read.
@@ -140,17 +152,23 @@ impl CredentialPrompt {
 
 impl ChatWindow {
     /// Connects a server that has no connection in this run from its saved
-    /// settings, asking first for the passwords it lacks.
+    /// settings, asking first whether to use secrets saved by an earlier
+    /// version (`unbound`), then for the passwords it lacks.
     pub(crate) fn connect_fresh(
         &mut self,
         network: NetworkId,
         config: ConnectionConfig,
         missing: Missing,
+        unbound: Vec<(SecretKey, Secret)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if missing.key {
             return Err(self.i18n.text(Key::SaslKeyRequired));
+        }
+        if !unbound.is_empty() {
+            self.open_approval_prompt(network, config, Resume::Fresh, missing, unbound, cx);
+            return Ok(());
         }
         if missing.any() {
             self.open_credential_prompt(network, config, Resume::Fresh, missing, None, cx);
@@ -281,11 +299,170 @@ impl ChatWindow {
             self.raise_error(Some(network), text, crate::notices::Origin::Background, cx);
             return;
         }
-        if missing.any() {
-            let resume = Resume::Reconnect { announce };
+        let resume = Resume::Reconnect { announce };
+        // Only asked when the user connects: a retry by itself does not
+        // open a dialog for what was declined.
+        if announce && !ready.unbound.is_empty() {
+            self.open_approval_prompt(network, config, resume, missing, ready.unbound, cx);
+        } else if missing.any() {
             self.open_credential_prompt(network, config, resume, missing, refused, cx);
         } else {
             self.start_reconnect_with(network, config, announce, cx);
+        }
+    }
+
+    /// The dialog asking whether to use `unbound`, secrets saved without a
+    /// server, for the one `config` connects to (D090).
+    fn open_approval_prompt(
+        &mut self,
+        network: NetworkId,
+        config: ConnectionConfig,
+        resume: Resume,
+        missing: Missing,
+        unbound: Vec<(SecretKey, Secret)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self
+            .sessions
+            .get(&network)
+            .and_then(|session| self.saved.profile(&session.profile_id))
+            .cloned()
+        else {
+            return;
+        };
+        self.open_credential_prompt(network, config, resume, Missing::default(), None, cx);
+        if let Some(prompt) = self.credential_prompts.last_mut() {
+            prompt.approval = Some(Approval {
+                profile,
+                unbound,
+                missing,
+            });
+        }
+    }
+
+    /// Whether the settings still send the approval's secrets to the server
+    /// it shows; if not, the dialog is dropped and says so.
+    fn approval_current(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let prompt = &self.credential_prompts[index];
+        let network = prompt.network;
+        let Some(approval) = &prompt.approval else {
+            return false;
+        };
+        if self
+            .saved
+            .profile(&approval.profile.id)
+            .is_some_and(|now| now.same_destination(&approval.profile))
+        {
+            return true;
+        }
+        self.credential_prompts.remove(index);
+        self.reconnect_read_error(network, ReadError::SettingsChanged, cx);
+        cx.notify();
+        false
+    }
+
+    /// Binds the shown secrets to the server, then connects. A failure
+    /// leaves them as they are and the dialog open.
+    pub(crate) fn approve_stored_secrets(
+        &mut self,
+        network: NetworkId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.credential_prompt_index(network) else {
+            return;
+        };
+        if self.credential_prompts[index].submitting || !self.approval_current(index, cx) {
+            return;
+        }
+        let prompt = &mut self.credential_prompts[index];
+        let Some(approval) = &prompt.approval else {
+            return;
+        };
+        let (profile, unbound) = (approval.profile.clone(), approval.unbound.clone());
+        prompt.submitting = true;
+        let writing = secrets::run(cx, move |store| {
+            approve_unbound(store, &profile, &unbound, settings_file::load)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = writing.await.unwrap_or_else(|| Err(secrets::stopped()));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.stored_secrets_approved(network, result, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn stored_secrets_approved(
+        &mut self,
+        network: NetworkId,
+        result: Result<(), CredentialError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Closed or replaced meanwhile: nothing to go on with.
+        let Some(index) = self
+            .credential_prompt_index(network)
+            .filter(|index| self.credential_prompts[*index].submitting)
+        else {
+            return;
+        };
+        if let Err(error) = result {
+            let prompt = &mut self.credential_prompts[index];
+            prompt.submitting = false;
+            prompt.error = Some(
+                self.i18n
+                    .credential_save_failed(&secrets::error_text(&self.i18n, &error)),
+            );
+            cx.notify();
+            return;
+        }
+        let (resume, config) = {
+            let prompt = &self.credential_prompts[index];
+            (prompt.resume, prompt.config.clone())
+        };
+        self.close_credential_prompt(index, window, cx);
+        // Read again, now that the store has them for this server.
+        match resume {
+            Resume::Fresh => self.read_again(network, window, cx),
+            Resume::Reconnect { announce } => {
+                self.reconnect_with_stored_secrets(network, config, None, announce, cx);
+            }
+        }
+    }
+
+    /// Connects without the secrets the dialog showed. They stay as they are.
+    pub(crate) fn skip_stored_secrets(
+        &mut self,
+        network: NetworkId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.credential_prompt_index(network) else {
+            return;
+        };
+        if self.credential_prompts[index].submitting || !self.approval_current(index, cx) {
+            return;
+        }
+        let prompt = &self.credential_prompts[index];
+        let Some(approval) = &prompt.approval else {
+            return;
+        };
+        let (config, resume, missing) = (prompt.config.clone(), prompt.resume, approval.missing);
+        self.close_credential_prompt(index, window, cx);
+        if missing.any() {
+            self.open_credential_prompt(network, config, resume, missing, None, cx);
+            return;
+        }
+        match resume {
+            Resume::Fresh => {
+                if let Err(error) = self.apply_connection(network, config, window, cx) {
+                    self.raise_error(Some(network), error, crate::notices::Origin::User, cx);
+                }
+            }
+            Resume::Reconnect { announce } => {
+                self.start_reconnect_with(network, config, announce, cx);
+            }
         }
     }
 
@@ -360,6 +537,7 @@ impl ChatWindow {
             error: None,
             focus_pending: true,
             submitting: false,
+            approval: None,
         });
         self.state
             .as_mut(cx)
@@ -425,6 +603,9 @@ impl ChatWindow {
             return;
         };
         let prompt = &self.credential_prompts[index];
+        if prompt.approval.is_some() {
+            return self.approve_stored_secrets(network, window, cx);
+        }
         if prompt.submitting || prompt.inputs().any(|input| input.read(cx).is_composing()) {
             return;
         }
@@ -784,7 +965,34 @@ impl ChatWindow {
             let server = self.prompt_server_label(network, cx);
             // One line says what is wanted: a refused password, the server
             // password alone, or passwords in general.
-            let title = self.i18n.text(prompt.title_key());
+            let title = match &prompt.approval {
+                Some(approval) => self.i18n.format(
+                    Key::CredentialApprovalDetail,
+                    &[
+                        (
+                            "kinds",
+                            &self
+                                .i18n
+                                .secret_kinds(approval.unbound.iter().map(|(key, _)| key)),
+                        ),
+                        (
+                            "destination",
+                            &cayenchat_model::display::neutralize_bidi(&format!(
+                                "{}:{}",
+                                prompt.config.host, prompt.config.port
+                            )),
+                        ),
+                    ],
+                ),
+                None => self.i18n.text(prompt.title_key()),
+            };
+            let (submit, skip) = match prompt.approval {
+                Some(_) => (
+                    Key::CredentialApprovalUse,
+                    Some(Key::CredentialApprovalSkip),
+                ),
+                None => (Key::CredentialPromptSubmit, None),
+            };
             let mut fields = div().flex().flex_col().gap_1();
             for (slot, field, label) in [
                 (
@@ -870,11 +1078,26 @@ impl ChatWindow {
                                         .py_1()
                                         .bg(theme.selected)
                                         .cursor_pointer()
-                                        .child(self.i18n.text(Key::CredentialPromptSubmit))
+                                        .child(self.i18n.text(submit))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.submit_credential_prompt(network, window, cx)
                                         })),
                                 )
+                                .when_some(skip, |row, skip| {
+                                    row.child(
+                                        div()
+                                            .id(("credential-prompt-skip", index))
+                                            .px_2()
+                                            .py_1()
+                                            .border_1()
+                                            .border_color(border)
+                                            .cursor_pointer()
+                                            .child(self.i18n.text(skip))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.skip_stored_secrets(network, window, cx)
+                                            })),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .id(("credential-prompt-cancel", index))

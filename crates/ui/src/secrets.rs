@@ -489,6 +489,13 @@ impl PasswordWatch {
         self.key_touches.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Starts the counts again, after a test has put its passwords in.
+    pub fn reset_counts(&self) {
+        self.touches.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.key_touches
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Makes every read fail, as when the system store denies access.
     pub fn refuse_reads(&self) {
         self.refuse_reads
@@ -497,6 +504,11 @@ impl PasswordWatch {
 
     fn count(&self, key: &cayenchat_storage::SecretKey) {
         use cayenchat_storage::SecretKey;
+        // The entry saved with its server counts as the password it holds.
+        let key = match key {
+            SecretKey::Bound(inner) => inner,
+            key => key,
+        };
         if matches!(key, SecretKey::ChannelKey { .. }) {
             self.key_touches
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

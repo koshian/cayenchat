@@ -9,8 +9,8 @@ use cayenchat_irc_core::{
     SaslCredentials,
 };
 use cayenchat_storage::{
-    CredentialBackendKind, CredentialError, CredentialStore, SaslMechanism, Secret, SecretKey,
-    ServerProfile, Settings, credentials::CredentialBackend,
+    CredentialBackendKind, CredentialError, CredentialStore, Destination, SaslMechanism, Secret,
+    SecretKey, ServerProfile, Settings, Stored, credentials::CredentialBackend,
 };
 
 /// Saved channel keys for a profile's marked auto-join channels.
@@ -110,15 +110,30 @@ pub fn while_missing_sasl<R>(
     result
 }
 
+/// Where `config` connects, for the secrets stored with their destination.
+pub fn destination(config: &ConnectionConfig) -> Destination {
+    Destination::new(&config.host, config.use_tls, config.verify_tls_certificates)
+}
+
 /// Reads only the keys marked for auto-join in `profile`.
 pub fn stored_channel_keys(profile: &ServerProfile, store: &CredentialStore) -> StoredKeys {
+    stored_channel_keys_for(profile, &profile.destination(), store)
+}
+
+/// [`stored_channel_keys`] for a connection to `destination`. A key saved for
+/// another one, or not yet approved, is left out (D090).
+fn stored_channel_keys_for(
+    profile: &ServerProfile,
+    destination: &Destination,
+    store: &CredentialStore,
+) -> StoredKeys {
     let mut stored = StoredKeys {
         keys: BTreeMap::new(),
         complete: true,
     };
     for channel in profile.channels_to_read_keys_for() {
-        match store.get(&SecretKey::channel_key(&profile.id, &channel)) {
-            Ok(Some(key)) if cayenchat_irc_core::valid_channel_key(key.expose()) => {
+        match store.get_for(&SecretKey::channel_key(&profile.id, &channel), destination) {
+            Ok(Stored::Found(key)) if cayenchat_irc_core::valid_channel_key(key.expose()) => {
                 stored.keys.insert(channel, key.expose().to_owned());
             }
             Ok(_) => {}
@@ -126,6 +141,47 @@ pub fn stored_channel_keys(profile: &ServerProfile, store: &CredentialStore) -> 
         }
     }
     stored
+}
+
+/// The secrets of `profile` saved by an earlier version, with no destination.
+/// They are not sent until the user approves them for this server
+/// ([`approve_unbound`]). A store that cannot be read reports none; the read
+/// for the connection reports the error.
+pub fn unbound_secrets(
+    profile: &ServerProfile,
+    store: &CredentialStore,
+) -> Vec<(SecretKey, Secret)> {
+    let (server, sasl) = credential_keys(profile, None);
+    let destination = profile.destination();
+    server
+        .into_iter()
+        .chain(sasl)
+        .chain(profile.channel_key_secret_keys())
+        .filter(SecretKey::is_host_bound)
+        .filter_map(|key| match store.get_for(&key, &destination) {
+            Ok(Stored::Unbound(value)) => Some((key, value)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Binds the `unbound` secrets the user was shown to the server of
+/// `typed_for`, while the saved settings (`load`) still send them there.
+pub fn approve_unbound<L>(
+    store: &CredentialStore,
+    typed_for: &ServerProfile,
+    unbound: &[(SecretKey, Secret)],
+    load: L,
+) -> Result<(), CredentialError>
+where
+    L: Fn() -> Result<Option<Settings>, String>,
+{
+    let destination = typed_for.destination();
+    unbound.iter().try_for_each(|(key, value)| {
+        store.bind_unbound(key, value, &destination, || {
+            saved_sends_to(&load, typed_for, key)
+        })
+    })
 }
 
 /// Adds saved keys to a connection configuration, dropping the keys if the
@@ -439,6 +495,11 @@ pub fn credential_snapshot<'a>(
                 .chain(sasl)
                 .chain(channels.map(|name| SecretKey::channel_key(&profile.id, &name)))
         })
+        // Copied with their destinations, which the reads of the copy check.
+        .flat_map(|key| {
+            let bound = key.is_host_bound().then(|| key.bound());
+            std::iter::once(key).chain(bound)
+        })
         .map(|key| (key.name(), store.get(&key)))
         .collect();
     CredentialStore::with_backend(std::sync::Arc::new(Snapshot {
@@ -483,9 +544,10 @@ pub struct ReconnectRead {
 }
 
 pub struct ReconnectSecrets {
-    server: Option<Result<Option<Secret>, CredentialError>>,
-    sasl: Option<Result<Option<Secret>, CredentialError>>,
+    server: Option<Result<Stored, CredentialError>>,
+    sasl: Option<Result<Stored, CredentialError>>,
     keys: StoredKeys,
+    unbound: Vec<(SecretKey, Secret)>,
 }
 
 pub struct ReconnectCredentials {
@@ -494,6 +556,8 @@ pub struct ReconnectCredentials {
     pub server_found: Option<bool>,
     pub sasl_found: Option<bool>,
     pub errors: Vec<CredentialError>,
+    /// See [`unbound_secrets`].
+    pub unbound: Vec<(SecretKey, Secret)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -547,15 +611,20 @@ impl ReconnectRead {
             .sasl
             .as_ref()
             .is_some_and(|credentials| !credentials.password.is_empty());
+        // Checked against where this connection goes, not the profile.
+        let destination = destination(&self.config);
         move |store| {
             let p = profile.as_ref();
             let (server, sasl) = p.map(|p| credential_keys(p, refused)).unwrap_or_default();
             let server = server.filter(|_| !server_carried);
             let sasl = sasl.filter(|_| !sasl_carried);
             ReconnectSecrets {
-                server: server.map(|key| store.get(&key)),
-                sasl: sasl.map(|key| store.get(&key)),
-                keys: p.map(|p| stored_channel_keys(p, store)).unwrap_or_default(),
+                server: server.map(|key| store.get_for(&key, &destination)),
+                sasl: sasl.map(|key| store.get_for(&key, &destination)),
+                keys: p
+                    .map(|p| stored_channel_keys_for(p, &destination, store))
+                    .unwrap_or_default(),
+                unbound: p.map(|p| unbound_secrets(p, store)).unwrap_or_default(),
             }
         }
     }
@@ -590,24 +659,28 @@ impl ReconnectRead {
         update_keys_if_valid(&mut self.config, read.keys);
         let server_refused = matches!(self.refused, Some(Refusal::Server { .. }));
         let mut errors = Vec::new();
-        let mut unpack = |read: Option<Result<Option<Secret>, _>>| match read {
-            Some(Ok(secret)) => (Some(secret.is_some()), secret),
+        let mut unpack = |read: Option<Result<Stored, _>>| match read {
+            Some(Ok(stored)) => Some(stored),
             Some(Err(error)) => {
                 errors.push(error);
-                (None, None)
+                None
             }
-            None => (None, None),
+            None => None,
         };
-        let (server_found, server) = unpack(read.server);
-        let (sasl_found, sasl) = unpack(read.sasl);
-        let sasl = sasl.filter(|s| {
+        let server = unpack(read.server);
+        let sasl = unpack(read.sasl);
+        let server_found = server.as_ref().and_then(found_mark);
+        let sasl_found = sasl.as_ref().and_then(found_mark);
+        let server_held = server.as_ref().is_some_and(held_back);
+        let server = server.and_then(Stored::found);
+        let sasl = sasl.and_then(Stored::found).filter(|s| {
             !uses_sasl_key(&self.config) || cayenchat_irc_core::sasl_key_is_valid(s.expose())
         });
         let missing = fill_secrets(
             &mut self.config,
             server.as_ref(),
             sasl.as_ref(),
-            server_refused || session.server_password_used,
+            server_refused || session.server_password_used || server_held,
         );
         Ok(ReconnectCredentials {
             config: self.config,
@@ -615,8 +688,24 @@ impl ReconnectRead {
             server_found,
             sasl_found,
             errors,
+            unbound: read.unbound,
         })
     }
+}
+
+/// Whether the store holds the secret, for the saved mark. One that exists
+/// but may not be sent says nothing: its mark stands.
+fn found_mark(stored: &Stored) -> Option<bool> {
+    match stored {
+        Stored::Found(_) => Some(true),
+        Stored::Missing => Some(false),
+        Stored::Elsewhere | Stored::Unbound(_) => None,
+    }
+}
+
+/// A saved secret that may not be sent: the connection needs it still.
+fn held_back(stored: &Stored) -> bool {
+    matches!(stored, Stored::Elsewhere | Stored::Unbound(_))
 }
 
 /// Reconcile a current read with the active mechanism. Unread fields and
@@ -661,15 +750,23 @@ pub fn set_secret_for<L>(
 where
     L: Fn() -> Result<Option<Settings>, String>,
 {
-    let unchanged = || {
-        let Ok(Some(saved)) = load() else {
-            return false;
-        };
-        saved
-            .profile(&typed_for.id)
-            .is_some_and(|now| same_secret_destination(now, typed_for, key))
+    store.set_for_if(key, secret, &typed_for.destination(), || {
+        saved_sends_to(&load, typed_for, key)
+    })
+}
+
+/// Whether the saved settings (`load`) still send the secret named `key` of
+/// `typed_for` to the same place. A missing or unreadable file does not.
+fn saved_sends_to<L>(load: &L, typed_for: &ServerProfile, key: &SecretKey) -> bool
+where
+    L: Fn() -> Result<Option<Settings>, String>,
+{
+    let Ok(Some(saved)) = load() else {
+        return false;
     };
-    store.set_if(key, secret, unchanged)
+    saved
+        .profile(&typed_for.id)
+        .is_some_and(|now| same_secret_destination(now, typed_for, key))
 }
 
 /// Whether the secret named `key` is sent to the same place by `now` as by
@@ -737,20 +834,41 @@ impl PasswordSave {
     }
 }
 
+/// The passwords of a connection made from a saved profile.
+#[derive(Default)]
+pub struct SavedSecrets {
+    pub server: Option<Secret>,
+    pub sasl: Option<Secret>,
+    /// A server password is saved, but not for this server, or not yet
+    /// approved.
+    pub server_held: bool,
+    /// The same for the SASL password.
+    pub sasl_held: bool,
+}
+
 /// Reads only credentials whose saved marks are set. Invalid SASL keys are
 /// treated as missing and never returned to the connection builder.
 pub fn saved_connection_secrets(
     profile: &ServerProfile,
     store: &CredentialStore,
-) -> Result<(Option<Secret>, Option<Secret>), CredentialError> {
+) -> Result<SavedSecrets, CredentialError> {
     let (server, sasl) = credential_keys(profile, None);
-    let load = |key| store.get(&key);
-    let server = server.map(load).transpose()?.flatten();
-    let sasl = sasl.map(load).transpose()?.flatten();
-    let sasl = sasl.filter(|secret| {
+    let destination = profile.destination();
+    let load = |key| store.get_for(&key, &destination);
+    let server = server.map(load).transpose()?;
+    let sasl = sasl.map(load).transpose()?;
+    let server_held = server.as_ref().is_some_and(held_back);
+    let sasl_held = sasl.as_ref().is_some_and(held_back);
+    let server = server.and_then(Stored::found);
+    let sasl = sasl.and_then(Stored::found).filter(|secret| {
         !profile.sasl_mechanism.uses_key() || cayenchat_irc_core::sasl_key_is_valid(secret.expose())
     });
-    Ok((server, sasl))
+    Ok(SavedSecrets {
+        server,
+        sasl,
+        server_held,
+        sasl_held,
+    })
 }
 
 /// Builds a connection configuration from a saved profile, its saved
@@ -760,15 +878,20 @@ pub fn saved_connection_secrets(
 pub fn prepare_saved_config(
     profile: &ServerProfile,
     shared_avatar: Option<String>,
-    secrets: Result<(Option<Secret>, Option<Secret>), CredentialError>,
+    secrets: Result<SavedSecrets, CredentialError>,
     keys: StoredKeys,
     server_needed: bool,
 ) -> Result<(ConnectionConfig, MissingCredentials, bool), PreparationError> {
     let readable = secrets.is_ok();
-    let (server, sasl) = secrets.unwrap_or_default();
+    let secrets = secrets.unwrap_or_default();
     let mut config =
         connection_config(profile, shared_avatar).map_err(PreparationError::Configuration)?;
-    let missing = fill_secrets(&mut config, server.as_ref(), sasl.as_ref(), server_needed);
+    let missing = fill_secrets(
+        &mut config,
+        secrets.server.as_ref(),
+        secrets.sasl.as_ref(),
+        server_needed || secrets.server_held,
+    );
     while_missing_sasl(&mut config, |config| {
         use_saved_channel_keys(config, keys.keys);
         config.validate()
@@ -798,7 +921,7 @@ mod tests {
         assert!(result.record(&mut profile));
         assert!(profile.sasl_password_saved());
         assert!(!profile.sasl_secret_saved());
-        assert!(store.get(&profile.sasl_password_key()).unwrap().is_some());
+        assert!(store.holds(&profile.sasl_password_key()).unwrap());
         assert!(store.get(&profile.sasl_key_key()).unwrap().is_none());
     }
 
@@ -827,8 +950,10 @@ mod tests {
         let refused = Err(CredentialError::DestinationChanged);
         let stored = || {
             store
-                .get(&key)
+                .binding(&key)
                 .unwrap()
+                .map(|bound| bound.value)
+                .or_else(|| store.get(&key).unwrap())
                 .map(|secret| secret.expose().to_owned())
         };
 
@@ -851,7 +976,10 @@ mod tests {
             saved(if reads.get() == 1 { &typed_for } else { &moved })
         });
         assert_eq!(write, refused);
-        assert_eq!(stored(), None);
+        // The entry of an earlier version is not removed by a write that
+        // was taken back.
+        assert!(store.binding(&key).unwrap().is_none());
+        assert_eq!(stored().as_deref(), Some("for-b"));
         assert_eq!(store.write_failures(), failures + 1);
 
         set_secret_for(&store, &typed_for, &key, &new, || saved(&typed_for)).unwrap();
@@ -933,9 +1061,10 @@ mod tests {
         let current = ReconnectRead::begin(&mut session, Some(&profile), config, None).unwrap();
         let read = || {
             Some(ReconnectSecrets {
-                server: Some(Ok(Some(Secret::new("test-value")))),
+                server: Some(Ok(Stored::Found(Secret::new("test-value")))),
                 sasl: None,
                 keys: StoredKeys::default(),
+                unbound: Vec::new(),
             })
         };
         assert!(matches!(
@@ -1073,10 +1202,11 @@ mod tests {
         let (config, missing, readable) = prepare_saved_config(
             &profile,
             None,
-            Ok((
-                Some(Secret::new("server-secret")),
-                Some(Secret::new("sasl-secret")),
-            )),
+            Ok(SavedSecrets {
+                server: Some(Secret::new("server-secret")),
+                sasl: Some(Secret::new("sasl-secret")),
+                ..Default::default()
+            }),
             StoredKeys::default(),
             false,
         )
@@ -1106,7 +1236,7 @@ mod tests {
         let (config, missing, readable) = prepare_saved_config(
             &profile,
             None,
-            Ok((None, None)),
+            Ok(SavedSecrets::default()),
             StoredKeys::default(),
             false,
         )

@@ -573,7 +573,6 @@ impl cayenchat_storage::credentials::CredentialBackend for HeldReads {
 
 #[gpui::test]
 fn sleep_holds_back_a_retry_that_is_reading_passwords(cx: &mut TestAppContext) {
-    use cayenchat_storage::credentials::CredentialBackend;
     use std::sync::atomic::Ordering::SeqCst;
     crate::support::install_test_globals(cx);
     let settings = crate::settings_with_channels("#a");
@@ -591,16 +590,16 @@ fn sleep_holds_back_a_retry_that_is_reading_passwords(cx: &mut TestAppContext) {
         gate: std::sync::Mutex::new(gate),
         holding: Default::default(),
     });
-    let key = chat.update(cx, |chat, _| {
+    let (key, destination) = chat.update(cx, |chat, _| {
         match_profile(chat, network, port);
         let id = chat.sessions[&network].profile_id.clone();
         let profile = chat.saved.profile_mut(&id).unwrap();
         profile.allow_plaintext_pass = true;
         profile.set_server_password_saved(true);
-        profile.server_password_key()
+        (profile.server_password_key(), profile.destination())
     });
-    backend
-        .set(&key, &cayenchat_storage::Secret::new("pass"))
+    cayenchat_storage::CredentialStore::with_backend(backend.clone())
+        .set_for(&key, &cayenchat_storage::Secret::new("pass"), &destination)
         .unwrap();
     cx.update(|_, cx| {
         cx.set_global(crate::secrets::Worker::start(
@@ -664,6 +663,9 @@ fn sleep_holds_back_a_retry_that_is_reading_passwords(cx: &mut TestAppContext) {
     }
     chat.update(cx, |chat, cx| chat.prepare_for_sleep(cx));
     let finish = |cx: &mut gpui::VisualTestContext| {
+        // The read looks at the entry twice: for the connection, and for
+        // one left by an earlier version.
+        release.send(()).unwrap();
         release.send(()).unwrap();
         cx.update(|_, cx| crate::secrets::flush(cx, Duration::from_secs(10)));
         cx.run_until_parked();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{connection_config, forget_removed_profiles, startup_profiles};
+use crate::support::TestSecrets as _;
 use cayenchat_storage::{
     CredentialBackendKind, CredentialStore, Secret, SecretKey, Settings, credentials::MemoryBackend,
 };
@@ -38,15 +39,8 @@ fn startup_uses_only_saved_credentials() {
 
     // Stored but not noted as saved: the store is not read.
     let profile = settings.selected_profile().unwrap().clone();
-    store
-        .set(&profile.sasl_password_key(), &Secret::new("secret"))
-        .unwrap();
-    store
-        .set(
-            &profile.server_password_key(),
-            &Secret::new("server-secret"),
-        )
-        .unwrap();
+    store.seed(&profile, &profile.sasl_password_key(), "secret");
+    store.seed(&profile, &profile.server_password_key(), "server-secret");
     let (_, missing) = config_of(&settings).unwrap();
     assert!(missing.sasl, "not read without the note");
     let profile = settings.selected_profile_mut().unwrap();
@@ -262,10 +256,10 @@ fn replacing_a_profile_before_saving_never_inherits_its_passwords() {
         next.selected_profile_mut().unwrap().sasl_enabled = true;
 
         // Connecting reads saved credentials before committing settings.
-        let (server, sasl) =
+        let saved =
             super::saved_connection_secrets(next.selected_profile().unwrap(), &store).unwrap();
-        assert!(server.is_none());
-        assert!(sasl.is_none());
+        assert!(saved.server.is_none());
+        assert!(saved.sasl.is_none());
         assert_ne!(next.selected_profile().unwrap().id, removed.id);
 
         forget_removed_profiles(&previous, &next, &store).unwrap();
@@ -483,14 +477,19 @@ fn the_store_is_touched_only_for_passwords_noted_as_saved() {
     profile.connect_on_startup = true;
     let profile = previous.selected_profile().unwrap().clone();
     for key in [profile.server_password_key(), profile.sasl_password_key()] {
-        store.set(&key, &Secret::new("stored")).unwrap();
+        store
+            .set_for(&key, &Secret::new("stored"), &profile.destination())
+            .unwrap();
     }
+    backend
+        .touches
+        .store(0, std::sync::atomic::Ordering::SeqCst);
 
     // Nothing noted: connecting at startup reads nothing, and asks for SASL.
     let (_, missing) = super::saved_connection_config(&profile, previous.language, &store).unwrap();
     assert!(missing.sasl);
-    let (server, sasl) = super::saved_connection_secrets(&profile, &store).unwrap();
-    assert!(server.is_none() && sasl.is_none());
+    let saved = super::saved_connection_secrets(&profile, &store).unwrap();
+    assert!(saved.server.is_none() && saved.sasl.is_none());
     // Neither does removing the server delete anything.
     let mut next = previous.clone();
     next.remove_selected_server();
@@ -501,13 +500,14 @@ fn the_store_is_touched_only_for_passwords_noted_as_saved() {
     let mut noted = profile.clone();
     noted.set_server_password_saved(true);
     noted.set_sasl_password_saved(true);
-    let (server, sasl) = super::saved_connection_secrets(&noted, &store).unwrap();
-    assert!(server.is_some() && sasl.is_some());
+    let saved = super::saved_connection_secrets(&noted, &store).unwrap();
+    assert!(saved.server.is_some() && saved.sasl.is_some());
     assert_eq!(touches(), 2);
     let mut previous = previous.clone();
     *previous.selected_profile_mut().unwrap() = noted;
     forget_removed_profiles(&previous, &next, &store).unwrap();
-    assert_eq!(touches(), 4);
+    // Each secret is deleted with its bound entry.
+    assert_eq!(touches(), 6);
 }
 
 fn ecdsa_profile(settings: &mut Settings) -> cayenchat_storage::ServerProfile {

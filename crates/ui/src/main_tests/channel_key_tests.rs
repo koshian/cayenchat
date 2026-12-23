@@ -2,6 +2,7 @@
 use super::{ChatWindow, Worker};
 use crate::channel_keys::KeyJoin;
 use crate::localization::Key;
+use crate::support::TestSecrets as _;
 use cayenchat_irc_core::{ChannelActivityKind, ConnectionConfig, Event};
 use cayenchat_model::NetworkId;
 use cayenchat_storage::credentials::CredentialBackend as _;
@@ -13,6 +14,14 @@ use std::net::TcpListener;
 use std::sync::mpsc;
 
 const NET: NetworkId = NetworkId(1);
+
+/// Stores a secret saved for the server of [`local_connection`].
+fn seed_local(store: &CredentialStore, key: &SecretKey, value: &str) {
+    let destination = cayenchat_storage::Destination::new("127.0.0.1", false, false);
+    store
+        .set_for(key, &Secret::new(value), &destination)
+        .unwrap();
+}
 
 /// Writes a settings file naming the server `NET` connected to: a key is
 /// stored only while the file does (#1878).
@@ -45,10 +54,12 @@ fn open_chat<'a>(
     let settings = crate::settings_with_channels("#Secret");
     let profile = settings.servers[0].id.clone();
     if let Some(key) = saved_key {
+        // For the connection set up below.
         store
-            .set(
+            .set_for(
                 &SecretKey::channel_key(&profile, "#secret"),
                 &Secret::new(key),
+                &cayenchat_storage::Destination::new("irc.example.org", true, true),
             )
             .unwrap();
     }
@@ -103,10 +114,7 @@ fn joined(channel: &str) -> Event {
 
 fn key_of(store: &CredentialStore, chat: &ChatWindow) -> Option<String> {
     let profile = chat.sessions[&NET].profile_id.clone();
-    store
-        .get(&SecretKey::channel_key(&profile, "#secret"))
-        .unwrap()
-        .map(|key| key.expose().to_owned())
+    store.value_of(&SecretKey::channel_key(&profile, "#secret"))
 }
 
 fn local_connection() -> (
@@ -211,12 +219,11 @@ fn delayed_join_key_read_uses_the_registered_connection_and_drops_replaced_conne
 ) {
     let (chat, store, cx) = open_chat(None, cx);
     let profile = chat.read_with(cx, |chat, _| chat.sessions[&NET].profile_id.clone());
-    store
-        .set(
-            &SecretKey::channel_key(&profile, "#Secret"),
-            &Secret::new("saved-key"),
-        )
-        .unwrap();
+    seed_local(
+        &store,
+        &SecretKey::channel_key(&profile, "#Secret"),
+        "saved-key",
+    );
 
     let (old_connection, old_config, _old_join) = local_connection();
     chat.update(cx, |chat, cx| {
@@ -262,12 +269,11 @@ fn delayed_join_key_read_uses_the_registered_connection_and_drops_replaced_conne
 fn a_key_outside_the_auto_join_list_is_still_sent_after_the_first_scan(cx: &mut TestAppContext) {
     let (chat, store, cx) = open_chat(None, cx);
     let profile = chat.read_with(cx, |chat, _| chat.sessions[&NET].profile_id.clone());
-    store
-        .set(
-            &SecretKey::channel_key(&profile, "#other"),
-            &Secret::new("saved-key"),
-        )
-        .unwrap();
+    seed_local(
+        &store,
+        &SecretKey::channel_key(&profile, "#other"),
+        "saved-key",
+    );
     let (connection, config, join_rx) = local_connection();
     chat.update(cx, |chat, cx| {
         // Saved before the first scan (#997), which does not look it up at
@@ -305,12 +311,11 @@ fn delayed_join_key_read_sends_the_key_when_its_connection_is_still_current(
 ) {
     let (chat, store, cx) = open_chat(None, cx);
     let profile = chat.read_with(cx, |chat, _| chat.sessions[&NET].profile_id.clone());
-    store
-        .set(
-            &SecretKey::channel_key(&profile, "#Secret"),
-            &Secret::new("saved-key"),
-        )
-        .unwrap();
+    seed_local(
+        &store,
+        &SecretKey::channel_key(&profile, "#Secret"),
+        "saved-key",
+    );
     let (connection, config, join_rx) = local_connection();
     chat.update(cx, |chat, cx| {
         chat.saved.servers[0].keyed_channels = Some(vec!["#Secret".into()]);
@@ -377,8 +382,7 @@ fn a_refresh_snapshot_captured_during_a_key_write_cannot_restore_a_forgotten_key
     cx.run_until_parked();
     assert!(
         store
-            .get(&SecretKey::channel_key(&profile.id, "#Secret"))
-            .unwrap()
+            .value_of(&SecretKey::channel_key(&profile.id, "#Secret"))
             .is_none(),
         "the forget completes before the old refresh snapshot is applied"
     );
@@ -417,9 +421,10 @@ fn successful_key_writes_for_different_channels_both_update_the_config(cx: &mut 
     let (chat, store, cx) = open_chat(None, cx);
     let profile = chat.read_with(cx, |chat, _| chat.sessions[&NET].profile_id.clone());
     store
-        .set(
+        .set_for(
             &SecretKey::channel_key(&profile, "#a"),
             &Secret::new("old-a"),
+            &cayenchat_storage::Destination::new("irc.example.org", true, true),
         )
         .unwrap();
     chat.update(cx, |chat, cx| {
@@ -460,17 +465,14 @@ fn successful_key_writes_for_different_channels_both_update_the_config(cx: &mut 
     });
     assert!(
         store
-            .get(&SecretKey::channel_key(&profile, "#a"))
-            .unwrap()
+            .value_of(&SecretKey::channel_key(&profile, "#a"))
             .is_none()
     );
     assert_eq!(
         store
-            .get(&SecretKey::channel_key(&profile, "#b"))
-            .unwrap()
-            .unwrap()
-            .expose(),
-        "key-b"
+            .value_of(&SecretKey::channel_key(&profile, "#b"))
+            .as_deref(),
+        Some("key-b")
     );
 }
 
@@ -634,12 +636,11 @@ fn a_join_rereads_its_key_when_that_channel_changes_during_the_read(cx: &mut Tes
             session.channel_key_revision,
         )
     });
-    store
-        .set(
-            &SecretKey::channel_key(&profile, "#Secret"),
-            &Secret::new("new-key"),
-        )
-        .unwrap();
+    seed_local(
+        &store,
+        &SecretKey::channel_key(&profile, "#Secret"),
+        "new-key",
+    );
     chat.update(cx, |chat, cx| {
         chat.saved.servers[0].keyed_channels = Some(vec!["#Secret".into()]);
         let session = chat.sessions.get_mut(&NET).unwrap();
@@ -750,7 +751,7 @@ fn a_join_on_the_old_server_leaves_the_key_of_the_moved_one_alone(cx: &mut TestA
     theirs.servers[0].host = "b.example".into();
     let _file = crate::settings_file::TestFile::with(&theirs);
     let key = SecretKey::channel_key(&theirs.servers[0].id, "#Secret");
-    store.set(&key, &Secret::new("for-b")).unwrap();
+    store.seed(&theirs.servers[0], &key, "for-b");
 
     // A key to be saved, then a stale one to be forgotten.
     for (remember, stale) in [(true, false), (false, true)] {
@@ -1260,11 +1261,18 @@ impl cayenchat_storage::credentials::CredentialBackend for SlowWrites {
         key: &SecretKey,
         value: &Secret,
     ) -> Result<(), cayenchat_storage::CredentialError> {
-        self.wait();
+        if matches!(key, SecretKey::Bound(_)) {
+            self.wait();
+        }
         self.inner.set(key, value)
     }
 
     fn delete(&self, key: &SecretKey) -> Result<(), cayenchat_storage::CredentialError> {
+        // One write as the test sees it: the entry with its server. The
+        // removal of the earlier version's entry that goes with it passes.
+        if !matches!(key, SecretKey::Bound(_)) {
+            return self.inner.delete(key);
+        }
         self.wait();
         if self.refuse_delete.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(cayenchat_storage::CredentialError::Io("refused".into()));
@@ -1352,10 +1360,13 @@ fn a_join_waits_for_an_in_flight_key_write_without_reloading_repeatedly(cx: &mut
     let (chat, release, backend, cx) = open_chat_with_worker(cx);
     let profile = chat.read_with(cx, |chat, _| chat.sessions[&NET].profile_id.clone());
     let target_key = SecretKey::channel_key(&profile, "#Secret");
-    backend
-        .inner
-        .set(&target_key, &Secret::new("target-key"))
-        .unwrap();
+    // Seeding is a write too.
+    release.send(()).unwrap();
+    seed_local(
+        &CredentialStore::with_backend(backend.clone()),
+        &target_key,
+        "target-key",
+    );
     let (connection, config, join_rx) =
         local_connection_with_timeout(std::time::Duration::from_secs(5));
     chat.update(cx, |chat, cx| {
@@ -1459,7 +1470,7 @@ fn a_queued_key_write_finished_after_a_reconnect_is_noted(cx: &mut TestAppContex
     release.send(()).unwrap();
     wait_for_key_writes(&chat, cx);
     let key = secret_key(&chat, cx);
-    assert!(backend.inner.get(&key).unwrap().is_some());
+    assert!(backend.inner.get(&key.bound()).unwrap().is_some());
     chat.read_with(cx, |chat, _| {
         assert!(chat.saved.servers[0].channel_key_noted("#Secret"));
         let config = chat.sessions[&NET].active_config.as_ref().unwrap();
@@ -1480,7 +1491,7 @@ fn a_queued_save_then_a_forget_that_succeeds_leaves_no_note(cx: &mut TestAppCont
     release.send(()).unwrap();
     wait_for_key_writes(&chat, cx);
     let key = secret_key(&chat, cx);
-    assert!(backend.inner.get(&key).unwrap().is_none());
+    assert!(backend.inner.get(&key.bound()).unwrap().is_none());
     chat.read_with(cx, |chat, _| {
         assert!(!chat.saved.servers[0].channel_key_noted("#Secret"));
     });
@@ -1498,7 +1509,10 @@ fn a_queued_save_then_a_forget_that_fails_keeps_the_note(cx: &mut TestAppContext
     release.send(()).unwrap();
     wait_for_key_writes(&chat, cx);
     let key = secret_key(&chat, cx);
-    assert!(backend.inner.get(&key).unwrap().is_some(), "still stored");
+    assert!(
+        backend.inner.get(&key.bound()).unwrap().is_some(),
+        "still stored"
+    );
     chat.read_with(cx, |chat, _| {
         assert!(chat.saved.servers[0].channel_key_noted("#Secret"));
     });
@@ -1525,14 +1539,14 @@ fn the_same_channel_on_another_server_is_ordered_on_its_own(cx: &mut TestAppCont
 fn a_key_saved_for_a_removed_profile_is_deleted(cx: &mut TestAppContext) {
     let (chat, store, cx) = open_chat(Some("k"), cx);
     let key = secret_key(&chat, cx);
-    assert!(store.get(&key).unwrap().is_some());
+    assert!(store.value_of(&key).is_some());
     chat.update(cx, |chat, cx| {
         let write = written(chat, 1, Some("k"), 0);
         chat.saved.servers.clear();
         chat.key_store_written(NET, write, Ok(()), cx);
     });
     cx.run_until_parked();
-    assert!(store.get(&key).unwrap().is_none());
+    assert!(store.value_of(&key).is_none());
 }
 
 /// #1001, saved before the removal could list it: the save is held while
@@ -1547,7 +1561,7 @@ fn a_save_held_while_its_server_is_removed_leaves_no_key(cx: &mut TestAppContext
     wait_for_key_writes(&chat, cx);
     let key = secret_key(&chat, cx);
     let started = std::time::Instant::now();
-    while backend.inner.get(&key).unwrap().is_some() {
+    while backend.inner.get(&key.bound()).unwrap().is_some() {
         assert!(started.elapsed().as_secs() < 5, "the key was deleted");
         std::thread::sleep(std::time::Duration::from_millis(10));
         cx.run_until_parked();
@@ -1626,7 +1640,7 @@ fn a_move_asked_for_during_a_key_save_takes_the_key_along(cx: &mut TestAppContex
     }
     let key = SecretKey::channel_key(&profile, "#secret");
     assert!(
-        backend.inner.get(&key).unwrap().is_none(),
+        backend.inner.get(&key.bound()).unwrap().is_none(),
         "not left behind"
     );
     let moved_to = cx.update(|_, cx| crate::secrets::store(cx));
@@ -1634,38 +1648,34 @@ fn a_move_asked_for_during_a_key_save_takes_the_key_along(cx: &mut TestAppContex
         moved_to.kind(),
         cayenchat_storage::CredentialBackendKind::LocalFile
     );
-    assert!(moved_to.get(&key).unwrap().is_some(), "in the new store");
+    assert!(moved_to.value_of(&key).is_some(), "in the new store");
     drop(file);
 }
 
 /// Another client may move the profile and save the new server's key under
 /// the same name while this one stays connected to the old server (#1873).
 #[gpui::test]
-fn a_manual_join_sends_no_saved_key_once_the_file_names_another_server(cx: &mut TestAppContext) {
+fn a_manual_join_sends_no_key_saved_for_another_server(cx: &mut TestAppContext) {
     for (moved, expected) in [(false, "JOIN #Secret saved"), (true, "JOIN #Secret")] {
         let (chat, store, cx) = open_chat(None, cx);
         let (connection, config, join_rx) = local_connection();
         let profile = chat.read_with(cx, |chat, _| chat.sessions[&NET].profile_id.clone());
-        store
-            .set(
-                &SecretKey::channel_key(&profile, "#Secret"),
-                &Secret::new("saved"),
-            )
-            .unwrap();
-        let _file = chat.update(cx, |chat, cx| {
+        let key = SecretKey::channel_key(&profile, "#Secret");
+        if moved {
+            let destination = cayenchat_storage::Destination::new("moved.example", false, false);
+            store
+                .set_for(&key, &Secret::new("saved"), &destination)
+                .unwrap();
+        } else {
+            seed_local(&store, &key, "saved");
+        }
+        chat.update(cx, |chat, cx| {
             chat.saved.servers[0].keyed_channels = Some(vec!["#Secret".into()]);
             let session = chat.sessions.get_mut(&NET).unwrap();
             session.active_config = Some(config);
             session.irc = Some(connection);
-            file_names_the_connection(chat);
-            let file = moved.then(|| {
-                let mut theirs = chat.saved.clone();
-                theirs.servers[0].host = "moved.example".into();
-                crate::settings_file::TestFile::with(&theirs)
-            });
             event(chat, registered(), cx);
             chat.join_channels(NET, &["#Secret".into()], cx).unwrap();
-            file
         });
         cx.run_until_parked();
         assert_eq!(

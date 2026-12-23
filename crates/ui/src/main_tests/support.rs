@@ -11,6 +11,40 @@ pub(crate) fn settings_with_channels(channels: &str) -> Settings {
     settings
 }
 
+/// Secrets as tests put and look at them.
+pub(crate) trait TestSecrets {
+    /// Stores `value` as one saved for `profile`'s server.
+    fn seed(
+        &self,
+        profile: &cayenchat_storage::ServerProfile,
+        key: &cayenchat_storage::SecretKey,
+        value: &str,
+    );
+    /// What is stored for `key`, for whatever server.
+    fn value_of(&self, key: &cayenchat_storage::SecretKey) -> Option<String>;
+}
+
+impl TestSecrets for cayenchat_storage::CredentialStore {
+    fn seed(
+        &self,
+        profile: &cayenchat_storage::ServerProfile,
+        key: &cayenchat_storage::SecretKey,
+        value: &str,
+    ) {
+        let value = cayenchat_storage::Secret::new(value);
+        self.set_for(key, &value, &profile.destination()).unwrap();
+    }
+
+    fn value_of(&self, key: &cayenchat_storage::SecretKey) -> Option<String> {
+        let bound = key.is_host_bound().then(|| self.binding(key).unwrap());
+        bound
+            .flatten()
+            .map(|bound| bound.value)
+            .or_else(|| self.get(key).unwrap())
+            .map(|value| value.expose().to_owned())
+    }
+}
+
 /// A scratch directory short enough to hold a Unix socket when `TMPDIR` is
 /// unusually long.
 pub(crate) fn tempdir() -> std::io::Result<tempfile::TempDir> {

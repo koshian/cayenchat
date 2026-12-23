@@ -402,6 +402,7 @@ mod tests {
     use gpui::{Focusable, TestAppContext};
 
     use super::TestFile;
+    use crate::support::TestSecrets as _;
     use crate::{
         SettingsWindow, secrets,
         settings_window::{Credential, SettingsTab},
@@ -1176,13 +1177,13 @@ mod tests {
             assert!(!form.servers_unsaved(cx), "a typed password is not an edit");
             assert!(form.save_before_leaving(cx));
         });
-        assert!(!store.contains(&key).unwrap());
+        assert!(!store.holds(&key).unwrap());
         // The Save button writes it, and the note reaches the file.
         form.update_in(cx, |form, window, cx| {
             form.save_credential(Credential::Server, window, cx)
         });
         cx.run_until_parked();
-        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "typed");
+        assert_eq!(store.value_of(&key).as_deref(), Some("typed"));
         form.update(cx, |form, cx| {
             assert_eq!(
                 form.settings.credential_state(Credential::Server),
@@ -1233,7 +1234,7 @@ mod tests {
             // An autosave registers no draft and writes no password.
             form.autosave_now(None, cx);
         });
-        assert!(!store.contains(&sasl_key).unwrap());
+        assert!(!store.holds(&sasl_key).unwrap());
 
         // A failing store stops the save and keeps what was typed.
         let working = store.clone();
@@ -1267,8 +1268,8 @@ mod tests {
             );
             assert_eq!(form.settings.server_password.read(cx).text(), "typed");
         });
-        assert_eq!(working.get(&sasl_key).unwrap().unwrap().expose(), "typed");
-        assert!(!working.contains(&key).unwrap());
+        assert_eq!(working.value_of(&sasl_key).as_deref(), Some("typed"));
+        assert!(!working.holds(&key).unwrap());
         let file_settings = super::load().unwrap().unwrap();
         assert!(file_settings.profile(&id).unwrap().sasl_password_saved());
         assert!(!file_settings.profile(&id).unwrap().server_password_saved());
@@ -1323,7 +1324,7 @@ mod tests {
             form.save_credential(Credential::Server, window, cx);
         });
         cx.run_until_parked();
-        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "new");
+        assert_eq!(store.value_of(&key).as_deref(), Some("new"));
 
         // A failed Save keeps what was saved and says so.
         form.update_in(cx, |form, window, cx| {
@@ -1349,7 +1350,7 @@ mod tests {
                 "still being changed"
             );
         });
-        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "new");
+        assert_eq!(store.value_of(&key).as_deref(), Some("new"));
         drop(file);
     }
 
@@ -1377,7 +1378,7 @@ mod tests {
             form.save_credential(Credential::Server, window, cx);
         });
         cx.run_until_parked();
-        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "for-b");
+        assert_eq!(store.value_of(&key).as_deref(), Some("for-b"));
         form.update(cx, |form, _| {
             let refused = form.i18n.text(Key::CredentialDestinationChanged);
             assert!(form.feedback.as_ref().unwrap().contains(&refused));
@@ -1497,7 +1498,7 @@ mod tests {
         let on_file = super::load().unwrap().unwrap();
         assert_eq!(on_file.profile(&id).unwrap().host, "b.example");
         save_password(cx);
-        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "for-b");
+        assert_eq!(store.value_of(&key).as_deref(), Some("for-b"));
         drop(file);
     }
 
@@ -2169,11 +2170,11 @@ mod tests {
             // A draft server is not saved by an autosave, nor its password.
             form.autosave_now(None, cx);
         });
-        assert!(!store.contains(&new_key).unwrap());
+        assert!(!store.holds(&new_key).unwrap());
         // Its own Save registers it and stores the checked password.
         form.update(cx, |form, cx| form.save_servers(cx));
         cx.run_until_parked();
-        assert_eq!(store.get(&new_key).unwrap().unwrap().expose(), "typed");
+        assert_eq!(store.value_of(&new_key).as_deref(), Some("typed"));
         form.update(cx, |form, _| assert!(form.settings.saved_server_password));
         drop(file);
     }
@@ -2223,7 +2224,7 @@ mod tests {
                 (false, false)
             );
         });
-        assert!(!working.contains(&key).unwrap());
+        assert!(!working.holds(&key).unwrap());
         drop(file);
     }
 

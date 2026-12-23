@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! CayenChat's typed locale keys and product-specific catalog paths.
 
-use cayenchat_storage::Language;
+use cayenchat_storage::{Language, SecretKey};
 use cayenchat_ui_common::localization::{Catalog, UiLanguage};
 use std::path::PathBuf;
 
@@ -84,6 +84,31 @@ impl Localizer {
             Language::Japanese => Key::LanguageJapanese,
             Language::English => Key::LanguageEnglish,
         })
+    }
+
+    /// The kinds of the host-bound secrets among `keys`, each once, for a
+    /// dialog that asks about them.
+    pub fn secret_kinds<'a>(&self, keys: impl IntoIterator<Item = &'a SecretKey>) -> String {
+        let mut found = [false; 3];
+        for key in keys {
+            match key {
+                SecretKey::ServerPassword { .. } => found[0] = true,
+                SecretKey::SaslPassword { .. } => found[1] = true,
+                SecretKey::ChannelKey { .. } => found[2] = true,
+                _ => {}
+            }
+        }
+        [
+            Key::ServerPassword,
+            Key::SaslPassword,
+            Key::SecretKindChannelKeys,
+        ]
+        .into_iter()
+        .zip(found)
+        .filter(|(_, found)| *found)
+        .map(|(key, _)| self.text(key))
+        .collect::<Vec<_>>()
+        .join(&self.text(Key::ListSeparator))
     }
 
     pub fn english_of(&self, shown: &str) -> &[String] {

@@ -4,6 +4,7 @@
 //! connects it (#648).
 use super::ChatWindow;
 use crate::localization::Key;
+use crate::support::TestSecrets as _;
 use cayenchat_app::ConnectionStatus;
 use cayenchat_model::NetworkId;
 use cayenchat_storage::{Secret, Settings};
@@ -46,12 +47,9 @@ fn open_chat(
         ));
         let (watch, store) = crate::secrets::PasswordWatch::install(cx);
         let profile = &settings.servers[0];
-        store
-            .set(&profile.server_password_key(), &Secret::new("server"))
-            .unwrap();
-        store
-            .set(&profile.sasl_password_key(), &Secret::new("sasl"))
-            .unwrap();
+        store.seed(profile, &profile.server_password_key(), "server");
+        store.seed(profile, &profile.sasl_password_key(), "sasl");
+        watch.reset_counts();
         watch
     });
     let (chat, cx) =
@@ -84,7 +82,9 @@ fn without_a_startup_server_the_store_is_not_read(cx: &mut TestAppContext) {
     chat.update_in(cx, |chat, window, cx| chat.reconnect(NET, window, cx));
     cx.run_until_parked();
     cx.run_until_parked();
-    assert_eq!(watch.touches(), 2, "the server and the SASL password");
+    // Each is looked at twice, for the connection and for an entry to
+    // approve; the real backends answer the second from their cache.
+    assert_eq!(watch.touches(), 4, "the server and the SASL password");
     assert!(watch.key_touches() > 0);
     chat.update(cx, |chat, _| stop(chat));
 }
@@ -126,7 +126,11 @@ fn a_startup_server_is_read_after_the_window_is_drawn(cx: &mut TestAppContext) {
         chat.connect_startup_servers(window, cx)
     });
     cx.run_until_parked();
-    assert_eq!(watch.touches(), 2, "the server and the SASL password");
+    assert_eq!(
+        watch.touches(),
+        4,
+        "the server and the SASL password, twice"
+    );
     assert!(watch.key_touches() > 0);
     chat.update(cx, |chat, _| {
         assert!(chat.credential_prompts.is_empty(), "nothing was missing");
@@ -143,7 +147,7 @@ fn a_server_connected_by_hand_before_the_start_is_left_alone(cx: &mut TestAppCon
     });
     cx.run_until_parked();
     let by_hand = watch.touches();
-    assert_eq!(by_hand, 2);
+    assert_eq!(by_hand, 4);
     chat.update_in(cx, |chat, window, cx| {
         chat.connect_startup_servers(window, cx)
     });
@@ -374,7 +378,8 @@ fn a_read_for_a_changed_profile_is_read_again(cx: &mut TestAppContext) {
 fn a_write_queued_during_a_move_lands_in_the_new_store(cx: &mut TestAppContext) {
     use cayenchat_storage::CredentialStore;
     use cayenchat_storage::credentials::MemoryBackend;
-    let key = settings(false).servers[0].server_password_key();
+    // Any key will do for the order of jobs; this one is a single entry.
+    let key = settings(false).servers[0].sasl_key_key();
     let to = CredentialStore::with_backend(std::sync::Arc::new(MemoryBackend::new(
         cayenchat_storage::CredentialBackendKind::LocalFile,
     )));

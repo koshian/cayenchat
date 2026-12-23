@@ -3,7 +3,8 @@
 use cayenchat_app::ConnectionStatus;
 use cayenchat_headless::host::{Client, Failure};
 use cayenchat_storage::{
-    CredentialBackendKind, CredentialStore, Secret, SecretKey, ServerProfile, Settings,
+    CredentialBackendKind, CredentialStore, Destination, Secret, SecretKey, ServerProfile,
+    Settings,
     credentials::{CredentialBackend, CredentialError, MemoryBackend},
 };
 use std::{
@@ -417,6 +418,7 @@ struct MovedOnRead {
     inner: MemoryBackend,
     on: SecretKey,
     moved: SecretKey,
+    replacement: Secret,
 }
 
 impl CredentialBackend for MovedOnRead {
@@ -425,8 +427,7 @@ impl CredentialBackend for MovedOnRead {
     }
     fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
         if key.name() == self.on.name() {
-            self.inner
-                .set(&self.moved, &Secret::new("test-replacement"))?;
+            self.inner.set(&self.moved, &self.replacement)?;
         }
         self.inner.get(key)
     }
@@ -464,18 +465,31 @@ async fn a_password_saved_later_is_not_sent_to_the_open_clients_server() {
         settings.servers = vec![profile("manual", false), profile("test", true)];
         let manual = settings.servers[0].server_password_key();
         let key = settings.servers[1].server_password_key();
+        let here = settings.servers[1].destination();
+        let there = Destination::new("b.example", false, false);
+        // The entry the other program writes for its new server.
+        let scratch = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
+            settings.credential_backend,
+        )));
+        let replacement = Secret::new("test-replacement");
+        scratch.set_for(&key, &replacement, &there).unwrap();
         let backend = MovedOnRead {
             inner: MemoryBackend::new(settings.credential_backend),
-            on: manual.clone(),
-            moved: key.clone(),
+            on: manual.bound(),
+            moved: key.bound(),
+            replacement: scratch.get(&key.bound()).unwrap().unwrap(),
         };
         let store = CredentialStore::with_backend(Arc::new(backend));
-        store.set(&manual, &Secret::new("test-manual")).unwrap();
-        store.set(&key, &Secret::new("test-original")).unwrap();
+        store
+            .set_for(&manual, &Secret::new("test-manual"), &here)
+            .unwrap();
+        store
+            .set_for(&key, &Secret::new("test-original"), &here)
+            .unwrap();
         let mut client = Client::open(settings, &store).unwrap();
         // Another program changes the destination and saves its password.
         store.delete(&key).unwrap();
-        store.set(&key, &Secret::new("test-replacement")).unwrap();
+        store.set_for(&key, &replacement, &there).unwrap();
         let networks = client.chat().networks();
         let (manual, net) = (networks[0].id, networks[1].id);
         // A manual profile asks instead of sending a saved password.
@@ -506,4 +520,36 @@ async fn a_password_saved_later_is_not_sent_to_the_open_clients_server() {
     .await
     .unwrap();
     peer.join().unwrap();
+}
+
+/// A password of an earlier version has no record of its server: a client that
+/// cannot ask holds the connection (D090).
+#[tokio::test]
+async fn an_unapproved_password_holds_the_embedded_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut profile = ServerProfile {
+        id: "test".into(),
+        host: "127.0.0.1".into(),
+        port: listener.local_addr().unwrap().port(),
+        use_tls: false,
+        allow_plaintext_pass: true,
+        nickname: "me".into(),
+        username: "me".into(),
+        connect_on_startup: true,
+        server_saved: true,
+        ..Default::default()
+    };
+    profile.set_server_password_saved(true);
+    let key = profile.server_password_key();
+    let mut settings = Settings::default();
+    settings.servers = vec![profile];
+    let store =
+        CredentialStore::with_backend(Arc::new(MemoryBackend::new(settings.credential_backend)));
+    store.set(&key, &Secret::new("test-password")).unwrap();
+    let mut client = Client::open(settings, &store).unwrap();
+    let held = client.take_problem().map(|(_, failure)| failure);
+    assert!(matches!(held, Some(Failure::StoredApproval)));
+    assert!(listener.accept().is_err(), "nothing connects");
+    assert_eq!(store.get(&key).unwrap(), Some(Secret::new("test-password")));
 }

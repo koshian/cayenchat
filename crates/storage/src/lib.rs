@@ -24,7 +24,10 @@ pub use theme_file::{
     RegionWallpaper, RegionWallpapers, ThemeFile, ThemeKind, ThemeOrigin, WallpaperRegion,
 };
 
-pub use credentials::{CredentialBackendKind, CredentialError, CredentialStore, Secret, SecretKey};
+pub use credentials::{
+    Bound, CredentialBackendKind, CredentialError, CredentialStore, Destination, Secret, SecretKey,
+    Stored,
+};
 pub use filehost::{
     FileHostApproval, FileHostAuth, FileHostMode, FileHostPlan, FileHostSettings, sasl_http_auth,
 };
@@ -1711,6 +1714,12 @@ impl ServerProfile {
         }
     }
 
+    /// Where the secrets of this profile are sent, for the entries that keep
+    /// their destination (D090).
+    pub fn destination(&self) -> Destination {
+        Destination::new(&self.host, self.use_tls, self.verify_tls_certificates)
+    }
+
     /// Whether `other` has the same secrets sent to the same place under the
     /// same authentication and transport policy. Without TLS there is no
     /// certificate to check, and a saved file always holds the default.
@@ -1992,14 +2001,6 @@ impl ServerProfile {
             || self.sasl_password_saved()
             || self.keyed_channels.as_ref().is_some_and(|k| !k.is_empty())
             || !self.early_keyed_channels.is_empty()
-    }
-
-    /// Notes that the entries of [`Self::host_bound_secret_keys`] are gone.
-    pub fn forget_host_bound_secrets(&mut self) {
-        self.set_server_password_saved(false);
-        self.set_sasl_password_saved(false);
-        self.keyed_channels = Some(Vec::new());
-        self.early_keyed_channels.clear();
     }
 
     /// Drops notes a settings file should not hold: an unusable name or a
@@ -3404,11 +3405,6 @@ mod tests {
         assert!(keys.contains(&SecretKey::channel_key(&profile.id, "#a")));
         assert!(!keys.contains(&profile.sasl_key_key()));
         assert!(profile.has_host_bound_secrets());
-        profile.forget_host_bound_secrets();
-        assert!(!profile.has_host_bound_secrets());
-        assert!(profile.sasl_key_saved);
-        assert!(!profile.channel_key_scan_pending());
-        assert_eq!(profile.host_bound_secret_keys().len(), 2);
     }
 
     #[test]
@@ -3461,10 +3457,6 @@ mod tests {
         // A removal before the scan drops it again.
         assert!(profile.note_channel_key("#OTHER", false));
         assert_eq!(profile.channels_to_read_keys_for(), ["#a"]);
-        // It survives a round trip and is dropped with the server's secrets.
-        profile.note_channel_key("#Other", true);
-        profile.forget_host_bound_secrets();
-        assert!(profile.early_keyed_channels.is_empty());
     }
 
     #[test]

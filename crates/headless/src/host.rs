@@ -216,6 +216,17 @@ impl Host {
         if !readable {
             report("the credential store could not be read");
         }
+        // Nobody is here to approve them, so the connection is held.
+        if !connection::unbound_secrets(profile, store).is_empty() {
+            return Err(
+                "Credentials saved by an earlier version are not approved for this server. \
+                 Open CayenChat with the same settings, connect this server and choose to use them."
+                    .into(),
+            );
+        }
+        if missing.server {
+            return Err("Its saved server password belongs to another server.".into());
+        }
         if missing.sasl_secret() {
             return Err("Its SASL password or key is not saved.".into());
         }
