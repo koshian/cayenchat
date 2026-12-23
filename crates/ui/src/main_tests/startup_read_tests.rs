@@ -258,8 +258,12 @@ impl cayenchat_storage::credentials::CredentialBackend for GatedBackend {
         &self,
         key: &cayenchat_storage::SecretKey,
     ) -> Result<Option<Secret>, cayenchat_storage::CredentialError> {
-        self.wait_for_test();
-        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // A secret is looked for under two names; the test holds and counts
+        // the plain one, so each is one call.
+        if !matches!(key, cayenchat_storage::SecretKey::Bound(_)) {
+            self.wait_for_test();
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         self.inner.get(key)
     }
 
@@ -300,8 +304,8 @@ fn a_slow_store_does_not_stop_the_window(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
 
     // Connect reads two passwords and a channel key, and the store waits
-    // for the user. The
-    // call returns, and the window goes on: menus, tabs and windows work.
+    // for the user. The call returns, and the window goes on: menus, tabs
+    // and windows work.
     chat.update_in(cx, |chat, window, cx| chat.reconnect(NET, window, cx));
     chat.update_in(cx, |chat, window, cx| {
         assert!(chat.sessions[&NET].reading_saved);
@@ -313,8 +317,9 @@ fn a_slow_store_does_not_stop_the_window(cx: &mut TestAppContext) {
         assert!(chat.sessions[&NET].irc.is_none(), "not connected yet");
     });
 
-    // The user allows it: the connection goes on by itself.
-    for _ in 0..3 {
+    // The user allows it: the connection goes on by itself. Each is looked
+    // at twice, for the connection and for an entry to approve.
+    for _ in 0..6 {
         release.send(()).unwrap();
     }
     let started = std::time::Instant::now();
@@ -346,7 +351,7 @@ fn a_read_for_a_changed_profile_is_read_again(cx: &mut TestAppContext) {
         let id = chat.sessions[&NET].profile_id.clone();
         chat.saved.profile_mut(&id).unwrap().nickname = "other".into();
     });
-    for _ in 0..3 {
+    for _ in 0..6 {
         release.send(()).unwrap();
     }
     let wait = |until: &dyn Fn() -> bool| {
@@ -357,18 +362,18 @@ fn a_read_for_a_changed_profile_is_read_again(cx: &mut TestAppContext) {
             cx.run_until_parked();
         }
     };
-    wait(&|| reads() == 3);
+    wait(&|| reads() == 6);
     cx.run_until_parked();
     // The first result was dropped, and the next read waits for its gate.
     chat.read_with(cx, |chat, _| {
         assert!(chat.sessions[&NET].reading_saved, "read again");
         assert!(chat.sessions[&NET].irc.is_none());
     });
-    for _ in 0..3 {
+    for _ in 0..6 {
         release.send(()).unwrap();
     }
     wait(&|| !chat.read_with(cx, |chat, _| chat.sessions[&NET].reading_saved));
-    assert_eq!(reads(), 6);
+    assert_eq!(reads(), 12);
     chat.update(cx, |chat, _| stop(chat));
 }
 
