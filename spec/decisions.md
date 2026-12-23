@@ -4666,7 +4666,7 @@ otherwise be sent the old host's passwords.
   stored. This covers what the window has already reloaded; what it has not
   is refused at the write (#1874, below).
 - **Connections.** A session keeps the configuration it connected with.
-  `connect_auth::matches_profile` compares the host exactly, so a reconnect
+  `runtime::connection::matches_profile` compares the host exactly, so a reconnect
   or dialog after the change neither reuses the passwords held in memory nor
   reads the store for the changed profile; it asks to connect again.
 - **Writes by a stale client (#1874).** Another client sharing the settings
