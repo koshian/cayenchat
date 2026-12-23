@@ -3335,7 +3335,13 @@ impl SettingsWindow {
     }
 
     pub(crate) fn cancel_credential_change(&mut self, which: Credential, cx: &mut Context<Self>) {
-        self.settings.set_saved(which, true, &self.i18n, cx);
+        // The note may have left the file while the new one was typed (#1928).
+        let saved = self
+            .settings
+            .values
+            .selected_profile()
+            .is_some_and(|profile| which.noted(profile));
+        self.settings.set_saved(which, saved, &self.i18n, cx);
         self.feedback = None;
         cx.notify();
     }
@@ -6887,6 +6893,54 @@ mod host_change_tests {
         });
         let file = crate::settings_file::load().unwrap().unwrap();
         assert_eq!(file.profile(&id).unwrap().host, "irc.other.example");
+    }
+
+    /// A password deleted elsewhere while its new value is typed is not shown
+    /// as saved once the change is cancelled (#1928).
+    #[gpui::test]
+    fn cancelling_a_change_shows_a_password_deleted_elsewhere_as_unsaved(cx: &mut TestAppContext) {
+        let (mut settings, id) = saved_secrets(cx);
+        let filehost = &mut settings.profile_mut(&id).unwrap().filehost;
+        filehost.basic_saved = true;
+        filehost.bearer_saved = true;
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings.clone());
+        cx.update(|window, cx| {
+            form.update(cx, |form, cx| {
+                for which in super::Credential::ALL {
+                    form.change_credential(which, window, cx);
+                    form.settings
+                        .credential_field(which)
+                        .update(cx, |field, cx| field.set_text("typed", cx));
+                }
+            });
+        });
+        let mut theirs = settings;
+        for which in super::Credential::ALL {
+            which.note(theirs.profile_mut(&id).unwrap(), false);
+        }
+        crate::settings_file::save(&theirs).unwrap();
+        form.update(cx, |form, cx| form.reload_changed_settings(cx));
+        form.update(cx, |form, cx| {
+            for which in super::Credential::ALL {
+                assert_eq!(
+                    form.settings.credential_field(which).read(cx).text(),
+                    "typed"
+                );
+                form.cancel_credential_change(which, cx);
+            }
+        });
+        cx.executor().advance_clock(super::AUTOSAVE_DELAY);
+        cx.run_until_parked();
+        form.update(cx, |form, cx| form.reload_changed_settings(cx));
+        form.read_with(cx, |form, cx| {
+            for which in super::Credential::ALL {
+                assert_eq!(form.settings.credential_state(which), (false, false));
+                assert_eq!(form.settings.credential_field(which).read(cx).text(), "");
+            }
+        });
+        let file = crate::settings_file::load().unwrap().unwrap();
+        assert_eq!(file.profile(&id), theirs.profile(&id));
     }
 
     /// Only a move drops what is typed (#1910).
