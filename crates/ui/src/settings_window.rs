@@ -14,7 +14,7 @@ use crate::{
 use cayenchat_app::attachments::AttachmentFlow;
 use cayenchat_irc_core::{ConnectionConfig, KeyError};
 use cayenchat_model::display;
-use cayenchat_runtime::connection::set_secret_for;
+use cayenchat_runtime::connection::{same_secret_destination, set_secret_for};
 use cayenchat_storage::{
     Appearance, AutoJoinEntry, CredentialBackendKind, DarkColors, FileHostAuth, FileHostMode,
     FontSet, Language, NickCollision, SaslMechanism, Secret, SecretKey, ServerProfile, Settings,
@@ -1525,7 +1525,7 @@ struct TabWrap {
 }
 
 /// Pause after the last edit before settings are written.
-const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
+pub(crate) const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
 
 pub(crate) fn settings_field(label: &str, input: Entity<TextInput>) -> Div {
     div()
@@ -3117,6 +3117,34 @@ impl SettingsWindow {
         Ok(())
     }
 
+    /// Refuses to store `key` of the server `id` while the form shows it
+    /// connecting somewhere not saved yet (a save that failed, or text not
+    /// taken over): the secret is meant for what is shown, and would be
+    /// stored for the saved destination (#1907). The save is asked for again.
+    fn refuse_unsaved_destination(
+        &mut self,
+        id: &str,
+        key: &SecretKey,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut shown = self.settings.values.clone();
+        let read =
+            shown.selected_server != id || self.settings.read_server_text(&mut shown, cx).is_ok();
+        let saved = self.saved.profile(id);
+        if read
+            && shown
+                .profile(id)
+                .zip(saved)
+                .is_none_or(|(shown, saved)| same_secret_destination(shown, saved, key))
+        {
+            return false;
+        }
+        self.feedback = Some(self.i18n.text(Key::CredentialDestinationUnsaved));
+        self.schedule_autosave(cx);
+        cx.notify();
+        true
+    }
+
     /// Writes the password. A failure is reported and leaves a saved
     /// password as it was.
     fn store_credential(
@@ -3128,6 +3156,9 @@ impl SettingsWindow {
     ) {
         let profile = typed_for.id.clone();
         let key = which.key(&profile);
+        if self.refuse_unsaved_destination(&profile, &key, cx) {
+            return;
+        }
         let writing = secrets::run(cx, move |store| {
             set_secret_for(store, &typed_for, &key, &secret, settings_file::load)
         });
@@ -3436,6 +3467,9 @@ impl SettingsWindow {
         }
         let profile = typed_for.id.clone();
         let key = SecretKey::sasl_key(&profile);
+        if self.refuse_unsaved_destination(&profile, &key, cx) {
+            return;
+        }
         let secret_text = Secret::new(secret.as_str());
         let writing = secrets::run(cx, move |store| {
             set_secret_for(store, &typed_for, &key, &secret_text, settings_file::load)

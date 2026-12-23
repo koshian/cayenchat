@@ -5,6 +5,7 @@
 //! nothing.
 
 use cayenchat_storage::Settings;
+use std::marker::PhantomData;
 
 #[cfg(not(test))]
 pub(crate) fn load() -> Result<Option<Settings>, String> {
@@ -15,8 +16,8 @@ pub(crate) fn load() -> Result<Option<Settings>, String> {
 /// and other programs) until dropped. A read the write depends on belongs
 /// under it (#1907): hold it only across small file operations, never across
 /// a store copy or an await. Every write here takes it too, on its own when
-/// this thread does not already hold it.
-pub(crate) struct Writing(Option<Lock>);
+/// this thread does not already hold it, so a guard stays on its thread.
+pub(crate) struct Writing(Option<Lock>, PhantomData<*const ()>);
 
 #[cfg(not(test))]
 type Lock = cayenchat_storage::SettingsLock;
@@ -29,14 +30,14 @@ thread_local! {
 
 pub(crate) fn writing() -> Result<Writing, String> {
     if HOLDING.get() {
-        return Ok(Writing(None));
+        return Ok(Writing(None, PhantomData));
     }
     #[cfg(not(test))]
     let lock = cayenchat_storage::lock_writes()?;
     #[cfg(test)]
     let lock = TestLock::take()?;
     HOLDING.set(true);
-    Ok(Writing(Some(lock)))
+    Ok(Writing(Some(lock), PhantomData))
 }
 
 impl Drop for Writing {
@@ -1383,6 +1384,56 @@ mod tests {
         });
         // Nothing of the old server is written back either.
         assert_eq!(super::load().unwrap().unwrap(), theirs);
+        drop(file);
+    }
+
+    #[gpui::test]
+    fn a_password_typed_for_an_unsaved_host_is_not_stored_for_the_old_one(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let profile = settings.selected_profile().unwrap();
+        let (id, key) = (profile.id.clone(), profile.server_password_key());
+        let old_host = profile.host.clone();
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let store = cx.update(|_, cx| secrets::store(cx));
+        store.set(&key, &Secret::new("for-a")).unwrap();
+        let save_password = |cx: &mut gpui::VisualTestContext| {
+            form.update_in(cx, |form, window, cx| {
+                form.settings
+                    .server_password
+                    .update(cx, |field, cx| field.set_text("for-b", cx));
+                form.save_credential(Credential::Server, window, cx);
+            });
+            cx.run_until_parked();
+        };
+
+        // Another program holds the file, so the new host is not saved.
+        super::lock_elsewhere(true);
+        form.update(cx, |form, cx| {
+            form.settings
+                .custom_host
+                .update(cx, |field, cx| field.set_text("b.example", cx));
+            form.autosave_now(None, cx);
+            assert!(form.autosave_error.is_some());
+        });
+        save_password(cx);
+        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "for-a");
+        form.read_with(cx, |form, _| {
+            let refused = form.i18n.text(Key::CredentialDestinationUnsaved);
+            assert_eq!(form.feedback.as_ref(), Some(&refused));
+        });
+        let on_file = super::load().unwrap().unwrap();
+        assert_eq!(on_file.profile(&id).unwrap().host, old_host);
+
+        // The refusal asks for the save again; then the password is stored.
+        super::lock_elsewhere(false);
+        cx.executor()
+            .advance_clock(crate::settings_window::AUTOSAVE_DELAY * 2);
+        cx.run_until_parked();
+        let on_file = super::load().unwrap().unwrap();
+        assert_eq!(on_file.profile(&id).unwrap().host, "b.example");
+        save_password(cx);
+        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "for-b");
         drop(file);
     }
 
