@@ -1026,7 +1026,9 @@ read-back copy and would otherwise find nothing to apply. File watching and
 single-instance locks were not added. Every save, from this window or any
 other place, does hold a write lock from its read of the file to its write
 (`spec/architecture.md`, "Settings write lock", #1907), so another client
-cannot write in between.
+cannot write in between. A save from this window writes only what its form
+changed, so it also keeps what another client saved without the window having
+read it back (#1951).
 
 **Server settings wait for Save (#209).** The exception to the above: the
 server list and everything stored in a server profile (hostname, port,

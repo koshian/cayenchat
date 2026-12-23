@@ -3733,9 +3733,15 @@ was added to the list, and a read that finds no key leaves the note (D052,
 **Settings write lock (#1907).** Every write of the settings file holds
 `settings.lock` beside it (`storage::lock_writes`, through
 `settings_file::writing`), across programs as well as threads. A settings
-window save holds it from the values it takes over from the file to the write
-of the whole form, so another client's save lands before that read or after
-that write, never between them. It is waited for at most two seconds, since
+window save holds it from its reads of the file to its write, so another
+client's save lands before them or after the write, never between. It does
+not write the form as it is: `Settings::merge_changes` writes over the file
+only what the form changed from what the window last saved or read
+(`saved`), so values another client saved since stay (#1951). Each setting is
+decided on its own and servers are matched by ID; one removed on either side
+stays removed. `saved` stays what the form holds, the chat window is given
+what was written, and the form takes the other values over when it is next
+read back. A new setting needs nothing for this. The lock is waited for at most two seconds, since
 the window saves on the UI thread; a save that cannot take it fails like any
 other write. It is held only across small file operations, never across a
 store copy, a prompt or an await. Not covered: a hand edit or an older version

@@ -1848,16 +1848,6 @@ impl SettingsWindow {
         follow_password_notes(&mut self.settings.values.servers, &file.servers);
         let renamed = self.follow_display_names(&file.servers, cx);
         self.follow_channel_values(&file.servers, cx);
-        // The channel dialog writes the channels' log looks (#928); this
-        // window never edits them, but its save writes the whole file back.
-        for appearance in [
-            &mut self.saved.appearance,
-            &mut self.settings.values.appearance,
-        ] {
-            appearance
-                .channel_looks
-                .clone_from(&file.appearance.channel_looks);
-        }
         if let Some(profile) = self.settings.values.selected_profile() {
             let (server, sasl) = saved_passwords(profile);
             for (which, saved) in [
@@ -1876,13 +1866,6 @@ impl SettingsWindow {
             &mut self.settings.values.show_toolbar,
             &mut self.saved.show_toolbar,
             file.show_toolbar,
-        );
-        // The View menu switches it; this window never edits it, but its
-        // save writes the whole file back.
-        follow_file_flag(
-            &mut self.settings.values.connection_diagnostics,
-            &mut self.saved.connection_diagnostics,
-            file.connection_diagnostics,
         );
         follow_file_flag(
             &mut self.settings.values.menu_bar_auto_hide,
@@ -2136,31 +2119,42 @@ impl SettingsWindow {
     /// window last saved, not the file, which another process may have added
     /// servers to), and writes the settings file. Passwords are stored only
     /// by their own Save (#635), never here.
+    ///
+    /// Only what differs from `previous` is written over the file as it is
+    /// now (#1951). Returns the form's settings and the file's.
     fn commit_settings(
         &mut self,
         previous: &Settings,
         mut settings: Settings,
         cx: &mut Context<Self>,
-    ) -> Result<Settings, String> {
+    ) -> Result<(Settings, Settings), String> {
         settings.servers.retain(|server| !server.host.is_empty());
-        let previous_logging = diagnostics::configuration();
-        diagnostics::configure(&settings.experimental)
-            .map_err(|error| self.i18n.debug_log_error(&error))?;
+        let mut file = settings_file::load()?;
         // The notes the chat window corrected without writing ride along.
-        let _ = self
-            .owner
-            .update(cx, |owner, _, _| owner.overlay_pending_notes(&mut settings));
+        let _ = self.owner.update(cx, |owner, _, _| {
+            owner.overlay_pending_notes(&mut settings);
+            if let Some(file) = &mut file {
+                owner.overlay_pending_notes(file);
+            }
+        });
+        let written = match &file {
+            Some(file) => Settings::merge_changes(previous, &settings, file)?,
+            None => settings.clone(),
+        };
+        let previous_logging = diagnostics::configuration();
+        diagnostics::configure(&written.experimental)
+            .map_err(|error| self.i18n.debug_log_error(&error))?;
         // The notes the chat window wrote since `previous` was taken (a
         // channel key saved meanwhile) are only in the file. Only profiles
         // `previous` has count: the file may hold servers another process
         // added, which are not removed by this save (#1001).
         let mut removed = removed_secret_keys(previous, &settings);
-        if let Ok(Some(mut file)) = settings_file::load() {
+        if let Some(mut file) = file {
             file.servers
                 .retain(|server| previous.servers.iter().any(|p| p.id == server.id));
             removed.extend(removed_secret_keys(&file, &settings));
         }
-        if let Err(error) = settings_file::save(&settings) {
+        if let Err(error) = settings_file::save(&written) {
             let _ = diagnostics::configure(&previous_logging);
             return Err(error);
         }
@@ -2169,7 +2163,7 @@ impl SettingsWindow {
         // the file still holds (#760). The deletion is done by the store
         // thread; one that fails is tried again by the next Save.
         self.forget_removed(removed, cx);
-        Ok(settings)
+        Ok((settings, written))
     }
 
     /// The saved servers whose host `settings` changes while passwords sent
@@ -2653,8 +2647,8 @@ impl SettingsWindow {
             return Ok(());
         }
         let previous = std::mem::replace(&mut self.saved, settings.clone());
-        let saved = match self.commit_settings(&previous, settings, cx) {
-            Ok(saved) => saved,
+        let (ours, written) = match self.commit_settings(&previous, settings, cx) {
+            Ok(committed) => committed,
             Err(error) => {
                 // Try again on the next edit.
                 self.saved = previous;
@@ -2663,12 +2657,15 @@ impl SettingsWindow {
         };
         // Written: what follows does not depend on the file read above.
         drop(writing);
+        // `saved` stays what the form holds, not what another program wrote:
+        // those values are not this window's changes at the next save, and
+        // the reload on activation still sees them as new to the form.
         if explicit {
-            self.saved = saved.clone();
+            self.saved = ours;
         }
-        let servers_changed = previous.servers != self.saved.servers
-            || previous.selected_server != self.saved.selected_server;
-        self.apply_to_chat_window(&previous, saved, servers_changed, cx);
+        let servers_changed = previous.servers != written.servers
+            || previous.selected_server != written.selected_server;
+        self.apply_to_chat_window(&previous, written, servers_changed, cx);
         self.refresh_registered_avatars(cx);
         Ok(())
     }
@@ -6013,6 +6010,37 @@ mod escape_tests {
         });
     }
 
+    /// #1951: a save from a form opened before another client's change keeps
+    /// that change, at this save and at the ones after it.
+    #[gpui::test]
+    fn a_save_keeps_what_another_client_saved_since_the_window_opened(cx: &mut TestAppContext) {
+        use cayenchat_storage::ThemeMode;
+
+        let settings = crate::settings_with_channels("#a");
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = open(cx, settings.clone());
+        let mut theirs = settings.clone();
+        theirs.theme = ThemeMode::Dark;
+        theirs.add_server("irc.example.org");
+        theirs.selected_server = settings.selected_server.clone();
+        crate::settings_file::save(&theirs).unwrap();
+
+        for name in ["first", "second"] {
+            let nickname = form.read_with(cx, |form, _| form.settings.nickname.clone());
+            nickname.update(cx, |field, cx| field.set_text(name, cx));
+            form.update(cx, |form, cx| form.autosave_now(None, cx));
+            cx.run_until_parked();
+
+            let file = crate::settings_file::load().unwrap().unwrap();
+            assert_eq!(file.theme, ThemeMode::Dark);
+            assert_eq!(file.servers.len(), 2);
+            assert_eq!(file.selected_profile().unwrap().nickname, name);
+            let owner = form.read_with(cx, |form, _| form.owner);
+            let chat = owner.update(cx, |owner, _, _| owner.saved.theme).unwrap();
+            assert_eq!(chat, ThemeMode::Dark);
+        }
+    }
+
     /// #1915: a save from a form holding an older display name keeps the one
     /// another client saved, unless this form edited the name itself.
     #[gpui::test]
@@ -6503,7 +6531,7 @@ mod escape_tests {
         let mut next = settings.clone();
         next.selected_profile_mut().unwrap().quit_message = "bye".into();
         let previous = settings.clone();
-        let saved = form
+        let (_, saved) = form
             .update(cx, |form, cx| form.commit_settings(&previous, next, cx))
             .unwrap();
         assert_eq!(noted(&saved), Some(vec!["#a".to_owned()]));

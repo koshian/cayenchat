@@ -15,6 +15,7 @@ pub mod chatlog;
 pub mod credentials;
 pub mod filehost;
 pub mod layout;
+mod merge;
 pub mod order;
 mod private_file;
 pub mod theme_file;
