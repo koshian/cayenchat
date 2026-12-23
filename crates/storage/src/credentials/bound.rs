@@ -8,7 +8,7 @@
 //! [`CredentialStore::get_for`] hands the value out only for a destination
 //! that entry allows. An entry under the old name, with no destination,
 //! comes from an earlier version and is used only once the user has approved
-//! it ([`CredentialStore::bind_unbound`]).
+//! it ([`CredentialStore::bind_unbound_all`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -97,6 +97,27 @@ impl Stored {
     }
 }
 
+/// The reads of one group. A store that refuses or cannot be used is not
+/// asked again for the rest, which get the same error.
+#[derive(Default)]
+pub struct ReadGroup(Option<CredentialError>);
+
+impl ReadGroup {
+    pub fn read<T>(
+        &mut self,
+        read: impl FnOnce() -> Result<T, CredentialError>,
+    ) -> Result<T, CredentialError> {
+        if let Some(error) = &self.0 {
+            return Err(error.clone());
+        }
+        let read = read();
+        if let Err(error @ (CredentialError::Access(_) | CredentialError::Unavailable(_))) = &read {
+            self.0 = Some(error.clone());
+        }
+        read
+    }
+}
+
 impl CredentialStore {
     /// [`Self::get_for`] for several secrets, each with its own result, so
     /// one unreadable entry hides no other. A store that refuses or cannot be
@@ -107,20 +128,11 @@ impl CredentialStore {
         &self,
         entries: &[(SecretKey, Destination)],
     ) -> Vec<Result<Stored, CredentialError>> {
-        let mut refused: Option<CredentialError> = None;
-        // Both passes read through this, so neither asks a store that has
-        // refused.
+        // Both passes read through one group, so neither asks a store that
+        // has refused.
+        let mut group = ReadGroup::default();
         let mut read = |(key, destination): &(SecretKey, Destination)| {
-            if let Some(error) = &refused {
-                return Err(error.clone());
-            }
-            let read = self.classify(key, destination);
-            if let Err(error @ (CredentialError::Access(_) | CredentialError::Unavailable(_))) =
-                &read
-            {
-                refused = Some(error.clone());
-            }
-            read
+            group.read(|| self.classify(key, destination))
         };
         let mut result: Vec<_> = entries.iter().map(&mut read).collect();
         let elsewhere: Vec<_> = (0..entries.len())
@@ -186,11 +198,24 @@ impl CredentialStore {
     }
 
     /// The entry of `key` with its destination, read from below any cache.
+    /// For several keys use [`Self::bindings`].
     pub fn binding(&self, key: &SecretKey) -> Result<Option<Bound>, CredentialError> {
-        self.forget(key);
-        self.get(&key.bound())?
-            .map(|stored| Bound::decode(&stored))
-            .transpose()
+        Ok(self.bindings(std::slice::from_ref(key))?.pop().flatten())
+    }
+
+    /// The entries of `keys` with their destinations, in the same order, read
+    /// from below any cache. The cache is dropped once for all of them, so a
+    /// vault is opened once however many there are, and the first failure
+    /// ends the reads.
+    pub fn bindings(&self, keys: &[SecretKey]) -> Result<Vec<Option<Bound>>, CredentialError> {
+        self.forget_many(keys);
+        keys.iter()
+            .map(|key| {
+                self.get(&key.bound())?
+                    .map(|stored| Bound::decode(&stored))
+                    .transpose()
+            })
+            .collect()
     }
 
     /// Stores `value` to be sent to `destination` only, or deletes the secret
@@ -274,19 +299,12 @@ impl CredentialStore {
         allow_weaker_protection: bool,
     ) -> Result<(), CredentialError> {
         let _writes = self.lock_writes()?;
-        for (key, shown, _) in moves {
-            if self.binding(key)?.as_ref() != Some(shown) {
-                return self.refused();
-            }
-        }
         if !wanted() {
             return self.refused();
         }
-        let put = |key: &SecretKey, value: &Secret, destination: &Destination| {
-            let entry = Bound::encode(value, destination)?;
-            self.counted(self.backend.set(&key.bound(), &entry))
-        };
-        for (at, (key, shown, destination)) in moves.iter().enumerate() {
+        let mut expected = Vec::with_capacity(moves.len());
+        let mut entries = Vec::with_capacity(moves.len());
+        for (key, shown, destination) in moves {
             // A normal host-change approval retains the saved minimum. Only a
             // separate explicit confirmation may lower it.
             let destination = if allow_weaker_protection {
@@ -298,12 +316,17 @@ impl CredentialStore {
                     ..destination.clone()
                 }
             };
-            if let Err(error) = put(key, &shown.value, &destination) {
-                for (key, shown, _) in &moves[..at] {
-                    let _ = put(key, &shown.value, &shown.destination);
-                }
-                return Err(error);
-            }
+            expected.push((
+                key.bound(),
+                Bound::encode(&shown.value, &shown.destination)?,
+            ));
+            entries.push((key.bound(), Bound::encode(&shown.value, &destination)?));
+        }
+        // Compared with what the store holds now, not an earlier read.
+        let keys: Vec<_> = moves.iter().map(|(key, ..)| key.clone()).collect();
+        self.forget_many(&keys);
+        if !self.counted_result(self.backend.replace_checked_many(&expected, &entries, &[]))? {
+            return self.refused();
         }
         Ok(())
     }
@@ -346,15 +369,29 @@ mod tests {
         full: Mutex<bool>,
         deny_remove: Mutex<bool>,
         bound_writes_left: Mutex<Option<usize>>,
+        /// One write fails after this many.
+        fail_once: Mutex<Option<usize>>,
+        /// Reads and writes asked of the store.
+        asked: Mutex<(usize, usize)>,
     }
 
     impl EntryStore for Entries {
         fn read(&self, name: &str) -> Result<Option<String>, CredentialError> {
+            self.asked.lock().unwrap().0 += 1;
             Ok(self.held.lock().unwrap().get(name).cloned())
         }
         fn write(&self, name: &str, value: &str) -> Result<(), CredentialError> {
+            self.asked.lock().unwrap().1 += 1;
             if *self.full.lock().unwrap() {
                 return Err(CredentialError::Io("full".into()));
+            }
+            let mut once = self.fail_once.lock().unwrap();
+            if let Some(left) = once.as_mut() {
+                if *left == 0 {
+                    *once = None;
+                    return Err(CredentialError::Io("full".into()));
+                }
+                *left -= 1;
             }
             if name.starts_with("bound/")
                 && let Some(left) = self.bound_writes_left.lock().unwrap().as_mut()
@@ -643,6 +680,82 @@ mod tests {
             store.get_for(&key, &at("b.example")).unwrap(),
             Stored::Found(Secret::new("newer"))
         );
+    }
+
+    /// The reads and writes a vault asks of the system while a host change is
+    /// confirmed do not grow with the number of secrets (#1870).
+    #[test]
+    fn a_host_change_opens_the_vault_as_often_for_any_number_of_secrets() {
+        for channels in [1, 10] {
+            let entries = Arc::new(Entries::default());
+            let [_, [setup, store]] = clients(&entries);
+            let mut keys = vec![password(), SecretKey::sasl_password("p")];
+            keys.extend((0..channels).map(|n| SecretKey::channel_key("p", &format!("#{n}"))));
+            for key in &keys {
+                setup
+                    .set_for(key, &Secret::new("value"), &at("a.example"))
+                    .unwrap();
+            }
+            let since = |before: (usize, usize)| {
+                let now = *entries.asked.lock().unwrap();
+                (now.0 - before.0, now.1 - before.1)
+            };
+            let start = *entries.asked.lock().unwrap();
+            let shown = store.bindings(&keys).unwrap();
+            assert_eq!(since(start), (1, 0), "{channels}");
+
+            // Declined: the connection that follows reads once more.
+            let start = *entries.asked.lock().unwrap();
+            let requests: Vec<_> = keys
+                .iter()
+                .map(|key| (key.clone(), at("b.example")))
+                .collect();
+            let read = store.get_many_for(&requests);
+            assert!(read.iter().all(|read| *read == Ok(Stored::Elsewhere)));
+            assert_eq!(since(start), (1, 0), "{channels}");
+
+            // Accepted.
+            let moves: Vec<_> = keys
+                .iter()
+                .zip(shown)
+                .map(|(key, shown)| (key.clone(), shown.unwrap(), at("b.example")))
+                .collect();
+            let start = *entries.asked.lock().unwrap();
+            store.rebind_all(&moves, || true).unwrap();
+            assert_eq!(since(start), (1, 1), "{channels}");
+            let start = *entries.asked.lock().unwrap();
+            let read = store.get_many_for(&requests);
+            assert!(read.iter().all(|read| matches!(read, Ok(Stored::Found(_)))));
+            assert_eq!(since(start), (0, 0), "{channels}");
+        }
+    }
+
+    #[test]
+    fn a_failed_move_to_another_server_puts_back_what_it_wrote() {
+        let entries = Arc::new(Entries::default());
+        let [[store, _], _] = clients(&entries);
+        let keys = [password(), SecretKey::sasl_password("p")];
+        for key in &keys {
+            store
+                .set_for(key, &Secret::new("value"), &at("a.example"))
+                .unwrap();
+        }
+        let moves: Vec<_> = keys
+            .iter()
+            .map(|key| {
+                let shown = store.binding(key).unwrap().unwrap();
+                (key.clone(), shown, at("b.example"))
+            })
+            .collect();
+        *entries.fail_once.lock().unwrap() = Some(1);
+        assert!(store.rebind_all(&moves, || true).is_err());
+        let [[fresh, _], _] = clients(&entries);
+        for key in &keys {
+            assert_eq!(
+                fresh.binding(key).unwrap().unwrap().destination,
+                at("a.example")
+            );
+        }
     }
 
     #[test]

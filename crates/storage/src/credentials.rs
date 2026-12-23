@@ -27,7 +27,7 @@ use std::{
 mod bound;
 pub mod leftovers;
 
-pub use bound::{Bound, Destination, Stored};
+pub use bound::{Bound, Destination, ReadGroup, Stored};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -255,10 +255,11 @@ pub trait CredentialBackend: Send + Sync {
     fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError>;
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError>;
     /// Stores `entries` and removes `deletes`, when every `expected` value is
-    /// still stored and none of `entries` is; `false` otherwise. A `deletes`
-    /// entry is removed only once all of `entries` are stored, so a failed
-    /// write loses nothing. A shared vault does this with one read and one
-    /// write; per-entry backends use this fallback.
+    /// still stored and no entry of `entries` is unless it is one of those;
+    /// `false` otherwise. A `deletes` entry is removed only once all of
+    /// `entries` are stored, and a failed write puts back the expected values
+    /// it replaced, so nothing is lost. A shared vault does this with one
+    /// read and one write; per-entry backends use this fallback.
     fn replace_checked_many(
         &self,
         expected: &[(SecretKey, Secret)],
@@ -270,15 +271,24 @@ pub trait CredentialBackend: Send + Sync {
                 return Ok(false);
             }
         }
+        let before = |key: &SecretKey| {
+            expected
+                .iter()
+                .find(|(expected, _)| expected == key)
+                .map(|(_, value)| value)
+        };
         for (key, _) in entries {
-            if self.get(key)?.is_some() {
+            if before(key).is_none() && self.get(key)?.is_some() {
                 return Ok(false);
             }
         }
-        for (key, value) in entries {
+        for (at, (key, value)) in entries.iter().enumerate() {
             if let Err(error) = self.set(key, value) {
-                for (key, _) in entries {
-                    let _ = self.delete(key);
+                for (key, _) in &entries[..=at] {
+                    let _ = match before(key) {
+                        Some(value) => self.set(key, value),
+                        None => self.delete(key),
+                    };
                 }
                 return Err(error);
             }
@@ -952,10 +962,9 @@ impl CredentialBackend for VaultBackend {
         }) {
             return Ok(false);
         }
-        if entries
-            .iter()
-            .any(|(key, _)| secrets.contains_key(&key.name()))
-        {
+        if entries.iter().any(|(key, _)| {
+            secrets.contains_key(&key.name()) && !expected.iter().any(|(known, _)| known == key)
+        }) {
             return Ok(false);
         }
         for (key, value) in entries {

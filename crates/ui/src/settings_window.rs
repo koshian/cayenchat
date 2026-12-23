@@ -2240,22 +2240,31 @@ impl SettingsWindow {
         let cancel = self.i18n.text(Key::Cancel);
         let i18n = self.i18n.clone();
         self.store_wait(cx);
-        let probe: Vec<_> = changes
+        // Every server's entries are read together, so the store is opened
+        // once however many there are.
+        let (probe, keys): (Vec<_>, Vec<_>) = changes
             .iter()
-            .map(|change| (change.keys.clone(), change.destination.host.clone()))
-            .collect();
+            .enumerate()
+            .flat_map(|(at, change)| {
+                let host = &change.destination.host;
+                change
+                    .keys
+                    .iter()
+                    .map(move |key| ((at, host.clone()), key.clone()))
+            })
+            .unzip();
         let found = secrets::run(cx, move |store| {
-            let mut elsewhere = Vec::new();
-            for (at, (keys, host)) in probe.into_iter().enumerate() {
-                for key in keys {
-                    if let Some(bound) = store.binding(&key)?
-                        && bound.destination.host != host
-                    {
-                        elsewhere.push((at, key, bound));
-                    }
-                }
-            }
-            Ok(elsewhere)
+            let bound = store.bindings(&keys)?;
+            Ok(probe
+                .into_iter()
+                .zip(keys)
+                .zip(bound)
+                .filter_map(|(((at, host), key), bound)| {
+                    bound
+                        .filter(|bound| bound.destination.host != host)
+                        .map(|bound| (at, key, bound))
+                })
+                .collect())
         });
         cx.spawn(async move |this, cx| {
             let found: Result<Vec<(usize, SecretKey, Bound)>, _> =

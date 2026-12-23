@@ -4679,7 +4679,11 @@ value.
   asking again for the save that follows the answer). An answer is not applied
   if the form's destination changed (asked again), an entry changed, or the
   file no longer has the old host and protection settings (nothing is moved or
-  saved; a write that fails puts back the entries already moved, `rebind_all`). An unreadable store
+  saved; a write that fails puts back the entries already moved, `rebind_all`).
+  The question reads the entries of every changed server together
+  (`bindings`), and the answer compares and writes them as one set, so a vault
+  is read once for each, and written once, however many entries there are. An
+  unreadable store
   also keeps the old host. Rebinding normally retains the TLS or
   certificate-check protection recorded with an entry. If proposed settings
   lower either one, a second explicit confirmation names the lost protection,
@@ -4712,7 +4716,10 @@ value.
   connection that follows is answered from what it wrote. Each entry has its
   own result: an unreadable one hides no other, and a store that refuses or
   cannot be used is not asked again for the rest, in the refresh as in the
-  first pass. A mismatch stays one when its refresh fails.
+  first pass. A mismatch stays one when its refresh fails. The embedded
+  client's copy (`credential_snapshot`) stops at a refusal in the same way
+  (`ReadGroup`), and reads the entry of an earlier version only where there is
+  no bound one.
 - **Limitations.** Versions from before this change do not see bound entries
   and report the password as not saved. Entries of removed profiles are deleted
   as before.
