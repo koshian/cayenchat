@@ -8,7 +8,7 @@
 //! made to a profile that another client moved (D090, #1886).
 
 use cayenchat_storage::ServerProfile;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Default)]
 pub struct PendingNotes {
@@ -98,16 +98,30 @@ impl PendingNotes {
         }
         // Another client's keys saved during its scan are kept as noted.
         if self.scanned && profile.channel_key_scan_pending() {
-            let early = std::mem::take(&mut profile.early_keyed_channels);
-            profile.keyed_channels = Some(Vec::new());
-            for channel in early {
-                profile.note_channel_key(&channel, true);
-            }
+            profile.finish_channel_key_scan([]);
         }
-        // Removals first: they make room under the limit for the new marks.
-        let removed = self.channels.values().filter(|(_, saved)| !saved);
-        for (name, saved) in removed.chain(self.channels.values().filter(|(_, saved)| *saved)) {
-            profile.note_channel_key(name, *saved);
+        // Both lists are unlimited and a first scan changes many notes at
+        // once: one pass over each, not a search for every change.
+        if let Some(noted) = &mut profile.keyed_channels {
+            let mut present = HashSet::new();
+            noted.retain(|name| {
+                let id = name.to_ascii_lowercase();
+                let keep = self.channels.get(&id).is_none_or(|(_, saved)| *saved);
+                present.insert(id);
+                keep
+            });
+            noted.extend(
+                self.channels
+                    .iter()
+                    .filter(|(id, (_, saved))| *saved && !present.contains(*id))
+                    .map(|(_, (name, _))| name.clone()),
+            );
+        } else {
+            // Without a finished scan the changes are only keys the user
+            // saved or deleted by hand.
+            for (name, saved) in self.channels.values() {
+                profile.note_channel_key(name, *saved);
+            }
         }
         for (note, value) in [
             (&mut profile.remember_passwords, self.remember_passwords),
@@ -136,7 +150,6 @@ fn marked(profile: &ServerProfile) -> BTreeMap<String, &String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cayenchat_storage::MAX_KEYED_CHANNELS;
 
     fn profile(noted: Option<&[&str]>) -> ServerProfile {
         ServerProfile {
@@ -167,17 +180,23 @@ mod tests {
     }
 
     #[test]
-    fn a_new_mark_takes_the_place_of_a_removed_one_at_the_limit() {
-        let names: Vec<String> = (0..MAX_KEYED_CHANNELS).map(|i| format!("#z{i}")).collect();
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        let before = profile(Some(&names));
+    fn many_notes_of_a_first_scan_join_the_ones_another_client_made() {
+        let before = profile(None);
         let mut after = before.clone();
-        assert!(after.note_channel_key("#z0", false));
-        assert!(after.note_channel_key("#demo", true));
-        let mut theirs = before.clone();
-        // "#demo" sorts before "#z0".
-        recorded(&before, &after).apply(&mut theirs);
-        assert_eq!(theirs.keyed_channels, after.keyed_channels);
+        after.finish_channel_key_scan((0..20_000).map(|i| format!("#found{i}")));
+        let notes = recorded(&before, &after);
+
+        // Another client finished its scan first, or is still scanning.
+        let mut scanned = profile(Some(&["#theirs", "#Found0"]));
+        let mut unscanned = profile(None);
+        unscanned.early_keyed_channels = vec!["#theirs".into(), "#Found0".into()];
+        for theirs in [&mut scanned, &mut unscanned] {
+            notes.apply(theirs);
+            let noted = theirs.keyed_channels.as_ref().unwrap();
+            assert_eq!(noted[..2], ["#theirs", "#Found0"]);
+            assert_eq!(noted.len(), 20_001, "each channel once");
+            assert!(theirs.early_keyed_channels.is_empty());
+        }
     }
 
     #[test]
