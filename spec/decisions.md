@@ -4703,6 +4703,16 @@ otherwise be sent the old host's passwords.
   window's saved copy, under the same lock (`CredentialStore::delete_if`). A
   refusal keeps the entry and the saved note. A destination only shown, not yet
   saved, does not refuse a delete: the entry belongs to the saved one.
+- **Saves from a stale settings window (#1901).** The window writes the whole
+  file, so before a save or a reload it takes over, per server, the destination settings
+  the file holds (`ServerProfile::follow_destination`: those of
+  `same_destination`, and the manual FILEHOST mode, URL, authentication and
+  user name). One this window edited keeps its edit, so a changed host is
+  asked about against the file's; a cancelled change goes back to the saved
+  host, not the one the window opened with. Secrets typed for a moved server
+  and not yet stored (shown or in `drafts`) are dropped with a notice: the
+  write checks the saved destination (`set_secret_for`), which is now the new
+  one. Other servers' input stays.
 - **Saved notes after a delete (#1889).** When the settings window hears that
   a password or SASL key was deleted and the file's profile no longer sends it
   where it did when Delete was asked for
