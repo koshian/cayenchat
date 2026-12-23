@@ -549,11 +549,7 @@ impl SettingsWindow {
     /// Writes the note for `provider`'s token to the settings file and, once
     /// that worked, to the form and the copy this window saved.
     fn note_upload_token(&mut self, provider: &str, saved: bool) -> Result<(), String> {
-        let mut file = settings_file::load()?.unwrap_or_else(|| self.settings.values.clone());
-        if file.image_upload.note_token(provider, saved) {
-            settings_file::save(&file)?;
-        }
-        let notes = file.image_upload.token_saved;
+        let notes = settings_file::note_upload_token(provider, saved)?;
         self.settings.values.image_upload.token_saved = notes.clone();
         self.saved.image_upload.token_saved = notes;
         Ok(())
@@ -566,13 +562,12 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         let provider = provider.map(str::to_owned);
-        let result = settings_file::load().and_then(|saved| {
-            let mut saved = saved.unwrap_or_else(|| self.settings.values.clone());
+        let result = settings_file::update(|saved| {
             saved.image_upload.provider = provider.clone();
-            settings_file::save(&saved)
+            Ok(())
         });
         match result {
-            Ok(()) => {
+            Ok(_) => {
                 self.settings.values.image_upload.provider = provider.clone();
                 self.feedback = None;
                 let _ = self

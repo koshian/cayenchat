@@ -1282,30 +1282,27 @@ impl SettingsForm {
 /// its notes. `deleted` is the key of a delete and the server as it was when
 /// Delete was asked for. False, with nothing to be noted anywhere, when the
 /// file now sends that key elsewhere: the note stands for the new
-/// destination's entry, which may have been saved since (#1889). Nothing is
-/// written when the write lock cannot be taken: what was read could be stale
-/// by the time of the write (#1906).
+/// destination's entry, which may have been saved since (#1889). Without the
+/// write lock the file is neither read nor written (#1906).
 fn note_in_file(
     id: &str,
     deleted: Option<(&ServerProfile, SecretKey)>,
     note: impl FnOnce(&mut ServerProfile),
 ) -> bool {
-    // Held from the read to the write, so no other program writes between.
-    let writing = settings_file::writing();
-    let Ok(Some(mut file)) = settings_file::load() else {
-        return true;
-    };
-    let Some(server) = file.profile_mut(id) else {
-        return true;
-    };
-    if deleted.is_some_and(|(shown, key)| !same_secret_destination(server, shown, &key)) {
-        return false;
-    }
-    note(server);
-    if writing.is_ok() {
-        let _ = settings_file::save(&file);
-    }
-    true
+    let mut moved = false;
+    // A note that could not be written stays in this window only, and the
+    // next save takes the file's again (`follow_password_notes`).
+    let _ = settings_file::update(|file| {
+        if let Some(server) = file.profile_mut(id) {
+            moved =
+                deleted.is_some_and(|(shown, key)| !same_secret_destination(server, shown, &key));
+            if !moved {
+                note(server);
+            }
+        }
+        Ok(())
+    });
+    !moved
 }
 
 /// Whether the profile is noted as having saved server and SASL passwords.
