@@ -1988,6 +1988,10 @@ D021 that stored typed passwords with Save of the server.
   changed, in the file as read at that moment, so another client's saves are
   kept (#1880). The file is left alone if the account there, or where the
   connection being made sends it, differs from this window's copy.
+  A file that is gone (moved away while the dialog was open) is not made
+  again from this window's copy (#1894): the corrected account is used by
+  this run's connections, and the user is told it was not saved. The notes
+  of saved secrets do not make the file again either.
 
 ## D070 — Showing settings never reads the credential store; the upload token has a note (#642)
 
@@ -4626,7 +4630,10 @@ the start of the session.
   written at once, so a setting saved by another window during the copy is
   kept. Only the gap between that read and write remains, like every other
   read-modify-write of the file; the file is not serialized with the store
-  queue.
+  queue. Since #1906 the writes of the saved notes after a store result, like
+  the record of a new store, hold the settings write lock from their read to
+  their write (`spec/architecture.md`, "Settings write lock", which lists the
+  paths that do not).
 - **Not done.** Settings file reads and writes stay on the UI thread (the
   move to another backend is the one place that does it on the store thread).
 
@@ -4691,7 +4698,20 @@ otherwise be sent the old host's passwords.
   over): while the shown server connects somewhere other than what is saved,
   the window stores no password or SASL key for it and asks for the save again
   (`runtime::connection::same_secret_destination`, the same comparison).
-  Not covered: deletions made in the settings window.
+- **Deletes by a stale client (#1879).** The settings window's Delete buttons
+  (passwords, manual FILEHOST credentials, SASL key) go through
+  `connection::delete_secret_for`: the same destination check against the
+  window's saved copy, under the same lock (`CredentialStore::delete_if`). A
+  refusal keeps the entry and the saved note. A destination only shown, not yet
+  saved, does not refuse a delete: the entry belongs to the saved one.
+- **Saved notes after a delete (#1889).** When the settings window hears that
+  a password or SASL key was deleted and the file's profile no longer sends it
+  where it did when Delete was asked for
+  (`runtime::connection::same_secret_destination`), no saved note is changed: it may
+  stand for the new destination's secret, saved since. The profile compared is
+  the one the note is written to, from a single read of the file. A server or
+  SASL note left for an entry that is gone is corrected by the next
+  connection's read; a manual FILEHOST note is not.
 - **Channel keys after a JOIN (#1878).** Saving a typed key, or forgetting a
   stale one, after our JOIN (`channel_keys::StoreChange::apply`) is done only
   while the file's profile still matches the connection that was joined
