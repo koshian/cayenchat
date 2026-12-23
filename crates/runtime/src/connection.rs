@@ -491,6 +491,8 @@ pub struct ReconnectSecrets {
 pub struct ReconnectCredentials {
     pub config: ConnectionConfig,
     pub missing: MissingCredentials,
+    pub server_found: Option<bool>,
+    pub sasl_found: Option<bool>,
     pub errors: Vec<CredentialError>,
 }
 
@@ -558,9 +560,7 @@ impl ReconnectRead {
         }
     }
 
-    /// Never apply an old result to a replacement attempt. A password the
-    /// read did not find leaves its saved note alone: another client may
-    /// save it again before this one writes its settings (#1912).
+    /// Never apply an old result or its saved marks to a replacement attempt.
     pub fn finish(
         mut self,
         session: &mut Session,
@@ -591,15 +591,15 @@ impl ReconnectRead {
         let server_refused = matches!(self.refused, Some(Refusal::Server { .. }));
         let mut errors = Vec::new();
         let mut unpack = |read: Option<Result<Option<Secret>, _>>| match read {
-            Some(Ok(secret)) => secret,
+            Some(Ok(secret)) => (Some(secret.is_some()), secret),
             Some(Err(error)) => {
                 errors.push(error);
-                None
+                (None, None)
             }
-            None => None,
+            None => (None, None),
         };
-        let server = unpack(read.server);
-        let sasl = unpack(read.sasl);
+        let (server_found, server) = unpack(read.server);
+        let (sasl_found, sasl) = unpack(read.sasl);
         let sasl = sasl.filter(|s| {
             !uses_sasl_key(&self.config) || cayenchat_irc_core::sasl_key_is_valid(s.expose())
         });
@@ -612,9 +612,25 @@ impl ReconnectRead {
         Ok(ReconnectCredentials {
             config: self.config,
             missing,
+            server_found,
+            sasl_found,
             errors,
         })
     }
+}
+
+/// Reconcile a current read with the active mechanism. Unread fields and
+/// errors leave the corresponding marks alone.
+pub fn note_found(profile: &mut ServerProfile, server: Option<bool>, sasl: Option<bool>) -> bool {
+    let server = server.filter(|&value| value != profile.server_password_saved());
+    let sasl = sasl.filter(|&value| value != profile.sasl_secret_saved());
+    if let Some(value) = server {
+        profile.set_server_password_saved(value);
+    }
+    if let Some(value) = sasl {
+        profile.set_sasl_secret_saved(value);
+    }
+    server.is_some() || sasl.is_some()
 }
 
 /// Outcome of storing the passwords selected in a prompt. Keep partial
@@ -993,6 +1009,7 @@ mod tests {
             .finish(&mut session, Some(&profile), Some(result))
             .unwrap();
         assert!(ready.missing.server && !ready.missing.sasl);
+        assert!(ready.server_found.is_none() && ready.sasl_found.is_none());
         assert!(ready.config.server_password.is_none());
         assert!(ready.config.sasl.is_some_and(|s| s.password == "unsaved"));
         assert!(session.sent_secrets.1.is_none());
