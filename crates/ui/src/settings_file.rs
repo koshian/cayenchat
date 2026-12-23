@@ -1331,11 +1331,22 @@ mod tests {
         super::save(&theirs).unwrap();
 
         form.update(cx, |form, cx| {
-            form.credential_deleted(Credential::Server, &shown, Ok(()), cx);
-            form.credential_deleted(Credential::FileHostBearer, &shown, Ok(()), cx);
-            form.key_deleted(&shown, Ok(()), cx);
+            form.credential_done(Credential::Server, &shown.id, Ok(()), Some(&shown), cx);
+            form.credential_done(
+                Credential::FileHostBearer,
+                &shown.id,
+                Ok(()),
+                Some(&shown),
+                cx,
+            );
+            form.key_done(&shown.id, Ok(()), Some(&shown), cx);
         });
         assert_eq!(super::load().unwrap().unwrap(), theirs);
+        // Nor did the window drop its own notes.
+        form.read_with(cx, |form, _| {
+            let state = form.settings.credential_state(Credential::Server);
+            assert_eq!(state, (true, false));
+        });
         drop(file);
     }
 
@@ -1356,8 +1367,8 @@ mod tests {
         super::save(&theirs).unwrap();
 
         form.update(cx, |form, cx| {
-            form.credential_deleted(Credential::Server, &shown, Ok(()), cx);
-            form.key_deleted(&shown, Ok(()), cx);
+            form.credential_done(Credential::Server, &shown.id, Ok(()), Some(&shown), cx);
+            form.key_done(&shown.id, Ok(()), Some(&shown), cx);
         });
         let written = super::load().unwrap().unwrap();
         let profile = written.profile(&shown.id).unwrap();
@@ -1947,10 +1958,12 @@ mod tests {
             Credential::FileHostBearer,
         ] {
             for saved in [true, false] {
+                let shown = settings.profile(&a_id).unwrap().clone();
                 form.update(cx, |form, cx| {
                     // Saving or deleting a password, then an ordinary change
                     // that autosaves.
-                    form.credential_done(which, &a_id, Ok(()), saved, cx);
+                    let deleted = (!saved).then_some(&shown);
+                    form.credential_done(which, &a_id, Ok(()), deleted, cx);
                     form.settings.values.appearance.alternate_rows ^= true;
                     assert!(form.save_before_leaving(cx));
                     assert_eq!(form.settings.credential_state(which), (saved, false));

@@ -4668,8 +4668,10 @@ otherwise be sent the old host's passwords.
   a password or SASL key was deleted and the file's profile no longer sends it
   where it did when Delete was asked for
   (`connection::sends_secret_to_same_place`), no saved note is changed: it may
-  stand for the new destination's secret, saved since. A note left for an
-  entry that is gone is corrected by the next connection's read.
+  stand for the new destination's secret, saved since. The profile compared is
+  the one the note is written to, from a single read of the file. A server or
+  SASL note left for an entry that is gone is corrected by the next
+  connection's read; a manual FILEHOST note is not.
 - **Channel keys after a JOIN (#1878).** Saving a typed key, or forgetting a
   stale one, after our JOIN (`channel_keys::StoreChange::apply`) is done only
   while the file's profile still matches the connection that was joined
