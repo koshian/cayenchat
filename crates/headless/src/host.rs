@@ -610,6 +610,7 @@ mod tests {
             connect_on_startup: true,
             sasl_enabled: true,
             sasl_username: "me".into(),
+            use_tls: true,
             ..ServerProfile::default()
         });
         let (messages, _inbox) = mpsc::channel(64);
@@ -618,6 +619,11 @@ mod tests {
         let session = &host.sessions[&NetworkId(1)];
         assert!(session.irc.is_none() && !session.used());
         assert!(!session.lifecycle.retry_pending());
+        assert!(matches!(
+            host.state.status(NetworkId(1)),
+            Some(cayenchat_app::ConnectionStatus::Disconnected(reason))
+                if reason == connect::Failure::PasswordRequired.message()
+        ));
     }
 
     /// A reconnect goes through the same preparation as the first connection:
@@ -654,7 +660,7 @@ mod tests {
         let network = NetworkId(1);
 
         host.connect_startup();
-        for _ in 0..2 {
+        let check = |host: &Host| {
             let session = &host.sessions[&network];
             assert_eq!(
                 session.sent_secrets.0.as_ref().map(Secret::expose),
@@ -663,8 +669,12 @@ mod tests {
             let config = session.active_config.as_ref().unwrap();
             assert_eq!(config.channel_keys["#a"], "key");
             assert_eq!(config.nick_collision, NickCollision::Underscore);
-            host.run_lifecycle(network, [lifecycle::Effect::Reconnect]);
-        }
+            session.lifecycle.generation()
+        };
+        let first = check(&host);
+        host.run_lifecycle(network, [lifecycle::Effect::Reconnect]);
+        // A new connection, not what was left of the first.
+        assert_ne!(check(&host), first);
     }
 
     #[tokio::test]
