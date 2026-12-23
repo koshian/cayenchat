@@ -2385,33 +2385,28 @@ impl SettingsWindow {
     }
 
     /// Called when the Kit input of a text field changes: the text is
-    /// committed and saved once the focused input loses focus, as the form's
+    /// committed and saved once that input loses focus, as the form's
     /// own fields were, so a value still being typed is never applied. The
-    /// setter has no window, so the subscription is made once it returns.
-    pub(crate) fn watch_kit_input(&mut self, cx: &mut Context<Self>) {
-        let window = self.window;
-        cx.spawn(async move |this, cx| {
-            let _ = cx.update_window(window, |_, window, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    let Some(handle) = window.focused(cx) else {
-                        return;
-                    };
-                    if this
-                        .kit_input_blur
-                        .as_ref()
-                        .is_some_and(|(held, _)| *held == handle)
-                    {
-                        return;
-                    }
-                    let subscription = cx.on_focus_out(&handle, window, |this, _, window, cx| {
-                        this.kit_input_blur = None;
-                        this.autosave_now(Some(window), cx);
-                    });
-                    this.kit_input_blur = Some((handle, subscription));
-                });
-            });
-        })
-        .detach();
+    /// handle is the input's own: a Tab may be handled before anything
+    /// deferred, and the focused handle would then be the next field's.
+    pub(crate) fn watch_kit_input(
+        &mut self,
+        handle: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .kit_input_blur
+            .as_ref()
+            .is_some_and(|(held, _)| *held == handle)
+        {
+            return;
+        }
+        let subscription = cx.on_focus_out(&handle, window, |this, _, window, cx| {
+            this.kit_input_blur = None;
+            this.autosave_now(Some(window), cx);
+        });
+        self.kit_input_blur = Some((handle, subscription));
     }
 
     /// Whether the shown server is in the saved list. One that is not is a
@@ -2671,6 +2666,20 @@ impl SettingsWindow {
 }
 
 impl ChatWindow {
+    /// Applies `written`, the file after a change this window made (a channel
+    /// edit, the server order). It is the whole file, so what another program
+    /// saved there is applied too: taking it into `saved` without that would
+    /// hide the difference from later changes (#1943).
+    pub(crate) fn follow_written_settings(
+        &mut self,
+        written: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.saved.clone();
+        self.apply_settings_change(&previous, written, true, window, cx);
+    }
+
     /// Applies what differs between `previous` and `saved` to this window;
     /// the settings window's saves and the import of a settings file both end
     /// here.
@@ -6039,6 +6048,48 @@ mod escape_tests {
         panic!("the display name input is not reached by a click");
     }
 
+    /// Keys are handled one after another, without the app's tasks running in
+    /// between: the field typed in is the one watched, not the one Tab has
+    /// moved to (#1942).
+    #[gpui::test]
+    fn tab_right_after_typing_saves_the_left_kit_input(cx: &mut TestAppContext) {
+        let settings = crate::settings_with_channels("#a");
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = open(cx, settings.clone());
+        cx.update(|window, cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("tab", crate::FocusNextField, Some("SettingsWindow")),
+                gpui::KeyBinding::new(
+                    "shift-tab",
+                    crate::FocusPreviousField,
+                    Some("SettingsWindow"),
+                ),
+            ]);
+            // Focus changes are reported to the active window only.
+            window.activate_window();
+        });
+        form.update(cx, |form, cx| {
+            form.show_tab(super::SettingsTab::Connection, cx)
+        });
+        cx.run_until_parked();
+        focus_display_name(&form, cx);
+        cx.simulate_keystrokes("tab");
+        cx.simulate_keystrokes("shift-tab");
+        for key in ["end", "q", "tab"] {
+            cx.update(|window, cx| {
+                let mut key = gpui::Keystroke::parse(key).unwrap();
+                if key.key.len() == 1 {
+                    key.key_char = Some(key.key.clone());
+                }
+                window.dispatch_keystroke(key, cx);
+            });
+        }
+        cx.run_until_parked();
+        let saved = crate::settings_file::load().unwrap().unwrap();
+        let name = &saved.selected_profile().unwrap().display_name;
+        assert!(name.ends_with('q'), "saved display name: {name:?}");
+    }
+
     /// The Connection tab draws the Kit's inputs. Their getter and setter
     /// stay as the first draw made them, so an input that is still shown
     /// when the settings file is reloaded (which makes a new form) must keep
@@ -7344,5 +7395,223 @@ mod host_change_tests {
         edit_host(&form, cx, "irc.new.example");
         assert!(!cx.has_pending_prompt());
         assert_eq!(saved_host(&form, cx), "irc.new.example");
+    }
+}
+
+#[cfg(test)]
+mod reload_secret_tests {
+    use super::{Credential, Draft, Settings, SettingsWindow};
+    use gpui::{Focusable as _, TestAppContext};
+
+    const ALL: [Credential; 4] = [
+        Credential::Server,
+        Credential::Sasl,
+        Credential::FileHostBasic,
+        Credential::FileHostBearer,
+    ];
+
+    /// Types into every password field of the shown server, then has another
+    /// client write `change` and reloads.
+    fn typed_across_a_reload(
+        cx: &mut TestAppContext,
+        change: impl FnOnce(&mut Settings, &str),
+        check: impl FnOnce(&SettingsWindow, &str, &str, &gpui::App),
+    ) {
+        let mut settings = crate::settings_with_channels("#a");
+        let other = settings.add_server("irc.third.example").id.clone();
+        let id = settings.servers[0].id.clone();
+        settings.selected_server.clone_from(&id);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings.clone());
+        form.update(cx, |form, cx| {
+            for which in ALL {
+                form.settings
+                    .credential_field(which)
+                    .update(cx, |field, cx| field.set_text("typed", cx));
+            }
+            form.settings.set_remember(Credential::Server, true);
+            let draft = Draft {
+                server: "hidden".into(),
+                ..Default::default()
+            };
+            form.settings.drafts.insert(other.clone(), draft);
+        });
+        // The pause of a pending autosave is over, so that the reload runs.
+        cx.executor().advance_clock(super::AUTOSAVE_DELAY * 2);
+        cx.run_until_parked();
+
+        change(&mut settings, &id);
+        crate::settings_file::save(&settings).unwrap();
+        form.update(cx, |form, cx| form.reload_changed_settings(cx));
+        cx.run_until_parked();
+
+        form.read_with(cx, |form, cx| check(form, &id, &other, cx));
+    }
+
+    fn typed(form: &SettingsWindow, which: Credential, cx: &gpui::App) -> String {
+        form.settings
+            .credential_field(which)
+            .read(cx)
+            .text()
+            .to_owned()
+    }
+
+    #[gpui::test]
+    fn typed_passwords_survive_a_reload_that_moves_nothing(cx: &mut TestAppContext) {
+        typed_across_a_reload(
+            cx,
+            |settings, id| settings.profile_mut(id).unwrap().display_name = "Renamed".into(),
+            |form, _, other, cx| {
+                assert_eq!(form.settings.display_name.read(cx).text(), "Renamed");
+                for which in ALL {
+                    assert_eq!(typed(form, which, cx), "typed");
+                }
+                assert!(form.settings.remember(Credential::Server));
+                assert!(!form.settings.remember(Credential::Sasl));
+                assert_eq!(form.settings.drafts[other].server, "hidden");
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn a_password_being_changed_survives_a_reload(cx: &mut TestAppContext) {
+        let mut settings = crate::settings_with_channels("#a");
+        let profile = settings.selected_profile_mut().unwrap();
+        profile.set_server_password_saved(true);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings.clone());
+        cx.update(|window, cx| {
+            form.update(cx, |form, cx| {
+                form.change_credential(Credential::Server, window, cx);
+                form.settings
+                    .credential_field(Credential::Server)
+                    .update(cx, |field, cx| field.set_text("new", cx));
+            });
+        });
+        cx.executor().advance_clock(super::AUTOSAVE_DELAY * 2);
+        cx.run_until_parked();
+
+        settings.selected_profile_mut().unwrap().display_name = "Renamed".into();
+        crate::settings_file::save(&settings).unwrap();
+        cx.update(|window, cx| {
+            form.update(cx, |form, cx| {
+                form.reload_changed_settings(cx);
+                let field = form.settings.credential_field(Credential::Server);
+                assert!(field.focus_handle(cx).is_focused(window));
+                assert_eq!(field.read(cx).text(), "new");
+                let state = form.settings.credential_state(Credential::Server);
+                assert_eq!(state, (true, true));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn typed_passwords_are_dropped_when_their_server_moves(cx: &mut TestAppContext) {
+        typed_across_a_reload(
+            cx,
+            |settings, id| settings.profile_mut(id).unwrap().port = 7000,
+            |form, _, other, cx| {
+                for which in ALL {
+                    assert_eq!(typed(form, which, cx), "");
+                }
+                assert!(!form.settings.remember(Credential::Server));
+                // Another server's input does not go anywhere new.
+                assert_eq!(form.settings.drafts[other].server, "hidden");
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn a_moved_filehost_drops_only_its_own_credentials(cx: &mut TestAppContext) {
+        typed_across_a_reload(
+            cx,
+            |settings, id| {
+                let profile = settings.profile_mut(id).unwrap();
+                profile.filehost.url = "https://files.example/".into();
+            },
+            |form, _, _, cx| {
+                assert_eq!(typed(form, Credential::Server, cx), "typed");
+                assert_eq!(typed(form, Credential::Sasl, cx), "typed");
+                assert_eq!(typed(form, Credential::FileHostBasic, cx), "");
+                assert_eq!(typed(form, Credential::FileHostBearer, cx), "");
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn a_hidden_server_password_survives_a_moved_filehost(cx: &mut TestAppContext) {
+        typed_across_a_reload(
+            cx,
+            |settings, _| {
+                let other = settings.servers[1].id.clone();
+                let profile = settings.profile_mut(&other).unwrap();
+                profile.filehost.url = "https://files.example/".into();
+            },
+            |form, _, other, _| {
+                assert_eq!(form.settings.drafts[other].server, "hidden");
+                assert_eq!(form.feedback, None);
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn a_hidden_server_password_is_dropped_when_its_server_moves(cx: &mut TestAppContext) {
+        typed_across_a_reload(
+            cx,
+            |settings, _| {
+                let other = settings.servers[1].id.clone();
+                settings.profile_mut(&other).unwrap().host = "irc.new.example".into();
+            },
+            |form, _, other, cx| {
+                assert!(!form.settings.drafts.contains_key(other));
+                assert_eq!(typed(form, Credential::Server, cx), "typed");
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn removing_the_shown_server_shows_what_was_typed_for_the_next(cx: &mut TestAppContext) {
+        let mut settings = crate::settings_with_channels("#a");
+        let id = settings.selected_server.clone();
+        let other = settings.add_server("irc.third.example").id.clone();
+        settings.selected_server.clone_from(&id);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings.clone());
+        cx.update(|_, cx| {
+            form.update(cx, |form, cx| {
+                for (which, text) in [(Credential::Server, "pass"), (Credential::Sasl, "sasl")] {
+                    form.settings
+                        .credential_field(which)
+                        .update(cx, |field, cx| field.set_text(text, cx));
+                }
+                form.settings.set_remember(Credential::Server, true);
+                let next = other.clone();
+                form.settings
+                    .switch_server(|values| values.selected_server = next, &form.i18n, cx)
+                    .unwrap();
+                // A leftover entry, so that the removal has one to drop.
+                let draft = Draft {
+                    server: "gone".into(),
+                    ..Default::default()
+                };
+                form.settings.drafts.insert(other.clone(), draft);
+            });
+        });
+        cx.executor().advance_clock(super::AUTOSAVE_DELAY * 2);
+        cx.run_until_parked();
+
+        settings.servers.retain(|server| server.id != other);
+        crate::settings_file::save(&settings).unwrap();
+        form.update(cx, |form, cx| form.reload_changed_settings(cx));
+        cx.run_until_parked();
+
+        form.read_with(cx, |form, cx| {
+            assert_eq!(form.settings.values.selected_server, id);
+            assert_eq!(typed(form, Credential::Server, cx), "pass");
+            assert_eq!(typed(form, Credential::Sasl, cx), "sasl");
+            assert!(form.settings.remember(Credential::Server));
+            assert!(!form.settings.remember(Credential::Sasl));
+            assert!(!form.settings.drafts.contains_key(&other));
+        });
     }
 }
