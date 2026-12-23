@@ -663,6 +663,7 @@ fn a_refused_write_holds_the_quit<R, J>(
 /// quit is held for the user instead of ending silently.
 #[gpui::test]
 fn a_note_that_cannot_be_written_holds_the_quit(cx: &mut TestAppContext) {
+    let _file = crate::settings_file::TestFile::with(&settings(false));
     let (release, _, chat, cx, result) = quit_during_a_write(cx, true, false);
     release.send(()).unwrap();
     cx.update(|_, cx| cx.spawn(async move |_| drop(result.await)).detach());
@@ -707,6 +708,7 @@ fn an_unwritten_note_holds_a_later_quit_until_the_user_answers(cx: &mut TestAppC
         c.pending_notes
             .insert(settings(false).servers[0].id.clone(), Default::default())
     });
+    let _file = crate::settings_file::TestFile::with(&settings(false));
     crate::settings_file::fail_saves(true);
     app.update(crate::quit_app);
     assert!(shown(cx, "quit-wait-force"), "no job, still held");
