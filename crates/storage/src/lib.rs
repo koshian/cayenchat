@@ -666,9 +666,6 @@ impl ChannelCharset {
 /// Overrides kept per server. A settings file can hold more, but the extra
 /// entries are dropped when it is read.
 pub const MAX_CHANNEL_CHARSETS: usize = 256;
-/// Channels noted per server as having a saved key (#643). A settings file
-/// can hold more, but the extra entries are dropped when it is read.
-pub const MAX_KEYED_CHANNELS: usize = 256;
 /// The longest channel name an override is kept for, in bytes.
 const MAX_CHARSET_CHANNEL_BYTES: usize = 200;
 
@@ -1895,11 +1892,15 @@ impl ServerProfile {
         }
     }
 
-    /// Notes `channel` as keyed or not. False when nothing changed, when
-    /// there is no room for one more. While the first scan is pending a note
-    /// would hide the other saved keys from it, so a channel the scan does
-    /// not read is kept apart in `early_keyed_channels` for the scan to read
-    /// (#997).
+    /// Notes `channel` as keyed or not. False when nothing changed. While the
+    /// first scan is pending a note would hide the other saved keys from it,
+    /// so a channel the scan does not read is kept apart in
+    /// `early_keyed_channels` for the scan to read (#997).
+    ///
+    /// The notes have no limit: a note that found no room would leave a saved
+    /// key that is never read, moved or deleted, and a note of a key that
+    /// vanished from the store stays (#1905). Only a key the user typed and
+    /// chose to remember adds one, so a server cannot grow the list.
     pub fn note_channel_key(&mut self, channel: &str, saved: bool) -> bool {
         let Some(noted) = &mut self.keyed_channels else {
             if self
@@ -1918,7 +1919,7 @@ impl ServerProfile {
                     early.remove(at);
                     true
                 }
-                (None, true) if early.len() < MAX_KEYED_CHANNELS => {
+                (None, true) => {
                     early.push(channel.to_owned());
                     true
                 }
@@ -1933,7 +1934,7 @@ impl ServerProfile {
                 noted.remove(at);
                 true
             }
-            (None, true) if noted.len() < MAX_KEYED_CHANNELS => {
+            (None, true) => {
                 noted.push(channel.to_owned());
                 true
             }
@@ -1986,13 +1987,12 @@ impl ServerProfile {
         self.early_keyed_channels.clear();
     }
 
-    /// Drops notes a settings file should not hold: an unusable name, a
-    /// repeated name or more than the limit.
+    /// Drops notes a settings file should not hold: an unusable name or a
+    /// repeated one.
     fn clean_keyed_channels(&mut self) {
         let mut seen = HashSet::new();
         self.early_keyed_channels
             .retain(|name| valid_note_name(name) && seen.insert(name.to_ascii_lowercase()));
-        self.early_keyed_channels.truncate(MAX_KEYED_CHANNELS);
         let Some(noted) = &mut self.keyed_channels else {
             return;
         };
@@ -2000,7 +2000,6 @@ impl ServerProfile {
         self.early_keyed_channels.clear();
         let mut seen = HashSet::new();
         noted.retain(|name| valid_note_name(name) && seen.insert(name.to_ascii_lowercase()));
-        noted.truncate(MAX_KEYED_CHANNELS);
     }
 
     pub fn server_password_key(&self) -> SecretKey {
@@ -3491,6 +3490,24 @@ mod tests {
         fs::write(&path, value.to_string()).unwrap();
         let loaded = load_from(&path).unwrap().unwrap();
         assert!(loaded.profile(&id).unwrap().channel_key_scan_pending());
+    }
+
+    /// #1905: notes of vanished keys stay, so they must not take the room of
+    /// a new one.
+    #[test]
+    fn many_channel_key_notes_do_not_keep_a_new_one_out() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut settings = Settings::default();
+        let server = settings.add_server("irc.example.net");
+        server.keyed_channels = Some((0..256).map(|n| format!("#old{n}")).collect());
+        assert!(server.note_channel_key("#demo", true));
+        let id = server.id.clone();
+        save_to(&path, &settings).unwrap();
+        let loaded = load_from(&path).unwrap().unwrap();
+        let profile = loaded.profile(&id).unwrap();
+        assert!(profile.channel_key_noted("#demo"));
+        assert_eq!(profile.channel_key_secret_keys().len(), 257);
     }
 
     #[test]

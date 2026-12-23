@@ -295,6 +295,33 @@ fn a_read_that_found_no_key_does_not_remove_the_note_saved_again(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn notes_of_vanished_keys_do_not_keep_a_new_key_from_being_used(cx: &mut TestAppContext) {
+    let old: Vec<String> = (0..256).map(|n| format!("#old{n}")).collect();
+    let old: Vec<&str> = old.iter().map(String::as_str).collect();
+    let (opened, cx) = open_chat(settings("#old0,#demo", Some(&old)), &[], cx);
+    opened.chat.update(cx, |chat, cx| {
+        registered(chat, cx);
+        chat.sessions.get_mut(&NET).unwrap().key_joins = vec![KeyJoin {
+            channel: "#demo".into(),
+            typed: Some(Secret::new("secret")),
+            remember: true,
+            stale: false,
+        }];
+        let joined = cayenchat_irc_core::ChannelEvent::Joined {
+            channel: "#demo".into(),
+        };
+        chat.handle_events(NET, vec![Event::Channel(joined)], Worker::Running, cx);
+    });
+    cx.run_until_parked();
+    // The next start reads the file.
+    let restarted = settings_file::load().unwrap().unwrap();
+    assert_eq!(
+        connect(&restarted, &opened.store).channel_keys["#demo"],
+        "secret"
+    );
+}
+
+#[gpui::test]
 fn saving_a_key_notes_it_and_forgetting_it_removes_the_note(cx: &mut TestAppContext) {
     let (opened, cx) = open_chat(settings("#a", Some(&[])), &[], cx);
     let join = |remember, stale| KeyJoin {
