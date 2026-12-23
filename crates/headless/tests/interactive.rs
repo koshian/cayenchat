@@ -58,6 +58,9 @@ async fn paging_during_live_chat() {
             } else if line.starts_with("CHATHISTORY BEFORE") {
                 assert_eq!(line, "CHATHISTORY BEFORE #room msgid=m5 20");
                 out.write_all(b":bob!b@h PRIVMSG #room :live\r\n@draft/chathistory-end :irc BATCH +o chathistory #room\r\n@batch=o;time=2026-09-27T23:40:00.000Z;msgid=m3 :bob!b@h PRIVMSG #room :earlier\r\n:irc BATCH -o\r\n").unwrap();
+                // The last history line can be visible while the request is still pending.
+                out.write_all(b":bob!b@h PRIVMSG #room :after-page\r\n")
+                    .unwrap();
             } else if line.starts_with("QUIT") {
                 return;
             }
@@ -93,7 +96,7 @@ async fn paging_during_live_chat() {
                 assert!(client.request_older_history(id).unwrap());
                 assert!(!client.request_older_history(id).unwrap());
                 asked = true;
-            } else if lines.contains(&"earlier") {
+            } else if lines.contains(&"after-page") {
                 assert!(asked);
                 let seen = lines
                     .into_iter()
