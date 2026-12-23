@@ -2,10 +2,12 @@
 //! A channel key is eligible for storage only after the matching JOIN.
 //! The host owns the credential store and its asynchronous I/O.
 
-use crate::{KeyJoin, Session};
-use cayenchat_irc_core::valid_channel_key;
+use crate::{KeyJoin, Session, connection::matches_profile};
+use cayenchat_irc_core::{ConnectionConfig, valid_channel_key};
 use cayenchat_model::names::NameRule;
-use cayenchat_storage::{CredentialStore, Secret, SecretKey, ServerProfile};
+use cayenchat_storage::{
+    CredentialError, CredentialStore, Secret, SecretKey, ServerProfile, Settings,
+};
 use std::collections::BTreeMap;
 
 /// JOINs tracked per server, so a long auto-join list does not grow it
@@ -16,6 +18,52 @@ pub const MAX_TRACKED: usize = 256;
 pub enum StoreChange {
     Save(Secret),
     Forget,
+}
+
+impl StoreChange {
+    /// Carries the change out only while the saved settings (`load`) still
+    /// send this profile's secrets to where `joined` connected: another
+    /// client may have moved the profile since, and the entry is then the new
+    /// server's (#1878). Checked under the store's write lock, as
+    /// [`set_secret_for`](crate::connection::set_secret_for) does.
+    pub fn apply<L>(
+        self,
+        store: &CredentialStore,
+        profile: &str,
+        channel: &str,
+        joined: &ConnectionConfig,
+        load: L,
+    ) -> Result<(), CredentialError>
+    where
+        L: Fn() -> Result<Option<Settings>, String>,
+    {
+        let key = SecretKey::channel_key(profile, channel);
+        let unchanged = || still_names(&load, profile, joined);
+        match self {
+            Self::Save(typed) => store.set_if(&key, &typed, unchanged),
+            Self::Forget => store.delete_if(&key, unchanged),
+        }
+    }
+}
+
+/// Whether the saved settings (`load`) still send `profile`'s secrets to where
+/// `connected` goes. A missing or unreadable file does not.
+pub fn still_names<L>(load: L, profile: &str, connected: &ConnectionConfig) -> bool
+where
+    L: Fn() -> Result<Option<Settings>, String>,
+{
+    let Ok(Some(settings)) = load() else {
+        return false;
+    };
+    let Some(mut saved) = settings.profile(profile).cloned() else {
+        return false;
+    };
+    // Without TLS there is no certificate to check, and a saved file always
+    // holds the default.
+    if !connected.use_tls {
+        saved.verify_tls_certificates = connected.verify_tls_certificates;
+    }
+    matches_profile(&saved, connected)
 }
 
 /// The store executes writes in queue order, but the host may receive their

@@ -17,13 +17,12 @@ use cayenchat_irc_core::{ConnectionConfig, valid_channel_key};
 use cayenchat_model::{NetworkId, names::NameRule};
 pub(crate) use cayenchat_runtime::KeyJoin;
 pub(crate) use cayenchat_runtime::connection::StoredKeys;
-use cayenchat_runtime::connection::matches_profile;
 use cayenchat_storage::{CredentialStore, Secret, SecretKey, ServerProfile};
 use gpui::{prelude::*, *};
 
 use crate::{ChatWindow, button_order, dialog, input::TextInput, secrets, settings_theme, theme};
 
-use cayenchat_runtime::channel_keys::{KeyScan, StoreChange};
+use cayenchat_runtime::channel_keys::{KeyScan, StoreChange, still_names};
 
 // The `generation` captured by the structs below is the connection an
 // asynchronous key operation started on. A profile can reconnect to a
@@ -153,23 +152,8 @@ fn join_keys_for_connection(
     connected: Option<&ConnectionConfig>,
     channels: Vec<(String, bool)>,
 ) -> Vec<(String, Option<Secret>)> {
-    let still_there = || {
-        let Some(config) = connected else {
-            return false;
-        };
-        let Ok(Some(settings)) = crate::settings_file::load() else {
-            return false;
-        };
-        let Some(mut saved) = settings.profile(profile).cloned() else {
-            return false;
-        };
-        // Without TLS there is no certificate to check, and a saved file
-        // always holds the default.
-        if !config.use_tls {
-            saved.verify_tls_certificates = config.verify_tls_certificates;
-        }
-        matches_profile(&saved, config)
-    };
+    let still_there =
+        || connected.is_some_and(|config| still_names(crate::settings_file::load, profile, config));
     let read = channels.iter().any(|(_, noted)| *noted) && still_there();
     let channels = channels
         .into_iter()
@@ -437,9 +421,13 @@ impl ChatWindow {
         let Some((change, revision)) = session.confirm_key_join(rule, channel) else {
             return;
         };
+        // The server that was joined, which the write is checked against.
+        // Copied only when there is a write; a tracked JOIN has a connection.
+        let Some(joined) = session.active_config.clone() else {
+            return;
+        };
         let generation = session.lifecycle.generation();
         let profile = session.profile_id.clone();
-        let key = SecretKey::channel_key(&profile, channel);
         let channel = channel.to_owned();
         let remembered = match &change {
             StoreChange::Save(typed) => Some(typed.expose().to_owned()),
@@ -450,13 +438,11 @@ impl ChatWindow {
             StoreChange::Save(_) => Key::ChannelKeySaveFailed,
             StoreChange::Forget => Key::ChannelKeyForgetFailed,
         };
-        let writing = secrets::run(cx, move |store| match change {
-            StoreChange::Save(typed) => store
-                .set(&key, &typed)
-                .map_err(|error| (Key::ChannelKeySaveFailed, error)),
-            StoreChange::Forget => store
-                .delete(&key)
-                .map_err(|error| (Key::ChannelKeyForgetFailed, error)),
+        let (id, name) = (profile.clone(), channel.clone());
+        let writing = secrets::run(cx, move |store| {
+            change
+                .apply(store, &id, &name, &joined, crate::settings_file::load)
+                .map_err(|error| (failure, error))
         });
         cx.spawn(async move |this, cx| {
             let result = writing

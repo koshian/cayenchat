@@ -14,6 +14,18 @@ use std::sync::mpsc;
 
 const NET: NetworkId = NetworkId(1);
 
+/// Writes a settings file naming the server `NET` connected to: a key is
+/// stored only while the file does (#1878).
+fn file_names_the_connection(chat: &mut ChatWindow) {
+    let config = chat.sessions[&NET].active_config.as_ref().unwrap();
+    let server = &mut chat.saved.servers[0];
+    server.host.clone_from(&config.host);
+    server.port = config.port;
+    server.use_tls = config.use_tls;
+    // It lasts as long as the test's thread.
+    std::mem::forget(crate::settings_file::TestFile::with(&chat.saved));
+}
+
 fn open_chat<'a>(
     saved_key: Option<&str>,
     cx: &'a mut TestAppContext,
@@ -53,6 +65,7 @@ fn open_chat<'a>(
             config.channel_keys.insert("#Secret".into(), key.into());
         }
         chat.sessions.get_mut(&NET).unwrap().active_config = Some(config);
+        file_names_the_connection(chat);
     });
     (chat, store, cx)
 }
@@ -256,7 +269,6 @@ fn a_key_outside_the_auto_join_list_is_still_sent_after_the_first_scan(cx: &mut 
         )
         .unwrap();
     let (connection, config, join_rx) = local_connection();
-    let _file = crate::settings_file::TestFile::with(&file_naming(&chat, &config, cx));
     chat.update(cx, |chat, cx| {
         // Saved before the first scan (#997), which does not look it up at
         // registration: only the auto-join list is matched there.
@@ -270,6 +282,7 @@ fn a_key_outside_the_auto_join_list_is_still_sent_after_the_first_scan(cx: &mut 
             .insert("#other".into(), "saved-key".into());
         session.active_config = Some(config);
         session.irc = Some(connection);
+        file_names_the_connection(chat);
         event(chat, registered(), cx);
     });
     cx.run_until_parked();
@@ -299,7 +312,6 @@ fn delayed_join_key_read_sends_the_key_when_its_connection_is_still_current(
         )
         .unwrap();
     let (connection, config, join_rx) = local_connection();
-    let _file = crate::settings_file::TestFile::with(&file_naming(&chat, &config, cx));
     chat.update(cx, |chat, cx| {
         chat.saved.servers[0].keyed_channels = Some(vec!["#Secret".into()]);
         let session = chat.sessions.get_mut(&NET).unwrap();
@@ -307,6 +319,7 @@ fn delayed_join_key_read_sends_the_key_when_its_connection_is_still_current(
         config.channels.clear();
         session.active_config = Some(config);
         session.irc = Some(connection);
+        file_names_the_connection(chat);
         event(chat, registered(), cx);
         chat.join_channels(NET, &["#Secret".into()], cx).unwrap();
     });
@@ -613,7 +626,6 @@ fn an_ended_connection_drops_join_reads_waiting_for_key_writes(cx: &mut TestAppC
 fn a_join_rereads_its_key_when_that_channel_changes_during_the_read(cx: &mut TestAppContext) {
     let (chat, store, cx) = open_chat(None, cx);
     let (connection, config, join_rx) = local_connection();
-    let _file = crate::settings_file::TestFile::with(&file_naming(&chat, &config, cx));
     let (profile, generation, revision) = chat.read_with(cx, |chat, _| {
         let session = &chat.sessions[&NET];
         (
@@ -634,6 +646,7 @@ fn a_join_rereads_its_key_when_that_channel_changes_during_the_read(cx: &mut Tes
         session.active_config = Some(config);
         session.irc = Some(connection);
         session.channel_key_revision = revision.wrapping_add(1);
+        file_names_the_connection(chat);
         event(chat, registered(), cx);
         chat.send_joins(
             NET,
@@ -726,6 +739,41 @@ fn a_typed_key_is_saved_only_after_our_join(cx: &mut TestAppContext) {
         let config = chat.sessions[&NET].active_config.as_ref().unwrap();
         assert_eq!(config.channel_keys["#Secret"], "hunter2");
     });
+}
+
+/// #1878: another client moved the profile and saved the new server's key
+/// while this one was still connected to the old server.
+#[gpui::test]
+fn a_join_on_the_old_server_leaves_the_key_of_the_moved_one_alone(cx: &mut TestAppContext) {
+    let (chat, store, cx) = open_chat(None, cx);
+    let mut theirs = chat.read_with(cx, |chat, _| chat.saved.clone());
+    theirs.servers[0].host = "b.example".into();
+    let _file = crate::settings_file::TestFile::with(&theirs);
+    let key = SecretKey::channel_key(&theirs.servers[0].id, "#Secret");
+    store.set(&key, &Secret::new("for-b")).unwrap();
+
+    // A key to be saved, then a stale one to be forgotten.
+    for (remember, stale) in [(true, false), (false, true)] {
+        let failures = store.write_failures();
+        chat.update(cx, |chat, cx| {
+            chat.saved.servers[0].keyed_channels = Some(Vec::new());
+            let session = chat.sessions.get_mut(&NET).unwrap();
+            session.track_key_join(KeyJoin {
+                channel: "#Secret".into(),
+                typed: Some(Secret::new("for-a")),
+                remember,
+                stale,
+            });
+            chat.key_join_succeeded(NET, "#Secret", cx);
+        });
+        cx.run_until_parked();
+        chat.read_with(cx, |chat, _| {
+            assert_eq!(key_of(&store, chat).as_deref(), Some("for-b"));
+            assert!(!chat.saved.servers[0].channel_key_noted("#Secret"));
+            assert_eq!(chat.sessions[&NET].channel_key_writes_pending, 0);
+        });
+        assert_eq!(store.write_failures(), failures + 1);
+    }
 }
 
 #[gpui::test]
@@ -1310,7 +1358,6 @@ fn a_join_waits_for_an_in_flight_key_write_without_reloading_repeatedly(cx: &mut
         .unwrap();
     let (connection, config, join_rx) =
         local_connection_with_timeout(std::time::Duration::from_secs(5));
-    let _file = crate::settings_file::TestFile::with(&file_naming(&chat, &config, cx));
     chat.update(cx, |chat, cx| {
         chat.saved.servers[0].keyed_channels = Some(Vec::new());
         let session = chat.sessions.get_mut(&NET).unwrap();
@@ -1318,6 +1365,7 @@ fn a_join_waits_for_an_in_flight_key_write_without_reloading_repeatedly(cx: &mut
         config.channels.clear();
         session.active_config = Some(config);
         session.irc = Some(connection);
+        file_names_the_connection(chat);
         event(chat, registered(), cx);
         chat.saved.servers[0].keyed_channels = Some(vec!["#Secret".into()]);
         chat.sessions
@@ -1361,13 +1409,13 @@ fn a_stopped_store_reports_the_join_failure_and_cancels_its_selection(cx: &mut T
     let (chat, _store, cx) = open_chat(None, cx);
     let (connection, config, join_rx) =
         local_connection_with_timeout(std::time::Duration::from_secs(5));
-    let _file = crate::settings_file::TestFile::with(&file_naming(&chat, &config, cx));
     chat.update(cx, |chat, cx| {
         let session = chat.sessions.get_mut(&NET).unwrap();
         let mut config = config;
         config.channels.clear();
         session.active_config = Some(config);
         session.irc = Some(connection);
+        file_names_the_connection(chat);
         event(chat, registered(), cx);
     });
     cx.update(|_, cx| crate::secrets::install_stopped_worker(cx));
@@ -1521,6 +1569,10 @@ fn a_move_asked_for_during_a_key_save_takes_the_key_along(cx: &mut TestAppContex
     });
     let mut settings = crate::settings_with_channels("#Secret");
     settings.servers[0].keyed_channels = Some(Vec::new());
+    // Where the connection below goes.
+    settings.servers[0].host = "irc.example.org".into();
+    settings.servers[0].port = 6697;
+    settings.servers[0].use_tls = true;
     let profile = settings.servers[0].id.clone();
     let file = crate::settings_file::TestFile::with(&settings);
     cx.update(|cx| {
@@ -1586,20 +1638,6 @@ fn a_move_asked_for_during_a_key_save_takes_the_key_along(cx: &mut TestAppContex
     drop(file);
 }
 
-/// A settings file that sends the profile's secrets where `config` goes.
-fn file_naming(
-    chat: &gpui::Entity<ChatWindow>,
-    config: &ConnectionConfig,
-    cx: &mut gpui::VisualTestContext,
-) -> cayenchat_storage::Settings {
-    let mut settings = chat.read_with(cx, |chat, _| chat.saved.clone());
-    let profile = &mut settings.servers[0];
-    profile.host.clone_from(&config.host);
-    profile.port = config.port;
-    profile.use_tls = config.use_tls;
-    settings
-}
-
 /// Another client may move the profile and save the new server's key under
 /// the same name while this one stays connected to the old server (#1873).
 #[gpui::test]
@@ -1607,25 +1645,27 @@ fn a_manual_join_sends_no_saved_key_once_the_file_names_another_server(cx: &mut 
     for (moved, expected) in [(false, "JOIN #Secret saved"), (true, "JOIN #Secret")] {
         let (chat, store, cx) = open_chat(None, cx);
         let (connection, config, join_rx) = local_connection();
-        let mut settings = file_naming(&chat, &config, cx);
-        if moved {
-            settings.servers[0].host = "moved.example".into();
-        }
-        let _file = crate::settings_file::TestFile::with(&settings);
-        let profile = settings.servers[0].id.clone();
+        let profile = chat.read_with(cx, |chat, _| chat.sessions[&NET].profile_id.clone());
         store
             .set(
                 &SecretKey::channel_key(&profile, "#Secret"),
                 &Secret::new("saved"),
             )
             .unwrap();
-        chat.update(cx, |chat, cx| {
+        let _file = chat.update(cx, |chat, cx| {
             chat.saved.servers[0].keyed_channels = Some(vec!["#Secret".into()]);
             let session = chat.sessions.get_mut(&NET).unwrap();
             session.active_config = Some(config);
             session.irc = Some(connection);
+            file_names_the_connection(chat);
+            let file = moved.then(|| {
+                let mut theirs = chat.saved.clone();
+                theirs.servers[0].host = "moved.example".into();
+                crate::settings_file::TestFile::with(&theirs)
+            });
             event(chat, registered(), cx);
             chat.join_channels(NET, &["#Secret".into()], cx).unwrap();
+            file
         });
         cx.run_until_parked();
         assert_eq!(

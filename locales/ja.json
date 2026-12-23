@@ -16,6 +16,7 @@
   "credential_deleted_done": "保存済みのパスワードを削除しました。",
   "credential_enter": "保存するパスワードを入力してください。",
   "credential_server_unsaved": "先にサーバーを保存してから、パスワードを保存してください。",
+  "credential_destination_changed": "サーバーの接続設定が別の場所で変更されたか、読み取れません。設定画面を開き直して、接続先を確認してください。",
   "credential_save_failed": "パスワードを保存できませんでした: {error}",
   "credential_delete_failed": "保存済みのパスワードを削除できませんでした: {error}",
   "credential_prompt_title": "接続にはパスワードが必要です",
