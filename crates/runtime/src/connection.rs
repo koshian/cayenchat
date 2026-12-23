@@ -179,7 +179,7 @@ where
     let destination = typed_for.destination();
     unbound.iter().try_for_each(|(key, value)| {
         store.bind_unbound(key, value, &destination, || {
-            saved_sends_to(&load, typed_for, key)
+            still_sent_to(typed_for, key, &load)
         })
     })
 }
@@ -751,13 +751,27 @@ where
     L: Fn() -> Result<Option<Settings>, String>,
 {
     store.set_for_if(key, secret, &typed_for.destination(), || {
-        saved_sends_to(&load, typed_for, key)
+        still_sent_to(typed_for, key, &load)
     })
 }
 
-/// Whether the saved settings (`load`) still send the secret named `key` of
-/// `typed_for` to the same place. A missing or unreadable file does not.
-fn saved_sends_to<L>(load: &L, typed_for: &ServerProfile, key: &SecretKey) -> bool
+/// Deletes a secret only while the saved settings (`load`) still send it
+/// where `shown_for`, the copy the user asked from, does: after a move by
+/// another client the entry holds the new server's secret (D090).
+pub fn delete_secret_for<L>(
+    store: &CredentialStore,
+    shown_for: &ServerProfile,
+    key: &SecretKey,
+    load: L,
+) -> Result<(), CredentialError>
+where
+    L: Fn() -> Result<Option<Settings>, String>,
+{
+    store.delete_if(key, || still_sent_to(shown_for, key, &load))
+}
+
+/// Whether the saved settings still send the secret `key` where `copy` does.
+fn still_sent_to<L>(copy: &ServerProfile, key: &SecretKey, load: &L) -> bool
 where
     L: Fn() -> Result<Option<Settings>, String>,
 {
@@ -765,8 +779,8 @@ where
         return false;
     };
     saved
-        .profile(&typed_for.id)
-        .is_some_and(|now| same_secret_destination(now, typed_for, key))
+        .profile(&copy.id)
+        .is_some_and(|now| same_secret_destination(now, copy, key))
 }
 
 /// Whether the secret named `key` is sent to the same place by `now` as by
@@ -997,6 +1011,44 @@ mod tests {
             assert_eq!(write, refused);
             assert!(store.get(&key).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn a_secret_is_deleted_only_while_the_settings_send_it_where_it_was_shown_for() {
+        use cayenchat_storage::{CredentialBackendKind, credentials::MemoryBackend};
+        let store = CredentialStore::with_backend(std::sync::Arc::new(MemoryBackend::new(
+            CredentialBackendKind::System,
+        )));
+        let shown_for = ServerProfile {
+            host: "a.example".into(),
+            ..Default::default()
+        };
+        let mut moved = Settings::default();
+        moved.servers = vec![ServerProfile {
+            host: "b.example".into(),
+            ..shown_for.clone()
+        }];
+        let mut unmoved = Settings::default();
+        unmoved.servers = vec![shown_for.clone()];
+        let key = shown_for.sasl_key_key();
+        store.set(&key, &Secret::new("for-b")).unwrap();
+
+        for load in [Ok(Some(moved)), Ok(None), Err("unreadable".to_owned())] {
+            let delete = delete_secret_for(&store, &shown_for, &key, || load.clone());
+            assert_eq!(delete, Err(CredentialError::DestinationChanged));
+            assert!(store.get(&key).unwrap().is_some());
+        }
+        delete_secret_for(&store, &shown_for, &key, || Ok(Some(unmoved.clone()))).unwrap();
+        assert!(store.get(&key).unwrap().is_none());
+
+        // A moved manual FILEHOST endpoint keeps its own credentials.
+        let mut endpoint = unmoved.clone();
+        endpoint.servers[0].filehost.url = "https://b.example/upload".into();
+        let key = shown_for.filehost_bearer_key();
+        store.set(&key, &Secret::new("for-b")).unwrap();
+        let delete = delete_secret_for(&store, &shown_for, &key, || Ok(Some(endpoint.clone())));
+        assert_eq!(delete, Err(CredentialError::DestinationChanged));
+        assert!(store.get(&key).unwrap().is_some());
     }
 
     #[test]
