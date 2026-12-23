@@ -2643,7 +2643,7 @@ menus and prompts) and, at connection start, by the auto-join list; `/join
   opens the one macOS Keychain item, which can ask for the login password
   after an update, so the store is not read to find out whether a key exists.
   `ServerProfile::keyed_channels` in the settings file lists the channels whose
-  key is saved (at most 256; added without a version
+  key is saved (added without a version
   change). It is set when a key is saved after our JOIN and
   removed when a refused saved key is deleted. Connecting, and refreshing the
   running connection's keys, read only the enabled auto-join channels on the
@@ -2653,13 +2653,20 @@ menus and prompts) and, at connection start, by the auto-join list; `/join
   again and adds them, so a store that was unreadable at connect time does not
   leave the connection without keys (#995). A settings save refreshes only when
   the auto-join list gained a noted channel, so editing a display name, a quit
-  message or the IRCv3 choices never reads. The note is a hint: what the
-  connection was configured with is written back as the note for the channels
-  that were read, so a key that vanished from the store is dropped from the
-  list, and a missing note is recovered by the 475 dialog. A note is dropped
-  only after a read of that key succeeded and found none (#977): a store that
-  cannot be read keeps the note, and leaves a first scan unfinished for the
-  next connection. A file from before
+  message or the IRCv3 choices never reads. The note is a hint: a missing one
+  is recovered by the 475 dialog. A read never drops a note (#1905): the chat
+  window writes its corrections later, so a dropped note could undo the same
+  one saved again by another client sharing the file and the store in between.
+  Re-checking the store at write time would touch it again (at quit) only to
+  tidy a hint. So a note whose key vanished from the store stays. It costs a
+  read when connecting, and it still counts as a saved secret
+  (`has_host_bound_secrets`): changing the server's host asks about deleting
+  saved secrets although the entry is gone, and deleting it does nothing.
+  For the same reason the list has no limit (it had 256): stale notes would
+  fill it, and a key saved after that would never be read, moved or deleted.
+  Only a key the user typed and chose to remember adds a note.
+  A store that cannot be read leaves a first scan unfinished for the next
+  connection (#977). A file from before
   the note (`keyed_channels` absent) is read in full by its first connection
   (every enabled auto-join channel, as before) and the keys found become the
   note, so no saved key is lost. A note made before that scan would hide the
