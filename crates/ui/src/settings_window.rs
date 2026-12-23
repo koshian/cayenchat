@@ -2386,33 +2386,28 @@ impl SettingsWindow {
     }
 
     /// Called when the Kit input of a text field changes: the text is
-    /// committed and saved once the focused input loses focus, as the form's
+    /// committed and saved once that input loses focus, as the form's
     /// own fields were, so a value still being typed is never applied. The
-    /// setter has no window, so the subscription is made once it returns.
-    pub(crate) fn watch_kit_input(&mut self, cx: &mut Context<Self>) {
-        let window = self.window;
-        cx.spawn(async move |this, cx| {
-            let _ = cx.update_window(window, |_, window, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    let Some(handle) = window.focused(cx) else {
-                        return;
-                    };
-                    if this
-                        .kit_input_blur
-                        .as_ref()
-                        .is_some_and(|(held, _)| *held == handle)
-                    {
-                        return;
-                    }
-                    let subscription = cx.on_focus_out(&handle, window, |this, _, window, cx| {
-                        this.kit_input_blur = None;
-                        this.autosave_now(Some(window), cx);
-                    });
-                    this.kit_input_blur = Some((handle, subscription));
-                });
-            });
-        })
-        .detach();
+    /// handle is the input's own: a Tab may be handled before anything
+    /// deferred, and the focused handle would then be the next field's.
+    pub(crate) fn watch_kit_input(
+        &mut self,
+        handle: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .kit_input_blur
+            .as_ref()
+            .is_some_and(|(held, _)| *held == handle)
+        {
+            return;
+        }
+        let subscription = cx.on_focus_out(&handle, window, |this, _, window, cx| {
+            this.kit_input_blur = None;
+            this.autosave_now(Some(window), cx);
+        });
+        self.kit_input_blur = Some((handle, subscription));
     }
 
     /// Whether the shown server is in the saved list. One that is not is a
@@ -6064,6 +6059,48 @@ mod escape_tests {
             }
         }
         panic!("the display name input is not reached by a click");
+    }
+
+    /// Keys are handled one after another, without the app's tasks running in
+    /// between: the field typed in is the one watched, not the one Tab has
+    /// moved to (#1942).
+    #[gpui::test]
+    fn tab_right_after_typing_saves_the_left_kit_input(cx: &mut TestAppContext) {
+        let settings = crate::settings_with_channels("#a");
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = open(cx, settings.clone());
+        cx.update(|window, cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("tab", crate::FocusNextField, Some("SettingsWindow")),
+                gpui::KeyBinding::new(
+                    "shift-tab",
+                    crate::FocusPreviousField,
+                    Some("SettingsWindow"),
+                ),
+            ]);
+            // Focus changes are reported to the active window only.
+            window.activate_window();
+        });
+        form.update(cx, |form, cx| {
+            form.show_tab(super::SettingsTab::Connection, cx)
+        });
+        cx.run_until_parked();
+        focus_display_name(&form, cx);
+        cx.simulate_keystrokes("tab");
+        cx.simulate_keystrokes("shift-tab");
+        for key in ["end", "q", "tab"] {
+            cx.update(|window, cx| {
+                let mut key = gpui::Keystroke::parse(key).unwrap();
+                if key.key.len() == 1 {
+                    key.key_char = Some(key.key.clone());
+                }
+                window.dispatch_keystroke(key, cx);
+            });
+        }
+        cx.run_until_parked();
+        let saved = crate::settings_file::load().unwrap().unwrap();
+        let name = &saved.selected_profile().unwrap().display_name;
+        assert!(name.ends_with('q'), "saved display name: {name:?}");
     }
 
     /// The Connection tab draws the Kit's inputs. Their getter and setter
