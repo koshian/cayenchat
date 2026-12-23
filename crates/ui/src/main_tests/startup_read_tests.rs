@@ -497,12 +497,12 @@ type Written = std::pin::Pin<
 /// Leaves a note about the first server waiting to be written, which the
 /// file (when the test holds one) does not say yet.
 fn leave_a_note(chat: &mut ChatWindow) {
-    let mut file = chat.saved.clone();
-    let server = &mut file.servers[0];
-    server.sasl_key_saved = !server.sasl_key_saved;
-    chat.pending_notes
-        .insert(server.id.clone(), server.host.clone());
-    let _ = crate::settings_file::save(&file);
+    let _ = crate::settings_file::save(&chat.saved);
+    let id = chat.saved.servers[0].id.clone();
+    chat.update_profile_note(&id, |server| {
+        server.sasl_key_saved = !server.sasl_key_saved;
+        true
+    });
 }
 
 /// Starts a quit held back by a store `set` that waits for the test, and
