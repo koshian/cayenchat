@@ -4626,7 +4626,10 @@ the start of the session.
   written at once, so a setting saved by another window during the copy is
   kept. Only the gap between that read and write remains, like every other
   read-modify-write of the file; the file is not serialized with the store
-  queue.
+  queue. Since #1906 the writes of the saved notes after a store result, like
+  the record of a new store, hold the settings write lock from their read to
+  their write (`spec/architecture.md`, "Settings write lock", which lists the
+  paths that do not).
 - **Not done.** Settings file reads and writes stay on the UI thread (the
   move to another backend is the one place that does it on the store thread).
 
@@ -4699,7 +4702,17 @@ otherwise be sent the old host's passwords.
   saved, does not refuse a delete: the entry belongs to the saved one. The
   deletion on a host change (#1888) goes the same way, compared with the profile
   the change was found against: a server moved while the dialog was open keeps
-  its entries, and the host stays as it was in the window.
+  its entries, and the window goes back to its saved host, as on a cancel.
+- **Saves from a stale settings window (#1901).** The window writes the whole
+  file, so before a save or a reload it takes over, per server, the destination settings
+  the file holds (`ServerProfile::follow_destination`: those of
+  `same_destination`, and the manual FILEHOST mode, URL, authentication and
+  user name). One this window edited keeps its edit, so a changed host is
+  asked about against the file's; a cancelled change goes back to the saved
+  host, not the one the window opened with. Secrets typed for a moved server
+  and not yet stored (shown or in `drafts`) are dropped with a notice: the
+  write checks the saved destination (`set_secret_for`), which is now the new
+  one. Other servers' input stays.
 - **Saved notes after a delete (#1889).** When the settings window hears that
   a password or SASL key was deleted and the file's profile no longer sends it
   where it did when Delete was asked for

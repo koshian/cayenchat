@@ -564,6 +564,34 @@ fn notes_of_an_old_server_are_not_written_onto_a_moved_one(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn pending_notes_are_written_under_the_write_lock(cx: &mut TestAppContext) {
+    let (opened, cx) = open_chat(settings("#a", None), &[], cx);
+    opened.chat.update(cx, registered);
+    cx.run_until_parked();
+    opened.chat.update(cx, |chat, _| {
+        // Registration queued the result of the first channel key scan.
+        assert_eq!(noted(chat), Some(Vec::new()));
+        assert_eq!(noted_on_file(chat), None);
+
+        // While another program writes, the notes wait.
+        settings_file::lock_elsewhere(true);
+        settings_file::take_events();
+        chat.write_pending_notes();
+        assert!(settings_file::take_events().is_empty());
+        assert!(!chat.pending_notes.is_empty());
+        settings_file::lock_elsewhere(false);
+
+        chat.write_pending_notes();
+        assert_eq!(
+            settings_file::take_events(),
+            ["lock", "load", "save", "unlock"]
+        );
+        assert_eq!(noted_on_file(chat), noted(chat));
+        assert!(chat.pending_notes.is_empty());
+    });
+}
+
+#[gpui::test]
 fn notes_converge_on_the_first_scan_after_a_restart(cx: &mut TestAppContext) {
     // The notes of the last run never reached the file: it still has
     // no notes, and the key is saved.
