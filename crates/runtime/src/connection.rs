@@ -666,13 +666,14 @@ where
             return false;
         };
         saved.profile(&typed_for.id).is_some_and(|now| {
-            // The manual FILEHOST credentials go to an endpoint of their own.
-            let (new, old) = (&now.filehost, &typed_for.filehost);
-            now.same_destination(typed_for)
-                && (!matches!(
-                    key,
-                    SecretKey::FileHostBasic { .. } | SecretKey::FileHostBearer { .. }
-                ) || (&new.url, new.auth, &new.username) == (&old.url, old.auth, &old.username))
+            if matches!(
+                key,
+                SecretKey::FileHostBasic { .. } | SecretKey::FileHostBearer { .. }
+            ) {
+                now.same_filehost_destination(typed_for)
+            } else {
+                now.same_destination(typed_for)
+            }
         })
     };
     store.set_if(key, secret, unchanged)

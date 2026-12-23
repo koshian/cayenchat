@@ -1713,6 +1713,15 @@ impl ServerProfile {
         }
     }
 
+    /// [`Self::same_destination`] for the manual FILEHOST credentials, which
+    /// go to an endpoint of their own.
+    pub fn same_filehost_destination(&self, other: &Self) -> bool {
+        let (mine, theirs) = (&self.filehost, &other.filehost);
+        self.same_destination(other)
+            && (&mine.url, mine.auth, &mine.username)
+                == (&theirs.url, theirs.auth, &theirs.username)
+    }
+
     /// Whether `other` has the same secrets sent to the same place under the
     /// same authentication and transport policy. Without TLS there is no
     /// certificate to check, and a saved file always holds the default.
