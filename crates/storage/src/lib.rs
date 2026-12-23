@@ -1713,6 +1713,20 @@ impl ServerProfile {
         }
     }
 
+    /// Whether `other` has the same secrets sent to the same place under the
+    /// same authentication and transport policy. Without TLS there is no
+    /// certificate to check, and a saved file always holds the default.
+    pub fn same_destination(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.port == other.port
+            && self.use_tls == other.use_tls
+            && (!self.use_tls || self.verify_tls_certificates == other.verify_tls_certificates)
+            && self.allow_plaintext_pass == other.allow_plaintext_pass
+            && self.sasl_enabled == other.sasl_enabled
+            && self.sasl_mechanism == other.sasl_mechanism
+            && self.sasl_username == other.sasl_username
+    }
+
     /// The channels joined after registration, in order: the enabled
     /// auto-join entries.
     pub fn channels(&self) -> Vec<String> {

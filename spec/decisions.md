@@ -4649,6 +4649,30 @@ otherwise be sent the old host's passwords.
   `connect_auth::matches_profile` compares the host exactly, so a reconnect
   or dialog after the change neither reuses the passwords held in memory nor
   reads the store for the changed profile; it asks to connect again.
+- **Writes by a stale client (#1874).** Another client sharing the settings
+  file and the store may have moved the profile since a window took its copy.
+  Every password or SASL key typed for a registered server (the settings
+  window's Save and key import, the connection dialog's "save password") is
+  stored through `runtime::connection::set_secret_for`: on the store thread the
+  file's profile must still send it to the same place
+  (`ServerProfile::same_destination`: host, port, TLS, certificate check,
+  plaintext `PASS`, SASL switch, mechanism and account; for the manual
+  FILEHOST credentials also the URL, authentication and user name). It checks
+  again after the write, which can wait for an unlock, and deletes the entry
+  if the destination moved meanwhile. The check, write, check and delete run
+  under one lock across programs (`CredentialStore::set_if`,
+  `credentials.write.lock`), which every write and delete through a
+  `CredentialStore` takes, on every backend: otherwise the delete could remove
+  a password another client saved for the new destination in between. A
+  refusal is reported like any failed save. A draft server's passwords are not
+  checked: its ID is new.
+  Not covered: deletions made in the settings window.
+- **Channel keys after a JOIN (#1878).** Saving a typed key, or forgetting a
+  stale one, after our JOIN (`channel_keys::StoreChange::apply`) is done only
+  while the file's profile still matches the connection that was joined
+  (`connection::matches_profile`), under the same lock and, for a save, checked
+  again afterwards. The connection is compared, not the window's copy of the
+  profile: the session keeps its old server after the profile moved.
 - **Accepted limitation.** If some of the entries were deleted before another
   one failed, the notes are not changed; the entries that are gone are
   reported missing at the next connection, as after any outside change.
