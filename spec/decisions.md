@@ -1023,9 +1023,10 @@ saved, never for servers that only the file has. What was read back is also
 applied to the chat window (theme, language, shortcuts, servers, image host,
 notifications) exactly as a save would, because later saves compare with the
 read-back copy and would otherwise find nothing to apply. File watching and
-single-instance locks were not added. A save does hold a write lock from its
-read of the file to its write (`spec/architecture.md`, "Settings write lock",
-#1907), so another client cannot write in between.
+single-instance locks were not added. Every save, from this window or any
+other place, does hold a write lock from its read of the file to its write
+(`spec/architecture.md`, "Settings write lock", #1907), so another client
+cannot write in between.
 
 **Server settings wait for Save (#209).** The exception to the above: the
 server list and everything stored in a server profile (hostname, port,
@@ -1096,6 +1097,9 @@ IRCv3 options, the selected server and a confirmed removal:
 - Another process's changes and the #147 protection are unchanged: the file is
   read back on activation unless something here is pending or failing, and a
   window never writes servers it did not itself save or load.
+  Before a save, and while edits keep the file from being read back, the
+  window takes over a server's display name the file holds unless that name
+  was edited here (#1915), and hands it to its chat window.
 
 ## D022 — Opt-in IRCv3 features and shared CAP negotiation
 
@@ -1984,8 +1988,9 @@ D021 that stored typed passwords with Save of the server.
   changed, in the file as read at that moment, so another client's saves are
   kept (#1880). The file is left alone if the account there, or where the
   connection being made sends it, differs from this window's copy.
-  A file that is gone (moved away while the dialog was open) is not made
-  again from this window's copy (#1894): the corrected account is used by
+  A server the file does not hold (the file was moved away, or another
+  client removed the server, while the dialog was open) is not added again
+  from this window's copy (#1894): the corrected account is used by
   this run's connections, and the user is told it was not saved. The notes
   of saved secrets do not make the file again either.
 
@@ -3183,7 +3188,9 @@ channel shortcuts (D009), so the user can change it.
   moves between servers. Servers are reordered one place at a time with
   Move up / Move down in the server's context menu (no dragging: the
   distance is too large); this reorders the saved profiles, so it is also the
-  order in the settings window.
+  order in the settings window. The chat window applies the file as written
+  through `apply_settings_change`, so what another program saved meanwhile
+  takes effect with the new order (#1943).
 - **Drag.** Pressing a channel row and moving more than GPUI's drag threshold
   starts a drag (a plain click still selects); there is no long-press mode.
   While dragging, every row shows the digit that numbered shortcut reaches
@@ -4624,12 +4631,10 @@ the start of the session.
   after it and goes to the new store.
 - **Accepted limitation.** The settings file is read after the copy and
   written at once, so a setting saved by another window during the copy is
-  kept. Only the gap between that read and write remains, like every other
-  read-modify-write of the file; the file is not serialized with the store
-  queue. Since #1906 the writes of the saved notes after a store result, like
-  the record of a new store, hold the settings write lock from their read to
-  their write (`spec/architecture.md`, "Settings write lock", which lists the
-  paths that do not).
+  kept. The read and write are made under the settings write lock, like the
+  writes of the saved notes after a store result (`spec/architecture.md`,
+  "Settings write lock", #1906); the file is not serialized with the store
+  queue.
 - **Not done.** Settings file reads and writes stay on the UI thread (the
   move to another backend is the one place that does it on the store thread).
 
@@ -4699,7 +4704,20 @@ otherwise be sent the old host's passwords.
   `connection::delete_secret_for`: the same destination check against the
   window's saved copy, under the same lock (`CredentialStore::delete_if`). A
   refusal keeps the entry and the saved note. A destination only shown, not yet
-  saved, does not refuse a delete: the entry belongs to the saved one.
+  saved, does not refuse a delete: the entry belongs to the saved one. The
+  deletion on a host change (#1888) goes the same way, compared with the profile
+  the change was found against: a server moved while the dialog was open keeps
+  its entries, and the window goes back to its saved host, as on a cancel.
+- **Saves from a stale settings window (#1901).** The window writes the whole
+  file, so before a save or a reload it takes over, per server, the destination settings
+  the file holds (`ServerProfile::follow_destination`: those of
+  `same_destination`, and the manual FILEHOST mode, URL, authentication and
+  user name). One this window edited keeps its edit, so a changed host is
+  asked about against the file's; a cancelled change goes back to the saved
+  host, not the one the window opened with. Secrets typed for a moved server
+  and not yet stored (shown or in `drafts`) are dropped with a notice: the
+  write checks the saved destination (`set_secret_for`), which is now the new
+  one. Other servers' input stays.
 - **Saved notes after a delete (#1889).** When the settings window hears that
   a password or SASL key was deleted and the file's profile no longer sends it
   where it did when Delete was asked for
