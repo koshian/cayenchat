@@ -1023,7 +1023,9 @@ saved, never for servers that only the file has. What was read back is also
 applied to the chat window (theme, language, shortcuts, servers, image host,
 notifications) exactly as a save would, because later saves compare with the
 read-back copy and would otherwise find nothing to apply. File watching and
-single-instance locks were not added.
+single-instance locks were not added. A save does hold a write lock from its
+read of the file to its write (`spec/architecture.md`, "Settings write lock",
+#1907), so another client cannot write in between.
 
 **Server settings wait for Save (#209).** The exception to the above: the
 server list and everything stored in a server profile (hostname, port,

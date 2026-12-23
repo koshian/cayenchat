@@ -2463,6 +2463,9 @@ impl SettingsWindow {
     /// whatever is only typed into the server fields, and stores no
     /// passwords; `Explicit` writes the servers as shown.
     fn save_settings(&mut self, mode: SaveMode, cx: &mut Context<Self>) -> Result<(), String> {
+        // From what is taken over from the file to the write of the whole
+        // form, no other program writes the file (#1907).
+        let writing = settings_file::writing()?;
         self.follow_saved_server_order(cx);
         let explicit = mode == SaveMode::Explicit;
         let mut settings = self.settings.snapshot_with(cx, explicit)?;
@@ -2520,6 +2523,8 @@ impl SettingsWindow {
                 return Err(error);
             }
         };
+        // Written: what follows does not depend on the file read above.
+        drop(writing);
         if explicit {
             self.saved = saved.clone();
         }
@@ -6299,6 +6304,46 @@ mod host_change_tests {
         form.read_with(cx, |form, _| {
             form.saved.selected_profile().unwrap().host.clone()
         })
+    }
+
+    #[gpui::test]
+    fn a_save_keeps_the_file_locked_from_its_read_to_its_write(cx: &mut TestAppContext) {
+        let (settings, id) = saved_secrets(cx);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings);
+        let rename = |cx: &mut gpui::VisualTestContext, name: &str| {
+            form.update(cx, |form, cx| {
+                form.settings
+                    .display_name
+                    .update(cx, |field, cx| field.set_text(name, cx));
+                form.autosave_now(None, cx);
+            });
+            cx.run_until_parked();
+        };
+        let saved_name = || {
+            let file = crate::settings_file::load().unwrap().unwrap();
+            file.profile(&id).unwrap().display_name.clone()
+        };
+
+        crate::settings_file::take_events();
+        rename(cx, "Renamed");
+        let events = crate::settings_file::take_events();
+        let write = events.iter().position(|event| *event == "save").unwrap();
+        let locked = &events[..write];
+        // Nothing was read before the lock, and it was not given back between.
+        assert_eq!(locked.first(), Some(&"lock"), "{events:?}");
+        assert!(locked.contains(&"load"), "{events:?}");
+        assert!(!locked.contains(&"unlock"), "{events:?}");
+        assert!(events[write..].contains(&"unlock"), "{events:?}");
+
+        // While another program writes, nothing is written over it.
+        crate::settings_file::lock_elsewhere(true);
+        rename(cx, "Again");
+        assert_eq!(saved_name(), "Renamed");
+        form.read_with(cx, |form, _| assert!(form.autosave_error.is_some()));
+        crate::settings_file::lock_elsewhere(false);
+        rename(cx, "Once more");
+        assert_eq!(saved_name(), "Once more");
     }
 
     #[gpui::test]
