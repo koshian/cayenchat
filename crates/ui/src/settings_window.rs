@@ -3281,14 +3281,19 @@ impl SettingsWindow {
             return;
         };
         // What the server was saved as when the delete was asked for, which
-        // the delete compares with the file (#1879). A server that is not
-        // saved yet has an ID of its own.
-        let saved = self.saved.profile(&selected.id).cloned();
-        let shown = saved.clone().unwrap_or_else(|| selected.clone());
+        // the delete and its result compare with the file (#1879, #1889).
+        // A server that is not saved yet has an ID of its own.
+        let saved = self.saved.profile(&selected.id);
+        let unsaved = saved.is_none();
+        let shown = saved.unwrap_or(selected).clone();
         let key = which.key(&shown.id);
-        let deleting = secrets::run(cx, move |store| match saved {
-            Some(saved) => delete_secret_for(store, &saved, &key, settings_file::load),
-            None => store.delete(&key),
+        let asked_for = shown.clone();
+        let deleting = secrets::run(cx, move |store| {
+            if unsaved {
+                store.delete(&key)
+            } else {
+                delete_secret_for(store, &asked_for, &key, settings_file::load)
+            }
         });
         self.store_wait(cx);
         cx.spawn(async move |this, cx| {
@@ -3545,9 +3550,9 @@ impl SettingsWindow {
                 let deleting = this
                     .update(cx, |this, cx| {
                         this.store_wait(cx);
-                        let shown = profile.clone();
+                        let asked_for = profile.clone();
                         secrets::run(cx, move |store| {
-                            delete_secret_for(store, &shown, &key, settings_file::load)
+                            delete_secret_for(store, &asked_for, &key, settings_file::load)
                         })
                     })
                     .ok();
