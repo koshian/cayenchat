@@ -391,9 +391,7 @@ impl ChatWindow {
         }
         order.push(dialog.cancel.clone());
         order.push(dialog.confirm.clone());
-        let step = if forward { 1 } else { order.len() - 1 };
-        let at = order.iter().position(|handle| handle.is_focused(window));
-        window.focus(&order[at.map_or(0, |at| (at + step) % order.len())], cx);
+        dialog::step_focus(&order, forward, window, cx);
     }
 
     /// "5712 × 4284 px, 3.2 MB", or the length alone.

@@ -268,9 +268,7 @@ impl ChatWindow {
             prompt.cancel.clone(),
             prompt.confirm.clone(),
         ];
-        let step = if forward { 1 } else { order.len() - 1 };
-        let at = order.iter().position(|handle| handle.is_focused(window));
-        window.focus(&order[at.map_or(0, |at| (at + step) % order.len())], cx);
+        dialog::step_focus(&order, forward, window, cx);
     }
 
     pub(crate) fn render_part_prompt(
