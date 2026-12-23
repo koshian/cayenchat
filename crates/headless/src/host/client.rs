@@ -28,11 +28,11 @@ impl Client {
     /// a SASL private key cannot connect.
     pub fn open(settings: Settings, store: &CredentialStore) -> Result<Self, String> {
         let (messages, inbox) = mpsc::channel(64);
-        let mut host = Host::new(settings, messages);
-        host.interactive = Some(Interactive::new(&host.settings, store));
+        let mut host = Host::new(settings, store, messages);
+        host.interactive = Some(Interactive::default());
         host.notifications = mentions::notification_rules(&host.settings.notifications);
         host.state.set_view_in_front(ViewId::PRIMARY, true);
-        host.connect_startup(store);
+        host.connect_startup();
         Ok(Self {
             host,
             inbox,

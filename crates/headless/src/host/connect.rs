@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Interactive connections use the same credential decisions as the desktop.
-//! The client owns immutable settings and the saved credentials read with
-//! them. Its answers are for one attempt only.
+//! Every connection of this host, the daemon's too, uses the same credential
+//! decisions as the desktop. The host owns immutable settings and the saved
+//! credentials read with them. What is missing is asked for when there is
+//! somebody to ask, whose answers are for one attempt only.
 
 use super::{Client, Host};
-use cayenchat_irc_core::{ConnectionConfig, valid_channel_key};
+use cayenchat_irc_core::{ConnectionConfig, NickCollision, valid_channel_key};
 use cayenchat_model::{NetworkId, names::NameRule};
 use cayenchat_runtime::{
     KeyJoin,
@@ -12,7 +13,7 @@ use cayenchat_runtime::{
     connection::{self, MissingCredentials, ReconnectRead},
     session::Refusal,
 };
-use cayenchat_storage::{CredentialStore, Secret, Settings};
+use cayenchat_storage::Secret;
 use std::{collections::HashMap, sync::Arc};
 
 /// A localizable status. No server text, user input or secrets.
@@ -78,10 +79,8 @@ pub struct ChannelKeyRequest {
     pub channel: String,
 }
 
+#[derive(Default)]
 pub(super) struct Interactive {
-    /// What the startup connections read at open. Other profiles have none
-    /// here and ask: a later read could be for another destination.
-    saved: CredentialStore,
     prompts: HashMap<NetworkId, (Arc<PasswordRequest>, ConnectionConfig)>,
     nicknames: HashMap<NetworkId, Arc<NicknameRequest>>,
     keys: Vec<Arc<ChannelKeyRequest>>,
@@ -89,20 +88,6 @@ pub(super) struct Interactive {
 }
 
 impl Interactive {
-    pub(super) fn new(settings: &Settings, store: &CredentialStore) -> Self {
-        let startup = settings.ordered_servers();
-        Self {
-            saved: connection::credential_snapshot(
-                startup.filter(|profile| profile.connect_on_startup),
-                store,
-            ),
-            prompts: HashMap::new(),
-            nicknames: HashMap::new(),
-            keys: Vec::new(),
-            failure: None,
-        }
-    }
-
     pub(super) fn clear_inputs(&mut self, network: NetworkId) {
         self.nicknames.remove(&network);
         self.keys.retain(|p| p.network != network);
@@ -319,17 +304,21 @@ impl Host {
         }
     }
 
-    fn not_started(&mut self, network: NetworkId, error: Failure) {
+    /// The reason is for the server log and the daemon's report.
+    fn not_started(&mut self, network: NetworkId, error: Failure, reason: &str) {
         self.failure(network, error);
-        self.state
-            .connection_not_started(network, error.message().into());
+        self.report_server(network, &format!("not connected: {reason}"));
+        self.state.connection_not_started(network, reason.into());
     }
 
-    /// Connect with the credentials taken at open, or ask for what is absent.
+    fn unusable_settings(&mut self, network: NetworkId) {
+        self.not_started(network, Failure::Settings, Failure::Settings.message());
+    }
+
+    /// Connect with the credentials the host has, or ask for what is absent.
+    /// With nobody to ask it is not connected, and nothing is retried.
     pub(super) fn authenticate(&mut self, network: NetworkId, refused: Option<Refusal>) {
-        let (Some(client), Some(session)) =
-            (&mut self.interactive, self.sessions.get_mut(&network))
-        else {
+        let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
         if session.lifecycle.manual_disconnect() {
@@ -342,39 +331,52 @@ impl Host {
             Some(config) => config.clone(),
             None => match connection::connection_config(profile, None) {
                 Ok(config) => config,
-                Err(_) => return self.not_started(network, Failure::Settings),
+                Err(connection::ConfigurationError::UsernameRequired) => {
+                    let reason = "The server has no username.";
+                    return self.not_started(network, Failure::Settings, reason);
+                }
             },
         };
         let Ok(read) = ReconnectRead::begin(session, Some(profile), config, refused) else {
-            return self.not_started(network, Failure::Settings);
+            return self.unusable_settings(network);
         };
         // In memory, so there is nothing to wait for.
-        let secrets = read.job()(&client.saved);
+        let secrets = read.job()(&self.saved);
         let Ok(ready) = read.finish(session, Some(profile), Some(secrets)) else {
-            return self.not_started(network, Failure::Settings);
+            return self.unusable_settings(network);
         };
-        if !ready.errors.is_empty() {
-            client.failure = Some((network, Failure::Store));
-        }
         let mut config = ready.config;
-        if connection::while_missing_sasl(&mut config, |c| c.validate()).is_err() {
-            return self.not_started(network, Failure::Settings);
-        }
         let mut missing = ready.missing;
         // Its saved password was not read, so ask before connecting.
         missing.server |= !profile.connect_on_startup
             && profile.server_password_saved()
             && config.server_password.is_none();
+        let first = !session.used();
+        if !ready.errors.is_empty() {
+            self.failure(network, Failure::Store);
+            self.report_server(network, "the credential store could not be read");
+        }
+        if let Err(reason) = connection::while_missing_sasl(&mut config, |c| c.validate()) {
+            return self.not_started(network, Failure::Settings, &reason);
+        }
         if missing.key {
-            return self.not_started(network, Failure::SaslKeyRequired);
+            let error = Failure::SaslKeyRequired;
+            return self.not_started(network, error, error.message());
         }
         if missing.any() {
+            let Some(client) = &mut self.interactive else {
+                let error = Failure::PasswordRequired;
+                return self.not_started(network, error, error.message());
+            };
             let request = Arc::new(PasswordRequest { network, missing });
             client.prompts.insert(network, (request, config));
             client.failure = Some((network, Failure::PasswordRequired));
             return;
         }
-        let first = !session.used();
+        // Nobody is there to type another nickname.
+        if self.interactive.is_none() && config.nick_collision == NickCollision::Dialog {
+            config.nick_collision = NickCollision::Underscore;
+        }
         self.start(network, config, first);
     }
 }

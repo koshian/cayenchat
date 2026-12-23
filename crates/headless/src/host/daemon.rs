@@ -34,8 +34,8 @@ pub async fn run(
     // this daemon) stops here.
     let server = start_webui(&settings, assets, &messages)?;
 
-    let mut host = Host::new(settings, messages);
-    host.connect_startup(store);
+    let mut host = Host::new(settings, store, messages);
+    host.connect_startup();
 
     let mut stop = std::pin::pin!(stop);
     loop {

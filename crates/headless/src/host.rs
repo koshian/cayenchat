@@ -13,8 +13,7 @@ use cayenchat_app::{
     notifications::NotificationRules,
 };
 use cayenchat_irc_core::{
-    ConnectionConfig, ConnectionEvent, DiagnosticEvent, Event, NickCollision, OpRegainStatus,
-    RealNameFailure,
+    ConnectionConfig, ConnectionEvent, DiagnosticEvent, Event, OpRegainStatus, RealNameFailure,
 };
 use cayenchat_model::{NetworkId, display};
 use cayenchat_runtime::{
@@ -71,16 +70,25 @@ struct Host {
     state: AppState,
     ids: ConversationIds,
     sessions: HashMap<NetworkId, Session>,
-    /// The unattended daemon's configurations, made once at startup.
-    configs: HashMap<NetworkId, ConnectionConfig>,
+    /// What the startup connections read when the host was made. Other
+    /// profiles have none here: a later read could be for another destination.
+    saved: CredentialStore,
     logs: ConversationLogs,
+    /// Who answers what a connection asks for. The daemon has nobody.
     interactive: Option<connect::Interactive>,
     notifications: NotificationRules,
     messages: mpsc::Sender<Message>,
 }
 
 impl Host {
-    fn new(settings: Settings, messages: mpsc::Sender<Message>) -> Self {
+    /// Reads the saved credentials of the startup connections from `store`,
+    /// which is not read again.
+    fn new(settings: Settings, store: &CredentialStore, messages: mpsc::Sender<Message>) -> Self {
+        let startup = settings.ordered_servers();
+        let saved = connection::credential_snapshot(
+            startup.filter(|profile| profile.connect_on_startup),
+            store,
+        );
         let Configured {
             sessions,
             state,
@@ -105,7 +113,7 @@ impl Host {
             state,
             ids: conversation_ids,
             sessions,
-            configs: HashMap::new(),
+            saved,
             logs,
             interactive: None,
             notifications: NotificationRules::default(),
@@ -160,7 +168,7 @@ impl Host {
         report(&format!("{}: {line}", self.name(network)));
     }
 
-    fn connect_startup(&mut self, store: &CredentialStore) {
+    fn connect_startup(&mut self) {
         let wanted = host::startup_profiles(&self.settings);
         if wanted.is_empty() {
             report("no server is marked to connect on startup");
@@ -172,58 +180,8 @@ impl Host {
                 .find(|(_, session)| session.profile_id == profile_id)
                 .map(|(id, _)| *id);
             let Some(network) = network else { continue };
-            if self.interactive.is_some() {
-                self.authenticate(network, None);
-                continue;
-            }
-            match self.prepare(&profile_id, store) {
-                Ok(config) => {
-                    self.configs.insert(network, config.clone());
-                    self.start(network, config, true);
-                }
-                Err(error) => {
-                    self.report_server(network, &format!("not connected: {error}"));
-                    self.state.connection_not_started(network, error);
-                }
-            }
+            self.authenticate(network, None);
         }
-    }
-
-    /// The connection a saved profile and its saved credentials make.
-    fn prepare(
-        &self,
-        profile_id: &str,
-        store: &CredentialStore,
-    ) -> Result<ConnectionConfig, String> {
-        let profile = self
-            .settings
-            .profile(profile_id)
-            .ok_or("The server is not in the settings.")?;
-        let (mut config, missing, readable) = connection::prepare_saved_config(
-            profile,
-            // Sharing an avatar with peers needs the desktop.
-            None,
-            connection::saved_connection_secrets(profile, store),
-            connection::stored_channel_keys(profile, store),
-            false,
-        )
-        .map_err(|error| match error {
-            connection::PreparationError::Configuration(
-                connection::ConfigurationError::UsernameRequired,
-            ) => "The server has no username.".to_owned(),
-            connection::PreparationError::Invalid(error) => error,
-        })?;
-        if !readable {
-            report("the credential store could not be read");
-        }
-        if missing.sasl_secret() {
-            return Err("Its SASL password or key is not saved.".into());
-        }
-        // Nobody is there to type another nickname.
-        if config.nick_collision == NickCollision::Dialog {
-            config.nick_collision = NickCollision::Underscore;
-        }
-        Ok(config)
     }
 
     /// Connects `network` with its configuration, the first time or again.
@@ -233,19 +191,13 @@ impl Host {
         };
         host::resume_history(&mut config, session, &self.state, &self.ids, network);
         let kind = if first {
-            Start::Fresh {
-                ids: &mut self.ids,
-                keep_channel_keys: self.interactive.is_some(),
-            }
+            Start::Fresh { ids: &mut self.ids }
         } else {
             Start::Reconnect
         };
         // Both views read conversation membership from the resulting state.
         start::begin(session, &mut self.state, network, &mut config, kind);
-        if self.interactive.is_some()
-            && !first
-            && let Some(active) = &mut session.active_config
-        {
+        if !first && let Some(active) = &mut session.active_config {
             active.channel_keys.clone_from(&config.channel_keys);
         }
         self.state
@@ -321,13 +273,7 @@ impl Host {
                         self.start_timer(network, wait);
                     }
                 }
-                lifecycle::Effect::Reconnect => {
-                    if self.interactive.is_some() {
-                        self.authenticate(network, None);
-                    } else if let Some(config) = self.configs.get(&network) {
-                        self.start(network, config.clone(), false);
-                    }
-                }
+                lifecycle::Effect::Reconnect => self.authenticate(network, None),
                 lifecycle::Effect::ReportStall => {
                     self.report_server(network, "the server has not answered yet");
                 }
@@ -641,8 +587,85 @@ impl events::ChannelContext for Words<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cayenchat_irc_core::{ConnectionRefusal, SaslCredentials, SaslMechanism};
-    use cayenchat_storage::ServerProfile;
+    use cayenchat_irc_core::{ConnectionRefusal, NickCollision, SaslCredentials, SaslMechanism};
+    use cayenchat_storage::{
+        CredentialBackendKind, Secret, ServerProfile, credentials::MemoryBackend,
+    };
+
+    fn no_secrets() -> CredentialStore {
+        CredentialStore::with_backend(Arc::new(MemoryBackend::new(CredentialBackendKind::System)))
+    }
+
+    /// Nobody can type what is missing, so nothing is asked and no attempt is
+    /// made or repeated.
+    #[tokio::test]
+    async fn the_daemon_does_not_start_without_its_sasl_password() {
+        let mut settings = Settings::default();
+        settings.servers.push(ServerProfile {
+            id: "test".into(),
+            host: "127.0.0.1".into(),
+            port: 9,
+            nickname: "me".into(),
+            username: "me".into(),
+            connect_on_startup: true,
+            sasl_enabled: true,
+            sasl_username: "me".into(),
+            ..ServerProfile::default()
+        });
+        let (messages, _inbox) = mpsc::channel(64);
+        let mut host = Host::new(settings, &no_secrets(), messages);
+        host.connect_startup();
+        let session = &host.sessions[&NetworkId(1)];
+        assert!(session.irc.is_none() && !session.used());
+        assert!(!session.lifecycle.retry_pending());
+    }
+
+    /// A reconnect goes through the same preparation as the first connection:
+    /// it has the saved password and channel key again, and still nobody to
+    /// ask for another nickname.
+    #[tokio::test]
+    async fn the_daemon_reconnects_with_what_it_read_at_startup() {
+        let mut profile = ServerProfile {
+            id: "test".into(),
+            host: "127.0.0.1".into(),
+            port: 9,
+            nickname: "me".into(),
+            username: "me".into(),
+            channels: "#a".into(),
+            use_tls: true,
+            keyed_channels: Some(["#a".to_owned()].into()),
+            connect_on_startup: true,
+            nick_collision: cayenchat_storage::NickCollision::Dialog,
+            ..ServerProfile::default()
+        };
+        profile.set_server_password_saved(true);
+        let store = no_secrets();
+        store
+            .set(&profile.server_password_key(), &Secret::new("server"))
+            .unwrap();
+        let key = cayenchat_storage::SecretKey::channel_key("test", "#a");
+        store.set(&key, &Secret::new("key")).unwrap();
+        let mut settings = Settings::default();
+        settings.servers.push(profile.clone());
+        let (messages, _inbox) = mpsc::channel(64);
+        let mut host = Host::new(settings, &store, messages);
+        // Later changes of the store are for a later start.
+        store.delete(&profile.server_password_key()).unwrap();
+        let network = NetworkId(1);
+
+        host.connect_startup();
+        for _ in 0..2 {
+            let session = &host.sessions[&network];
+            assert_eq!(
+                session.sent_secrets.0.as_ref().map(Secret::expose),
+                Some("server")
+            );
+            let config = session.active_config.as_ref().unwrap();
+            assert_eq!(config.channel_keys["#a"], "key");
+            assert_eq!(config.nick_collision, NickCollision::Underscore);
+            host.run_lifecycle(network, [lifecycle::Effect::Reconnect]);
+        }
+    }
 
     #[tokio::test]
     async fn a_worker_closing_after_its_disconnect_is_not_a_second_one() {
@@ -663,7 +686,7 @@ mod tests {
             ..ConnectionConfig::tls("127.0.0.1".into(), "me".into(), Vec::new())
         };
         let (messages, _inbox) = mpsc::channel(64);
-        let mut host = Host::new(settings, messages);
+        let mut host = Host::new(settings, &no_secrets(), messages);
         let network = NetworkId(1);
         host.start(network, config, true);
         let generation = host.sessions[&network].lifecycle.generation();
@@ -714,7 +737,7 @@ mod tests {
                 password: "sasl".into(),
             });
             let (messages, _inbox) = mpsc::channel(64);
-            let mut host = Host::new(settings, messages);
+            let mut host = Host::new(settings, &no_secrets(), messages);
             let network = NetworkId(1);
             host.start(network, config, true);
             let session = &host.sessions[&network];

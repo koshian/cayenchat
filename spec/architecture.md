@@ -274,8 +274,8 @@ only the missing fields, or disconnect to cancel. Requests stay pending
 independently of the latest status error (`take_problem`, or
 `take_failure` for the terminal). An answer goes to one connection attempt
 and is never saved. A SASL private key cannot be asked for, so only a
-startup profile can use one. The daemon retains its startup
-configuration. See the
+startup profile can use one. The daemon goes the same way but has nobody
+to ask, so what is missing is reported and not retried. See the
 [event-driven example test](../crates/headless/tests/interactive.rs).
 
 For a rejected registration nickname, get `nickname_request(network)`
@@ -312,8 +312,10 @@ join dialog, sends it with `send::join_command`.
 a window or a person. One task owns `AppState` and takes, one at a time, the
 bounded event batches of the IRC workers, lifecycle timers and WebUI requests.
 It connects the profiles marked to connect on startup with the desktop's
-settings and credential store, which it only reads, once, at startup; the
-passwords stay in the connection configuration it reconnects with. What needs a
+settings and credential store, which it only reads, once, at startup: it keeps
+a copy of those credentials (`connection::credential_snapshot`) and prepares
+every connection from it as the interactive host below does
+(`Host::authenticate`). What needs a
 person is reported on standard error and not done: a missing SASL secret or a
 refusal is not retried, and a taken nickname gets a suffix instead of a dialog.
 It persists the log effects through `logs::ConversationLogs`, finds no mentions,
@@ -337,14 +339,13 @@ which returns what to log and the retry to run. A reconnect first adds
 - `Fresh` closes what the session had, carries over what the last connection
   learned, restarts the network's conversations from the configured channels,
   and keeps the configuration reconnects start from, without passwords
-  (`forget_secrets`). The desktop keeps the channel keys in it: reconnects
-  join with them, and key tracking reads which JOINs sent one. The daemon
-  does not keep them there, since it reconnects from its own configuration.
+  (`forget_secrets`). The channel keys stay in it: reconnects join with them,
+  and key tracking reads which JOINs sent one.
 - `Reconnect` replaces the connection and starts a new generation, leaving the
   logs and the kept configuration, which may have changed since the
   configuration in use was made.
 
-An interactive reconnect uses `runtime::connection::ReconnectRead::begin`
+A reconnect uses `runtime::connection::ReconnectRead::begin`
 with the last configuration and an optional refusal. Run its `job()` on
 the store worker and pass the result to `finish` with the current session
 and profile. A replaced attempt, a disconnect or a changed destination
