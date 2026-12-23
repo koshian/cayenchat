@@ -144,6 +144,14 @@ Dir.mktmpdir("cayenchat-") do |root|
       C.check(h, C.cc_submit(h, "/join #two", 0))
       check(read_until(peer, /^JOIN /) == "JOIN #two", "wrong repeated JOIN")
       check(C.cc_selected(h) == two, "already joined channel was not selected immediately")
+      peer.write((1..150).map { |i| ":bob!b@h PRIVMSG #two :batch-#{i}\r\n" }.join)
+      wait_for(h, "burst") { lines(h).last == "batch-150" }
+      expected = (51..150).map { |i| "batch-#{i}" }
+      check(lines(h) == expected, "live lines should contain the latest 100 messages")
+      check(C.cc_line(h, 100, false).nil?, "line past the end should be NULL")
+      C.check(h, C.cc_select(h, one))
+      C.check(h, C.cc_select(h, two))
+      check(lines(h) == expected, "reselecting changed the visible messages")
       peer.close
       wait_for(h, "retry") { IO.select([server], nil, nil, 0) }
       peer = server.accept

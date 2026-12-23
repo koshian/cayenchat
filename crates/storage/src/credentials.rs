@@ -201,8 +201,8 @@ pub enum CredentialError {
     Io(String),
     /// Stored data is not in the expected format.
     Format(String),
-    /// The saved settings no longer send this entry where the caller saw it
-    /// go, so it was not stored (#1874) or deleted (#1879).
+    /// The saved settings no longer send this entry where the secret was
+    /// typed for, so it was not stored (#1874).
     DestinationChanged,
 }
 
@@ -317,6 +317,20 @@ impl CredentialStore {
         self.counted(self.backend.delete(key))
     }
 
+    /// Deletes the secret only if `wanted` holds, asked under the lock of
+    /// [`Self::set_if`].
+    pub fn delete_if(
+        &self,
+        key: &SecretKey,
+        wanted: impl Fn() -> bool,
+    ) -> Result<(), CredentialError> {
+        let _writes = self.lock_writes()?;
+        if !wanted() {
+            return self.refused();
+        }
+        self.counted(self.backend.delete(key))
+    }
+
     /// Stores `value` only if `wanted` holds, asked before and again after
     /// the write (which can wait for the user to unlock the store); an entry
     /// no longer wanted is deleted. No other write or delete through a
@@ -329,32 +343,21 @@ impl CredentialStore {
         wanted: impl Fn() -> bool,
     ) -> Result<(), CredentialError> {
         let _writes = self.lock_writes()?;
-        // A refusal is a failed write too (`write_failures`).
-        let refused = || self.counted(Err(CredentialError::DestinationChanged));
         if !wanted() {
-            return refused();
+            return self.refused();
         }
         self.put(key, value)?;
         if !wanted() {
             self.counted(self.backend.delete(key))?;
-            return refused();
+            return self.refused();
         }
         Ok(())
     }
 
-    /// Deletes the secret only if `wanted` holds. No other write or delete
-    /// through a `CredentialStore` comes between the check and the delete.
-    pub fn delete_if(
-        &self,
-        key: &SecretKey,
-        wanted: impl Fn() -> bool,
-    ) -> Result<(), CredentialError> {
-        let _writes = self.lock_writes()?;
-        self.counted(if wanted() {
-            self.backend.delete(key)
-        } else {
-            Err(CredentialError::DestinationChanged)
-        })
+    /// A write or delete turned away by its condition is a failed write too
+    /// ([`Self::write_failures`]).
+    fn refused(&self) -> Result<(), CredentialError> {
+        self.counted(Err(CredentialError::DestinationChanged))
     }
 
     fn lock_writes(&self) -> Result<ProgramsLock, CredentialError> {

@@ -56,6 +56,23 @@ fn file_channels() -> String {
 }
 
 #[gpui::test]
+fn clearing_a_session_dismisses_all_its_overlapping_prompts(cx: &mut TestAppContext) {
+    let (chat, cx, _file) = new_chat(cx, "#a,#b");
+    chat.update_in(cx, |chat, window, cx| {
+        let channel = id(chat.state.read(cx), "#a");
+        let input = chat.draft_for(crate::Selection::Channel(channel), cx);
+        ask_to_remove(chat, "#b", window, cx);
+        // A paste request queued earlier can arrive over the confirmation.
+        chat.open_paste_prompt(&input, "one\ntwo", window, cx);
+        assert!(chat.paste_prompt.is_some() && chat.remove_channel_prompt.is_some());
+        chat.clear_session_prompts(NetworkId(2));
+        assert!(chat.paste_prompt.is_some() && chat.remove_channel_prompt.is_some());
+        chat.clear_session_prompts(NetworkId(1));
+        assert!(chat.paste_prompt.is_none() && chat.remove_channel_prompt.is_none());
+    });
+}
+
+#[gpui::test]
 fn the_auto_join_choice_is_offered_only_for_listed_channels(cx: &mut TestAppContext) {
     let (chat, cx, _file) = new_chat(cx, "#a,-#B,#c");
     chat.update_in(cx, |chat, window, cx| {
