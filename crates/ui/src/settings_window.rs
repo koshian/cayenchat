@@ -3240,7 +3240,8 @@ impl SettingsWindow {
     /// The saved server the key buttons act on. A server that is not saved
     /// yet may never be, which would leave its key behind.
     fn key_profile(&mut self, cx: &mut Context<Self>) -> Option<ServerProfile> {
-        // From `saved`, not the fields: Delete compares it with the file.
+        // As saved, not as typed: what a new key is made or chosen for, and
+        // what Delete compares with the file.
         let profile = self
             .saved
             .profile(&self.settings.values.selected_server)
@@ -3270,11 +3271,11 @@ impl SettingsWindow {
     /// Generate: a new key from the operating system's random numbers.
     fn generate_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.feedback = None;
-        let Some(target) = self.key_profile(cx).map(|profile| profile.id) else {
+        let Some(typed_for) = self.key_profile(cx) else {
             return;
         };
         match cayenchat_irc_core::generate_sasl_key() {
-            Ok(secret) => self.offer_key(&target, secret, window, cx),
+            Ok(secret) => self.offer_key(typed_for, secret, window, cx),
             Err(error) => {
                 self.feedback = Some(self.key_error_text(error));
                 cx.notify();
@@ -3287,9 +3288,10 @@ impl SettingsWindow {
     /// shown, only why it was refused.
     fn import_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.feedback = None;
-        // The server the import was started for: the selection may change
-        // while the dialog is open or the file is read.
-        let Some(target) = self.key_profile(cx).map(|profile| profile.id) else {
+        // The server the import was started for, and where it connected then:
+        // the selection or the saved settings may change while the dialog is
+        // open or the file is read.
+        let Some(typed_for) = self.key_profile(cx) else {
             return;
         };
         let options = PathPromptOptions {
@@ -3312,7 +3314,7 @@ impl SettingsWindow {
                         .background_spawn(async move { read_key_file(&path) })
                         .await;
                     let _ = this.update_in(cx, |this, window, cx| {
-                        this.imported_key(&target, result, window, cx)
+                        this.imported_key(typed_for, result, window, cx)
                     });
                 })
                 .detach();
@@ -3322,13 +3324,13 @@ impl SettingsWindow {
 
     fn imported_key(
         &mut self,
-        target: &str,
+        typed_for: ServerProfile,
         result: Result<cayenchat_irc_core::SecretText, KeyFileError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match result {
-            Ok(secret) => self.offer_key(target, secret, window, cx),
+            Ok(secret) => self.offer_key(typed_for, secret, window, cx),
             Err(KeyFileError::Key(error)) => {
                 self.feedback = Some(self.key_error_text(error));
                 cx.notify();
@@ -3340,24 +3342,42 @@ impl SettingsWindow {
         }
     }
 
-    /// Stores a new key for the server `target` the import was started for,
-    /// not the one shown now (a removed server stores nothing). Replacing a
-    /// key asks first (the old one cannot be got back, and its public key is
+    /// The saved profile a key made for `typed_for` may still be stored for:
+    /// not a removed one, nor one that now connects somewhere else (#1881).
+    fn key_target(
+        &mut self,
+        typed_for: &ServerProfile,
+        cx: &mut Context<Self>,
+    ) -> Option<&ServerProfile> {
+        let refused = match self.saved.profile(&typed_for.id) {
+            None => Key::SaslKeyServerUnsaved,
+            Some(now) if !now.same_destination(typed_for) => Key::CredentialDestinationChanged,
+            Some(_) => return self.saved.profile(&typed_for.id),
+        };
+        self.feedback = Some(self.i18n.text(refused));
+        cx.notify();
+        None
+    }
+
+    /// Stores a new key for the server `typed_for` the import was started for,
+    /// not the one shown now (see [`Self::key_target`]). Replacing a key asks
+    /// first (the old one cannot be got back, and its public key is
     /// registered with the network); so does the local file as storage, as
     /// for a password.
     fn offer_key(
         &mut self,
-        target: &str,
+        typed_for: ServerProfile,
         secret: cayenchat_irc_core::SecretText,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(profile) = self.saved.profile(target).cloned() else {
-            self.feedback = Some(self.i18n.text(Key::SaslKeyServerUnsaved));
-            cx.notify();
+        let Some(replaces) = self
+            .key_target(&typed_for, cx)
+            .map(|now| now.sasl_key_saved)
+        else {
             return;
         };
-        let answer = if profile.sasl_key_saved {
+        let answer = if replaces {
             self.confirm(
                 window,
                 Key::SaslKeyReplaceTitle,
@@ -3375,12 +3395,12 @@ impl SettingsWindow {
                 cx,
             )
         } else {
-            self.store_key(profile, &secret, cx);
+            self.store_key(typed_for, &secret, cx);
             return;
         };
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
-                let _ = this.update(cx, |this, cx| this.store_key(profile, &secret, cx));
+                let _ = this.update(cx, |this, cx| this.store_key(typed_for, &secret, cx));
             }
         })
         .detach();
@@ -3412,6 +3432,10 @@ impl SettingsWindow {
         secret: &cayenchat_irc_core::SecretText,
         cx: &mut Context<Self>,
     ) {
+        // Checked here too: the settings may have changed during a prompt.
+        if self.key_target(&typed_for, cx).is_none() {
+            return;
+        }
         let profile = typed_for.id.clone();
         let key = SecretKey::sasl_key(&profile);
         let secret_text = Secret::new(secret.as_str());
@@ -5694,6 +5718,7 @@ mod escape_tests {
         let _file = crate::settings_file::TestFile::with(&settings);
         let (form, cx, _app) = open(cx, settings);
         let store = cx.update(|_, cx| crate::secrets::store(cx));
+        let typed_for = form.read_with(cx, |form, _| form.saved.profile(&a).unwrap().clone());
         let existing = cayenchat_irc_core::generate_sasl_key().unwrap();
         store
             .set(
@@ -5709,7 +5734,7 @@ mod escape_tests {
         let imported = cayenchat_irc_core::generate_sasl_key().unwrap();
         cx.update(|window, cx| {
             form.update(cx, |form, cx| {
-                form.imported_key(&a, Ok(imported.clone()), window, cx)
+                form.imported_key(typed_for.clone(), Ok(imported.clone()), window, cx)
             })
         });
         cx.run_until_parked();
@@ -5719,12 +5744,73 @@ mod escape_tests {
         assert_eq!(stored(&b).unwrap().expose(), existing.as_str());
         // A server that is gone stores nothing.
         let gone = cayenchat_irc_core::generate_sasl_key().unwrap();
+        let removed = cayenchat_storage::ServerProfile {
+            id: "removed".into(),
+            ..typed_for
+        };
         cx.update(|window, cx| {
             form.update(cx, |form, cx| {
-                form.imported_key("removed", Ok(gone.clone()), window, cx)
+                form.imported_key(removed, Ok(gone.clone()), window, cx)
             })
         });
         assert!(stored("removed").is_none());
+    }
+
+    #[gpui::test]
+    fn a_key_is_not_stored_for_a_server_moved_after_the_import_started(cx: &mut TestAppContext) {
+        let settings = crate::settings_with_channels("#a");
+        let id = settings.selected_server.clone();
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = open(cx, settings.clone());
+        let store = cx.update(|_, cx| crate::secrets::store(cx));
+        let typed_for = form.read_with(cx, |form, _| form.saved.profile(&id).unwrap().clone());
+
+        // Another client moves the server and stores the new one's key, and
+        // this window reads the settings again while the file is chosen.
+        let mut theirs = settings;
+        let moved = theirs.profile_mut(&id).unwrap();
+        moved.host = "b.example".into();
+        moved.sasl_key_saved = true;
+        crate::settings_file::save(&theirs).unwrap();
+        let existing = cayenchat_irc_core::generate_sasl_key().unwrap();
+        store
+            .set(
+                &SecretKey::sasl_key(&id),
+                &cayenchat_storage::Secret::new(existing.as_str()),
+            )
+            .unwrap();
+        // The pause of a pending autosave is over, so that the reload runs.
+        cx.executor().advance_clock(super::AUTOSAVE_DELAY * 2);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            form.update(cx, |form, cx| form.reload_changed_settings(window, cx))
+        });
+        form.read_with(cx, |form, _| {
+            assert_eq!(form.saved.profile(&id).unwrap().host, "b.example");
+        });
+
+        let imported = cayenchat_irc_core::generate_sasl_key().unwrap();
+        cx.update(|window, cx| {
+            form.update(cx, |form, cx| {
+                form.imported_key(typed_for.clone(), Ok(imported.clone()), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        // Nothing to confirm either: the refusal comes first.
+        assert!(!cx.has_pending_prompt());
+        // The same after a prompt that was open while the server moved.
+        form.update(cx, |form, cx| {
+            form.feedback = None;
+            form.store_key(typed_for, &imported, cx);
+        });
+        cx.run_until_parked();
+
+        let stored = store.get(&SecretKey::sasl_key(&id)).unwrap().unwrap();
+        assert_eq!(stored.expose(), existing.as_str());
+        form.read_with(cx, |form, _| {
+            let refused = form.i18n.text(Key::CredentialDestinationChanged);
+            assert_eq!(form.feedback.as_ref(), Some(&refused));
+        });
     }
 
     #[test]
