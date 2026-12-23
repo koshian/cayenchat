@@ -4668,7 +4668,10 @@ otherwise be sent the old host's passwords.
   (passwords, manual FILEHOST credentials, SASL key) go through
   `connection::delete_secret_for`: the same destination check against the
   window's copy, under the same lock (`CredentialStore::delete_if`). A refusal
-  keeps the entry and the saved note.
+  keeps the entry and the saved note. The deletion on a host change (#1888)
+  goes the same way, compared with the profile the change was found against:
+  a server moved while the dialog was open keeps its entries, and the host
+  stays as it was in the window.
 - **Accepted limitation.** If some of the entries were deleted before another
   one failed, the notes are not changed; the entries that are gone are
   reported missing at the next connection, as after any outside change.
