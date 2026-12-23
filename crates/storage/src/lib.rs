@@ -1650,10 +1650,10 @@ pub struct ServerProfile {
     /// Channels whose key is noted as saved in the credential store (#643).
     /// Only a note: the store is read for these channels alone, so a server
     /// without a saved key never touches it (which can ask the user for a
-    /// permission). The store decides when connecting, and the note is
-    /// corrected then. `None` is a file from before the note existed: the
-    /// first connection reads every auto-join channel once and writes down
-    /// what it finds. Added without a version change.
+    /// permission). The store decides when connecting; a read that finds no
+    /// key leaves the note (#1905). `None` is a file from before the note
+    /// existed: the first connection reads every auto-join channel once and
+    /// writes down what it finds. Added without a version change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyed_channels: Option<Vec<String>>,
     /// Keys saved while the first scan (`keyed_channels` `None`) was still

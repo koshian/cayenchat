@@ -200,7 +200,8 @@ forget a channel key. Hosts perform the store operation with
 longer names the joined server (D090), and call `Session::finish_key_write`
 to check whether the connection may still use that result. Across reconnects, `channel_keys::KeyNoteOrders` tracks
 the newest successful write per profile and channel in store queue order.
-`KeyScan` reconciles saved marks using channel names and presence alone.
+`KeyScan` writes down the saved marks of a file without them, using channel
+names and presence alone.
 On the credential worker, `connection::PasswordSave::job` writes the selected
 passwords. Record each success on its original profile as a password even
 if the SASL mechanism now uses a key. Passwords and SASL keys typed for a
@@ -3701,10 +3702,10 @@ password on macOS (#643). Saving settings, or connecting a server that has no
 noted channel key, therefore never reads it. For channel keys the note is
 `ServerProfile::keyed_channels`: connecting and the refresh after an auto-join
 change read only the noted channels, the refresh runs only when a noted channel
-was added to the list, and the note is corrected from what the store returned
-(D052). A key saved while the first scan is pending is noted in
-`early_keyed_channels`; finishing the scan moves every such note it did not
-look up into `keyed_channels` (#1864).
+was added to the list, and a read that finds no key leaves the note (D052,
+#1905). A key saved while the first scan is pending is noted in
+`early_keyed_channels`; finishing the scan moves those notes into
+`keyed_channels` (#1864).
 
 **Concurrent writers of the credential notes (CRED-3, CRED-4).** The backend
 choice is changed only by `settings_file::set_credential_backend`, a short

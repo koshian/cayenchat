@@ -2651,13 +2651,14 @@ menus and prompts) and, at connection start, by the auto-join list; `/join
   again and adds them, so a store that was unreadable at connect time does not
   leave the connection without keys (#995). A settings save refreshes only when
   the auto-join list gained a noted channel, so editing a display name, a quit
-  message or the IRCv3 choices never reads. The note is a hint: what the
-  connection was configured with is written back as the note for the channels
-  that were read, so a key that vanished from the store is dropped from the
-  list, and a missing note is recovered by the 475 dialog. A note is dropped
-  only after a read of that key succeeded and found none (#977): a store that
-  cannot be read keeps the note, and leaves a first scan unfinished for the
-  next connection. A file from before
+  message or the IRCv3 choices never reads. The note is a hint: a missing one
+  is recovered by the 475 dialog, and one whose key vanished from the store
+  only costs a read. A read never drops a note (#1905): the chat window writes
+  its corrections later, so a dropped note could undo the same one saved again
+  by another client sharing the file and the store in between. Re-checking the
+  store at write time would touch it again (at quit) only to tidy a hint.
+  A store that cannot be read leaves a first scan unfinished for the next
+  connection (#977). A file from before
   the note (`keyed_channels` absent) is read in full by its first connection
   (every enabled auto-join channel, as before) and the keys found become the
   note, so no saved key is lost. A note made before that scan would hide the
