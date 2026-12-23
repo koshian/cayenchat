@@ -2771,6 +2771,20 @@ impl SettingsWindow {
 }
 
 impl ChatWindow {
+    /// Applies `written`, the file after a change this window made (a channel
+    /// edit, the server order). It is the whole file, so what another program
+    /// saved there is applied too: taking it into `saved` without that would
+    /// hide the difference from later changes (#1943).
+    pub(crate) fn follow_written_settings(
+        &mut self,
+        written: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.saved.clone();
+        self.apply_settings_change(&previous, written, true, window, cx);
+    }
+
     /// Applies what differs between `previous` and `saved` to this window;
     /// the settings window's saves and the import of a settings file both end
     /// here.
