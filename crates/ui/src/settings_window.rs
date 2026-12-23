@@ -2027,9 +2027,9 @@ impl SettingsWindow {
     /// Takes over the connection destinations another client saved, so that a
     /// save of the whole form cannot leave the passwords it stored for the new
     /// destination next to the old one (#1901). Edits of this window are kept,
-    /// and a host it changed is asked about against the file's. Passwords
-    /// still typed for a moved server were meant for the old destination and
-    /// are dropped.
+    /// and a host it changed is asked about against the file's. A password
+    /// still typed for a destination that moved was meant for the old one and
+    /// is dropped; one still sent to the same place stays (#1910).
     fn follow_saved_destinations(&mut self, file: &[ServerProfile], cx: &mut Context<Self>) {
         let shown = self.settings.values.selected_server.clone();
         let previous = self.saved.clone();
@@ -2043,8 +2043,11 @@ impl SettingsWindow {
             if !saved.follow_destination(&base, theirs) {
                 continue;
             }
+            let now = saved.clone();
             moved = true;
-            dropped |= self.settings.drafts.remove(&theirs.id).is_some();
+            if !now.same_destination(&base) {
+                dropped |= self.settings.drafts.remove(&theirs.id).is_some();
+            }
             if let Some(profile) = self.settings.values.profile_mut(&theirs.id) {
                 profile.follow_destination(&base, theirs);
             }
@@ -2057,21 +2060,22 @@ impl SettingsWindow {
                 Credential::FileHostBasic,
                 Credential::FileHostBearer,
             ] {
+                if same_secret_destination(&now, &base, &which.key(&theirs.id)) {
+                    continue;
+                }
                 dropped |= !self
                     .settings
                     .credential_field(which)
                     .read(cx)
                     .text()
                     .is_empty();
-                let saved = self.saved.profile(&theirs.id).is_some_and(|profile| {
-                    let (server, sasl) = saved_passwords(profile);
-                    match which {
-                        Credential::Server => server,
-                        Credential::Sasl => sasl,
-                        Credential::FileHostBasic => profile.filehost.basic_saved,
-                        Credential::FileHostBearer => profile.filehost.bearer_saved,
-                    }
-                });
+                let (server, sasl) = saved_passwords(&now);
+                let saved = match which {
+                    Credential::Server => server,
+                    Credential::Sasl => sasl,
+                    Credential::FileHostBasic => now.filehost.basic_saved,
+                    Credential::FileHostBearer => now.filehost.bearer_saved,
+                };
                 self.settings.set_saved(which, saved, &self.i18n, cx);
             }
             // The save reads these from the inputs; one typed in is kept.
@@ -2119,9 +2123,6 @@ impl SettingsWindow {
     }
 
     fn reload_changed_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Where the typed secrets were meant to go, before anything of the
-        // file is taken over.
-        let was = self.saved.servers.clone();
         self.follow_saved_server_order(cx);
         if self.autosave.is_some() || self.autosave_error.is_some() || self.servers_unsaved(cx) {
             return;
@@ -2146,7 +2147,7 @@ impl SettingsWindow {
         let form = SettingsForm::new(loaded.clone(), &self.i18n, cx);
         let old = std::mem::replace(&mut self.settings, form);
         self.settings
-            .keep_typed_secrets(old, &was, &loaded, &self.i18n, cx);
+            .keep_typed_secrets(old, &previous.servers, &loaded, &self.i18n, cx);
         self._field_subscriptions = Self::observe_fields(&self.settings, window, cx);
         let servers_changed = previous.servers != loaded.servers
             || previous.selected_server != loaded.selected_server;
@@ -7197,6 +7198,22 @@ mod reload_secret_tests {
                 assert_eq!(typed(form, Credential::Sasl, cx), "typed");
                 assert_eq!(typed(form, Credential::FileHostBasic, cx), "");
                 assert_eq!(typed(form, Credential::FileHostBearer, cx), "");
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn a_hidden_server_password_survives_a_moved_filehost(cx: &mut TestAppContext) {
+        typed_across_a_reload(
+            cx,
+            |settings, _| {
+                let other = settings.servers[1].id.clone();
+                let profile = settings.profile_mut(&other).unwrap();
+                profile.filehost.url = "https://files.example/".into();
+            },
+            |form, _, other, _| {
+                assert_eq!(form.settings.drafts[other].server, "hidden");
+                assert_eq!(form.feedback, None);
             },
         );
     }
