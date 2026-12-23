@@ -3188,7 +3188,9 @@ channel shortcuts (D009), so the user can change it.
   moves between servers. Servers are reordered one place at a time with
   Move up / Move down in the server's context menu (no dragging: the
   distance is too large); this reorders the saved profiles, so it is also the
-  order in the settings window.
+  order in the settings window. The chat window applies the file as written
+  through `apply_settings_change`, so what another program saved meanwhile
+  takes effect with the new order (#1943).
 - **Drag.** Pressing a channel row and moving more than GPUI's drag threshold
   starts a drag (a plain click still selects); there is no long-press mode.
   While dragging, every row shows the digit that numbered shortcut reaches

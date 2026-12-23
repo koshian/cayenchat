@@ -2010,8 +2010,9 @@ impl ChatWindow {
     }
 
     /// Moves a server one place up or down the tree by reordering the saved
-    /// profiles.
-    fn move_server(&mut self, up: bool, cx: &mut Context<Self>) {
+    /// profiles. What another program wrote to the file meanwhile is applied
+    /// with the new order (#1943).
+    fn move_server(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.server_menu.take() else {
             return;
         };
@@ -2035,7 +2036,7 @@ impl ChatWindow {
             Ok(true)
         });
         match moved {
-            Ok((settings, true)) => self.apply_servers(settings, cx),
+            Ok((settings, true)) => self.follow_written_settings(settings, window, cx),
             Ok((_, false)) => {}
             Err(error) => {
                 self.report(Some(error), cx);
@@ -6036,8 +6037,8 @@ impl ChatWindow {
                                 .when(enabled, |d| {
                                     d.cursor_pointer()
                                         .hover(|d| d.bg(theme.hover_strong))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.move_server(up, cx)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.move_server(up, window, cx)
                                         }))
                                 })
                                 .when(!enabled, |d| d.text_color(theme.text_muted))
