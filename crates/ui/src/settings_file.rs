@@ -1,28 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! The settings file as the settings window reads and writes it. Outside
-//! tests this is `cayenchat_storage`'s file. A test never touches the user's
-//! own file: unless it holds a `TestFile`, there is no file and saving does
-//! nothing.
+//! The settings file as this app reads and writes it. The rules are here;
+//! `disk` is `cayenchat_storage`'s file. A test never touches the user's own
+//! file: `disk` is then in memory, and unless the test holds a `TestFile`
+//! there is no file and a write is dropped.
 
 use cayenchat_storage::Settings;
 use std::marker::PhantomData;
 
-#[cfg(not(test))]
-pub(crate) fn load() -> Result<Option<Settings>, String> {
-    cayenchat_runtime::load_settings()
-}
+pub(crate) use disk::{load, load_leftovers, save_leftovers};
 
 /// The right to write the file, kept from every other writer (other threads
 /// and other programs) until dropped. A read the write depends on belongs
 /// under it (#1907): hold it only across small file operations, never across
 /// a store copy or an await. Every write here takes it too, on its own when
 /// this thread does not already hold it, so a guard stays on its thread.
-pub(crate) struct Writing(Option<Lock>, PhantomData<*const ()>);
-
-#[cfg(not(test))]
-type Lock = cayenchat_storage::SettingsLock;
-#[cfg(test)]
-type Lock = TestLock;
+pub(crate) struct Writing(Option<disk::Lock>, PhantomData<*const ()>);
 
 thread_local! {
     static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -32,10 +24,7 @@ pub(crate) fn writing() -> Result<Writing, String> {
     if HOLDING.get() {
         return Ok(Writing(None, PhantomData));
     }
-    #[cfg(not(test))]
-    let lock = cayenchat_storage::lock_writes()?;
-    #[cfg(test)]
-    let lock = TestLock::take()?;
+    let lock = disk::lock()?;
     HOLDING.set(true);
     Ok(Writing(Some(lock), PhantomData))
 }
@@ -48,20 +37,55 @@ impl Drop for Writing {
     }
 }
 
-/// Writes `settings`, except that the credential backend stays what the file
-/// holds: only `set_credential_backend` changes it (CRED-3). A snapshot taken
-/// before a move of the secrets therefore cannot write the old store back.
-#[cfg(not(test))]
+/// Changes the file as it is now, and returns what it holds afterwards with
+/// what `edit` returned. Everything but the settings window's form is saved
+/// this way: no other writer comes between the read and the write, so only
+/// what `edit` touches can change.
+///
+/// Without a file `edit` starts from the defaults, as the app does at launch:
+/// the copy a window still holds is not written back, since the user may have
+/// moved the file away (#1922). A file that cannot be read is an error and
+/// stays as it is. Nothing is written when `edit` fails or changes nothing.
+pub(crate) fn update<T>(
+    edit: impl FnOnce(&mut Settings) -> Result<T, String>,
+) -> Result<(Settings, T), String> {
+    let _writing = writing()?;
+    let before = load()?.unwrap_or_default();
+    let mut settings = before.clone();
+    let result = edit(&mut settings)?;
+    if settings != before {
+        disk::write(&settings)?;
+    }
+    Ok((settings, result))
+}
+
+/// Writes `settings` whole, except that the credential backend stays what the
+/// file holds: only `set_credential_backend` changes it (CRED-3). A snapshot
+/// taken before a move of the secrets therefore cannot write the old store
+/// back. A file that cannot be read is not replaced: it may be a newer
+/// version's, or damaged but still worth repairing.
 pub(crate) fn save(settings: &Settings) -> Result<(), String> {
     let _writing = writing()?;
-    match cayenchat_storage::load() {
-        Ok(Some(file)) if file.credential_backend != settings.credential_backend => {
-            let mut settings = settings.clone();
-            settings.credential_backend = file.credential_backend;
-            cayenchat_storage::save(&settings)
-        }
-        _ => cayenchat_storage::save(settings),
+    disk::write(&with_backend_of(load()?.as_ref(), settings))
+}
+
+/// Replaces the file with `settings` after copying the old one beside it;
+/// returns where the copy is (`None` when there was no file). Like `save`, it
+/// keeps the credential backend the file holds, so an import cannot write
+/// back a store the secrets have been moved out of. An unreadable file is
+/// replaced too, since the copy keeps it.
+pub(crate) fn replace(settings: &Settings) -> Result<Option<std::path::PathBuf>, String> {
+    let _writing = writing()?;
+    let file = load().ok().flatten();
+    disk::replace(&with_backend_of(file.as_ref(), settings))
+}
+
+fn with_backend_of(file: Option<&Settings>, settings: &Settings) -> Settings {
+    let mut settings = settings.clone();
+    if let Some(file) = file {
+        settings.credential_backend = file.credential_backend;
     }
+    settings
 }
 
 /// Records `kind` as the credential backend in the file as it is now,
@@ -69,50 +93,124 @@ pub(crate) fn save(settings: &Settings) -> Result<(), String> {
 /// It returns once the file is on disk: the caller deletes the old store's
 /// secrets next, and a power loss must not leave the old choice with them
 /// gone. Only the store thread calls it, so the wait does not stall the UI.
-#[cfg(not(test))]
 pub(crate) fn set_credential_backend(
     kind: cayenchat_storage::CredentialBackendKind,
     fallback: &Settings,
 ) -> Result<(), String> {
     let _writing = writing()?;
-    let mut settings = cayenchat_storage::load()?.unwrap_or_else(|| fallback.clone());
+    let mut settings = load()?.unwrap_or_else(|| fallback.clone());
     settings.credential_backend = kind;
-    cayenchat_storage::save_durable(&settings)
+    disk::write_durable(&settings)
 }
 
-/// Replaces the file with `settings` after copying the old one beside it;
-/// returns where the copy is (`None` when there was no file). Like `save`, it
-/// keeps the credential backend the file holds, so an import cannot write
-/// back a store the secrets have been moved out of.
 #[cfg(not(test))]
-pub(crate) fn replace(settings: &Settings) -> Result<Option<std::path::PathBuf>, String> {
-    let _writing = writing()?;
-    match cayenchat_storage::load() {
-        Ok(Some(file)) if file.credential_backend != settings.credential_backend => {
-            let mut settings = settings.clone();
-            settings.credential_backend = file.credential_backend;
-            cayenchat_storage::transfer::replace_settings(&settings)
-        }
-        _ => cayenchat_storage::transfer::replace_settings(settings),
+mod disk {
+    use cayenchat_storage::{
+        Settings,
+        credentials::leftovers::{self, Leftovers},
+    };
+
+    pub(super) use cayenchat_storage::{
+        SettingsLock as Lock, lock_writes as lock, save as write, save_durable as write_durable,
+        transfer::replace_settings as replace,
+    };
+
+    pub(crate) fn load() -> Result<Option<Settings>, String> {
+        cayenchat_runtime::load_settings()
+    }
+
+    /// The record of originals a switch of the credential backend could not
+    /// delete (#1208). It is a file of its own, so a whole-file save of an
+    /// older settings snapshot, an import or an export neither erases nor
+    /// copies it. Only the store thread writes it, one job at a time.
+    pub(crate) fn load_leftovers() -> Result<Leftovers, String> {
+        Leftovers::load(&leftovers::path()?)
+    }
+
+    pub(crate) fn save_leftovers(leftovers: &Leftovers) -> Result<(), String> {
+        leftovers.save(&leftovers::path()?)
     }
 }
 
-/// The record of originals a switch of the credential backend could not
-/// delete (#1208). It is a file of its own, so a whole-file save of an older
-/// settings snapshot, an import or an export neither erases nor copies it.
-/// Only the store thread writes it, one job at a time.
-#[cfg(not(test))]
-pub(crate) fn load_leftovers()
--> Result<cayenchat_storage::credentials::leftovers::Leftovers, String> {
-    use cayenchat_storage::credentials::leftovers::{self, Leftovers};
-    Leftovers::load(&leftovers::path()?)
-}
+/// The settings file of the running test, in memory.
+#[cfg(test)]
+mod disk {
+    use super::{SharedState, share, with_state};
+    use cayenchat_storage::{Settings, credentials::leftovers::Leftovers};
 
-#[cfg(not(test))]
-pub(crate) fn save_leftovers(
-    leftovers: &cayenchat_storage::credentials::leftovers::Leftovers,
-) -> Result<(), String> {
-    leftovers.save(&cayenchat_storage::credentials::leftovers::path()?)
+    pub(crate) struct Lock(SharedState);
+
+    pub(super) fn lock() -> Result<Lock, String> {
+        with_state(|state| {
+            if state.locked_elsewhere {
+                return Err("another program is writing the settings file".to_owned());
+            }
+            state.events.push("lock");
+            Ok(())
+        })?;
+        Ok(Lock(share()))
+    }
+
+    impl Drop for Lock {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().events.push("unlock");
+        }
+    }
+
+    pub(crate) fn load() -> Result<Option<Settings>, String> {
+        with_state(|state| {
+            if state.unreadable {
+                return Err("cannot read the settings file".into());
+            }
+            state.events.push("load");
+            Ok(state.file.clone())
+        })
+    }
+
+    pub(super) fn write(settings: &Settings) -> Result<(), String> {
+        with_state(|state| {
+            state.events.push("save");
+            if state.failing {
+                return Err("cannot write the settings file".into());
+            }
+            if state.enabled {
+                state.file = Some(settings.clone());
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn write_durable(settings: &Settings) -> Result<(), String> {
+        write(settings)?;
+        if with_state(|state| state.fail_after_replace) {
+            return Err("cannot flush the settings directory".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn replace(settings: &Settings) -> Result<Option<std::path::PathBuf>, String> {
+        let backup = with_state(|state| state.file.clone()).map(|_| "settings-backup.json".into());
+        write(settings).map(|()| backup)
+    }
+
+    pub(crate) fn load_leftovers() -> Result<Leftovers, String> {
+        with_state(|state| {
+            if state.leftovers_unreadable {
+                return Err("cannot read the record of leftover credentials".into());
+            }
+            Ok(state.leftovers.clone())
+        })
+    }
+
+    pub(crate) fn save_leftovers(leftovers: &Leftovers) -> Result<(), String> {
+        with_state(|state| {
+            if state.leftovers_unwritable {
+                return Err("cannot write the record of leftover credentials".into());
+            }
+            state.leftovers = leftovers.clone();
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -133,30 +231,6 @@ pub(crate) struct TestState {
     locked_elsewhere: bool,
     /// Loads, saves and the write lock taken and given back, in order.
     events: Vec<&'static str>,
-}
-
-#[cfg(test)]
-pub(crate) struct TestLock(SharedState);
-
-#[cfg(test)]
-impl TestLock {
-    fn take() -> Result<Self, String> {
-        with_state(|state| {
-            if state.locked_elsewhere {
-                return Err("another program is writing the settings file".to_owned());
-            }
-            state.events.push("lock");
-            Ok(())
-        })?;
-        Ok(Self(share()))
-    }
-}
-
-#[cfg(test)]
-impl Drop for TestLock {
-    fn drop(&mut self) {
-        self.0.lock().unwrap().events.push("unlock");
-    }
 }
 
 /// Makes the write lock look held by another program, or free again.
@@ -213,84 +287,6 @@ pub(crate) fn fail_loads(failing: bool) {
     with_state(|state| state.unreadable = failing);
 }
 
-#[cfg(test)]
-pub(crate) fn load() -> Result<Option<Settings>, String> {
-    with_state(|state| {
-        if state.unreadable {
-            return Err("cannot read the settings file".into());
-        }
-        state.events.push("load");
-        Ok(state.file.clone())
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn save(settings: &Settings) -> Result<(), String> {
-    let _writing = writing()?;
-    with_state(|state| {
-        state.events.push("save");
-        if state.failing {
-            return Err("cannot write the settings file".into());
-        }
-        if state.enabled {
-            let mut settings = settings.clone();
-            if let Some(file) = &state.file {
-                settings.credential_backend = file.credential_backend;
-            }
-            state.file = Some(settings);
-        }
-        Ok(())
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn set_credential_backend(
-    kind: cayenchat_storage::CredentialBackendKind,
-    fallback: &Settings,
-) -> Result<(), String> {
-    with_state(|state| {
-        if state.unreadable {
-            return Err("cannot read the settings file".into());
-        }
-        if state.failing {
-            return Err("cannot write the settings file".into());
-        }
-        if state.enabled {
-            let mut settings = state.file.clone().unwrap_or_else(|| fallback.clone());
-            settings.credential_backend = kind;
-            state.file = Some(settings);
-        }
-        if state.fail_after_replace {
-            return Err("cannot flush the settings directory".into());
-        }
-        Ok(())
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn load_leftovers()
--> Result<cayenchat_storage::credentials::leftovers::Leftovers, String> {
-    with_state(|state| {
-        if state.leftovers_unreadable {
-            return Err("cannot read the record of leftover credentials".into());
-        }
-        Ok(state.leftovers.clone())
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn save_leftovers(
-    leftovers: &cayenchat_storage::credentials::leftovers::Leftovers,
-) -> Result<(), String> {
-    with_state(|state| {
-        if state.leftovers_unwritable {
-            return Err("cannot write the record of leftover credentials".into());
-        }
-        state.leftovers = leftovers.clone();
-        Ok(())
-    })
-}
-
 /// Makes the record of leftover credentials unreadable or unwritable.
 #[cfg(test)]
 pub(crate) fn break_leftovers(unreadable: bool, unwritable: bool) {
@@ -304,12 +300,6 @@ pub(crate) fn break_leftovers(unreadable: bool, unwritable: bool) {
 #[cfg(test)]
 pub(crate) fn fail_set_backend_after_replace(failing: bool) {
     with_state(|state| state.fail_after_replace = failing);
-}
-
-#[cfg(test)]
-pub(crate) fn replace(settings: &Settings) -> Result<Option<std::path::PathBuf>, String> {
-    let backup = with_state(|state| state.file.clone()).map(|_| "settings-backup.json".into());
-    save(settings).map(|()| backup)
 }
 
 /// The directory of the imported themes (#962).
@@ -354,19 +344,16 @@ pub(crate) fn wallpaper_directory() -> Result<std::path::PathBuf, String> {
 }
 
 /// Notes in the settings file whether the upload token of `provider` is
-/// saved, and returns the note as it is then (#642). Nothing is written when
-/// the note already says so; a file that cannot be read is left alone.
+/// saved, and returns the note as it is then (#642).
 pub(crate) fn note_upload_token(
     provider: &str,
     saved: bool,
 ) -> Result<Option<Vec<String>>, String> {
-    let Some(mut settings) = load()? else {
-        return Ok(None);
-    };
-    if settings.image_upload.note_token(provider, saved) {
-        save(&settings)?;
-    }
-    Ok(settings.image_upload.token_saved)
+    update(|settings| {
+        settings.image_upload.note_token(provider, saved);
+        Ok(())
+    })
+    .map(|(settings, ())| settings.image_upload.token_saved)
 }
 
 /// The in-memory file of the running test, gone again when dropped.
@@ -456,6 +443,96 @@ mod tests {
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         (form, cx)
+    }
+
+    #[test]
+    fn an_update_reads_and_writes_under_one_lock_and_only_when_it_changes_something() {
+        let settings = settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        super::take_events();
+        let edit = |show| {
+            super::update(|settings| {
+                settings.show_toolbar = show;
+                Ok(())
+            })
+        };
+
+        assert!(!edit(false).unwrap().0.show_toolbar);
+        assert_eq!(super::take_events(), ["lock", "load", "save", "unlock"]);
+        edit(false).unwrap();
+        assert_eq!(super::take_events(), ["lock", "load", "unlock"]);
+        super::update(|settings| {
+            settings.servers.clear();
+            Err::<(), _>("refused".into())
+        })
+        .unwrap_err();
+        assert_eq!(super::take_events(), ["lock", "load", "unlock"]);
+        super::lock_elsewhere(true);
+        edit(true).unwrap_err();
+        super::lock_elsewhere(false);
+
+        let mut expected = settings;
+        expected.show_toolbar = false;
+        assert_eq!(super::load().unwrap().unwrap(), expected);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_written_over() {
+        let settings = settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        super::fail_loads(true);
+        super::save(&Settings::default()).unwrap_err();
+        super::update(|settings| {
+            settings.show_toolbar = false;
+            Ok(())
+        })
+        .unwrap_err();
+        super::fail_loads(false);
+        assert_eq!(super::load().unwrap().unwrap(), settings);
+    }
+
+    /// The file was moved away while the app ran (#1922).
+    #[gpui::test]
+    fn a_view_choice_does_not_bring_back_the_servers_of_a_file_that_is_gone(
+        cx: &mut TestAppContext,
+    ) {
+        crate::support::install_test_globals(cx);
+        let settings = settings_with_channels("#a");
+        let _file = TestFile::gone();
+        let (chat, cx) = cx.add_window_view(|window, cx| {
+            crate::ChatWindow::with_settings(settings.clone(), None, window, cx)
+        });
+        chat.update_in(cx, |chat, window, cx| {
+            chat.toggle_toolbar(&crate::ToggleToolbar, window, cx);
+        });
+        let mut expected = Settings::default();
+        expected.show_toolbar = false;
+        assert_eq!(super::load().unwrap().unwrap(), expected);
+    }
+
+    /// The same for the chat window's server order (#1922).
+    #[gpui::test]
+    fn moving_a_server_does_not_bring_back_the_servers_of_a_file_that_is_gone(
+        cx: &mut TestAppContext,
+    ) {
+        crate::support::install_test_globals(cx);
+        let mut settings = settings_with_channels("#a");
+        let mut second = settings.servers[0].clone();
+        second.id = "second".into();
+        settings.servers.push(second);
+        let _file = TestFile::gone();
+        let (chat, cx) = cx.add_window_view(|window, cx| {
+            crate::ChatWindow::with_settings(settings.clone(), None, window, cx)
+        });
+        chat.update(cx, |chat, cx| {
+            let network = chat.network_of_profile("second").unwrap();
+            chat.server_menu = Some(crate::ServerMenu {
+                position: gpui::point(gpui::px(0.), gpui::px(0.)),
+                network,
+            });
+            chat.move_server(true, cx);
+        });
+        assert_eq!(super::load().unwrap(), None);
     }
 
     #[gpui::test]
@@ -1507,9 +1584,9 @@ mod tests {
             super::take_events()
         };
 
-        // While another program writes, the copy read is not written back.
+        // While another program writes, the file is left as it is.
         super::lock_elsewhere(true);
-        assert_eq!(delete_results(cx), ["load", "load"]);
+        assert!(delete_results(cx).is_empty());
         assert_eq!(super::load().unwrap().unwrap(), settings);
         super::lock_elsewhere(false);
 

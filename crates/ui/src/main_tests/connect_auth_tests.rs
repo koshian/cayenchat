@@ -10,6 +10,16 @@ use gpui::TestAppContext;
 
 const NET: NetworkId = NetworkId(1);
 
+/// A local port that takes connections and never answers. A connection to it
+/// stays in its TLS handshake, so no event of the real worker thread, which
+/// `run_until_parked` does not wait for, ends it in the middle of a test: an
+/// early `Disconnected` drops the passwords the tests look for (#1939).
+fn silent_port() -> u16 {
+    static LISTENER: std::sync::LazyLock<std::net::TcpListener> =
+        std::sync::LazyLock::new(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    LISTENER.local_addr().unwrap().port()
+}
+
 fn open_chat(
     cx: &mut TestAppContext,
 ) -> (
@@ -30,7 +40,7 @@ fn open_chat(
     profile.nickname = "me".into();
     profile.username = "me".into();
     profile.host = "127.0.0.1".into();
-    profile.port = 1;
+    profile.port = silent_port();
     profile.use_tls = true;
     profile.sasl_enabled = true;
     profile.sasl_username = "acct".into();
@@ -46,7 +56,7 @@ fn open_chat(
 /// What a session keeps: the account, no password.
 fn config(sasl: bool) -> ConnectionConfig {
     let mut config = ConnectionConfig::tls("127.0.0.1".into(), "me".into(), Vec::new());
-    config.port = 1;
+    config.port = silent_port();
     if sasl {
         config.sasl = Some(SaslCredentials {
             mechanism: Default::default(),
@@ -73,10 +83,10 @@ fn type_password(
 }
 
 /// Ends the test's real connection. Its event pump runs on a real worker
-/// thread that `run_until_parked` does not wait for: a late `Closed` or
-/// `Disconnected` would set `manual_disconnect` or start a retry between a
-/// test's injected event and its dialog. A new generation makes the pump
-/// drop whatever the worker still sends.
+/// thread that `run_until_parked` does not wait for: the `Closed` of this
+/// disconnect would set `manual_disconnect` between a test's injected event
+/// and its dialog. A new generation makes the pump drop whatever the worker
+/// still sends.
 fn stop(chat: &mut ChatWindow) {
     if let Some(session) = chat.sessions.get_mut(&NET) {
         session.lifecycle.connecting();
@@ -224,7 +234,8 @@ fn a_dialog_open_while_the_host_changes_connects_to_the_new_host_with_the_typed_
             assert_eq!(chat.credential_prompts.len(), 1);
             type_password(chat, true, "typed", cx);
             chat.credential_prompts[0].sasl.as_mut().unwrap().remember = true;
-            chat.saved.servers[0].host = "127.0.0.2".into();
+            // Another name for the same silent server.
+            chat.saved.servers[0].host = "localhost".into();
             chat.submit_credential_prompt(NET, window, cx);
         });
         cx.run_until_parked();
@@ -237,7 +248,7 @@ fn a_dialog_open_while_the_host_changes_connects_to_the_new_host_with_the_typed_
                 "the password is for the saved server, fresh: {fresh}"
             );
             let used = chat.sessions[&NET].active_config.as_ref().unwrap();
-            assert_eq!(used.host, "127.0.0.2", "fresh: {fresh}");
+            assert_eq!(used.host, "localhost", "fresh: {fresh}");
             stop(chat);
         });
         assert!(!store.contains(&key).unwrap(), "fresh: {fresh}");
@@ -261,7 +272,7 @@ fn a_dialog_does_not_carry_passwords_to_a_host_changed_while_it_was_open(cx: &mu
     cx.run_until_parked();
     chat.update_in(cx, |chat, window, cx| {
         type_password(chat, true, "typed", cx);
-        chat.saved.servers[0].host = "127.0.0.2".into();
+        chat.saved.servers[0].host = "localhost".into();
         chat.submit_credential_prompt(NET, window, cx);
     });
     cx.run_until_parked();

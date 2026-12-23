@@ -587,8 +587,8 @@ impl ChatWindow {
     /// if that client changed the account or where `config`, the connection
     /// being made, sends it.
     ///
-    /// A file that is gone is not made again (#1894): the account is only
-    /// used in this run, and the user is told it was not saved.
+    /// A server the file does not hold (the file may be gone) is not added to
+    /// it again (#1894): the account is only used in this run, and the user is told it was not saved.
     fn save_sasl_account(
         &mut self,
         network: NetworkId,
@@ -616,35 +616,34 @@ impl ChatWindow {
         if shown == account {
             return;
         }
-        // Saving over a file that cannot be read could destroy it.
-        let Ok(file) = settings_file::load() else {
+        let written = settings_file::update(|file| {
+            let Some(theirs) = file.profile_mut(&session.profile_id) else {
+                return Ok(None);
+            };
+            let mut corrected = theirs.clone();
+            corrected.sasl_username = account.to_owned();
+            let ours = theirs.sasl_username == shown && matches_profile(&corrected, config);
+            if ours {
+                *theirs = corrected;
+            }
+            Ok(Some(ours))
+        });
+        let Ok((_, written)) = written else {
             return;
         };
-        let Some(mut file) = file else {
-            // This window's copy still follows: a reconnect refuses a
-            // session whose account differs from it.
-            if let Some(ours) = self.saved.profile_mut(&session.profile_id) {
-                ours.sasl_username = account.to_owned();
-            }
+        // Without the server in the file this window's copy still follows: a
+        // reconnect refuses a session whose account differs from it.
+        if written != Some(false)
+            && let Some(ours) = self.saved.profile_mut(&session.profile_id)
+        {
+            ours.sasl_username = account.to_owned();
+        }
+        if written.is_none() {
             let text = self.i18n.text(Key::SaslAccountNotSaved);
             self.state
                 .as_mut(cx)
                 .append_server_message(network, text.clone());
             self.raise_error(Some(network), text, crate::notices::Origin::User, cx);
-            return;
-        };
-        let Some(theirs) = file.profile_mut(&session.profile_id) else {
-            return;
-        };
-        if theirs.sasl_username != shown {
-            return;
-        }
-        theirs.sasl_username = account.to_owned();
-        if matches_profile(theirs, config)
-            && settings_file::save(&file).is_ok()
-            && let Some(ours) = self.saved.profile_mut(&session.profile_id)
-        {
-            ours.sasl_username = account.to_owned();
         }
     }
 

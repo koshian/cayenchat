@@ -1023,9 +1023,10 @@ saved, never for servers that only the file has. What was read back is also
 applied to the chat window (theme, language, shortcuts, servers, image host,
 notifications) exactly as a save would, because later saves compare with the
 read-back copy and would otherwise find nothing to apply. File watching and
-single-instance locks were not added. A save does hold a write lock from its
-read of the file to its write (`spec/architecture.md`, "Settings write lock",
-#1907), so another client cannot write in between.
+single-instance locks were not added. Every save, from this window or any
+other place, does hold a write lock from its read of the file to its write
+(`spec/architecture.md`, "Settings write lock", #1907), so another client
+cannot write in between.
 
 **Server settings wait for Save (#209).** The exception to the above: the
 server list and everything stored in a server profile (hostname, port,
@@ -1096,6 +1097,9 @@ IRCv3 options, the selected server and a confirmed removal:
 - Another process's changes and the #147 protection are unchanged: the file is
   read back on activation unless something here is pending or failing, and a
   window never writes servers it did not itself save or load.
+  Before a save, and while edits keep the file from being read back, the
+  window takes over a server's display name the file holds unless that name
+  was edited here (#1915), and hands it to its chat window.
 
 ## D022 — Opt-in IRCv3 features and shared CAP negotiation
 
@@ -1986,8 +1990,9 @@ D021 that stored typed passwords with Save of the server.
   changed, in the file as read at that moment, so another client's saves are
   kept (#1880). The file is left alone if the account there, or where the
   connection being made sends it, differs from this window's copy.
-  A file that is gone (moved away while the dialog was open) is not made
-  again from this window's copy (#1894): the corrected account is used by
+  A server the file does not hold (the file was moved away, or another
+  client removed the server, while the dialog was open) is not added again
+  from this window's copy (#1894): the corrected account is used by
   this run's connections, and the user is told it was not saved. The notes
   of saved secrets do not make the file again either.
 
@@ -4626,12 +4631,10 @@ the start of the session.
   after it and goes to the new store.
 - **Accepted limitation.** The settings file is read after the copy and
   written at once, so a setting saved by another window during the copy is
-  kept. Only the gap between that read and write remains, like every other
-  read-modify-write of the file; the file is not serialized with the store
-  queue. Since #1906 the writes of the saved notes after a store result, like
-  the record of a new store, hold the settings write lock from their read to
-  their write (`spec/architecture.md`, "Settings write lock", which lists the
-  paths that do not).
+  kept. The read and write are made under the settings write lock, like the
+  writes of the saved notes after a store result (`spec/architecture.md`,
+  "Settings write lock", #1906); the file is not serialized with the store
+  queue.
 - **Not done.** Settings file reads and writes stay on the UI thread (the
   move to another backend is the one place that does it on the store thread).
 
