@@ -1977,7 +1977,7 @@ impl SettingsWindow {
         if self.settings.values.language != mine.language {
             self.show_language(cx);
         }
-        self.follow_moved_servers(&base, cx);
+        self.follow_moved_servers(&base, &mine.selected_server, cx);
         if self.settings.values.selected_server == mine.selected_server {
             self.follow_shown_server(&base, &mine, cx);
         } else {
@@ -1993,31 +1993,39 @@ impl SettingsWindow {
         Ok(())
     }
 
-    /// Drops the passwords typed for servers that were moved elsewhere since
-    /// `base`, and says so: they were meant for the old destination, and a
-    /// save now would store them for the new one (#1901).
-    fn follow_moved_servers(&mut self, base: &Settings, cx: &mut Context<Self>) {
-        let moved: Vec<String> = self
-            .saved
-            .servers
-            .iter()
-            .filter(|now| {
-                base.profile(&now.id)
-                    .is_some_and(|base| !now.sends_secrets_like(base))
-            })
-            .map(|server| server.id.clone())
-            .collect();
-        let mut dropped = false;
-        for id in moved {
-            dropped |= self.settings.drafts.remove(&id).is_some();
-            if self.settings.values.selected_server == id {
+    /// Compare the two file versions, so a local edit does not discard input.
+    /// Drafts hold only IRC secrets. The fields still belong to the server
+    /// shown before the merge, even if the file removed it (#1901, #1910).
+    fn follow_moved_servers(&mut self, base: &Settings, shown: &str, cx: &mut Context<Self>) {
+        let before = self.settings.drafts.len();
+        self.settings.drafts.retain(|id, _| {
+            self.settings.values.profile(id).is_some()
+                && base
+                    .profile(id)
+                    .zip(self.saved.profile(id))
+                    .is_none_or(|(was, now)| now.same_destination(was))
+        });
+        let mut dropped = self.settings.drafts.len() != before;
+        if let Some((was, now)) = base.profile(shown).zip(self.saved.profile(shown)) {
+            if !now.same_destination(was) {
                 self.settings.sasl_public_key = None;
-                for which in Credential::ALL {
-                    let field = self.settings.credential_field(which);
-                    dropped |= !field.read(cx).text().is_empty();
-                    let (saved, _) = self.settings.credential_state(which);
-                    self.settings.set_saved(which, saved, &self.i18n, cx);
+            }
+            for which in Credential::ALL {
+                let mode_changed = matches!(
+                    which,
+                    Credential::FileHostBasic | Credential::FileHostBearer
+                ) && now.filehost.mode != was.filehost.mode;
+                if !mode_changed && same_secret_destination(now, was, &which.key(shown)) {
+                    continue;
                 }
+                dropped |= !self
+                    .settings
+                    .credential_field(which)
+                    .read(cx)
+                    .text()
+                    .is_empty();
+                let (saved, _) = self.settings.credential_state(which);
+                self.settings.set_saved(which, saved, &self.i18n, cx);
             }
         }
         if dropped {
@@ -6864,6 +6872,7 @@ mod host_change_tests {
                 field.update(cx, |field, cx| field.set_text(text, cx))
             };
             typed(&form.settings.server_password, "typed", cx);
+            typed(&form.settings.filehost_basic, "upload", cx);
             typed(&form.settings.nickname, "half-typ", cx);
         });
         let mut theirs = settings;
@@ -6877,7 +6886,21 @@ mod host_change_tests {
             assert_eq!(text(&form.settings.nickname), "half-typ");
             assert_eq!(text(&form.settings.display_name), "Theirs");
             assert_eq!(text(&form.settings.link_color), "#123456");
+            assert_eq!(text(&form.settings.filehost_basic), "upload");
             assert_eq!(form.feedback, None);
+        });
+
+        // Changing only the upload endpoint leaves the IRC draft intact.
+        theirs.profile_mut(&id).unwrap().filehost.url = "https://files.example/".into();
+        crate::settings_file::save(&theirs).unwrap();
+        form.update(cx, |form, cx| form.reload_changed_settings(cx));
+        form.read_with(cx, |form, cx| {
+            assert_eq!(form.settings.server_password.read(cx).text(), "typed");
+            assert_eq!(form.settings.filehost_basic.read(cx).text(), "");
+            assert_eq!(
+                form.feedback,
+                Some(form.i18n.text(Key::CredentialInputDropped))
+            );
         });
     }
 
@@ -6918,6 +6941,13 @@ mod host_change_tests {
         crate::settings_file::save(&theirs).unwrap();
 
         form.update(cx, |form, cx| {
+            form.settings.drafts.insert(
+                gone.clone(),
+                super::Draft {
+                    server: "discard".into(),
+                    ..Default::default()
+                },
+            );
             form.settings.values.confirm_quit = true;
             form.autosave_now(None, cx);
         });
@@ -6928,6 +6958,7 @@ mod host_change_tests {
         assert!(store.contains(&key).unwrap());
         form.read_with(cx, |form, cx| {
             // The server on screen is gone, so another one is shown.
+            assert!(!form.settings.drafts.contains_key(&gone));
             assert_eq!(form.settings.values.selected_server, added);
             let host = form.settings.custom_host.read(cx).text();
             assert_eq!(host, "irc.added.example");

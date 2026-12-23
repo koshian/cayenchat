@@ -3759,8 +3759,10 @@ are not value by value:
 - Notes of stored secrets and the FILEHOST approval are always the file's.
 
 Fields still showing the old value show the merged one; text being typed stays.
-Passwords typed for a server that was moved elsewhere are dropped with a
-notice; a port or an account typed for its old host is replaced too. `saved` then
+The form discards drafts for removed servers. It clears typed secrets whose
+destination changed and shows a notice. Moving only the manual FILEHOST
+endpoint leaves IRC passwords intact. A port or an account typed for the old
+host is replaced when the host changes. `saved` then
 is the file, and the chat window is given the difference. A file that cannot be
 read fails the save and is not replaced.
 

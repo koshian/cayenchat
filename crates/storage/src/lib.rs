@@ -1726,14 +1726,6 @@ impl ServerProfile {
             && self.sasl_username == other.sasl_username
     }
 
-    /// Whether secrets, the manual FILEHOST ones too, go to the same place as
-    /// with `other`. See [`Self::take_destination`].
-    pub fn sends_secrets_like(&self, other: &Self) -> bool {
-        let mut same = self.clone();
-        same.take_destination(other);
-        same == *self
-    }
-
     /// Takes over everything that decides where secrets are sent and with
     /// which account: the settings of [`Self::same_destination`] and the
     /// manual FILEHOST ones.
