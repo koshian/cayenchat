@@ -8,7 +8,7 @@ use cayenchat_model::names::NameRule;
 use cayenchat_storage::{
     CredentialError, CredentialStore, Secret, SecretKey, ServerProfile, Settings,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// JOINs tracked per server, so a long auto-join list does not grow it
 /// without bound.
@@ -38,19 +38,32 @@ impl StoreChange {
         L: Fn() -> Result<Option<Settings>, String>,
     {
         let key = SecretKey::channel_key(profile, channel);
-        let unchanged = || {
-            let Ok(Some(saved)) = load() else {
-                return false;
-            };
-            saved
-                .profile(profile)
-                .is_some_and(|now| matches_profile(now, joined))
-        };
+        let unchanged = || still_names(&load, profile, joined);
         match self {
             Self::Save(typed) => store.set_if(&key, &typed, unchanged),
             Self::Forget => store.delete_if(&key, unchanged),
         }
     }
+}
+
+/// Whether the saved settings (`load`) still send `profile`'s secrets to where
+/// `connected` goes. A missing or unreadable file does not.
+pub fn still_names<L>(load: L, profile: &str, connected: &ConnectionConfig) -> bool
+where
+    L: Fn() -> Result<Option<Settings>, String>,
+{
+    let Ok(Some(settings)) = load() else {
+        return false;
+    };
+    let Some(mut saved) = settings.profile(profile).cloned() else {
+        return false;
+    };
+    // Without TLS there is no certificate to check, and a saved file always
+    // holds the default.
+    if !connected.use_tls {
+        saved.verify_tls_certificates = connected.verify_tls_certificates;
+    }
+    matches_profile(&saved, connected)
 }
 
 /// The store executes writes in queue order, but the host may receive their
@@ -99,8 +112,13 @@ impl KeyNoteOrders {
     }
 }
 
-/// Reconcile a profile's saved marks after a read. Only channel names and
-/// presence travel back from the credential worker, never copies of keys.
+/// The first read of a file without saved marks, which writes them down.
+/// Only channel names and presence travel back from the credential worker,
+/// never copies of keys.
+///
+/// A later read never removes a mark, even when it finds no key: the removal
+/// would be written later and could undo the same mark saved again by another
+/// client (#1905). Only deleting a key removes its mark.
 pub struct KeyScan {
     profile: String,
     generation: u64,
@@ -115,17 +133,21 @@ enum Presence {
 }
 
 impl KeyScan {
+    /// `None` when the marks exist already.
     pub fn new(
         session: &Session,
         profile: &ServerProfile,
         read: &[String],
         found: &BTreeMap<String, String>,
-    ) -> Self {
+    ) -> Option<Self> {
+        if !profile.channel_key_scan_pending() {
+            return None;
+        }
+        let found: HashSet<String> = found.keys().map(|key| key.to_ascii_lowercase()).collect();
         let channels = read
             .iter()
-            .filter(|name| profile.channel_key_noted(name))
             .map(|name| {
-                let state = if found.keys().any(|key| key.eq_ignore_ascii_case(name)) {
+                let state = if found.contains(&name.to_ascii_lowercase()) {
                     Presence::Known(true)
                 } else if session.key_read_failed.contains(&name.to_ascii_lowercase()) {
                     Presence::Unknown
@@ -135,12 +157,12 @@ impl KeyScan {
                 (name.clone(), state)
             })
             .collect();
-        Self {
+        Some(Self {
             profile: profile.id.clone(),
             generation: session.lifecycle.generation(),
             revision: session.channel_key_revision,
             channels,
-        }
+        })
     }
 
     pub fn needs_read(&self) -> bool {
@@ -166,6 +188,7 @@ impl KeyScan {
     /// must not hide unverified keys on subsequent connections.
     pub fn finish(self, session: &mut Session, profile: &mut ServerProfile) -> bool {
         if profile.id != self.profile
+            || !profile.channel_key_scan_pending()
             || !session.key_refresh_current(&self.profile, self.generation, self.revision)
             || self.needs_read()
         {
@@ -178,35 +201,16 @@ impl KeyScan {
                 complete = false;
             }
         }
-        let scanning = profile.channel_key_scan_pending();
-        let mut early = Vec::new();
-        if scanning {
-            if !complete {
-                return false;
-            }
-            profile.keyed_channels = Some(Vec::new());
-            early = std::mem::take(&mut profile.early_keyed_channels);
+        if !complete {
+            return false;
         }
-        let mut changed = scanning;
-        for (name, state) in &self.channels {
-            if let Presence::Known(saved) = *state
-                && (scanning || profile.channel_key_noted(name))
-            {
-                changed |= profile.note_channel_key(name, saved);
-            }
-        }
-        // A key saved during the scan that this scan did not look up keeps
-        // its note.
-        for channel in early {
-            if !self
-                .channels
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(&channel))
-            {
-                profile.note_channel_key(&channel, true);
-            }
-        }
-        changed
+        profile.finish_channel_key_scan(
+            self.channels
+                .into_iter()
+                .filter(|(_, state)| matches!(state, Presence::Known(true)))
+                .map(|(name, _)| name),
+        );
+        true
     }
 }
 
@@ -353,22 +357,25 @@ mod tests {
         let store = CredentialStore::with_backend(std::sync::Arc::new(MemoryBackend::unavailable(
             CredentialBackendKind::System,
         )));
-        let late = scan(&session, &profile).check(&store);
+        let late = scan(&session, &profile).unwrap().check(&store);
         session.lifecycle.connecting();
         assert!(!late.finish(&mut session, &mut profile));
         assert!(session.key_read_failed.is_empty());
         assert!(
             !scan(&session, &profile)
+                .unwrap()
                 .check(&store)
                 .finish(&mut session, &mut profile)
         );
-        assert!(!scan(&session, &profile).needs_read());
+        assert!(!scan(&session, &profile).unwrap().needs_read());
         assert!(profile.channel_key_scan_pending());
         session.key_read_failed.clear();
         let found = BTreeMap::from([("#ROOM".into(), "test".into())]);
-        let known = KeyScan::new(&session, &profile, &read, &found);
+        let known = KeyScan::new(&session, &profile, &read, &found).unwrap();
         assert!(known.finish(&mut session, &mut profile));
         assert_eq!(profile.keyed_channels, Some(read.to_vec()));
+        // Once the marks exist, a read has nothing to change (#1905).
+        assert!(scan(&session, &profile).is_none());
     }
 
     #[test]
