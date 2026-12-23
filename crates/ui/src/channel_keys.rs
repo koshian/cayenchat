@@ -621,7 +621,8 @@ impl ChatWindow {
             && let Some(profile) = self.saved.profile_mut(&session.profile_id)
             && scan.finish(session, profile)
         {
-            self.pending_notes.insert(profile.id.clone());
+            self.pending_notes
+                .insert(profile.id.clone(), profile.host.clone());
         }
     }
 
@@ -636,16 +637,24 @@ impl ChatWindow {
         if let Some(profile) = self.saved.profile_mut(profile_id)
             && change(profile)
         {
-            self.pending_notes.insert(profile_id.to_owned());
+            self.pending_notes
+                .insert(profile_id.to_owned(), profile.host.clone());
         }
     }
 
     /// Puts the corrected notes into `settings`, about to be written by a
     /// save that started from the file or the settings form. Nothing is
     /// pending afterwards (`notes_written`).
+    ///
+    /// Notes made for another host (D090) are left out: another client may
+    /// have moved the profile since, and what the file says then is about the
+    /// new server's secrets (#1886).
     pub(crate) fn overlay_pending_notes(&self, settings: &mut cayenchat_storage::Settings) {
-        for id in &self.pending_notes {
-            if let (Some(ours), Some(theirs)) = (self.saved.profile(id), settings.profile_mut(id)) {
+        for (id, host) in &self.pending_notes {
+            if let (Some(ours), Some(theirs)) = (self.saved.profile(id), settings.profile_mut(id))
+                && !ours.host_differs(host)
+                && !theirs.host_differs(host)
+            {
                 theirs.server_saved = ours.server_saved;
                 theirs.sasl_saved = ours.sasl_saved;
                 theirs.sasl_key_saved = ours.sasl_key_saved;
