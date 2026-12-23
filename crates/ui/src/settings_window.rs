@@ -7067,7 +7067,11 @@ mod host_change_tests {
         for key in sent_as_is(&id) {
             assert_eq!(saved_for(&store, &key), "irc.old.example");
         }
-        assert_eq!(host_on_file(&id), "irc.other.example");
+        assert_eq!(crate::settings_file::load().unwrap().unwrap(), theirs);
+        form.read_with(cx, |form, _| {
+            let refused = form.i18n.text(Key::CredentialDestinationChanged);
+            assert!(form.feedback.as_ref().unwrap().contains(&refused));
+        });
     }
 
     #[gpui::test]

@@ -4751,7 +4751,9 @@ value.
   `connection::delete_secret_for`: the same destination check against the
   window's saved copy, under the same lock (`CredentialStore::delete_if`). A
   refusal keeps the entry and the saved note. A destination only shown, not yet
-  saved, does not refuse a delete: the entry belongs to the saved one.
+  saved, does not refuse a delete: the entry belongs to the saved one. A host
+  change deletes nothing (above), so a server another client moved while its
+  dialog was open (#1888) keeps its entries.
 - **Saves from a stale settings window (#1901).** The window writes the whole
   file, so before a save or a reload it takes over, per server, the destination settings
   the file holds (`ServerProfile::follow_destination`: those of
