@@ -123,16 +123,7 @@ impl SettingsWindow {
                     else {
                         return;
                     };
-                    let Ok(window) = this.read_with(cx, |this, _| this.window) else {
-                        return;
-                    };
-                    let this = this.clone();
-                    cx.defer(move |cx| {
-                        let _ = window.update(cx, |_, window, cx| {
-                            let _ = this
-                                .update(cx, |this, cx| this.select_language(language, window, cx));
-                        });
-                    });
+                    let _ = this.update(cx, |this, cx| this.select_language(language, cx));
                 },
             ),
         )

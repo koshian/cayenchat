@@ -955,6 +955,17 @@ impl SettingsForm {
             .find_map(|(field_id, field)| (*field_id == id).then_some(field))
     }
 
+    /// The declared text fields with what they show of `settings`.
+    pub(crate) fn item_texts(
+        &self,
+        settings: &Settings,
+    ) -> impl Iterator<Item = (&Entity<TextInput>, String)> {
+        text_items().filter_map(|item| match &item.control {
+            Control::Text { show, .. } => Some((self.item_field(item.id)?, show(settings))),
+            _ => None,
+        })
+    }
+
     /// Parses every declared text field into `settings`.
     pub(crate) fn read_item_fields(&self, settings: &mut Settings, cx: &App) -> Result<(), String> {
         for item in text_items() {

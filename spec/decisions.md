@@ -1015,9 +1015,12 @@ writes all of it, so a second process (an installed build beside a Test Build
 without `isolated`, or a hand edit) could be overwritten with the copy's older
 values. Only the window in front takes edits, so: when the window loses
 activation it saves what is pending, and when it is activated again it reads
-the file and, if that differs from what this window last saved, rebuilds the
-form from it (the shown tab and server stay; nothing is read while a save is
-pending or failing, so unsaved edits are not dropped). Passwords are deleted
+the file and, if that differs from what this window last saved, merges it into
+the form, as every save does first (`spec/architecture.md`, "Settings window
+saves"): only what was edited here is written over the file, and unsaved edits
+and typed passwords stay (#1901, #1910, #1915, #1918). The merge covers all
+settings at once; taking over single fields one by one left every field not
+listed open to the same loss. Passwords are deleted
 only for servers this window itself removed, i.e. missing from what it last
 saved, never for servers that only the file has. What was read back is also
 applied to the chat window (theme, language, shortcuts, servers, image host,
@@ -3947,7 +3950,7 @@ there is no network, bouncer or connection behind it.
   never sends JOIN or PART. An open settings window has no special call: like
   the other values the chat window writes, it takes the file's channel
   encodings and auto-join list over when it opens the dialog, saves or
-  reloads (`follow_channel_values`), whole and per profile. It keeps a
+  reloads (`storage::merge`), whole and per profile. It keeps a
   change of its own that is not saved yet; then that value wins as a whole,
   so a channel menu save made meanwhile to the same list or encodings is
   overwritten (accepted limitation). The settings window's own dialog saves
@@ -4114,7 +4117,7 @@ the start of the session.
   change) holds the switch, set by View → "Write Connection Diagnostics to
   Server Log" through `save_view_setting` and read at start. It is not
   `Experimental::debug_logging`, which writes the toolkit's stderr to a file.
-  The settings window follows the file's value (`follow_file_flag`) so that
+  The settings window follows the file's value (`storage::merge`) so that
   its save does not undo the menu's choice.
 - **Accepted.** Stage notes are always kept, also with the switch off, so the
   cause of a lost connection stays in the log. Only the per-line wire lines

@@ -5304,7 +5304,7 @@ impl ChatWindow {
         self.apply_always_on_top(enabled, window, cx);
         if let Some(handle) = self.settings_window {
             cx.defer(move |cx| {
-                let _ = handle.update(cx, |settings, _, cx| settings.follow_saved_file(cx));
+                let _ = handle.update(cx, |settings, _, cx| settings.reload_changed_settings(cx));
             });
         }
     }

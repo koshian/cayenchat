@@ -3743,6 +3743,27 @@ file, after keeping a backup. The window's `saved` copy takes over only the
 edit itself or goes through `apply_settings_change`; replacing it with the
 file's contents would mark another client's change as applied when it is not.
 
+**Settings window saves.** The window holds a whole form, so before each save,
+and when it is activated, it merges the file into the form
+(`SettingsWindow::follow_file`, `storage::merge`). The merge compares three
+copies: `saved` (what the file held when this window last read or wrote it),
+the form and the file. What was changed in the form wins and everything else is
+the file's, for every setting, so a new setting needs no code here. Rules that
+are not value by value:
+
+- A server is matched by ID and is gone when either side removed it. The order
+  is the file's unless a server was moved in the form.
+- A destination (`ServerProfile::take_destination`) is not mixed from two
+  hosts: the side that changed the host gives all of it, the form when both
+  did (D090).
+- Notes of stored secrets and the FILEHOST approval are always the file's.
+
+Fields still showing the old value show the merged one; text being typed stays.
+Passwords typed for a server that was moved elsewhere are dropped with a
+notice; a port or an account typed for its old host is replaced too. `saved` then
+is the file, and the chat window is given the difference. A file that cannot be
+read fails the save and is not replaced.
+
 **Concurrent writers of the credential notes (CRED-3, CRED-4).** The backend
 choice is changed only by `settings_file::set_credential_backend`, a short
 read-modify-write that sets that one field and, on the store thread, flushes
