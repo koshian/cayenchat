@@ -1980,7 +1980,10 @@ D021 that stored typed passwords with Save of the server.
   configuration's validation). The account is no secret: the corrected name
   is written to the profile's `sasl_username` and to the session's
   configuration at once when the dialog is answered, and an open settings
-  window takes it over unless it edited the field itself.
+  window takes it over unless it edited the field itself. Only the account is
+  changed, in the file as read at that moment, so another client's saves are
+  kept (#1880). The file is left alone if the account there, or where the
+  connection being made sends it, differs from this window's copy.
 
 ## D070 — Showing settings never reads the credential store; the upload token has a note (#642)
 
@@ -4690,12 +4693,27 @@ otherwise be sent the old host's passwords.
   window's saved copy, under the same lock (`CredentialStore::delete_if`). A
   refusal keeps the entry and the saved note. A destination only shown, not yet
   saved, does not refuse a delete: the entry belongs to the saved one.
+- **Saved notes after a delete (#1889).** When the settings window hears that
+  a password or SASL key was deleted and the file's profile no longer sends it
+  where it did when Delete was asked for
+  (`runtime::connection::same_secret_destination`), no saved note is changed: it may
+  stand for the new destination's secret, saved since. The profile compared is
+  the one the note is written to, from a single read of the file. A server or
+  SASL note left for an entry that is gone is corrected by the next
+  connection's read; a manual FILEHOST note is not.
 - **Channel keys after a JOIN (#1878).** Saving a typed key, or forgetting a
   stale one, after our JOIN (`channel_keys::StoreChange::apply`) is done only
   while the file's profile still matches the connection that was joined
-  (`connection::matches_profile`), under the same lock and, for a save, checked
+  (`channel_keys::still_names`), under the same lock and, for a save, checked
   again afterwards. The connection is compared, not the window's copy of the
   profile: the session keeps its old server after the profile moved.
+- **Manual JOIN on an open connection (#1873).** Another client can move the
+  profile and save the new server's channel keys under the same names. The
+  desktop asks `channel_keys::still_names` before and after reading the keys,
+  and sends none unless both answers are yes; a file that is missing or
+  unreadable counts as changed. The JOIN itself is sent without a key. A change
+  made and undone within one read is not noticed, nor is a value the credential
+  backend cached earlier.
 - **Accepted limitation.** If some of the entries were deleted before another
   one failed, the notes are not changed; the entries that are gone are
   reported missing at the next connection, as after any outside change.
