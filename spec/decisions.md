@@ -1969,7 +1969,10 @@ D021 that stored typed passwords with Save of the server.
   sent, so the user is not asked again for what was already typed. This
   holds also when it is noted as saved: it can be a correction typed without
   saving, and the stored value the wrong one it replaced (#1868). The store
-  is read for it only if none was sent. `ServerSession::sent_secrets` holds
+  is read for it only if none was sent. It is handed on only if the refused
+  connection's destination (`connected_to`) allows the next one: with a
+  protection switched off meanwhile it is dropped, then read from the store
+  under the destination check or asked for (#1870). `ServerSession::sent_secrets` holds
   the server and SASL passwords a connection sends, from its start until it
   registers or ends. A refusal hands them to the dialog's configuration;
   every other end drops them: registration, a disconnect or refusal that is
@@ -2681,6 +2684,9 @@ menus and prompts) and, at connection start, by the auto-join list; `/join
   `keyed_channels` and empties the list. A manual JOIN (`/join`, the menus) reads
   the store only for a channel the note lists (or while the first scan is
   pending); any other channel is sent without a key, and a 475 asks for it. The
+  keys of one JOIN of several channels are read together
+  (`get_many_for`), so a vault is opened again once at most and not after it
+  refuses (#1870). The
   rule for every secret (D010, and #638 for the passwords) is: the store is
   touched only when the settings file notes a saved secret, or the user acts on
   it (saving or deleting).

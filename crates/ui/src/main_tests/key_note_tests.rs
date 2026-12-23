@@ -644,3 +644,71 @@ fn an_older_first_scan_keeps_the_note_another_client_saved(cx: &mut TestAppConte
         assert_eq!(noted_on_file(chat), Some(vec!["#demo".to_owned()]));
     });
 }
+
+// #1870: joining several channels opens the vault once more for keys saved
+// for another server, and not again after it refuses.
+#[test]
+fn a_join_of_several_channels_reads_the_vault_together() {
+    use cayenchat_storage::credentials::{CredentialError, EntryStore, VaultBackend};
+    use std::sync::atomic::AtomicBool;
+    #[derive(Default)]
+    struct Entries {
+        values: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+        reads: AtomicUsize,
+        // Every read but the next one fails.
+        refuse_after_one: AtomicBool,
+    }
+    impl EntryStore for Entries {
+        fn read(&self, name: &str) -> Result<Option<String>, CredentialError> {
+            let earlier = self.reads.fetch_add(1, Ordering::SeqCst);
+            if earlier > 0 && self.refuse_after_one.load(Ordering::SeqCst) {
+                return Err(CredentialError::Access("denied".into()));
+            }
+            Ok(self.values.lock().unwrap().get(name).cloned())
+        }
+        fn write(&self, name: &str, value: &str) -> Result<(), CredentialError> {
+            self.values
+                .lock()
+                .unwrap()
+                .insert(name.into(), value.into());
+            Ok(())
+        }
+        fn remove(&self, name: &str) -> Result<(), CredentialError> {
+            self.values.lock().unwrap().remove(name);
+            Ok(())
+        }
+    }
+
+    let entries = Arc::new(Entries::default());
+    let open = || CredentialStore::with_backend(Arc::new(VaultBackend::new(entries.clone())));
+    let mut settings = settings("#a,#b,#c,#d", Some(&["#a", "#b", "#c", "#d"]));
+    let profile = settings.selected_profile_mut().unwrap();
+    profile.use_tls = true;
+    profile.verify_tls_certificates = true;
+    let id = &settings.selected_profile().unwrap().id;
+    let saved_for = settings.selected_profile().unwrap().destination();
+    let channels = ["#a", "#b", "#c", "#d"];
+    for channel in channels {
+        save_key(&open(), &settings, channel, "secret");
+    }
+    let mut unverified = saved_for.clone();
+    unverified.verified = false;
+    for (connected, refuse, found) in [
+        (&saved_for, false, 4),
+        (&unverified, false, 0),
+        (&unverified, true, 0),
+    ] {
+        let store = open();
+        entries.reads.store(0, Ordering::SeqCst);
+        entries.refuse_after_one.store(refuse, Ordering::SeqCst);
+        let joins = channels.map(|channel| (channel.to_owned(), true)).to_vec();
+        let keyed = crate::channel_keys::join_keys(&store, id, Some(connected), joins);
+        assert_eq!(keyed.iter().filter(|(_, key)| key.is_some()).count(), found);
+        assert_eq!(
+            keyed.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(),
+            channels
+        );
+        let reads = if found == 4 { 1 } else { 2 };
+        assert_eq!(entries.reads.load(Ordering::SeqCst), reads, "{refuse}");
+    }
+}

@@ -117,16 +117,28 @@ pub(crate) fn join_keys(
     connected: Option<&Destination>,
     channels: Vec<(String, bool)>,
 ) -> Vec<(String, Option<Secret>)> {
+    // Read together: the store is opened again at most once for keys saved
+    // for another server, and is not asked on after it refuses.
+    let entries: Vec<_> = connected
+        .into_iter()
+        .flat_map(|destination| {
+            channels
+                .iter()
+                .filter(|(_, noted)| *noted)
+                .map(|(channel, _)| {
+                    let key = SecretKey::channel_key(profile, channel);
+                    (key, destination.clone())
+                })
+        })
+        .collect();
+    let mut read = store.get_many_for(&entries).into_iter();
     channels
         .into_iter()
         .map(|(channel, noted)| {
-            let saved = connected
-                .filter(|_| noted)
-                .and_then(|destination| {
-                    store
-                        .get_for(&SecretKey::channel_key(profile, &channel), destination)
-                        .ok()
-                })
+            let saved = noted
+                .then(|| read.next())
+                .flatten()
+                .and_then(Result::ok)
                 .and_then(Stored::found)
                 .filter(|key| valid_channel_key(key.expose()));
             (channel, saved)
