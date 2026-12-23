@@ -1724,7 +1724,7 @@ impl ChatWindow {
         let settings = self.edit_saved_profile(profile_id, |settings| {
             merge_into_settings(settings, &job, utf8_only, &self.i18n)
         })?;
-        self.follow_channel_edit(settings, window, cx);
+        self.apply_settings_change(settings, window, cx);
         Ok(())
     }
 
@@ -1751,7 +1751,7 @@ impl ChatWindow {
             Ok(())
         })?;
         if removed {
-            self.follow_channel_edit(settings, window, cx);
+            self.apply_settings_change(settings, window, cx);
         }
         Ok(())
     }
@@ -1774,17 +1774,6 @@ impl ChatWindow {
             edit(settings)
         })
         .map(|(settings, ())| settings)
-    }
-
-    /// Applies a saved channel edit as the settings window's save does. An
-    /// open settings window takes the file's values over itself.
-    fn follow_channel_edit(
-        &mut self,
-        settings: Settings,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.apply_settings_change(settings, window, cx);
     }
 }
 

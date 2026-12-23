@@ -2697,9 +2697,13 @@ impl SettingsWindow {
 impl ChatWindow {
     /// Applies what differs between this window's `saved` and `saved` to it:
     /// shortcuts, appearance, language, layout, servers and the rest. The
-    /// settings window's saves and the import of a settings file both end
-    /// here. What to apply is decided against what this window has, never
-    /// against another window's copy, which may not hold what it was given.
+    /// settings window's saves, the import of a settings file and this
+    /// window's own writes (a channel edit, the server order) all end here.
+    /// What to apply is decided against what this window has, never against
+    /// another window's copy, which may not hold what it was given. A file
+    /// written here may hold what another program saved: taking it into
+    /// `saved` without applying it would hide the difference from later
+    /// changes (#1943).
     pub(crate) fn apply_settings_change(
         &mut self,
         saved: Settings,
