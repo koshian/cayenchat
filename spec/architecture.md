@@ -67,8 +67,9 @@ the application across languages and UI toolkits. These are separate goals.
 | Keyboard input, editing, focus, layout, rendering, safe output and integration with the event loop | Each UI using its own toolkit |
 
 Ruby loads the Rust shared library in process with `ffi`. It issues
-operations for its view and reads initial values and ordered changes through
-the [common stream](chat-stream.md). Selection and unread marks belong to
+operations for its view and reads the host's chat data after each batch.
+Remote clients use the [common stream](chat-stream.md) to update a local
+copy of the same model. Selection and unread marks belong to
 the requesting view. The binding exposes these separately from shared
 conversation data. It must not serialize all of `AppState` on each change
 or introduce a Ruby-specific chat model. The client runs without HTTP,
@@ -194,14 +195,19 @@ highlight IRC messages use `runtime::mentions::find_mentions` with their
 notification rules for both live and historical lines.
 `runtime::connection::rebuild_config` checks the current profile before
 reusing credentials. `Session::confirm_key_join` decides when to save or
-forget a channel key. Hosts perform the store operation and call
-`Session::finish_key_write` to check whether the connection may still
-use that result. Across reconnects, `channel_keys::KeyNoteOrders` tracks
+forget a channel key. Hosts perform the store operation with
+`channel_keys::StoreChange::apply`, which refuses once the saved profile no
+longer names the joined server (D090), and call `Session::finish_key_write`
+to check whether the connection may still use that result. Across reconnects, `channel_keys::KeyNoteOrders` tracks
 the newest successful write per profile and channel in store queue order.
-`KeyScan` reconciles saved marks using channel names and presence alone.
+`KeyScan` writes down the saved marks of a file without them, using channel
+names and presence alone.
 On the credential worker, `connection::PasswordSave::job` writes the selected
 passwords. Record each success on its original profile as a password even
-if the SASL mechanism now uses a key. A host
+if the SASL mechanism now uses a key. Passwords and SASL keys typed for a
+registered server are written only through `connection::set_secret_for`,
+which checks that the saved settings still name the same destination (D090).
+A host
 passes every resulting `app::Effect` to `logs::ConversationLogs::persist`, which
 alone decides what is written, held for the server's confirmation or dropped,
 and then acts on the effects that concern its frontend. An ended connection is
@@ -237,9 +243,12 @@ enter it for client calls. Call `Client::drain` on the GUI thread once at
 startup and whenever its `Waker` posts a window event. The inbox registers
 the waker when empty. At the 16-message limit the client schedules another
 turn so a burst cannot strand work or starve input. A terminal can instead
-use `poll` to wait for a bounded batch. `ChatStateSync` consumes the shared stream
-for the conversation list and selected detail, replacing the subscription
-when selection changes or the stream falls behind. Unread and attention
+use `poll` to wait for a bounded batch. `Client::chat()` borrows the host's
+`ChatState` until the next mutable call. It exposes retained details for
+all conversations without a local subscription. The C example exposes
+only the latest 100 lines of the selection, including during live updates.
+Its string buffer is valid until the next call on that handle or close.
+Unread and attention
 flags come from the view. The desktop and interactive host provide the
 same notification rules to `runtime::events::MessageContext`. The daemon
 opts out. The C ABI is a Cargo example, so the daemon needs no Ruby.
@@ -254,9 +263,9 @@ the startup profiles only, on the calling thread. The store is keyed by
 profile ID alone and shares no transaction with the settings file, so a
 later read could send what another program saved for a new destination
 to the old one. Other profiles therefore never use saved credentials.
-Changes to either need a new client. `open` reads the settings before and
-after taking the copy, and a startup profile moved meanwhile does not connect
-(D090).
+Changes to either need a new client. A change while `open` is reading can
+still be mismatched, as in the daemon's startup; closing that needs
+credentials bound to their destination.
 
 After `open`, `connect` and each batch, check `password_request(network)`
 for each network. Pass the original request to `answer_passwords` with
@@ -302,12 +311,8 @@ join dialog, sends it with `send::join_command`.
 a window or a person. One task owns `AppState` and takes, one at a time, the
 bounded event batches of the IRC workers, lifecycle timers and WebUI requests.
 It connects the profiles marked to connect on startup with the desktop's
-settings and credential store, which it only reads, at startup; the
-passwords stay in the connection configuration it reconnects with. It reads
-the settings before and after a server's secrets, and nothing is sent to a
-server they do not name both times (D090). `Client::open` and `host::run` take
-that reader (`SavedSettings`) from their caller, who knows where the settings
-came from. What needs a
+settings and credential store, which it only reads, once, at startup; the
+passwords stay in the connection configuration it reconnects with. What needs a
 person is reported on standard error and not done: a missing SASL secret or a
 refusal is not retried, and a taken nickname gets a suffix instead of a dialog.
 It persists the log effects through `logs::ConversationLogs`, finds no mentions,
@@ -1480,9 +1485,12 @@ when synchronizing the list and when resolving a visible row. It synchronizes
 before drawing, search jumps, revealing a message and scrolling to the end.
 The list keys need no rescan while the selection, revision, status row and
 Reiwa grouping rule match the previous sync and the list still exists.
-The log also observes the window for host settings and menu changes.
-At the start of a draw, `ChannelDraw` takes the display settings, status label, localizer,
-search highlights and avatar preferences from the window. The search bar
+The channel log compares `ChannelData` on state notifications. The desktop
+binding compares only `ChannelOptions` on window notifications (auto phrase,
+open menu and wallpaper). Its callback supplies `ChannelDraw` once per draw,
+including the display settings, status label, localizer, search highlights
+and avatar preferences. Neither the log nor its rows require a window
+controller. The search bar
 shares its compiled query and reveal target. Each virtual row computes only
 its own matches. The channel log owns the bounded `ReceivedTranslations`
 and reads results by conversation and sequence. The window coordinates
@@ -1531,17 +1539,21 @@ over the window's own elements) shows in none. A log redraws when what it
 compares with its last draw differs, and each value is of what that log shows
 alone. The channel tree is its own `ChannelTree` entity (#1508): it owns the
 virtual list, row projection, reveal position, drag feedback and group-name
-input. It also observes the window for server folding, labels, joined spelling
-and appearance. A deferred comparison coalesces both notifications. The tree
+input. It observes app state and the theme. The desktop binding in
+`ChatWindow::new_channel_tree` observes the window and supplies server
+labels, status tips, folding, joined spelling and fonts. A synchronous
+callback carries each action with the current GPUI window so focus changes
+stay in the input event. A deferred comparison coalesces notifications. The tree
 uses the same projection for drawing and keyboard navigation, with selection,
 unread and highlight marks taken from its own `ViewId`, including on folded
 headings. Shared `panes::tree` still owns row order, keys, list synchronization
 and drawing the common rows. Selection, folding, moving and
 group changes go through the chat window's existing command or saved-layout
-paths. The channel log (`ChannelData`): the selection, the selected
+paths. The channel log tracks the selection, the selected
 conversation's revision (or the newest line of the selected server's log), the
-own nickname, connection status and name rule of its network,
-automatic phrase breaks, the open log menu and the wallpaper picture. The
+own nickname, connection status and name rule of its network in `ChannelData`.
+`ChannelOptions` tracks automatic phrase breaks, the open log menu and
+the wallpaper picture. The
 combined log compares `CombinedSource` for its own `ViewId`. It excludes the
 selected conversation, counts remaining nonempty conversations, and checks
 their maximum revision and the length and latest sequence of the system log.
@@ -2337,6 +2349,10 @@ registers a draft writes its checked "save password" boxes (`store_marked_passwo
 or Connect deletes the secrets of removed servers. Saving adds,
 renames or removes networks: a removed server is
 disconnected and its conversations, drafts and scroll state are dropped.
+Server removal and starting a fresh session both clear that network's
+nickname, credential, member, part, channel removal, disconnect, paste
+and translation prompts. More than one can be open. Other networks retain
+their prompts. Channel key requests have separate retry handling.
 Connecting a server replaces only that server's conversations with its
 configured channels; the other servers keep their logs. All servers marked
 Connect when the app starts connect at launch. Servers not used in this run
@@ -3304,11 +3320,18 @@ app::AppState::push_older_history_line / finish_older_history / older_history_fa
 LogList::sync keeps the top row (sequence + pixel offset) in place
 ```
 
-Trigger: the channel log's GPUI scroll handler (a user's wheel or trackpad
+On desktop the channel log's GPUI scroll handler (a user's wheel or trackpad
 scroll, never a redraw, a timer or merely opening the channel) reports the
 first visible row. Once GPUI releases the list, the log checks the distance
-from the top and requests an older page for that conversation. The host
-ignores a request if the user has switched away.
+from the top and requests an older page for that conversation. Desktop
+ignores a request if the user has switched away. An embedded Rust UI
+calls `Client::request_older_history(id)` for the conversation it displays.
+Both use `runtime::host::older_history` to resolve the channel, enqueue a
+request and report a failed enqueue to app state. The client returns
+`Ok(true)` when queued, `Ok(false)` when unavailable and `Failure::Send`
+if the queue rejected the request. Drain updates and read `chat().lines(id)`
+for the result. The Ruby example still presents only the latest 100 lines.
+
 `AppState::request_older_history`
 decides whether a page may be asked for: the network can page
 (`Event::HistoryAvailable(true)`: registered with `draft/chathistory`), the
@@ -3690,10 +3713,22 @@ password on macOS (#643). Saving settings, or connecting a server that has no
 noted channel key, therefore never reads it. For channel keys the note is
 `ServerProfile::keyed_channels`: connecting and the refresh after an auto-join
 change read only the noted channels, the refresh runs only when a noted channel
-was added to the list, and the note is corrected from what the store returned
-(D052). A key saved while the first scan is pending is noted in
-`early_keyed_channels`; finishing the scan moves every such note it did not
-look up into `keyed_channels` (#1864).
+was added to the list, and a read that finds no key leaves the note (D052,
+#1905). A key saved while the first scan is pending is noted in
+`early_keyed_channels`; finishing the scan moves those notes into
+`keyed_channels` (#1864).
+
+**Settings write lock (#1907).** Every write of the settings file holds
+`settings.lock` beside it (`storage::lock_writes`, through
+`settings_file::writing`), across programs as well as threads. A settings
+window save holds it from the values it takes over from the file to the write
+of the whole form, so another client's save lands before that read or after
+that write, never between them. It is waited for at most two seconds, since
+the window saves on the UI thread; a save that cannot take it fails like any
+other write. It is held only across small file operations, never across a
+store copy, a prompt or an await. Not covered: the other read-then-save paths
+(chat window, dialogs, notes) lock only their write, and a hand edit or an
+older version takes no lock.
 
 **Concurrent writers of the credential notes (CRED-3, CRED-4).** The backend
 choice is changed only by `settings_file::set_credential_backend`, a short
@@ -3714,7 +3749,9 @@ and confirmed is noted in `keyed_channels` even when its connection has gone
 Results of one channel are ordered by the order the writes were queued, not by
 the order the callbacks arrive, so an older success cannot undo a newer one; a
 failed write changes no note. A note the file refuses stays pending
-(`pending_notes`) for the next save.
+(`pending_notes`) for the next save. A pending note is written only onto a
+profile that still names the host it was made for (`host_differs`, D090), so
+one that another client moved keeps its own notes (#1886).
 
 A job that lists keys from the notes (the move of the secrets, #1001) is queued
 only when no credential job is outstanding (`secrets::idle`), so a channel key
@@ -4279,8 +4316,14 @@ the tab being shown: a page found drawn calls `follow_kit_page`, and
 `show_tab` gives the Kit a new state (`kit_generation`) that opens on it.
 Pages are built by `settings_kit::page`, which puts a line above every group
 after the first in the Kit theme's `border` color (a top border on the
-`SettingGroup`, nothing of our own); the reset footer's button and status
-message sit at the left, apart from the right-aligned controls of the rows.
+`SettingGroup`, nothing of our own); the reset footer's button sits at the
+left, apart from the right-aligned controls of the rows.
+
+The settings window's status message (`status_message`: the latest action's
+feedback, or why edits are not being saved) is one line under the Kit's page,
+outside what scrolls, so it is seen on every tab wherever the page is scrolled
+(#1904). Pages do not draw it themselves. A very long one scrolls inside the
+line's limited height.
 
 Where the settings list the panes one by one (pane colors, opacities, fonts,
 wallpapers) the order is channel log, combined log, member list, channel tree,

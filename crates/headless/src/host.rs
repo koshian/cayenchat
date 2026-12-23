@@ -41,12 +41,6 @@ pub use daemon::run;
 /// How long a stop waits for the logs still queued to be written.
 const LOG_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Reads the settings as saved now, where the ones a host was given came
-/// from. Asked before and after the credential store is read, so that what
-/// another client saved for a server it moved is not sent to the old one. `None`
-/// vouches for nothing.
-pub type SavedSettings<'a> = &'a dyn Fn() -> Result<Option<Settings>, String>;
-
 /// Writes one line of what the daemon does. Text from servers passes through
 /// the display gate, so it cannot drive the terminal it is read in.
 pub fn report(line: &str) {
@@ -166,7 +160,7 @@ impl Host {
         report(&format!("{}: {line}", self.name(network)));
     }
 
-    fn connect_startup(&mut self, store: &CredentialStore, saved: SavedSettings) {
+    fn connect_startup(&mut self, store: &CredentialStore) {
         let wanted = host::startup_profiles(&self.settings);
         if wanted.is_empty() {
             report("no server is marked to connect on startup");
@@ -182,7 +176,7 @@ impl Host {
                 self.authenticate(network, None);
                 continue;
             }
-            match self.prepare(&profile_id, store, saved) {
+            match self.prepare(&profile_id, store) {
                 Ok(config) => {
                     self.configs.insert(network, config.clone());
                     self.start(network, config, true);
@@ -200,20 +194,17 @@ impl Host {
         &self,
         profile_id: &str,
         store: &CredentialStore,
-        saved: SavedSettings,
     ) -> Result<ConnectionConfig, String> {
         let profile = self
             .settings
             .profile(profile_id)
             .ok_or("The server is not in the settings.")?;
-        let read = connection::read_saved_credentials(profile, store, saved)
-            .ok_or("Its saved destination or security settings have changed.")?;
         let (mut config, missing, readable) = connection::prepare_saved_config(
             profile,
             // Sharing an avatar with peers needs the desktop.
             None,
-            read.secrets,
-            read.keys,
+            connection::saved_connection_secrets(profile, store),
+            connection::stored_channel_keys(profile, store),
             false,
         )
         .map_err(|error| match error {

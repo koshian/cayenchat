@@ -564,8 +564,7 @@ backends opens another in-memory store and the system store probe succeeds
 without asking the operating system (2026-10-02, #115).
 
 On macOS the system backend keeps every secret in one Keychain item and every
-backend value is cached for the process (2026-09-27), until a read for
-starting a connection lets it go (D090, "Other clients"). Separate items made the
+backend value is cached for the process (2026-09-27). Separate items made the
 legacy Keychain ask for the login password once per secret on each connect and
 again on opening settings, since ad hoc signed builds drop off each item's
 access list on every update. The data protection Keychain would avoid the
@@ -1024,7 +1023,9 @@ saved, never for servers that only the file has. What was read back is also
 applied to the chat window (theme, language, shortcuts, servers, image host,
 notifications) exactly as a save would, because later saves compare with the
 read-back copy and would otherwise find nothing to apply. File watching and
-single-instance locks were not added.
+single-instance locks were not added. A save does hold a write lock from its
+read of the file to its write (`spec/architecture.md`, "Settings write lock",
+#1907), so another client cannot write in between.
 
 **Server settings wait for Save (#209).** The exception to the above: the
 server list and everything stored in a server profile (hostname, port,
@@ -1979,7 +1980,10 @@ D021 that stored typed passwords with Save of the server.
   configuration's validation). The account is no secret: the corrected name
   is written to the profile's `sasl_username` and to the session's
   configuration at once when the dialog is answered, and an open settings
-  window takes it over unless it edited the field itself.
+  window takes it over unless it edited the field itself. Only the account is
+  changed, in the file as read at that moment, so another client's saves are
+  kept (#1880). The file is left alone if the account there, or where the
+  connection being made sends it, differs from this window's copy.
 
 ## D070 — Showing settings never reads the credential store; the upload token has a note (#642)
 
@@ -2642,7 +2646,7 @@ menus and prompts) and, at connection start, by the auto-join list; `/join
   opens the one macOS Keychain item, which can ask for the login password
   after an update, so the store is not read to find out whether a key exists.
   `ServerProfile::keyed_channels` in the settings file lists the channels whose
-  key is saved (at most 256; added without a version
+  key is saved (added without a version
   change). It is set when a key is saved after our JOIN and
   removed when a refused saved key is deleted. Connecting, and refreshing the
   running connection's keys, read only the enabled auto-join channels on the
@@ -2652,13 +2656,20 @@ menus and prompts) and, at connection start, by the auto-join list; `/join
   again and adds them, so a store that was unreadable at connect time does not
   leave the connection without keys (#995). A settings save refreshes only when
   the auto-join list gained a noted channel, so editing a display name, a quit
-  message or the IRCv3 choices never reads. The note is a hint: what the
-  connection was configured with is written back as the note for the channels
-  that were read, so a key that vanished from the store is dropped from the
-  list, and a missing note is recovered by the 475 dialog. A note is dropped
-  only after a read of that key succeeded and found none (#977): a store that
-  cannot be read keeps the note, and leaves a first scan unfinished for the
-  next connection. A file from before
+  message or the IRCv3 choices never reads. The note is a hint: a missing one
+  is recovered by the 475 dialog. A read never drops a note (#1905): the chat
+  window writes its corrections later, so a dropped note could undo the same
+  one saved again by another client sharing the file and the store in between.
+  Re-checking the store at write time would touch it again (at quit) only to
+  tidy a hint. So a note whose key vanished from the store stays. It costs a
+  read when connecting, and it still counts as a saved secret
+  (`has_host_bound_secrets`): changing the server's host asks about deleting
+  saved secrets although the entry is gone, and deleting it does nothing.
+  For the same reason the list has no limit (it had 256): stale notes would
+  fill it, and a key saved after that would never be read, moved or deleted.
+  Only a key the user typed and chose to remember adds a note.
+  A store that cannot be read leaves a first scan unfinished for the next
+  connection (#977). A file from before
   the note (`keyed_channels` absent) is read in full by its first connection
   (every enabled auto-join channel, as before) and the keys found become the
   note, so no saved key is lost. A note made before that scan would hide the
@@ -4643,43 +4654,61 @@ otherwise be sent the old host's passwords.
   file at once), and only then save the new host. Cancelling, or an entry that
   cannot be deleted, saves nothing: the form goes back to the old host and
   says why. The old passwords are therefore never stored next to the new host.
+- **SASL keys made or imported (#1881).** The settings window keeps the saved
+  profile as it was when Generate or Import was pressed. If the saved profile
+  no longer connects to the same place when the key is ready or a prompt is
+  answered (`ServerProfile::same_destination`: host, port, TLS, certificate
+  check, plaintext `PASS`, SASL switch, mechanism and account), nothing is
+  stored. This covers what the window has already reloaded; what it has not
+  is refused at the write (#1874, below).
 - **Connections.** A session keeps the configuration it connected with.
   `connect_auth::matches_profile` compares the host exactly, so a reconnect
   or dialog after the change neither reuses the passwords held in memory nor
   reads the store for the changed profile; it asks to connect again.
-- **Other clients (#1870).** The settings and the store share no transaction,
-  and a client can hold settings older than the file. Because a new host is
-  saved before any secret for it, every read for starting a connection
-  (startup, Connect, reconnect, the credential dialog's channel keys) reads
-  the settings file before and after it
-  (`runtime::connection::read_between`). Unless both name the profile with the
-  same host, port, TLS, certificate check, plaintext PASS, SASL mechanism and
-  account, and the same destination mark, nothing read is sent and no
-  connection is made (a missing or unreadable file counts as changed). The
-  credential dialog is the exception: its keys are dropped and the connection
-  goes on without them.
-- **What is read is what is stored then.** The read first lets go of what the
-  process kept from earlier ones (`CredentialBackend::forget_reads`), which
-  could be for where the profile pointed at that time. The per-entry backend
-  asks the OS store again. The macOS vault asks again only when the lock file
-  shows another program's write since its copy was taken, so it prompts no
-  more often than before. A version that does not mark its writes there is not
-  noticed.
-- **Destination mark** (`storage::DestinationMark`, per profile in the file).
-  Saving gives a profile a new one when those fields differ from the file it
-  replaces, and keeps the file's otherwise, whatever the client holds. A save
-  holds a lock file beside the settings (as credential writes do) from reading
-  that file to replacing it, so overlapping saves cannot put an earlier mark
-  back; where it cannot be locked, nothing is saved. A change undone during a
-  read therefore still shows. Stored entries carry
-  nothing new, so secrets saved by earlier versions keep working. An earlier
-  version writing the file drops the mark, which reads as changed unless the
-  profile never had one.
-- **Embedded client.** It makes that check for its startup profiles when it
-  takes its copy of the store, not on later retries, which send only the copy.
-- **Not covered by that check.** The key read for a `/join` on a connection
-  that is already open (#1873); and a client with old settings that *saves* a
-  password typed for the old host (#1874).
+- **Writes by a stale client (#1874).** Another client sharing the settings
+  file and the store may have moved the profile since a window took its copy.
+  Every password or SASL key typed for a registered server (the settings
+  window's Save and key import, the connection dialog's "save password") is
+  stored through `runtime::connection::set_secret_for`: on the store thread the
+  file's profile must still send it to the same place
+  (`ServerProfile::same_destination`: host, port, TLS, certificate check,
+  plaintext `PASS`, SASL switch, mechanism and account; for the manual
+  FILEHOST credentials also the URL, authentication and user name). It checks
+  again after the write, which can wait for an unlock, and deletes the entry
+  if the destination moved meanwhile. The check, write, check and delete run
+  under one lock across programs (`CredentialStore::set_if`,
+  `credentials.write.lock`), which every write and delete through a
+  `CredentialStore` takes, on every backend: otherwise the delete could remove
+  a password another client saved for the new destination in between. A
+  refusal is reported like any failed save. A draft server's passwords are not
+  checked: its ID is new.
+  The file check cannot see a change the settings window itself has not saved
+  (a save that failed, such as on the write lock, #1907, or text not taken
+  over): while the shown server connects somewhere other than what is saved,
+  the window stores no password or SASL key for it and asks for the save again
+  (`runtime::connection::same_secret_destination`, the same comparison).
+  Not covered: deletions made in the settings window.
+- **Saved notes after a delete (#1889).** When the settings window hears that
+  a password or SASL key was deleted and the file's profile no longer sends it
+  where it did when Delete was asked for
+  (`runtime::connection::same_secret_destination`), no saved note is changed: it may
+  stand for the new destination's secret, saved since. The profile compared is
+  the one the note is written to, from a single read of the file. A server or
+  SASL note left for an entry that is gone is corrected by the next
+  connection's read; a manual FILEHOST note is not.
+- **Channel keys after a JOIN (#1878).** Saving a typed key, or forgetting a
+  stale one, after our JOIN (`channel_keys::StoreChange::apply`) is done only
+  while the file's profile still matches the connection that was joined
+  (`channel_keys::still_names`), under the same lock and, for a save, checked
+  again afterwards. The connection is compared, not the window's copy of the
+  profile: the session keeps its old server after the profile moved.
+- **Manual JOIN on an open connection (#1873).** Another client can move the
+  profile and save the new server's channel keys under the same names. The
+  desktop asks `channel_keys::still_names` before and after reading the keys,
+  and sends none unless both answers are yes; a file that is missing or
+  unreadable counts as changed. The JOIN itself is sent without a key. A change
+  made and undone within one read is not noticed, nor is a value the credential
+  backend cached earlier.
 - **Accepted limitation.** If some of the entries were deleted before another
   one failed, the notes are not changed; the entries that are gone are
   reported missing at the next connection, as after any outside change.

@@ -3,7 +3,7 @@
 //! The client owns immutable settings and the saved credentials read with
 //! them. Its answers are for one attempt only.
 
-use super::{Client, Host, SavedSettings};
+use super::{Client, Host};
 use cayenchat_irc_core::{ConnectionConfig, valid_channel_key};
 use cayenchat_model::{NetworkId, names::NameRule};
 use cayenchat_runtime::{
@@ -34,7 +34,6 @@ pub enum Failure {
     Join,
     Send,
     Command,
-    View,
 }
 
 impl Failure {
@@ -55,7 +54,6 @@ impl Failure {
             Self::Join => "Could not join the channel.",
             Self::Send => "Could not send the line.",
             Self::Command => "The server reported a command error.",
-            Self::View => "Could not synchronize the chat view.",
         }
     }
 }
@@ -84,9 +82,6 @@ pub(super) struct Interactive {
     /// What the startup connections read at open. Other profiles have none
     /// here and ask: a later read could be for another destination.
     saved: CredentialStore,
-    /// Startup profiles moved in the saved settings while `saved` was being
-    /// read: what it holds for them may be for the new destination.
-    moved: Vec<String>,
     prompts: HashMap<NetworkId, (Arc<PasswordRequest>, ConnectionConfig)>,
     nicknames: HashMap<NetworkId, Arc<NicknameRequest>>,
     keys: Vec<Arc<ChannelKeyRequest>>,
@@ -94,29 +89,13 @@ pub(super) struct Interactive {
 }
 
 impl Interactive {
-    pub(super) fn new(
-        settings: &Settings,
-        store: &CredentialStore,
-        saved_settings: SavedSettings,
-    ) -> Self {
-        let startup: Vec<_> = settings
-            .ordered_servers()
-            .filter(|profile| profile.connect_on_startup)
-            .collect();
-        let configs: Vec<_> = startup
-            .iter()
-            .filter_map(|profile| {
-                let config = connection::connection_config(profile, None).ok()?;
-                Some((profile.id.as_str(), config))
-            })
-            .collect();
-        let destinations: Vec<_> = configs.iter().map(|(id, config)| (*id, config)).collect();
-        let (saved, moved) = connection::read_between(&destinations, store, saved_settings, || {
-            connection::credential_snapshot(startup.iter().copied(), store)
-        });
+    pub(super) fn new(settings: &Settings, store: &CredentialStore) -> Self {
+        let startup = settings.ordered_servers();
         Self {
-            saved,
-            moved,
+            saved: connection::credential_snapshot(
+                startup.filter(|profile| profile.connect_on_startup),
+                store,
+            ),
             prompts: HashMap::new(),
             nicknames: HashMap::new(),
             keys: Vec::new(),
@@ -177,7 +156,7 @@ impl Client {
         }
         session.lifecycle.reconnect_requested();
         self.host.authenticate(network, None);
-        self.refresh().map_err(|_| Failure::View)
+        Ok(())
     }
 
     /// Cancel a credential request, scheduled retry or live worker.
@@ -243,7 +222,7 @@ impl Client {
         prompts.remove(&network);
         self.host
             .start(network, config, !self.host.sessions[&network].used());
-        self.refresh().map_err(|_| Failure::View)
+        Ok(())
     }
 
     pub fn nickname_request(&self, network: NetworkId) -> Option<Arc<NicknameRequest>> {
@@ -359,9 +338,6 @@ impl Host {
         let Some(profile) = self.settings.profile(&session.profile_id) else {
             return;
         };
-        if client.moved.contains(&profile.id) {
-            return self.not_started(network, Failure::Settings);
-        }
         let config = match &session.active_config {
             Some(config) => config.clone(),
             None => match connection::connection_config(profile, None) {
@@ -372,11 +348,8 @@ impl Host {
         let Ok(read) = ReconnectRead::begin(session, Some(profile), config, refused) else {
             return self.not_started(network, Failure::Settings);
         };
-        // In memory, so there is nothing to wait for. The settings file was
-        // checked when the copy was taken, so this client's own settings
-        // stand for it here.
-        let settings = &self.settings;
-        let secrets = read.job(|| Ok(Some(settings.clone())))(&client.saved);
+        // In memory, so there is nothing to wait for.
+        let secrets = read.job()(&client.saved);
         let Ok(ready) = read.finish(session, Some(profile), Some(secrets)) else {
             return self.not_started(network, Failure::Settings);
         };

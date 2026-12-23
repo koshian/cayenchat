@@ -14,6 +14,7 @@ use crate::{
 use cayenchat_app::attachments::AttachmentFlow;
 use cayenchat_irc_core::{ConnectionConfig, KeyError};
 use cayenchat_model::display;
+use cayenchat_runtime::connection::{same_secret_destination, set_secret_for};
 use cayenchat_storage::{
     Appearance, AutoJoinEntry, CredentialBackendKind, DarkColors, FileHostAuth, FileHostMode,
     FontSet, Language, NickCollision, SaslMechanism, Secret, SecretKey, ServerProfile, Settings,
@@ -1279,6 +1280,31 @@ impl SettingsForm {
     }
 }
 
+/// Writes a saved note of the server `id` to the file at once, like a
+/// connection's note, so that the file is the newer one when a save follows
+/// its notes. `deleted` is the key of a delete and the server as it was when
+/// Delete was asked for. False, with nothing to be noted anywhere, when the
+/// file now sends that key elsewhere: the note stands for the new
+/// destination's entry, which may have been saved since (#1889).
+fn note_in_file(
+    id: &str,
+    deleted: Option<(&ServerProfile, SecretKey)>,
+    note: impl FnOnce(&mut ServerProfile),
+) -> bool {
+    let Ok(Some(mut file)) = settings_file::load() else {
+        return true;
+    };
+    let Some(server) = file.profile_mut(id) else {
+        return true;
+    };
+    if deleted.is_some_and(|(shown, key)| !same_secret_destination(server, shown, &key)) {
+        return false;
+    }
+    note(server);
+    let _ = settings_file::save(&file);
+    true
+}
+
 /// Whether the profile is noted as having saved server and SASL passwords.
 /// Showing a server never reads the credential store, which can ask the user
 /// for permission; the note is corrected when a connection reads the store.
@@ -1524,7 +1550,7 @@ struct TabWrap {
 }
 
 /// Pause after the last edit before settings are written.
-const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
+pub(crate) const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
 
 pub(crate) fn settings_field(label: &str, input: Entity<TextInput>) -> Div {
     div()
@@ -2462,6 +2488,9 @@ impl SettingsWindow {
     /// whatever is only typed into the server fields, and stores no
     /// passwords; `Explicit` writes the servers as shown.
     fn save_settings(&mut self, mode: SaveMode, cx: &mut Context<Self>) -> Result<(), String> {
+        // From what is taken over from the file to the write of the whole
+        // form, no other program writes the file (#1907).
+        let writing = settings_file::writing()?;
         self.follow_saved_server_order(cx);
         let explicit = mode == SaveMode::Explicit;
         let mut settings = self.settings.snapshot_with(cx, explicit)?;
@@ -2519,6 +2548,8 @@ impl SettingsWindow {
                 return Err(error);
             }
         };
+        // Written: what follows does not depend on the file read above.
+        drop(writing);
         if explicit {
             self.saved = saved.clone();
         }
@@ -2926,11 +2957,11 @@ impl SettingsWindow {
         }
         // The password belongs to a saved server: a server that is not
         // saved yet may never be, which would leave the password behind.
+        // Taken from `saved` as it is now: what the password is typed for,
+        // which the write compares with the file (#1874).
         let Some(profile) = self
-            .settings
-            .values
-            .selected_profile()
-            .filter(|profile| self.saved.profile(&profile.id).is_some())
+            .saved
+            .profile(&self.settings.values.selected_server)
             .cloned()
         else {
             self.feedback = Some(self.i18n.text(Key::CredentialServerUnsaved));
@@ -2938,7 +2969,7 @@ impl SettingsWindow {
             return;
         };
         if secrets::store(cx).kind() == CredentialBackendKind::System {
-            self.store_credential(which, &profile.id, Secret::new(text), cx);
+            self.store_credential(which, profile, Secret::new(text), cx);
             return;
         }
         let answer = self.ask_plaintext_storage(window, cx);
@@ -2955,7 +2986,7 @@ impl SettingsWindow {
                             .text()
                             .to_owned();
                         if !text.is_empty() {
-                            this.store_credential(which, &profile.id, Secret::new(text), cx);
+                            this.store_credential(which, profile, Secret::new(text), cx);
                         }
                     }
                 });
@@ -3111,38 +3142,73 @@ impl SettingsWindow {
         Ok(())
     }
 
+    /// Refuses to store `key` of the server `id` while the form shows it
+    /// connecting somewhere not saved yet (a save that failed, or text not
+    /// taken over): the secret is meant for what is shown, and would be
+    /// stored for the saved destination (#1907). The save is asked for again.
+    fn refuse_unsaved_destination(
+        &mut self,
+        id: &str,
+        key: &SecretKey,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut shown = self.settings.values.clone();
+        let read =
+            shown.selected_server != id || self.settings.read_server_text(&mut shown, cx).is_ok();
+        let saved = self.saved.profile(id);
+        if read
+            && shown
+                .profile(id)
+                .zip(saved)
+                .is_none_or(|(shown, saved)| same_secret_destination(shown, saved, key))
+        {
+            return false;
+        }
+        self.feedback = Some(self.i18n.text(Key::CredentialDestinationUnsaved));
+        self.schedule_autosave(cx);
+        cx.notify();
+        true
+    }
+
     /// Writes the password. A failure is reported and leaves a saved
     /// password as it was.
     fn store_credential(
         &mut self,
         which: Credential,
-        profile: &str,
+        typed_for: ServerProfile,
         secret: Secret,
         cx: &mut Context<Self>,
     ) {
-        let key = which.key(profile);
-        let writing = secrets::run(cx, move |store| store.set(&key, &secret));
-        let profile = profile.to_owned();
+        let profile = typed_for.id.clone();
+        let key = which.key(&profile);
+        if self.refuse_unsaved_destination(&profile, &key, cx) {
+            return;
+        }
+        let writing = secrets::run(cx, move |store| {
+            set_secret_for(store, &typed_for, &key, &secret, settings_file::load)
+        });
         self.store_wait(cx);
         cx.spawn(async move |this, cx| {
             let result = writing.await.unwrap_or_else(|| Err(secrets::stopped()));
             let _ = this.update(cx, |this, cx| {
                 this.store_done(cx);
-                this.credential_done(which, &profile, result, true, cx)
+                this.credential_done(which, &profile, result, None, cx)
             });
         })
         .detach();
     }
 
-    /// Shows the outcome of a store write.
+    /// Shows the outcome of a store write, or with `deleted` (the server as
+    /// it was when Delete was asked for) of a delete.
     pub(crate) fn credential_done(
         &mut self,
         which: Credential,
         profile: &str,
         result: Result<(), cayenchat_storage::CredentialError>,
-        saved: bool,
+        deleted: Option<&ServerProfile>,
         cx: &mut Context<Self>,
     ) {
+        let saved = deleted.is_none();
         let (done, failed) = if saved {
             (Key::CredentialSavedDone, Key::CredentialSaveFailed)
         } else {
@@ -3150,29 +3216,26 @@ impl SettingsWindow {
         };
         match result {
             Ok(()) => {
-                if self.settings.values.selected_server == profile {
-                    self.settings.set_saved(which, saved, &self.i18n, cx);
-                }
                 // The settings file notes it, so showing the server later
                 // needs no read of the store.
-                if let Some(server) = self.settings.values.profile_mut(profile) {
+                let deleted = deleted.map(|shown| (shown, which.key(profile)));
+                if note_in_file(profile, deleted, |server| {
                     which.note(server, saved);
+                }) {
+                    if self.settings.values.selected_server == profile {
+                        self.settings.set_saved(which, saved, &self.i18n, cx);
+                    }
+                    if let Some(server) = self.settings.values.profile_mut(profile) {
+                        which.note(server, saved);
+                    }
+                    if let Some(server) = self.saved.profile_mut(profile) {
+                        which.note(server, saved);
+                    }
+                    let _ = self.owner.update(cx, |owner, _, _| {
+                        owner.follow_credential_note(profile, which, saved)
+                    });
+                    self.schedule_autosave(cx);
                 }
-                if let Some(server) = self.saved.profile_mut(profile) {
-                    which.note(server, saved);
-                }
-                // Written at once, like a connection's note, so that the
-                // file is the newer one when a save follows its notes.
-                if let Ok(Some(mut file)) = settings_file::load()
-                    && let Some(server) = file.profile_mut(profile)
-                {
-                    which.note(server, saved);
-                    let _ = settings_file::save(&file);
-                }
-                let _ = self.owner.update(cx, |owner, _, _| {
-                    owner.follow_credential_note(profile, which, saved)
-                });
-                self.schedule_autosave(cx);
                 self.feedback = Some(self.i18n.text(done));
             }
             Err(error) => {
@@ -3207,22 +3270,19 @@ impl SettingsWindow {
 
     /// Delete: removes the saved password. A failure keeps it.
     pub(crate) fn delete_credential(&mut self, which: Credential, cx: &mut Context<Self>) {
-        let Some(id) = self
-            .settings
-            .values
-            .selected_profile()
-            .map(|profile| profile.id.clone())
-        else {
+        let Some(selected) = self.settings.values.selected_profile() else {
             return;
         };
-        let key = which.key(&id);
+        // What the server was saved as when the delete was asked for.
+        let shown = self.saved.profile(&selected.id).unwrap_or(selected).clone();
+        let key = which.key(&shown.id);
         let deleting = secrets::run(cx, move |store| store.delete(&key));
         self.store_wait(cx);
         cx.spawn(async move |this, cx| {
             let result = deleting.await.unwrap_or_else(|| Err(secrets::stopped()));
             let _ = this.update(cx, |this, cx| {
                 this.store_done(cx);
-                this.credential_done(which, &id, result, false, cx)
+                this.credential_done(which, &shown.id, result, Some(&shown), cx)
             });
         })
         .detach();
@@ -3231,11 +3291,10 @@ impl SettingsWindow {
     /// The saved server the key buttons act on. A server that is not saved
     /// yet may never be, which would leave its key behind.
     fn key_profile(&mut self, cx: &mut Context<Self>) -> Option<ServerProfile> {
+        // As saved, not as typed: what a new key is made or chosen for.
         let profile = self
-            .settings
-            .values
-            .selected_profile()
-            .filter(|profile| self.saved.profile(&profile.id).is_some())
+            .saved
+            .profile(&self.settings.values.selected_server)
             .cloned();
         if profile.is_none() {
             self.feedback = Some(self.i18n.text(Key::SaslKeyServerUnsaved));
@@ -3262,11 +3321,11 @@ impl SettingsWindow {
     /// Generate: a new key from the operating system's random numbers.
     fn generate_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.feedback = None;
-        let Some(target) = self.key_profile(cx).map(|profile| profile.id) else {
+        let Some(typed_for) = self.key_profile(cx) else {
             return;
         };
         match cayenchat_irc_core::generate_sasl_key() {
-            Ok(secret) => self.offer_key(&target, secret, window, cx),
+            Ok(secret) => self.offer_key(typed_for, secret, window, cx),
             Err(error) => {
                 self.feedback = Some(self.key_error_text(error));
                 cx.notify();
@@ -3279,9 +3338,10 @@ impl SettingsWindow {
     /// shown, only why it was refused.
     fn import_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.feedback = None;
-        // The server the import was started for: the selection may change
-        // while the dialog is open or the file is read.
-        let Some(target) = self.key_profile(cx).map(|profile| profile.id) else {
+        // The server the import was started for, and where it connected then:
+        // the selection or the saved settings may change while the dialog is
+        // open or the file is read.
+        let Some(typed_for) = self.key_profile(cx) else {
             return;
         };
         let options = PathPromptOptions {
@@ -3304,7 +3364,7 @@ impl SettingsWindow {
                         .background_spawn(async move { read_key_file(&path) })
                         .await;
                     let _ = this.update_in(cx, |this, window, cx| {
-                        this.imported_key(&target, result, window, cx)
+                        this.imported_key(typed_for, result, window, cx)
                     });
                 })
                 .detach();
@@ -3314,13 +3374,13 @@ impl SettingsWindow {
 
     fn imported_key(
         &mut self,
-        target: &str,
+        typed_for: ServerProfile,
         result: Result<cayenchat_irc_core::SecretText, KeyFileError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match result {
-            Ok(secret) => self.offer_key(target, secret, window, cx),
+            Ok(secret) => self.offer_key(typed_for, secret, window, cx),
             Err(KeyFileError::Key(error)) => {
                 self.feedback = Some(self.key_error_text(error));
                 cx.notify();
@@ -3332,24 +3392,42 @@ impl SettingsWindow {
         }
     }
 
-    /// Stores a new key for the server `target` the import was started for,
-    /// not the one shown now (a removed server stores nothing). Replacing a
-    /// key asks first (the old one cannot be got back, and its public key is
+    /// The saved profile a key made for `typed_for` may still be stored for:
+    /// not a removed one, nor one that now connects somewhere else (#1881).
+    fn key_target(
+        &mut self,
+        typed_for: &ServerProfile,
+        cx: &mut Context<Self>,
+    ) -> Option<&ServerProfile> {
+        let refused = match self.saved.profile(&typed_for.id) {
+            None => Key::SaslKeyServerUnsaved,
+            Some(now) if !now.same_destination(typed_for) => Key::CredentialDestinationChanged,
+            Some(_) => return self.saved.profile(&typed_for.id),
+        };
+        self.feedback = Some(self.i18n.text(refused));
+        cx.notify();
+        None
+    }
+
+    /// Stores a new key for the server `typed_for` the import was started for,
+    /// not the one shown now (see [`Self::key_target`]). Replacing a key asks
+    /// first (the old one cannot be got back, and its public key is
     /// registered with the network); so does the local file as storage, as
     /// for a password.
     fn offer_key(
         &mut self,
-        target: &str,
+        typed_for: ServerProfile,
         secret: cayenchat_irc_core::SecretText,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(profile) = self.saved.profile(target).cloned() else {
-            self.feedback = Some(self.i18n.text(Key::SaslKeyServerUnsaved));
-            cx.notify();
+        let Some(replaces) = self
+            .key_target(&typed_for, cx)
+            .map(|now| now.sasl_key_saved)
+        else {
             return;
         };
-        let answer = if profile.sasl_key_saved {
+        let answer = if replaces {
             self.confirm(
                 window,
                 Key::SaslKeyReplaceTitle,
@@ -3367,12 +3445,12 @@ impl SettingsWindow {
                 cx,
             )
         } else {
-            self.store_key(&profile.id, &secret, cx);
+            self.store_key(typed_for, &secret, cx);
             return;
         };
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
-                let _ = this.update(cx, |this, cx| this.store_key(&profile.id, &secret, cx));
+                let _ = this.update(cx, |this, cx| this.store_key(typed_for, &secret, cx));
             }
         })
         .detach();
@@ -3400,21 +3478,30 @@ impl SettingsWindow {
 
     pub(crate) fn store_key(
         &mut self,
-        profile: &str,
+        typed_for: ServerProfile,
         secret: &cayenchat_irc_core::SecretText,
         cx: &mut Context<Self>,
     ) {
-        let key = SecretKey::sasl_key(profile);
+        // Checked here too: the settings may have changed during a prompt.
+        if self.key_target(&typed_for, cx).is_none() {
+            return;
+        }
+        let profile = typed_for.id.clone();
+        let key = SecretKey::sasl_key(&profile);
+        if self.refuse_unsaved_destination(&profile, &key, cx) {
+            return;
+        }
         let secret_text = Secret::new(secret.as_str());
-        let writing = secrets::run(cx, move |store| store.set(&key, &secret_text));
+        let writing = secrets::run(cx, move |store| {
+            set_secret_for(store, &typed_for, &key, &secret_text, settings_file::load)
+        });
         let public = cayenchat_irc_core::sasl_public_key(secret).ok();
-        let profile = profile.to_owned();
         self.store_wait(cx);
         cx.spawn(async move |this, cx| {
             let result = writing.await.unwrap_or_else(|| Err(secrets::stopped()));
             let _ = this.update(cx, |this, cx| {
                 this.store_done(cx);
-                if this.key_done(&profile, result, true, cx)
+                if this.key_done(&profile, result, None, cx)
                     && this.settings.values.selected_server == profile
                 {
                     this.settings.sasl_public_key = public;
@@ -3444,16 +3531,20 @@ impl SettingsWindow {
                 let deleting = this
                     .update(cx, |this, cx| {
                         this.store_wait(cx);
-                        secrets::run(cx, move |store| store.delete(&key))
+                        // As saved now, not the fields, which may be edited.
+                        let shown = this.saved.profile(&profile.id).unwrap_or(&profile);
+                        let shown = shown.clone();
+                        let deleting = secrets::run(cx, move |store| store.delete(&key));
+                        (shown, deleting)
                     })
                     .ok();
-                let Some(deleting) = deleting else {
+                let Some((shown, deleting)) = deleting else {
                     return;
                 };
                 let result = deleting.await.unwrap_or_else(|| Err(secrets::stopped()));
                 let _ = this.update(cx, |this, cx| {
                     this.store_done(cx);
-                    this.key_done(&profile.id, result, false, cx);
+                    this.key_done(&shown.id, result, Some(&shown), cx);
                     if this.settings.values.selected_server == profile.id {
                         this.settings.sasl_public_key = None;
                     }
@@ -3465,34 +3556,35 @@ impl SettingsWindow {
     }
 
     /// Notes the outcome of a store write or delete of a key like a
-    /// password's: in the form, the saved settings and the file, so showing
-    /// the server later needs no read of the store.
-    fn key_done(
+    /// password's (see [`Self::credential_done`]): in the form, the saved
+    /// settings and the file, so showing the server later needs no read of
+    /// the store.
+    pub(crate) fn key_done(
         &mut self,
         profile: &str,
         result: Result<(), cayenchat_storage::CredentialError>,
-        saved: bool,
+        deleted: Option<&ServerProfile>,
         cx: &mut Context<Self>,
     ) -> bool {
+        let saved = deleted.is_none();
         let succeeded = result.is_ok();
         match result {
             Ok(()) => {
-                if let Some(server) = self.settings.values.profile_mut(profile) {
+                let deleted = deleted.map(|shown| (shown, SecretKey::sasl_key(profile)));
+                if note_in_file(profile, deleted, |server| {
                     server.sasl_key_saved = saved;
+                }) {
+                    if let Some(server) = self.settings.values.profile_mut(profile) {
+                        server.sasl_key_saved = saved;
+                    }
+                    if let Some(server) = self.saved.profile_mut(profile) {
+                        server.sasl_key_saved = saved;
+                    }
+                    let _ = self
+                        .owner
+                        .update(cx, |owner, _, _| owner.follow_key_note(profile, saved));
+                    self.schedule_autosave(cx);
                 }
-                if let Some(server) = self.saved.profile_mut(profile) {
-                    server.sasl_key_saved = saved;
-                }
-                if let Ok(Some(mut file)) = settings_file::load()
-                    && let Some(server) = file.profile_mut(profile)
-                {
-                    server.sasl_key_saved = saved;
-                    let _ = settings_file::save(&file);
-                }
-                let _ = self
-                    .owner
-                    .update(cx, |owner, _, _| owner.follow_key_note(profile, saved));
-                self.schedule_autosave(cx);
                 self.feedback = Some(self.i18n.text(if saved {
                     Key::SaslKeySavedDone
                 } else {
@@ -4702,6 +4794,26 @@ impl SettingsWindow {
                     })
                     .child(settings),
             )
+            // Outside the scrolling page too, so why a change was refused is
+            // seen wherever it was made (#1904). Below the page: a line that
+            // appears does not move the rows under the pointer.
+            .when_some(self.status_message(), |d, message| {
+                d.child(
+                    div()
+                        .id("settings-status")
+                        .debug_selector(|| "settings-status".into())
+                        .flex_shrink_0()
+                        .w_full()
+                        .max_h(px(96.))
+                        .overflow_y_scroll()
+                        .px_4()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .text_color(theme.warning)
+                        .child(message),
+                )
+            })
             .children(auto_join)
             .on_action(cx.listener(Self::open_settings_action))
             .when(
@@ -5580,7 +5692,9 @@ mod escape_tests {
 
     #[gpui::test]
     fn the_sasl_key_is_made_shown_copied_and_deleted(cx: &mut TestAppContext) {
-        let (form, cx, _app) = open(cx, crate::settings_with_channels("#a"));
+        let settings = crate::settings_with_channels("#a");
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = open(cx, settings);
         let id = form.read_with(cx, |form, _| form.settings.values.selected_server.clone());
         let store = cx.update(|_, cx| crate::secrets::store(cx));
         let note = |cx: &mut gpui::VisualTestContext| {
@@ -5626,7 +5740,8 @@ mod escape_tests {
         // Delete clears the store, the notes and the shown key.
         form.update(cx, |form, cx| {
             let result = crate::secrets::store(cx).delete(&SecretKey::sasl_key(&id));
-            form.key_done(&id, result, false, cx);
+            let shown = form.saved.profile(&id).unwrap().clone();
+            form.key_done(&id, result, Some(&shown), cx);
             form.settings.sasl_public_key = None;
         });
         assert!(store.get(&SecretKey::sasl_key(&id)).unwrap().is_none());
@@ -5642,8 +5757,10 @@ mod escape_tests {
         let a = settings.selected_server.clone();
         let b = settings.add_server("b.example").id.clone();
         settings.selected_server = a.clone();
+        let _file = crate::settings_file::TestFile::with(&settings);
         let (form, cx, _app) = open(cx, settings);
         let store = cx.update(|_, cx| crate::secrets::store(cx));
+        let typed_for = form.read_with(cx, |form, _| form.saved.profile(&a).unwrap().clone());
         let existing = cayenchat_irc_core::generate_sasl_key().unwrap();
         store
             .set(
@@ -5659,7 +5776,7 @@ mod escape_tests {
         let imported = cayenchat_irc_core::generate_sasl_key().unwrap();
         cx.update(|window, cx| {
             form.update(cx, |form, cx| {
-                form.imported_key(&a, Ok(imported.clone()), window, cx)
+                form.imported_key(typed_for.clone(), Ok(imported.clone()), window, cx)
             })
         });
         cx.run_until_parked();
@@ -5669,12 +5786,73 @@ mod escape_tests {
         assert_eq!(stored(&b).unwrap().expose(), existing.as_str());
         // A server that is gone stores nothing.
         let gone = cayenchat_irc_core::generate_sasl_key().unwrap();
+        let removed = cayenchat_storage::ServerProfile {
+            id: "removed".into(),
+            ..typed_for
+        };
         cx.update(|window, cx| {
             form.update(cx, |form, cx| {
-                form.imported_key("removed", Ok(gone.clone()), window, cx)
+                form.imported_key(removed, Ok(gone.clone()), window, cx)
             })
         });
         assert!(stored("removed").is_none());
+    }
+
+    #[gpui::test]
+    fn a_key_is_not_stored_for_a_server_moved_after_the_import_started(cx: &mut TestAppContext) {
+        let settings = crate::settings_with_channels("#a");
+        let id = settings.selected_server.clone();
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = open(cx, settings.clone());
+        let store = cx.update(|_, cx| crate::secrets::store(cx));
+        let typed_for = form.read_with(cx, |form, _| form.saved.profile(&id).unwrap().clone());
+
+        // Another client moves the server and stores the new one's key, and
+        // this window reads the settings again while the file is chosen.
+        let mut theirs = settings;
+        let moved = theirs.profile_mut(&id).unwrap();
+        moved.host = "b.example".into();
+        moved.sasl_key_saved = true;
+        crate::settings_file::save(&theirs).unwrap();
+        let existing = cayenchat_irc_core::generate_sasl_key().unwrap();
+        store
+            .set(
+                &SecretKey::sasl_key(&id),
+                &cayenchat_storage::Secret::new(existing.as_str()),
+            )
+            .unwrap();
+        // The pause of a pending autosave is over, so that the reload runs.
+        cx.executor().advance_clock(super::AUTOSAVE_DELAY * 2);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            form.update(cx, |form, cx| form.reload_changed_settings(window, cx))
+        });
+        form.read_with(cx, |form, _| {
+            assert_eq!(form.saved.profile(&id).unwrap().host, "b.example");
+        });
+
+        let imported = cayenchat_irc_core::generate_sasl_key().unwrap();
+        cx.update(|window, cx| {
+            form.update(cx, |form, cx| {
+                form.imported_key(typed_for.clone(), Ok(imported.clone()), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        // Nothing to confirm either: the refusal comes first.
+        assert!(!cx.has_pending_prompt());
+        // The same after a prompt that was open while the server moved.
+        form.update(cx, |form, cx| {
+            form.feedback = None;
+            form.store_key(typed_for, &imported, cx);
+        });
+        cx.run_until_parked();
+
+        let stored = store.get(&SecretKey::sasl_key(&id)).unwrap().unwrap();
+        assert_eq!(stored.expose(), existing.as_str());
+        form.read_with(cx, |form, _| {
+            let refused = form.i18n.text(Key::CredentialDestinationChanged);
+            assert_eq!(form.feedback.as_ref(), Some(&refused));
+        });
     }
 
     #[test]
@@ -6210,6 +6388,46 @@ mod host_change_tests {
     }
 
     #[gpui::test]
+    fn a_save_keeps_the_file_locked_from_its_read_to_its_write(cx: &mut TestAppContext) {
+        let (settings, id) = saved_secrets(cx);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings);
+        let rename = |cx: &mut gpui::VisualTestContext, name: &str| {
+            form.update(cx, |form, cx| {
+                form.settings
+                    .display_name
+                    .update(cx, |field, cx| field.set_text(name, cx));
+                form.autosave_now(None, cx);
+            });
+            cx.run_until_parked();
+        };
+        let saved_name = || {
+            let file = crate::settings_file::load().unwrap().unwrap();
+            file.profile(&id).unwrap().display_name.clone()
+        };
+
+        crate::settings_file::take_events();
+        rename(cx, "Renamed");
+        let events = crate::settings_file::take_events();
+        let write = events.iter().position(|event| *event == "save").unwrap();
+        let locked = &events[..write];
+        // Nothing was read before the lock, and it was not given back between.
+        assert_eq!(locked.first(), Some(&"lock"), "{events:?}");
+        assert!(locked.contains(&"load"), "{events:?}");
+        assert!(!locked.contains(&"unlock"), "{events:?}");
+        assert!(events[write..].contains(&"unlock"), "{events:?}");
+
+        // While another program writes, nothing is written over it.
+        crate::settings_file::lock_elsewhere(true);
+        rename(cx, "Again");
+        assert_eq!(saved_name(), "Renamed");
+        form.read_with(cx, |form, _| assert!(form.autosave_error.is_some()));
+        crate::settings_file::lock_elsewhere(false);
+        rename(cx, "Once more");
+        assert_eq!(saved_name(), "Once more");
+    }
+
+    #[gpui::test]
     fn changing_the_host_asks_then_deletes_what_is_sent_as_is(cx: &mut TestAppContext) {
         let (settings, id) = saved_secrets(cx);
         let _file = crate::settings_file::TestFile::with(&settings);
@@ -6234,6 +6452,14 @@ mod host_change_tests {
         );
         assert!(store.contains(&SecretKey::server_password(&id)).unwrap());
         assert!(store.contains(&SecretKey::channel_key(&id, "#a")).unwrap());
+        // The reason is in view without scrolling to the end of the page
+        // (#1904).
+        let bounds = cx.debug_bounds("settings-status").expect("status is drawn");
+        let viewport = cx.update(|window, _| window.viewport_size());
+        assert!(
+            bounds.bottom() <= viewport.height,
+            "{bounds:?} {viewport:?}"
+        );
 
         // Confirming deletes them, keeps the SASL key and notes it all.
         edit_host(&form, cx, "irc.new.example");

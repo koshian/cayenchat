@@ -486,7 +486,6 @@ pub struct ReconnectSecrets {
     server: Option<Result<Option<Secret>, CredentialError>>,
     sasl: Option<Result<Option<Secret>, CredentialError>>,
     keys: StoredKeys,
-    destination_changed: bool,
 }
 
 pub struct ReconnectCredentials {
@@ -537,15 +536,8 @@ impl ReconnectRead {
         })
     }
 
-    /// `load` reads the saved settings, around the read of the store (see
-    /// [`read_between`]).
-    pub fn job<L>(&self, load: L) -> impl FnOnce(&CredentialStore) -> ReconnectSecrets + use<L>
-    where
-        L: Fn() -> Result<Option<Settings>, String>,
-    {
+    pub fn job(&self) -> impl FnOnce(&CredentialStore) -> ReconnectSecrets + use<> {
         let profile = self.profile.clone();
-        let profile_id = self.profile_id.clone();
-        let config = self.config.clone();
         let refused = self.refused;
         // A password carried over from the refused connection wins over the
         // stored one, so that one is not read.
@@ -560,23 +552,10 @@ impl ReconnectRead {
             let (server, sasl) = p.map(|p| credential_keys(p, refused)).unwrap_or_default();
             let server = server.filter(|_| !server_carried);
             let sasl = sasl.filter(|_| !sasl_carried);
-            let ((server, sasl, keys), moved) =
-                read_between(&[(&profile_id, &config)], store, load, || {
-                    (
-                        server.map(|key| store.get(&key)),
-                        sasl.map(|key| store.get(&key)),
-                        p.map(|p| stored_channel_keys(p, store)).unwrap_or_default(),
-                    )
-                });
-            let read = [&server, &sasl]
-                .into_iter()
-                .any(|secret| matches!(secret, Some(Ok(Some(_)))))
-                || !keys.keys.is_empty();
             ReconnectSecrets {
-                destination_changed: read && !moved.is_empty(),
-                server,
-                sasl,
-                keys,
+                server: server.map(|key| store.get(&key)),
+                sasl: sasl.map(|key| store.get(&key)),
+                keys: p.map(|p| stored_channel_keys(p, store)).unwrap_or_default(),
             }
         }
     }
@@ -605,9 +584,6 @@ impl ReconnectRead {
             return Err(ReadError::SettingsChanged);
         }
         let mut read = result.ok_or(ReadError::Stopped)?;
-        if read.destination_changed {
-            return Err(ReadError::SettingsChanged);
-        }
         // Reconnect can recover a key missing from the last read. Only a
         // complete refresh may remove a key from the running configuration.
         read.keys.complete = false;
@@ -666,22 +642,75 @@ pub struct PasswordSave {
     pub error: Option<CredentialError>,
 }
 
+/// Stores a secret typed for `typed_for` only while the saved settings
+/// (`load`) still send it to the same place (D090).
+///
+/// Entries are named by profile ID, so another client may have moved the
+/// profile since this copy was taken, and the secret would overwrite the new
+/// server's and be sent there. The settings are read inside the store's write
+/// lock, before and after the write ([`CredentialStore::set_if`]). There is
+/// no transaction over the settings file and the store. A missing or
+/// unreadable file vouches for nothing.
+pub fn set_secret_for<L>(
+    store: &CredentialStore,
+    typed_for: &ServerProfile,
+    key: &SecretKey,
+    secret: &Secret,
+    load: L,
+) -> Result<(), CredentialError>
+where
+    L: Fn() -> Result<Option<Settings>, String>,
+{
+    let unchanged = || {
+        let Ok(Some(saved)) = load() else {
+            return false;
+        };
+        saved
+            .profile(&typed_for.id)
+            .is_some_and(|now| same_secret_destination(now, typed_for, key))
+    };
+    store.set_if(key, secret, unchanged)
+}
+
+/// Whether the secret named `key` is sent to the same place by `now` as by
+/// `typed_for` (D090).
+pub fn same_secret_destination(
+    now: &ServerProfile,
+    typed_for: &ServerProfile,
+    key: &SecretKey,
+) -> bool {
+    // The manual FILEHOST credentials go to an endpoint of their own.
+    let (new, old) = (&now.filehost, &typed_for.filehost);
+    now.same_destination(typed_for)
+        && (!matches!(
+            key,
+            SecretKey::FileHostBasic { .. } | SecretKey::FileHostBearer { .. }
+        ) || (&new.url, new.auth, &new.username) == (&old.url, old.auth, &old.username))
+}
+
 impl PasswordSave {
-    pub fn job(
+    pub fn job<L>(
         profile: &ServerProfile,
         server: Option<Secret>,
         sasl: Option<Secret>,
-    ) -> impl FnOnce(&CredentialStore) -> Self + use<> {
-        let server_key = profile.server_password_key();
-        let sasl_key = profile.sasl_password_key();
+        load: L,
+    ) -> impl FnOnce(&CredentialStore) -> Self + use<L>
+    where
+        L: Fn() -> Result<Option<Settings>, String>,
+    {
+        let profile = profile.clone();
         move |store| {
+            let server_key = profile.server_password_key();
+            let sasl_key = profile.sasl_password_key();
             let mut error = None;
             let mut save = |key, value: Option<Secret>| {
-                value.is_some_and(|secret| match store.set(key, &secret) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        error.get_or_insert(e);
-                        false
+                value.is_some_and(|secret| {
+                    match set_secret_for(store, &profile, key, &secret, &load) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            error.get_or_insert(e);
+                            false
+                        }
                     }
                 })
             };
@@ -724,111 +753,6 @@ pub fn saved_connection_secrets(
     Ok((server, sasl))
 }
 
-/// The [`DestinationMark`](cayenchat_storage::DestinationMark) of a saved
-/// profile that still sends its secrets where `config` goes, under the same
-/// authentication and transport policy.
-fn saved_mark(profile_id: &str, config: &ConnectionConfig, saved: &Settings) -> Option<u64> {
-    let mut now = saved.profile(profile_id)?.clone();
-    // Without TLS there is no certificate to check, and a saved file always
-    // holds the default.
-    if !config.use_tls {
-        now.verify_tls_certificates = config.verify_tls_certificates;
-    }
-    matches_profile(&now, config).then_some(now.destination_mark.0)
-}
-
-/// Runs `read` on the credential store between two reads of the saved
-/// settings (`load`). Returns what it read and, of `destinations` (profile ID
-/// and the configuration its secrets would go with), the IDs whose secrets
-/// must not be sent.
-///
-/// The settings file and the credential store share no transaction, and
-/// entries are named by profile ID, so another client may have moved a
-/// profile and saved the new server's secrets while this one holds an older
-/// copy of it. A new destination is saved before its secrets (D090), with a
-/// new mark: a secret can be for another destination only if the file did not
-/// name this one, or changed its mark, around the read. A missing or
-/// unreadable file vouches for nothing. What the store kept from an earlier
-/// read is let go first, so that `read` gets what is stored within that span.
-pub fn read_between<T>(
-    destinations: &[(&str, &ConnectionConfig)],
-    store: &CredentialStore,
-    load: impl Fn() -> Result<Option<Settings>, String>,
-    read: impl FnOnce() -> T,
-) -> (T, Vec<String>) {
-    let before = load();
-    store.forget_reads();
-    let value = read();
-    let after = load();
-    let moved = destinations
-        .iter()
-        .filter(|(id, config)| {
-            let mark = |saved: &Result<Option<Settings>, String>| {
-                saved_mark(id, config, saved.as_ref().ok()?.as_ref()?)
-            };
-            let first = mark(&before);
-            first.is_none() || first != mark(&after)
-        })
-        .map(|(id, _)| (*id).to_owned())
-        .collect();
-    (value, moved)
-}
-
-/// What the store holds for a connection made from a profile.
-pub struct SavedCredentials {
-    pub secrets: Result<(Option<Secret>, Option<Secret>), CredentialError>,
-    pub keys: StoredKeys,
-}
-
-/// [`saved_connection_secrets`] and [`stored_channel_keys`] of `profile`.
-/// `None` when something was read that [`read_between`] does not let a
-/// connection made from this copy of the profile send.
-pub fn read_saved_credentials(
-    profile: &ServerProfile,
-    store: &CredentialStore,
-    load: impl Fn() -> Result<Option<Settings>, String>,
-) -> Option<SavedCredentials> {
-    let (credentials, moved) = read_for_profile(profile, store, load, || SavedCredentials {
-        secrets: saved_connection_secrets(profile, store),
-        keys: stored_channel_keys(profile, store),
-    });
-    let read = matches!(&credentials.secrets, Ok((server, sasl)) if server.is_some() || sasl.is_some())
-        || !credentials.keys.keys.is_empty();
-    (!read || !moved).then_some(credentials)
-}
-
-/// [`stored_channel_keys`] under the same rule as [`read_saved_credentials`];
-/// held back keys make an incomplete read, which removes nothing.
-pub fn read_saved_channel_keys(
-    profile: &ServerProfile,
-    store: &CredentialStore,
-    load: impl Fn() -> Result<Option<Settings>, String>,
-) -> StoredKeys {
-    let (keys, moved) =
-        read_for_profile(profile, store, load, || stored_channel_keys(profile, store));
-    if moved && !keys.keys.is_empty() {
-        return StoredKeys::default();
-    }
-    keys
-}
-
-/// [`read_between`] for the connection made from `profile`.
-fn read_for_profile<T>(
-    profile: &ServerProfile,
-    store: &CredentialStore,
-    load: impl Fn() -> Result<Option<Settings>, String>,
-    read: impl FnOnce() -> T,
-) -> (T, bool) {
-    // A profile that makes no configuration makes no connection either.
-    let config = connection_config(profile, None).ok();
-    let destinations: Vec<_> = config
-        .iter()
-        .map(|config| (profile.id.as_str(), config))
-        .collect();
-    let (value, moved) = read_between(&destinations, store, load, read);
-    (value, !moved.is_empty())
-}
-
 /// Builds a connection configuration from a saved profile, its saved
 /// credentials and its marked auto-join keys. An unreadable store is reported
 /// to the host as `readable == false`; missing values remain available for a
@@ -864,7 +788,10 @@ mod tests {
             CredentialBackendKind::System,
         )));
         let mut profile = ServerProfile::default();
-        let save = PasswordSave::job(&profile, None, Some(Secret::new("test-value")));
+        let mut settings = Settings::default();
+        settings.servers = vec![profile.clone()];
+        let load = move || Ok(Some(settings.clone()));
+        let save = PasswordSave::job(&profile, None, Some(Secret::new("test-value")), load);
         profile.sasl_mechanism = SaslMechanism::EcdsaNist256pChallenge;
         let result = save(&store);
         assert!(result.error.is_none());
@@ -873,6 +800,123 @@ mod tests {
         assert!(!profile.sasl_secret_saved());
         assert!(store.get(&profile.sasl_password_key()).unwrap().is_some());
         assert!(store.get(&profile.sasl_key_key()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_secret_is_stored_only_while_the_settings_send_it_where_it_was_typed_for() {
+        use cayenchat_storage::{CredentialBackendKind, credentials::MemoryBackend};
+        use std::cell::Cell;
+        let store = CredentialStore::with_backend(std::sync::Arc::new(MemoryBackend::new(
+            CredentialBackendKind::System,
+        )));
+        let typed_for = ServerProfile {
+            host: "a.example".into(),
+            ..Default::default()
+        };
+        let moved = ServerProfile {
+            host: "b.example".into(),
+            ..typed_for.clone()
+        };
+        let saved = |profile: &ServerProfile| {
+            let mut settings = Settings::default();
+            settings.servers = vec![profile.clone()];
+            Ok(Some(settings))
+        };
+        let key = typed_for.server_password_key();
+        let new = Secret::new("for-a");
+        let refused = Err(CredentialError::DestinationChanged);
+        let stored = || {
+            store
+                .get(&key)
+                .unwrap()
+                .map(|secret| secret.expose().to_owned())
+        };
+
+        // Moved before the write: the new server's entry stays.
+        store.set(&key, &Secret::new("for-b")).unwrap();
+        let write = set_secret_for(&store, &typed_for, &key, &new, || saved(&moved));
+        assert_eq!(write, refused);
+        assert_eq!(stored().as_deref(), Some("for-b"));
+        assert_eq!(store.write_failures(), 1);
+        for load in [Ok(None), Err("unreadable".to_owned())] {
+            let write = set_secret_for(&store, &typed_for, &key, &new, || load.clone());
+            assert_eq!(write, refused);
+            assert_eq!(stored().as_deref(), Some("for-b"));
+        }
+        // Moved while the store was writing: nothing is left to send.
+        let reads = Cell::new(0);
+        let failures = store.write_failures();
+        let write = set_secret_for(&store, &typed_for, &key, &new, || {
+            reads.set(reads.get() + 1);
+            saved(if reads.get() == 1 { &typed_for } else { &moved })
+        });
+        assert_eq!(write, refused);
+        assert_eq!(stored(), None);
+        assert_eq!(store.write_failures(), failures + 1);
+
+        set_secret_for(&store, &typed_for, &key, &new, || saved(&typed_for)).unwrap();
+        assert_eq!(stored().as_deref(), Some("for-a"));
+
+        // The manual FILEHOST endpoint matters to its own credentials only.
+        let mut endpoint = typed_for.clone();
+        endpoint.filehost.url = "https://b.example/upload".into();
+        set_secret_for(&store, &typed_for, &key, &new, || saved(&endpoint)).unwrap();
+        for key in [
+            typed_for.filehost_basic_key(),
+            typed_for.filehost_bearer_key(),
+        ] {
+            let write = set_secret_for(&store, &typed_for, &key, &new, || saved(&endpoint));
+            assert_eq!(write, refused);
+            assert!(store.get(&key).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn a_refused_write_does_not_delete_what_another_program_stores_meanwhile() {
+        use cayenchat_storage::credentials::LocalFileBackend;
+        use std::cell::Cell;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("credentials.json");
+        let open = || {
+            CredentialStore::with_backend(std::sync::Arc::new(LocalFileBackend::new(path.clone())))
+        };
+        let (ours, theirs) = (open(), open());
+        let typed_for = ServerProfile {
+            host: "a.example".into(),
+            ..Default::default()
+        };
+        let key = typed_for.server_password_key();
+        let (done, finished) = mpsc::channel();
+        let other = Cell::new(None);
+        let reads = Cell::new(0);
+        // After our write the other program has moved the server and saves
+        // the new server's password before we take ours back.
+        let write = set_secret_for(&ours, &typed_for, &key, &Secret::new("for-a"), || {
+            reads.set(reads.get() + 1);
+            let mut profile = typed_for.clone();
+            if reads.get() > 1 {
+                profile.host = "b.example".into();
+                let (theirs, key, done) = (theirs.clone(), key.clone(), done.clone());
+                let (started, starting) = mpsc::channel();
+                other.set(Some(std::thread::spawn(move || {
+                    started.send(()).unwrap();
+                    theirs.set(&key, &Secret::new("for-b")).unwrap();
+                    let _ = done.send(());
+                })));
+                // It has to wait until we are done.
+                starting.recv().unwrap();
+                assert!(finished.recv_timeout(Duration::from_millis(200)).is_err());
+            }
+            let mut settings = Settings::default();
+            settings.servers = vec![profile];
+            Ok(Some(settings))
+        });
+        assert_eq!(write, Err(CredentialError::DestinationChanged));
+        other.take().unwrap().join().unwrap();
+        assert_eq!(ours.get(&key).unwrap().unwrap().expose(), "for-b");
     }
 
     #[test]
@@ -892,7 +936,6 @@ mod tests {
                 server: Some(Ok(Some(Secret::new("test-value")))),
                 sasl: None,
                 keys: StoredKeys::default(),
-                destination_changed: false,
             })
         };
         assert!(matches!(
@@ -960,7 +1003,7 @@ mod tests {
             Some(Refusal::Server { sent: true }),
         )
         .unwrap();
-        let result = request.job(|| Ok(Some(Settings::default())))(&store);
+        let result = request.job()(&store);
         assert!(result.server.is_none());
         let ready = request
             .finish(&mut session, Some(&profile), Some(result))
@@ -1009,281 +1052,6 @@ mod tests {
             let next = rebuild_config(&changed, &opened, None).unwrap();
             assert!(next.server_password.is_none());
             assert!(next.sasl.unwrap().password.is_empty());
-        }
-    }
-
-    #[test]
-    fn secrets_are_not_read_out_for_a_destination_the_settings_no_longer_name() {
-        use cayenchat_storage::{CredentialBackendKind, credentials::MemoryBackend};
-        let mut profile = ServerProfile {
-            host: "irc.example".into(),
-            username: "me".into(),
-            use_tls: true,
-            server_saved: true,
-            channels: "#a".into(),
-            ..Default::default()
-        };
-        profile.note_channel_key("#a", true);
-        profile.keyed_channels = Some(vec!["#a".into()]);
-        let store = CredentialStore::with_backend(std::sync::Arc::new(MemoryBackend::new(
-            CredentialBackendKind::System,
-        )));
-        let saved = |profile: ServerProfile| {
-            move || {
-                let mut settings = Settings::default();
-                settings.servers = vec![profile.clone()];
-                Ok(Some(settings))
-            }
-        };
-        let moved = ServerProfile {
-            host: "elsewhere.example".into(),
-            ..profile.clone()
-        };
-        // Nothing read, nothing to hold back.
-        assert!(read_saved_credentials(&profile, &store, saved(moved.clone())).is_some());
-
-        for key in [
-            profile.server_password_key(),
-            SecretKey::channel_key(&profile.id, "#a"),
-        ] {
-            store.set(&key, &Secret::new("test-value")).unwrap();
-            assert!(read_saved_credentials(&profile, &store, saved(profile.clone())).is_some());
-            for changed in [
-                moved.clone(),
-                ServerProfile {
-                    port: profile.port.wrapping_add(1),
-                    ..profile.clone()
-                },
-                ServerProfile {
-                    verify_tls_certificates: !profile.verify_tls_certificates,
-                    ..profile.clone()
-                },
-                ServerProfile {
-                    id: "another".into(),
-                    ..profile.clone()
-                },
-            ] {
-                assert!(read_saved_credentials(&profile, &store, saved(changed)).is_none());
-            }
-            assert!(
-                read_saved_credentials(&profile, &store, || Err("unreadable".into())).is_none()
-            );
-
-            let mut session = Session::new(profile.id.clone());
-            let config = connection_config(&profile, None).unwrap();
-            let request = ReconnectRead::begin(&mut session, Some(&profile), config, None).unwrap();
-            let result = request.job(saved(moved.clone()))(&store);
-            assert!(matches!(
-                request.finish(&mut session, Some(&profile), Some(result)),
-                Err(ReadError::SettingsChanged)
-            ));
-            store.delete(&key).unwrap();
-        }
-    }
-
-    /// What another client does to the settings file while the store is read.
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Meanwhile {
-        /// Moves the profile, saves the new server's secret, which is what is
-        /// read, then deletes it and moves the profile back.
-        MovedAndBack,
-        /// The file is gone.
-        Removed,
-    }
-
-    struct OtherClient {
-        inner: cayenchat_storage::credentials::MemoryBackend,
-        path: std::path::PathBuf,
-        on: SecretKey,
-        meanwhile: Meanwhile,
-    }
-
-    impl CredentialBackend for OtherClient {
-        fn kind(&self) -> CredentialBackendKind {
-            self.inner.kind()
-        }
-
-        fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
-            if *key != self.on {
-                return self.inner.get(key);
-            }
-            if self.meanwhile == Meanwhile::Removed {
-                let value = self.inner.get(key);
-                std::fs::remove_file(&self.path).unwrap();
-                return value;
-            }
-            let original = cayenchat_storage::load_from(&self.path).unwrap().unwrap();
-            let mut moved = original.clone();
-            moved.servers[0].host = "moved.example".into();
-            cayenchat_storage::save_to(&self.path, &moved).unwrap();
-            self.inner.set(key, &Secret::new("for-b")).unwrap();
-            let value = self.inner.get(key);
-            self.inner.delete(key).unwrap();
-            // The copy from before the move, as a client that held it saves it.
-            cayenchat_storage::save_to(&self.path, &original).unwrap();
-            value
-        }
-
-        fn set(&self, key: &SecretKey, secret: &Secret) -> Result<(), CredentialError> {
-            self.inner.set(key, secret)
-        }
-
-        fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
-            self.inner.delete(key)
-        }
-    }
-
-    #[test]
-    fn a_change_that_is_undone_or_a_removed_file_during_the_read_sends_nothing() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("settings.json");
-        let load = || cayenchat_storage::load_from(&path);
-        let plain = ServerProfile {
-            id: "test".into(),
-            host: "irc.example".into(),
-            username: "me".into(),
-            use_tls: true,
-            channels: "#a".into(),
-            ..Default::default()
-        };
-        let mut server = plain.clone();
-        server.server_saved = true;
-        let mut sasl = plain.clone();
-        sasl.sasl_enabled = true;
-        sasl.sasl_username = "account".into();
-        sasl.sasl_saved = true;
-        let mut channel = plain.clone();
-        channel.note_channel_key("#a", true);
-        let cases = [
-            (server.server_password_key(), server),
-            (sasl.sasl_password_key(), sasl),
-            (SecretKey::channel_key("test", "#a"), channel),
-        ];
-        for (key, profile) in cases {
-            for meanwhile in [Meanwhile::MovedAndBack, Meanwhile::Removed] {
-                let save = || {
-                    let mut settings = Settings::default();
-                    settings.servers = vec![profile.clone()];
-                    cayenchat_storage::save_to(&path, &settings).unwrap();
-                };
-                let backend = OtherClient {
-                    inner: cayenchat_storage::credentials::MemoryBackend::new(
-                        CredentialBackendKind::System,
-                    ),
-                    path: path.clone(),
-                    on: key.clone(),
-                    meanwhile,
-                };
-                backend.set(&key, &Secret::new("for-a")).unwrap();
-                let store = CredentialStore::with_backend(std::sync::Arc::new(backend));
-
-                save();
-                assert!(
-                    read_saved_credentials(&profile, &store, load).is_none(),
-                    "{key:?} {meanwhile:?}"
-                );
-
-                save();
-                store.set(&key, &Secret::new("for-a")).unwrap();
-                let mut session = Session::new(profile.id.clone());
-                let config = connection_config(&profile, None).unwrap();
-                let request =
-                    ReconnectRead::begin(&mut session, Some(&profile), config, None).unwrap();
-                let result = request.job(load)(&store);
-                assert!(
-                    matches!(
-                        request.finish(&mut session, Some(&profile), Some(result)),
-                        Err(ReadError::SettingsChanged)
-                    ),
-                    "{key:?} {meanwhile:?}"
-                );
-            }
-        }
-    }
-
-    /// The operating system's store, which the backends of two programs share.
-    #[derive(Default)]
-    struct SharedEntries(std::sync::Mutex<BTreeMap<String, String>>);
-
-    impl cayenchat_storage::credentials::EntryStore for SharedEntries {
-        fn read(&self, name: &str) -> Result<Option<String>, CredentialError> {
-            Ok(self.0.lock().unwrap().get(name).cloned())
-        }
-
-        fn write(&self, name: &str, value: &str) -> Result<(), CredentialError> {
-            self.0.lock().unwrap().insert(name.into(), value.into());
-            Ok(())
-        }
-
-        fn remove(&self, name: &str) -> Result<(), CredentialError> {
-            self.0.lock().unwrap().remove(name);
-            Ok(())
-        }
-    }
-
-    /// What a backend kept from an earlier read may be for where the profile
-    /// pointed then.
-    #[test]
-    fn a_secret_cached_while_a_server_was_moved_is_not_sent_to_the_old_one() {
-        use cayenchat_storage::credentials::{EntryBackend, VaultBackend};
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("settings.json");
-        let load = || cayenchat_storage::load_from(&path);
-        let profile = |id: &str| ServerProfile {
-            id: id.into(),
-            host: "irc.example".into(),
-            username: "me".into(),
-            use_tls: true,
-            server_saved: true,
-            ..Default::default()
-        };
-        let mut original = Settings::default();
-        original.servers = vec![profile("first"), profile("second")];
-        let (first, second) = (&original.servers[0], &original.servers[1]);
-        let mut moved = original.clone();
-        moved.servers[1].host = "moved.example".into();
-        let key = second.server_password_key();
-        let password = |profile: &ServerProfile, store: &CredentialStore| {
-            read_saved_credentials(profile, store, load).map(|read| {
-                let (server, _) = read.secrets.unwrap();
-                server.unwrap().expose().to_owned()
-            })
-        };
-
-        for vault in [false, true] {
-            let entries = std::sync::Arc::new(SharedEntries::default());
-            let open = || {
-                CredentialStore::with_backend(if vault {
-                    let lock = directory.path().join("credentials.lock");
-                    std::sync::Arc::new(VaultBackend::new(entries.clone()).with_lock_file(lock))
-                        as std::sync::Arc<dyn CredentialBackend>
-                } else {
-                    std::sync::Arc::new(EntryBackend::new(entries.clone()))
-                })
-            };
-            let (client, other) = (open(), open());
-            let save = |settings: &Settings, value: &str| {
-                other.delete(&key).unwrap();
-                cayenchat_storage::save_to(&path, settings).unwrap();
-                other.set(&key, &Secret::new(value)).unwrap();
-            };
-            other
-                .set(&first.server_password_key(), &Secret::new("for-first"))
-                .unwrap();
-
-            // Read while the second server is moved, then retried after it is
-            // moved back.
-            save(&moved, "for-b");
-            assert_eq!(password(second, &client), None, "vault: {vault}");
-            save(&original, "for-a");
-            assert_eq!(password(second, &client).as_deref(), Some("for-a"));
-
-            // Loaded with another profile's secret before its own read.
-            save(&moved, "for-b");
-            assert_eq!(password(first, &client).as_deref(), Some("for-first"));
-            client.get(&key).unwrap();
-            save(&original, "for-a");
-            assert_eq!(password(second, &client).as_deref(), Some("for-a"));
         }
     }
 

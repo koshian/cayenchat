@@ -12,10 +12,41 @@ use cayenchat_irc_core::{
     CaseMapping, Connection, ConnectionConfig, ConnectionEvent, Event, HistoryResume,
     MessageReference, QUIT_WAIT, RosterEvent,
 };
-use cayenchat_model::{NetworkId, Timestamp};
+use cayenchat_model::{ConversationId, NetworkId, Timestamp};
 use cayenchat_storage::Settings;
 
 use crate::{ConversationIds, Session};
+
+/// Ask for one older page when the user reaches the top of a joined log.
+/// False means that the log cannot be paged now, including a pending page.
+pub fn older_history<'a>(
+    state: &mut AppState,
+    ids: &'a ConversationIds,
+    sessions: &HashMap<NetworkId, Session>,
+    id: ConversationId,
+) -> Result<bool, (NetworkId, &'a str, String)> {
+    let Some(network) = state.conversation(id).map(|c| c.network) else {
+        return Ok(false);
+    };
+    let Some(channel) = ids.resume_name(network, id) else {
+        return Ok(false);
+    };
+    let Some(irc) = sessions.get(&network).and_then(|s| s.irc.as_ref()) else {
+        return Ok(false);
+    };
+    let Some(page) = state.request_older_history(id) else {
+        return Ok(false);
+    };
+    let reference = MessageReference {
+        msgid: page.native_id.map(|id| id.as_str().to_owned()),
+        time: page.timestamp.map(Timestamp::to_system_time),
+    };
+    if let Err(reason) = irc.request_older_history(channel, page.request, reference, page.limit) {
+        state.older_history_failed(id, page.request);
+        return Err((network, channel, reason));
+    }
+    Ok(true)
+}
 
 /// The application state of a host that has connected to nothing yet.
 pub struct Configured {

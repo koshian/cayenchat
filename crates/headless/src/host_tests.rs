@@ -126,7 +126,6 @@ fn connects_serves_logs_without_a_browser_and_quits() {
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let assets_directory = assets.clone();
     let daemon = thread::spawn(move || {
-        let saved = settings.clone();
         let store = CredentialStore::with_backend(std::sync::Arc::new(MemoryBackend::new(
             cayenchat_storage::CredentialBackendKind::System,
         )));
@@ -136,7 +135,6 @@ fn connects_serves_logs_without_a_browser_and_quits() {
             .unwrap()
             .block_on(crate::host::run(
                 settings,
-                &|| Ok(Some(saved.clone())),
                 &store,
                 Some(&assets_directory),
                 async {

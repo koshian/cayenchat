@@ -513,12 +513,23 @@ fn requests_that_lose_the_same_daemon_count_one_failure() {
             thread::spawn(move || ask(&client, "a"))
         })
         .collect();
-    // Both connected before either is cut off.
-    let connections: Vec<_> = (0..2).map(|_| listener.accept().unwrap()).collect();
-    drop(connections);
+    // Both translations are sent before either is cut off. Each request first
+    // asks for the settings on a connection of its own, which is answered.
+    let mut translations = Vec::new();
+    while translations.len() < 2 {
+        let (mut stream, _) = listener.accept().unwrap();
+        let header = crate::ipc::read_header(&mut stream).unwrap();
+        if header.starts_with(&format!("{PROTOCOL} translate ")) {
+            translations.push(stream);
+        } else {
+            stream.write_all(b"ok 0\n").unwrap();
+        }
+    }
+    drop(translations);
     drop(listener);
     for sent in lost {
-        assert!(matches!(sent.join().unwrap(), Err(Error::Engine(_))));
+        let error = sent.join().unwrap().unwrap_err().to_string();
+        assert!(error.contains("stopped before answering"), "{error}");
     }
     let error = ask(&client, "a").unwrap_err();
     assert!(error.to_string().contains("could not start"), "{error}");

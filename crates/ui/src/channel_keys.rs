@@ -17,15 +17,12 @@ use cayenchat_irc_core::{ConnectionConfig, valid_channel_key};
 use cayenchat_model::{NetworkId, names::NameRule};
 pub(crate) use cayenchat_runtime::KeyJoin;
 pub(crate) use cayenchat_runtime::connection::StoredKeys;
-use cayenchat_runtime::connection::read_saved_channel_keys;
-#[cfg(test)]
-pub(crate) use cayenchat_runtime::connection::stored_channel_keys;
 use cayenchat_storage::{CredentialStore, Secret, SecretKey, ServerProfile};
 use gpui::{prelude::*, *};
 
 use crate::{ChatWindow, button_order, dialog, input::TextInput, secrets, settings_theme, theme};
 
-use cayenchat_runtime::channel_keys::{KeyScan, StoreChange};
+use cayenchat_runtime::channel_keys::{KeyScan, StoreChange, still_names};
 
 // The `generation` captured by the structs below is the connection an
 // asynchronous key operation started on. A profile can reconnect to a
@@ -68,6 +65,8 @@ pub struct KeyPrompt {
     focus_pending: bool,
 }
 
+pub(crate) use cayenchat_runtime::connection::stored_channel_keys;
+
 /// The saved keys of the auto-join channels `profile` notes as keyed, read on
 /// the store thread. The store is not touched when no channel is noted (#643).
 pub fn read_stored_keys(
@@ -75,11 +74,8 @@ pub fn read_stored_keys(
     profile: &ServerProfile,
 ) -> impl Future<Output = StoredKeys> + use<> {
     let profile = profile.clone();
-    let reading = (!profile.channels_to_read_keys_for().is_empty()).then(|| {
-        secrets::run(cx, move |store| {
-            read_saved_channel_keys(&profile, store, crate::settings_file::load)
-        })
-    });
+    let reading = (!profile.channels_to_read_keys_for().is_empty())
+        .then(|| secrets::run(cx, move |store| stored_channel_keys(&profile, store)));
     async move {
         match reading {
             Some(reading) => reading.await.unwrap_or_default(),
@@ -145,6 +141,31 @@ pub(crate) fn join_keys(
         .collect()
 }
 
+/// [`join_keys`] for a connection that is already open: no saved key unless
+/// the settings file still names `connected`'s destination for `profile`.
+/// Another client may have moved the profile and saved the new server's keys
+/// under the same name (D090), so the file is read before and after the
+/// store, and the store is left alone when it already differs.
+fn join_keys_for_connection(
+    store: &CredentialStore,
+    profile: &str,
+    connected: Option<&ConnectionConfig>,
+    channels: Vec<(String, bool)>,
+) -> Vec<(String, Option<Secret>)> {
+    let still_there =
+        || connected.is_some_and(|config| still_names(crate::settings_file::load, profile, config));
+    let read = channels.iter().any(|(_, noted)| *noted) && still_there();
+    let channels = channels
+        .into_iter()
+        .map(|(channel, noted)| (channel, noted && read))
+        .collect();
+    let mut keyed = join_keys(store, profile, channels);
+    if read && !still_there() {
+        keyed.iter_mut().for_each(|(_, key)| *key = None);
+    }
+    keyed
+}
+
 impl ChatWindow {
     /// Sends `JOIN` for each channel with its saved key, if there is one.
     /// The keys are read off the UI thread; the JOINs go out when they are in.
@@ -201,10 +222,14 @@ impl ChatWindow {
     /// Starts the saved-key read for a manual JOIN.
     fn spawn_join_read(&mut self, network: NetworkId, request: JoinRead, cx: &mut Context<Self>) {
         let request_id = request.request_id;
+        let connected = self
+            .sessions
+            .get(&network)
+            .and_then(|session| session.active_config.clone());
         let reading = secrets::run(cx, {
             let profile = request.profile.clone();
             let channels = request.channels.clone();
-            move |store| join_keys(store, &profile, channels)
+            move |store| join_keys_for_connection(store, &profile, connected.as_ref(), channels)
         });
         cx.spawn(async move |this, cx| {
             let Some(keyed) = reading.await else {
@@ -302,15 +327,13 @@ impl ChatWindow {
         let Some(config) = session.active_config.as_ref() else {
             return;
         };
-        let scan = self
-            .saved
-            .profile(&session.profile_id)
-            .map(|profile| KeyScan::new(session, profile, &config.channels, &config.channel_keys));
-        // What the connection was configured with is what the store held for
-        // the channels it was read for: correct the notes to it, and finish
-        // the first scan of a file without notes.
+        let scan = self.saved.profile(&session.profile_id).and_then(|profile| {
+            KeyScan::new(session, profile, &config.channels, &config.channel_keys)
+        });
+        // What the connection was configured with is what the store held:
+        // finish the first scan of a file without notes.
         if let Some(scan) = scan {
-            self.correct_key_notes(network, scan, cx);
+            self.finish_first_key_scan(network, scan, cx);
         }
     }
 
@@ -396,9 +419,13 @@ impl ChatWindow {
         let Some((change, revision)) = session.confirm_key_join(rule, channel) else {
             return;
         };
+        // The server that was joined, which the write is checked against.
+        // Copied only when there is a write; a tracked JOIN has a connection.
+        let Some(joined) = session.active_config.clone() else {
+            return;
+        };
         let generation = session.lifecycle.generation();
         let profile = session.profile_id.clone();
-        let key = SecretKey::channel_key(&profile, channel);
         let channel = channel.to_owned();
         let remembered = match &change {
             StoreChange::Save(typed) => Some(typed.expose().to_owned()),
@@ -409,13 +436,11 @@ impl ChatWindow {
             StoreChange::Save(_) => Key::ChannelKeySaveFailed,
             StoreChange::Forget => Key::ChannelKeyForgetFailed,
         };
-        let writing = secrets::run(cx, move |store| match change {
-            StoreChange::Save(typed) => store
-                .set(&key, &typed)
-                .map_err(|error| (Key::ChannelKeySaveFailed, error)),
-            StoreChange::Forget => store
-                .delete(&key)
-                .map_err(|error| (Key::ChannelKeyForgetFailed, error)),
+        let (id, name) = (profile.clone(), channel.clone());
+        let writing = secrets::run(cx, move |store| {
+            change
+                .apply(store, &id, &name, &joined, crate::settings_file::load)
+                .map_err(|error| (failure, error))
         });
         cx.spawn(async move |this, cx| {
             let result = writing
@@ -596,17 +621,17 @@ impl ChatWindow {
         let scan = self
             .saved
             .profile(&profile.id)
-            .map(|current| KeyScan::new(session, current, read, &stored.keys));
+            .and_then(|current| KeyScan::new(session, current, read, &stored.keys));
         if let Some(config) = session.active_config.as_mut() {
             update_keys_if_valid(config, stored);
         }
         if let Some(scan) = scan {
-            self.correct_key_notes(network, scan, cx);
+            self.finish_first_key_scan(network, scan, cx);
         }
     }
 
     /// Only an ambiguous read needs a trip back to the store worker.
-    fn correct_key_notes(&mut self, network: NetworkId, scan: KeyScan, cx: &mut Context<Self>) {
+    fn finish_first_key_scan(&mut self, network: NetworkId, scan: KeyScan, cx: &mut Context<Self>) {
         if !scan.needs_read() {
             self.finish_key_scan(network, scan);
             return;
@@ -625,7 +650,8 @@ impl ChatWindow {
             && let Some(profile) = self.saved.profile_mut(&session.profile_id)
             && scan.finish(session, profile)
         {
-            self.pending_notes.insert(profile.id.clone());
+            self.pending_notes
+                .insert(profile.id.clone(), profile.host.clone());
         }
     }
 
@@ -640,16 +666,24 @@ impl ChatWindow {
         if let Some(profile) = self.saved.profile_mut(profile_id)
             && change(profile)
         {
-            self.pending_notes.insert(profile_id.to_owned());
+            self.pending_notes
+                .insert(profile_id.to_owned(), profile.host.clone());
         }
     }
 
     /// Puts the corrected notes into `settings`, about to be written by a
     /// save that started from the file or the settings form. Nothing is
     /// pending afterwards (`notes_written`).
+    ///
+    /// Notes made for another host (D090) are left out: another client may
+    /// have moved the profile since, and what the file says then is about the
+    /// new server's secrets (#1886).
     pub(crate) fn overlay_pending_notes(&self, settings: &mut cayenchat_storage::Settings) {
-        for id in &self.pending_notes {
-            if let (Some(ours), Some(theirs)) = (self.saved.profile(id), settings.profile_mut(id)) {
+        for (id, host) in &self.pending_notes {
+            if let (Some(ours), Some(theirs)) = (self.saved.profile(id), settings.profile_mut(id))
+                && !ours.host_differs(host)
+                && !theirs.host_differs(host)
+            {
                 theirs.server_saved = ours.server_saved;
                 theirs.sasl_saved = ours.sasl_saved;
                 theirs.sasl_key_saved = ours.sasl_key_saved;

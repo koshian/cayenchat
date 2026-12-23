@@ -23,11 +23,11 @@ struct Handle {
 
 impl Handle {
     fn open(path: Option<&str>) -> Result<Self, String> {
-        let load = || match path {
-            None => cayenchat_runtime::load_settings(),
-            Some(path) => storage::load_from(Path::new(path)),
-        };
-        let mut settings = load()?.ok_or("No settings file")?;
+        let mut settings = match path {
+            None => cayenchat_runtime::load_settings()?,
+            Some(path) => storage::load_from(Path::new(path))?,
+        }
+        .ok_or("No settings file")?;
         // Never pass the user's saved credentials to an alternate profile.
         let store = if path.is_some() {
             CredentialStore::with_backend(Arc::new(MemoryBackend::new(settings.credential_backend)))
@@ -44,7 +44,7 @@ impl Handle {
                 profile.nick_collision = storage::NickCollision::Underscore;
             }
         }
-        let client = runtime.block_on(async { Client::open(settings, &store, &load) })?;
+        let client = runtime.block_on(async { Client::open(settings, &store) })?;
         Ok(Self {
             client,
             runtime,
@@ -63,10 +63,12 @@ impl Handle {
     }
 
     fn lines(&self) -> &[Message] {
-        self.client
+        let lines = self
+            .client
             .selected()
             .and_then(|id| self.client.chat().lines(id))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        &lines[lines.len().saturating_sub(100)..]
     }
 }
 

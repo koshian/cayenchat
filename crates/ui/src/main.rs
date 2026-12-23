@@ -125,12 +125,10 @@ use cayenchat_app::{
 #[cfg(test)]
 use cayenchat_app::{Kind, MessageMeta, timeline::TimelineLine};
 use cayenchat_irc_core::{
-    CaseMapping, Connection, ConnectionConfig, Event, MemberCommand, MessageReference,
-    OpRegainStatus, RealNameFailure, WhoisInfo, WireDirection, valid_channel,
+    CaseMapping, Connection, ConnectionConfig, Event, MemberCommand, OpRegainStatus,
+    RealNameFailure, WhoisInfo, WireDirection, valid_channel,
 };
-use cayenchat_model::{
-    ConversationId, Member, Network, NetworkId, TimeOfDay, Timestamp, display, names,
-};
+use cayenchat_model::{ConversationId, Member, Network, NetworkId, TimeOfDay, display, names};
 use cayenchat_panes::compact_urls;
 use cayenchat_panes::input::{InputPane, Upload};
 use cayenchat_panes::log::{
@@ -138,11 +136,9 @@ use cayenchat_panes::log::{
     message_text, sender_prefix, styled_log_text,
 };
 use cayenchat_panes::screen::{ChatScreen, Layout};
-#[cfg(test)]
-use cayenchat_runtime::connection::saved_connection_secrets;
 use cayenchat_runtime::connection::{
     channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options, nick_collision,
-    read_saved_credentials,
+    saved_connection_secrets,
 };
 use cayenchat_runtime::host::startup_profiles;
 use cayenchat_runtime::mentions::notification_rules;
@@ -313,27 +309,16 @@ struct StoredConnection {
     /// a profile changed while the read was queued needs a new read (the
     /// secret of a key mechanism must never be sent as a password).
     read_for: Option<ServerProfile>,
-    /// The settings file no longer sends what is stored where `read_for`
-    /// goes; nothing of it is here, and no connection is made (#1870).
-    destination_changed: bool,
 }
 
 impl StoredConnection {
     /// Reads on the store thread; the store is touched only for what the
     /// profile notes as saved.
     fn read(profile: &ServerProfile, store: &CredentialStore) -> Self {
-        match read_saved_credentials(profile, store, settings_file::load) {
-            Some(read) => Self {
-                secrets: read.secrets,
-                keys: read.keys,
-                read_for: Some(profile.clone()),
-                destination_changed: false,
-            },
-            None => Self {
-                read_for: Some(profile.clone()),
-                destination_changed: true,
-                ..Self::nothing()
-            },
+        Self {
+            secrets: saved_connection_secrets(profile, store),
+            keys: channel_keys::stored_channel_keys(profile, store),
+            read_for: Some(profile.clone()),
         }
     }
 
@@ -343,7 +328,6 @@ impl StoredConnection {
             secrets: Ok((None, None)),
             keys: Default::default(),
             read_for: None,
-            destination_changed: false,
         }
     }
 
@@ -351,7 +335,8 @@ impl StoredConnection {
     fn unreadable() -> Self {
         Self {
             secrets: Err(secrets::stopped()),
-            ..Self::nothing()
+            keys: Default::default(),
+            read_for: None,
         }
     }
 
@@ -481,9 +466,6 @@ fn saved_connection_config_read(
     stored: impl StoredSource,
 ) -> Result<(ConnectionConfig, connect_auth::Missing, bool), String> {
     let stored = stored.stored(profile);
-    if stored.destination_changed {
-        return Err(i18n_error(language, Key::ReconnectSettingsChanged));
-    }
     cayenchat_runtime::connection::prepare_saved_config(
         profile,
         shared_peer_avatar(profile),
@@ -644,8 +626,9 @@ struct ChatWindow {
     /// Profiles whose notes of stored credentials were corrected in `saved`
     /// but are not in the settings file yet (K-03). The next save by the
     /// settings window writes them, or a first scan after a restart
-    /// corrects them again.
-    pending_notes: std::collections::BTreeSet<String>,
+    /// corrects them again. Each profile ID maps to the host it had when
+    /// noted: the notes are not written onto another one.
+    pending_notes: std::collections::BTreeMap<String, String>,
     /// Store writes may finish after their connection has gone away.
     key_note_orders: cayenchat_runtime::channel_keys::KeyNoteOrders,
     /// JOIN key reads waiting for the credential worker's current writes.
@@ -1218,7 +1201,7 @@ impl ChatWindow {
             conversation_ids,
             webui,
             channel_log: cx.insert_entity(log, |cx| {
-                ChannelLog::new(
+                Self::new_channel_log(
                     &chat,
                     state.clone(),
                     log_focus.clone(),
@@ -2257,52 +2240,8 @@ impl ChatWindow {
             self.whois_windows.retain(|(network, _), _| *network != id);
             self.avatar_lookups
                 .update(cx, |lookups, _| lookups.clear(id));
-            self.nick_prompts.retain(|prompt| prompt.network != id);
+            self.clear_session_prompts(id);
             self.key_prompts.retain(|prompt| prompt.network != id);
-            self.credential_prompts
-                .retain(|prompt| prompt.network != id);
-            if self
-                .member_prompt
-                .as_ref()
-                .is_some_and(|prompt| prompt.network == id)
-            {
-                self.member_prompt = None;
-            }
-            if self
-                .part_prompt
-                .as_ref()
-                .is_some_and(|prompt| prompt.network() == id)
-            {
-                self.part_prompt = None;
-            }
-            if self
-                .remove_channel_prompt
-                .as_ref()
-                .is_some_and(|prompt| prompt.network() == id)
-            {
-                self.remove_channel_prompt = None;
-            }
-            if self
-                .disconnect_prompt
-                .as_ref()
-                .is_some_and(|prompt| prompt.network() == id)
-            {
-                self.disconnect_prompt = None;
-            }
-            if self
-                .paste_prompt
-                .as_ref()
-                .is_some_and(|prompt| prompt.network() == id)
-            {
-                self.paste_prompt = None;
-            }
-            if self
-                .translate_dialog
-                .as_ref()
-                .is_some_and(|dialog| dialog.network() == id)
-            {
-                self.translate_dialog = None;
-            }
         }
         let mut configured_ids = Vec::new();
         let mut ambiguous = Vec::new();
@@ -2406,6 +2345,20 @@ impl ChatWindow {
         outcome
     }
 
+    /// Shared by server removal and a fresh connection. A channel key
+    /// request has its own retry rules and is cleared separately.
+    fn clear_session_prompts(&mut self, network: NetworkId) {
+        self.nick_prompts.retain(|p| p.network != network);
+        self.credential_prompts.retain(|p| p.network != network);
+        self.member_prompt.take_if(|p| p.network == network);
+        self.part_prompt.take_if(|p| p.network() == network);
+        self.remove_channel_prompt
+            .take_if(|p| p.network() == network);
+        self.disconnect_prompt.take_if(|p| p.network() == network);
+        self.paste_prompt.take_if(|p| p.network() == network);
+        self.translate_dialog.take_if(|p| p.network() == network);
+    }
+
     /// Starts a fresh session on `network`: its channel logs restart from the
     /// configured channels while other servers keep theirs.
     fn apply_connection(
@@ -2441,51 +2394,7 @@ impl ChatWindow {
             self.channel_menu = None;
             self.log_menu = None;
         }
-        if self
-            .member_prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.network == network)
-        {
-            self.member_prompt = None;
-        }
-        if self
-            .part_prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.network() == network)
-        {
-            self.part_prompt = None;
-        }
-        if self
-            .remove_channel_prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.network() == network)
-        {
-            self.remove_channel_prompt = None;
-        }
-        if self
-            .disconnect_prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.network() == network)
-        {
-            self.disconnect_prompt = None;
-        }
-        if self
-            .paste_prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.network() == network)
-        {
-            self.paste_prompt = None;
-        }
-        if self
-            .translate_dialog
-            .as_ref()
-            .is_some_and(|dialog| dialog.network() == network)
-        {
-            self.translate_dialog = None;
-        }
-        self.nick_prompts.retain(|prompt| prompt.network != network);
-        self.credential_prompts
-            .retain(|prompt| prompt.network != network);
+        self.clear_session_prompts(network);
         self.log_ambiguous_channel_settings(&reset.ambiguous, cx);
         // A kept conversation starts with an empty log too.
         let emptied: Vec<_> = reset.removed.iter().chain(&reset.kept).copied().collect();
@@ -4625,34 +4534,15 @@ impl ChatWindow {
     /// Asks the conversation's connection for one older page, if one may
     /// be asked for now.
     fn load_older_history(&mut self, id: ConversationId, cx: &mut App) {
-        let Some(conversation) = self.state.read(cx).conversation(id) else {
-            return;
-        };
-        let network = conversation.network;
-        let Some(channel) = self
-            .conversation_ids
-            .resume_name(network, id)
-            .map(str::to_owned)
-        else {
-            return;
-        };
-        let Some(connection) = self.sessions.get(&network).and_then(|s| s.irc.as_ref()) else {
-            return;
-        };
-        let Some(page) = self
-            .state
-            .update(cx, |state, _| state.request_older_history(id))
-        else {
-            return;
-        };
-        let reference = MessageReference {
-            msgid: page.native_id.map(|id| id.as_str().to_owned()),
-            time: page.timestamp.map(Timestamp::to_system_time),
-        };
-        if let Err(error) =
-            connection.request_older_history(&channel, page.request, reference, page.limit)
-        {
-            self.state.as_mut(cx).older_history_failed(id, page.request);
+        let result = self.state.update(cx, |state, _| {
+            cayenchat_runtime::host::older_history(
+                state,
+                &self.conversation_ids,
+                &self.sessions,
+                id,
+            )
+        });
+        if let Err((network, channel, error)) = result {
             self.push_diagnostic(network, format!("Older history for {channel}: {error}"), cx);
         }
     }
@@ -6769,7 +6659,7 @@ impl ChatPanes {
         let chat = cx.entity();
         Self {
             channel_tree: cx.new(|cx| {
-                tree_view::ChannelTree::new(&chat, state, cayenchat_app::ViewId::PRIMARY, cx)
+                ChatWindow::new_channel_tree(&chat, state, cayenchat_app::ViewId::PRIMARY, cx)
             }),
             preview_spinners: cx
                 .new(|_| previews::SpinnerOverlay { slots: spinners })

@@ -31,7 +31,7 @@ use crate::{
     SettingsWindow,
     input::TextInput,
     settings_items::{self, Control, Item},
-    settings_theme::{self, switch_field},
+    settings_theme::switch_field,
     settings_window::{FontTarget, SettingsTab},
 };
 
@@ -213,19 +213,10 @@ impl SettingsWindow {
     }
 }
 
-/// The item at the end of a page: the status message and the reset button
-/// of `tab`.
+/// The item at the end of a page: the reset button of `tab`.
 pub(crate) fn footer_item(this: &WeakEntity<SettingsWindow>, tab: SettingsTab) -> SettingItem {
     element_item(this, move |this, _, cx| {
-        let theme = settings_theme::palette(cx);
-        div()
-            .flex()
-            .flex_col()
-            .when_some(this.status_message(), |d, feedback| {
-                d.child(div().text_color(theme.warning).child(feedback))
-            })
-            .child(this.reset_footer(tab, cx))
-            .into_any_element()
+        this.reset_footer(tab, cx).into_any_element()
     })
 }
 

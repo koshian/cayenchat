@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A single interactive view of the in-process host. No HTTP listener.
 
-use super::{Host, Message, SavedSettings, connect::Interactive};
-use cayenchat_app::{
-    ChatState, Command, Selection, ViewId,
-    stream::{ChatStateSync, Scope, SubscriptionId},
-};
+use super::{Host, Message, connect::Interactive};
+use cayenchat_app::{ChatState, Command, Selection, ViewId};
 use cayenchat_model::ConversationId;
 use cayenchat_runtime::{KeyJoin, input_history::InputHistory, mentions, send};
 use cayenchat_storage::{CredentialStore, Settings};
@@ -19,10 +16,6 @@ pub struct Client {
     pub(super) host: Host,
     inbox: mpsc::Receiver<Message>,
     history: InputHistory,
-    chat: ChatState,
-    sync: ChatStateSync,
-    subscription: Option<SubscriptionId>,
-    detail: Option<ConversationId>,
 }
 
 impl Client {
@@ -33,32 +26,18 @@ impl Client {
     /// open a new client to use later changes to either. Other profiles never
     /// use saved credentials; answer their password requests. One that needs
     /// a SASL private key cannot connect.
-    ///
-    /// `saved` reads again where `settings` came from (see [`SavedSettings`]);
-    /// a caller whose settings nothing else changes returns a copy of them. A
-    /// startup profile moved there meanwhile does not connect.
-    pub fn open(
-        settings: Settings,
-        store: &CredentialStore,
-        saved: SavedSettings,
-    ) -> Result<Self, String> {
+    pub fn open(settings: Settings, store: &CredentialStore) -> Result<Self, String> {
         let (messages, inbox) = mpsc::channel(64);
         let mut host = Host::new(settings, messages);
-        host.interactive = Some(Interactive::new(&host.settings, store, saved));
+        host.interactive = Some(Interactive::new(&host.settings, store));
         host.notifications = mentions::notification_rules(&host.settings.notifications);
         host.state.set_view_in_front(ViewId::PRIMARY, true);
-        host.connect_startup(store, saved);
-        let mut client = Self {
+        host.connect_startup(store);
+        Ok(Self {
             host,
             inbox,
             history: InputHistory::default(),
-            chat: ChatState::default(),
-            sync: ChatStateSync::default(),
-            subscription: None,
-            detail: None,
-        };
-        client.refresh()?;
-        Ok(client)
+        })
     }
 
     /// Wait at most `wait`, then drain a bounded batch so input cannot starve.
@@ -104,48 +83,7 @@ impl Client {
             wake.wake_by_ref();
         }
         self.host.report_log_notice();
-        self.refresh()?;
         Ok(true)
-    }
-
-    pub(super) fn refresh(&mut self) -> Result<(), String> {
-        let selected = self.selected();
-        let state = &mut self.host.state;
-        // A new selection changes the detail scope. Replace a lagged
-        // subscription once, never spin on an incomplete snapshot.
-        for _ in 0..2 {
-            if self.subscription.is_none() || selected != self.detail || self.sync.needs_resync() {
-                if let Some(id) = self.subscription.take() {
-                    state.unsubscribe(id);
-                }
-                self.detail = selected;
-                self.subscription = state.subscribe(&Scope {
-                    detail: selected.into_iter().collect(),
-                    lines: 100,
-                    ..Default::default()
-                });
-            }
-            let id = self.subscription.ok_or("No subscription available")?;
-            loop {
-                let Some(items) = state.poll_subscription(id, 256) else {
-                    self.sync.ended(id);
-                    break;
-                };
-                if items.is_empty() {
-                    break;
-                }
-                for item in items {
-                    self.sync.feed(&mut self.chat, id, item);
-                }
-            }
-            if self.sync.is_ready() {
-                return Ok(());
-            }
-            self.sync.ended(id);
-            self.subscription = None;
-            state.unsubscribe(id);
-        }
-        Err("Could not synchronize the chat view".into())
     }
 
     /// Most recent asynchronous error in the batch, for the status line.
@@ -153,16 +91,27 @@ impl Client {
         self.take_problem().map(|(_, problem)| problem.message())
     }
 
+    /// Borrow the host's retained data for all conversations until the
+    /// next mutable call. Do not forward the in-process model to the wire.
     pub fn chat(&self) -> &ChatState {
-        &self.chat
+        self.host.state.chat()
     }
 
     pub fn network_name(&self, id: ConversationId) -> Option<String> {
-        Some(self.host.name(self.chat.conversation(id)?.network))
+        Some(self.host.name(self.chat().conversation(id)?.network))
     }
 
     pub fn selected(&self) -> Option<ConversationId> {
         self.host.state.selected_channel().map(|row| row.id)
+    }
+
+    /// Request a page before the earliest known message in a joined channel.
+    /// Returns false if paging is unavailable, already pending or exhausted.
+    /// Continue polling or draining for the result. Read the updated log by ID.
+    pub fn request_older_history(&mut self, id: ConversationId) -> Result<bool, super::Failure> {
+        let host = &mut self.host;
+        cayenchat_runtime::host::older_history(&mut host.state, &host.ids, &host.sessions, id)
+            .map_err(|_| super::Failure::Send)
     }
 
     pub fn unread(&self, id: ConversationId) -> bool {
@@ -174,14 +123,14 @@ impl Client {
     }
 
     pub fn select(&mut self, id: ConversationId) -> Result<(), String> {
-        self.chat.conversation(id).ok_or("Unknown conversation")?;
+        self.chat().conversation(id).ok_or("Unknown conversation")?;
         self.host.state.dispatch(Command::SelectChannel(id));
-        self.refresh()
+        Ok(())
     }
 
     pub fn next_unread(&mut self) -> Result<(), String> {
         self.host.state.dispatch(Command::NextUnreadChannel);
-        self.refresh()
+        Ok(())
     }
 
     /// Keep the current selection when a pending JOIN is confirmed. An
@@ -306,7 +255,6 @@ impl Client {
         if let Some(id) = select {
             host.state.dispatch(Command::SelectChannel(id));
         }
-        self.refresh()?;
         sent?;
         Ok(None)
     }
@@ -314,9 +262,6 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        if let Some(id) = self.subscription.take() {
-            self.host.state.unsubscribe(id);
-        }
         self.host.quit();
     }
 }
@@ -344,51 +289,99 @@ fn send_error(error: send::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::Failure;
-    use cayenchat_storage::{
-        CredentialBackendKind, Secret, ServerProfile, credentials::MemoryBackend,
-    };
+    use cayenchat_storage::{CredentialBackendKind, credentials::MemoryBackend};
     use std::{sync::Arc, task::Wake};
 
-    /// Another client moved the second server and saved its new password
-    /// while the first one's was being read (#1870).
     #[tokio::test]
-    async fn a_server_moved_while_credentials_are_read_is_not_sent_the_new_password() {
-        let server = |id: &str| ServerProfile {
-            id: id.into(),
-            host: "127.0.0.1".into(),
-            port: 9,
-            use_tls: false,
-            allow_plaintext_pass: true,
-            nickname: "me".into(),
-            username: "me".into(),
-            connect_on_startup: true,
-            server_saved: true,
-            ..ServerProfile::default()
-        };
+    async fn borrowed_chat_matches_the_selected_stream_and_retains_other_details() {
+        use cayenchat_app::stream::{ChatStateSync, Scope};
+        use cayenchat_model::Member;
+        use cayenchat_storage::ServerProfile;
+
         let mut settings = Settings::default();
-        settings.servers = vec![server("first"), server("second")];
+        settings.servers.push(ServerProfile {
+            id: "test".into(),
+            host: "localhost".into(),
+            connect_on_startup: false,
+            ..Default::default()
+        });
         let store = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
-            CredentialBackendKind::System,
+            settings.credential_backend,
         )));
-        for profile in &settings.servers {
-            store
-                .set(&profile.server_password_key(), &Secret::new("for-b"))
-                .unwrap();
+        let mut client = Client::open(settings, &store).unwrap();
+        let net = client.chat().networks()[0].id;
+        let state = &mut client.host.state;
+        state.joined_channel(net, "#a");
+        state.joined_channel(net, "#b");
+        let a = state.channel_id(net, "#a").unwrap();
+        let b = state.channel_id(net, "#b").unwrap();
+        for i in 0..110 {
+            state.append_conversation_activity(a, i.to_string());
         }
-        let mut moved = settings.clone();
-        moved.servers[1].host = "moved.example".into();
-
-        let mut client = Client::open(settings, &store, &|| Ok(Some(moved.clone()))).unwrap();
-
-        let networks = client.chat().networks();
-        let (first, second) = (networks[0].id, networks[1].id);
-        assert!(client.host.sessions[&first].used());
-        assert!(!client.host.sessions[&second].used());
-        assert_eq!(client.take_problem(), Some((second, Failure::Settings)));
-        assert!(client.password_request(second).is_none(), "nothing to type");
-        client.connect(second).unwrap();
-        assert!(!client.host.sessions[&second].used());
+        client.select(a).unwrap();
+        let sub = client
+            .host
+            .state
+            .subscribe(&Scope {
+                detail: vec![a],
+                lines: 100,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut sync = ChatStateSync::default();
+        let mut remote = ChatState::default();
+        for live in [false, true] {
+            if live {
+                client
+                    .host
+                    .state
+                    .set_members(net, "#a", vec![Member::plain("alice")]);
+                client
+                    .host
+                    .state
+                    .append_conversation_activity(a, "live".into());
+            }
+            loop {
+                let items = client.host.state.poll_subscription(sub, 256).unwrap();
+                if items.is_empty() {
+                    break;
+                }
+                for item in items {
+                    sync.feed(&mut remote, sub, item);
+                }
+            }
+            assert!(sync.is_ready());
+            let local = client.chat();
+            let rows = |chat: &ChatState| {
+                chat.conversations()
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.id,
+                            c.network,
+                            c.name.clone(),
+                            chat.is_active_channel(c.id),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(rows(local), rows(&remote));
+            assert_eq!(local.members(a), remote.members(a));
+            let tail = |chat: &ChatState| {
+                chat.lines(a)
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .take(100)
+                    .map(|m| (m.sequence, m.sender.clone(), m.text.clone()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(tail(local), tail(&remote));
+        }
+        client.select(b).unwrap();
+        assert_eq!(client.selected(), Some(b));
+        assert_eq!(client.chat().lines(a).unwrap().len(), 111);
+        assert!(remote.lines(b).is_none());
     }
 
     #[tokio::test]
@@ -404,10 +397,7 @@ mod tests {
         let store = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
             CredentialBackendKind::System,
         )));
-        let mut client = Client::open(Settings::default(), &store, &|| {
-            Ok(Some(Settings::default()))
-        })
-        .unwrap();
+        let mut client = Client::open(Settings::default(), &store).unwrap();
         assert!(!client.drain(&wake).unwrap());
         for n in [17, 1] {
             for _ in 0..n {

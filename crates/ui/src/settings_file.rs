@@ -5,23 +5,55 @@
 //! nothing.
 
 use cayenchat_storage::Settings;
+use std::marker::PhantomData;
 
 #[cfg(not(test))]
 pub(crate) fn load() -> Result<Option<Settings>, String> {
     cayenchat_runtime::load_settings()
 }
 
-/// Orders the read-modify-write of the file inside this process. It is held
-/// only for one small file operation, never across a store copy.
+/// The right to write the file, kept from every other writer (other threads
+/// and other programs) until dropped. A read the write depends on belongs
+/// under it (#1907): hold it only across small file operations, never across
+/// a store copy or an await. Every write here takes it too, on its own when
+/// this thread does not already hold it, so a guard stays on its thread.
+pub(crate) struct Writing(Option<Lock>, PhantomData<*const ()>);
+
 #[cfg(not(test))]
-static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+type Lock = cayenchat_storage::SettingsLock;
+#[cfg(test)]
+type Lock = TestLock;
+
+thread_local! {
+    static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn writing() -> Result<Writing, String> {
+    if HOLDING.get() {
+        return Ok(Writing(None, PhantomData));
+    }
+    #[cfg(not(test))]
+    let lock = cayenchat_storage::lock_writes()?;
+    #[cfg(test)]
+    let lock = TestLock::take()?;
+    HOLDING.set(true);
+    Ok(Writing(Some(lock), PhantomData))
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            HOLDING.set(false);
+        }
+    }
+}
 
 /// Writes `settings`, except that the credential backend stays what the file
 /// holds: only `set_credential_backend` changes it (CRED-3). A snapshot taken
 /// before a move of the secrets therefore cannot write the old store back.
 #[cfg(not(test))]
 pub(crate) fn save(settings: &Settings) -> Result<(), String> {
-    let _write = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let _writing = writing()?;
     match cayenchat_storage::load() {
         Ok(Some(file)) if file.credential_backend != settings.credential_backend => {
             let mut settings = settings.clone();
@@ -42,7 +74,7 @@ pub(crate) fn set_credential_backend(
     kind: cayenchat_storage::CredentialBackendKind,
     fallback: &Settings,
 ) -> Result<(), String> {
-    let _write = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let _writing = writing()?;
     let mut settings = cayenchat_storage::load()?.unwrap_or_else(|| fallback.clone());
     settings.credential_backend = kind;
     cayenchat_storage::save_durable(&settings)
@@ -54,7 +86,7 @@ pub(crate) fn set_credential_backend(
 /// back a store the secrets have been moved out of.
 #[cfg(not(test))]
 pub(crate) fn replace(settings: &Settings) -> Result<Option<std::path::PathBuf>, String> {
-    let _write = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let _writing = writing()?;
     match cayenchat_storage::load() {
         Ok(Some(file)) if file.credential_backend != settings.credential_backend => {
             let mut settings = settings.clone();
@@ -97,6 +129,46 @@ pub(crate) struct TestState {
     /// `set_credential_backend` changes the file, then reports an error, as a
     /// failed flush of the directory after the rename does.
     fail_after_replace: bool,
+    /// Another program holds the write lock.
+    locked_elsewhere: bool,
+    /// Loads, saves and the write lock taken and given back, in order.
+    events: Vec<&'static str>,
+}
+
+#[cfg(test)]
+pub(crate) struct TestLock(SharedState);
+
+#[cfg(test)]
+impl TestLock {
+    fn take() -> Result<Self, String> {
+        with_state(|state| {
+            if state.locked_elsewhere {
+                return Err("another program is writing the settings file".to_owned());
+            }
+            state.events.push("lock");
+            Ok(())
+        })?;
+        Ok(Self(share()))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestLock {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().events.push("unlock");
+    }
+}
+
+/// Makes the write lock look held by another program, or free again.
+#[cfg(test)]
+pub(crate) fn lock_elsewhere(locked: bool) {
+    with_state(|state| state.locked_elsewhere = locked);
+}
+
+/// The events since the last call.
+#[cfg(test)]
+pub(crate) fn take_events() -> Vec<&'static str> {
+    with_state(|state| std::mem::take(&mut state.events))
 }
 
 /// What a test's file is made of. Each test thread has its own, so tests do
@@ -147,13 +219,16 @@ pub(crate) fn load() -> Result<Option<Settings>, String> {
         if state.unreadable {
             return Err("cannot read the settings file".into());
         }
+        state.events.push("load");
         Ok(state.file.clone())
     })
 }
 
 #[cfg(test)]
 pub(crate) fn save(settings: &Settings) -> Result<(), String> {
+    let _writing = writing()?;
     with_state(|state| {
+        state.events.push("save");
         if state.failing {
             return Err("cannot write the settings file".into());
         }
@@ -297,10 +372,6 @@ pub(crate) fn note_upload_token(
 /// The in-memory file of the running test, gone again when dropped.
 #[cfg(test)]
 pub(crate) struct TestFile;
-
-/// Lets a window test keep the file as long as its app.
-#[cfg(test)]
-impl gpui::Global for TestFile {}
 
 #[cfg(test)]
 impl TestFile {
@@ -1283,6 +1354,154 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_stale_window_does_not_overwrite_the_password_of_a_moved_server(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let profile = settings.selected_profile().unwrap();
+        let (id, key) = (profile.id.clone(), profile.server_password_key());
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let store = cx.update(|_, cx| secrets::store(cx));
+
+        // Another client moves the server and saves the new one's password.
+        let mut theirs = settings.clone();
+        let moved = theirs.profile_mut(&id).unwrap();
+        moved.host = "b.example".into();
+        moved.set_server_password_saved(true);
+        super::save(&theirs).unwrap();
+        store.set(&key, &Secret::new("for-b")).unwrap();
+
+        form.update_in(cx, |form, window, cx| {
+            form.settings
+                .server_password
+                .update(cx, |field, cx| field.set_text("for-a", cx));
+            form.save_credential(Credential::Server, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "for-b");
+        form.update(cx, |form, _| {
+            let refused = form.i18n.text(Key::CredentialDestinationChanged);
+            assert!(form.feedback.as_ref().unwrap().contains(&refused));
+        });
+        // Nothing of the old server is written back either.
+        assert_eq!(super::load().unwrap().unwrap(), theirs);
+        drop(file);
+    }
+
+    #[gpui::test]
+    fn a_late_delete_result_keeps_the_note_of_a_moved_server(cx: &mut TestAppContext) {
+        let mut settings = connectable("#a");
+        let profile = settings.selected_profile_mut().unwrap();
+        profile.set_server_password_saved(true);
+        profile.sasl_key_saved = true;
+        profile.filehost.bearer_saved = true;
+        let shown = profile.clone();
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+
+        // The store deleted the old entries. Before the window hears of it,
+        // another client moves the server and saves the new one's secrets.
+        let mut theirs = settings.clone();
+        let moved = theirs.profile_mut(&shown.id).unwrap();
+        moved.host = "b.example".into();
+        super::save(&theirs).unwrap();
+
+        form.update(cx, |form, cx| {
+            form.credential_done(Credential::Server, &shown.id, Ok(()), Some(&shown), cx);
+            form.credential_done(
+                Credential::FileHostBearer,
+                &shown.id,
+                Ok(()),
+                Some(&shown),
+                cx,
+            );
+            form.key_done(&shown.id, Ok(()), Some(&shown), cx);
+        });
+        assert_eq!(super::load().unwrap().unwrap(), theirs);
+        // Nor did the window drop its own notes.
+        form.read_with(cx, |form, _| {
+            let state = form.settings.credential_state(Credential::Server);
+            assert_eq!(state, (true, false));
+        });
+        drop(file);
+    }
+
+    #[gpui::test]
+    fn a_delete_result_clears_the_note_of_a_server_that_stayed(cx: &mut TestAppContext) {
+        let mut settings = connectable("#a");
+        let profile = settings.selected_profile_mut().unwrap();
+        profile.set_server_password_saved(true);
+        profile.sasl_key_saved = true;
+        let shown = profile.clone();
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+
+        // The manual FILEHOST endpoint is not where these two are sent.
+        let mut theirs = settings.clone();
+        let edited = theirs.profile_mut(&shown.id).unwrap();
+        edited.filehost.url = "https://b.example/upload".into();
+        super::save(&theirs).unwrap();
+
+        form.update(cx, |form, cx| {
+            form.credential_done(Credential::Server, &shown.id, Ok(()), Some(&shown), cx);
+            form.key_done(&shown.id, Ok(()), Some(&shown), cx);
+        });
+        let written = super::load().unwrap().unwrap();
+        let profile = written.profile(&shown.id).unwrap();
+        assert!(!profile.server_password_saved() && !profile.sasl_key_saved);
+        drop(file);
+    }
+
+    #[gpui::test]
+    fn a_password_typed_for_an_unsaved_host_is_not_stored_for_the_old_one(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let profile = settings.selected_profile().unwrap();
+        let (id, key) = (profile.id.clone(), profile.server_password_key());
+        let old_host = profile.host.clone();
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let store = cx.update(|_, cx| secrets::store(cx));
+        store.set(&key, &Secret::new("for-a")).unwrap();
+        let save_password = |cx: &mut gpui::VisualTestContext| {
+            form.update_in(cx, |form, window, cx| {
+                form.settings
+                    .server_password
+                    .update(cx, |field, cx| field.set_text("for-b", cx));
+                form.save_credential(Credential::Server, window, cx);
+            });
+            cx.run_until_parked();
+        };
+
+        // Another program holds the file, so the new host is not saved.
+        super::lock_elsewhere(true);
+        form.update(cx, |form, cx| {
+            form.settings
+                .custom_host
+                .update(cx, |field, cx| field.set_text("b.example", cx));
+            form.autosave_now(None, cx);
+            assert!(form.autosave_error.is_some());
+        });
+        save_password(cx);
+        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "for-a");
+        form.read_with(cx, |form, _| {
+            let refused = form.i18n.text(Key::CredentialDestinationUnsaved);
+            assert_eq!(form.feedback.as_ref(), Some(&refused));
+        });
+        let on_file = super::load().unwrap().unwrap();
+        assert_eq!(on_file.profile(&id).unwrap().host, old_host);
+
+        // The refusal asks for the save again; then the password is stored.
+        super::lock_elsewhere(false);
+        cx.executor()
+            .advance_clock(crate::settings_window::AUTOSAVE_DELAY * 2);
+        cx.run_until_parked();
+        let on_file = super::load().unwrap().unwrap();
+        assert_eq!(on_file.profile(&id).unwrap().host, "b.example");
+        save_password(cx);
+        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "for-b");
+        drop(file);
+    }
+
+    #[gpui::test]
     fn the_window_stays_on_its_server_while_the_store_is_written(cx: &mut TestAppContext) {
         let mut settings = connectable("#a");
         let a_id = settings.selected_server.clone();
@@ -1864,10 +2083,12 @@ mod tests {
             Credential::FileHostBearer,
         ] {
             for saved in [true, false] {
+                let shown = settings.profile(&a_id).unwrap().clone();
                 form.update(cx, |form, cx| {
                     // Saving or deleting a password, then an ordinary change
                     // that autosaves.
-                    form.credential_done(which, &a_id, Ok(()), saved, cx);
+                    let deleted = (!saved).then_some(&shown);
+                    form.credential_done(which, &a_id, Ok(()), deleted, cx);
                     form.settings.values.appearance.alternate_rows ^= true;
                     assert!(form.save_before_leaving(cx));
                     assert_eq!(form.settings.credential_state(which), (saved, false));

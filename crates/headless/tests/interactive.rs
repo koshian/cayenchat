@@ -16,6 +16,104 @@ use std::{
 
 const WAIT: Duration = Duration::from_secs(10);
 
+#[tokio::test]
+async fn paging_during_live_chat() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut profile = ServerProfile {
+        id: "test".into(),
+        host: "127.0.0.1".into(),
+        port: server.local_addr().unwrap().port(),
+        use_tls: false,
+        nickname: "me".into(),
+        username: "me".into(),
+        channels: "#room".into(),
+        connect_on_startup: true,
+        ..Default::default()
+    };
+    profile.ircv3.chathistory = true;
+    let peer = std::thread::spawn(move || {
+        let (mut out, _) = server.accept().unwrap();
+        out.set_read_timeout(Some(WAIT)).unwrap();
+        for line in BufReader::new(out.try_clone().unwrap()).lines() {
+            let line = line.unwrap();
+            if line.starts_with("CAP LS") {
+                out.write_all(
+                    b":irc CAP * LS :batch server-time message-tags draft/chathistory\r\n",
+                )
+                .unwrap();
+            } else if let Some(caps) = line.strip_prefix("CAP REQ ") {
+                write!(out, ":irc CAP * ACK :{caps}\r\n").unwrap();
+            } else if line == "CAP END" {
+                out.write_all(b":irc 001 me :Welcome\r\n:irc 005 me CHATHISTORY=20 MSGREFTYPES=msgid,timestamp :supported\r\n:irc 376 me :End\r\n").unwrap();
+            } else if line.starts_with("CHATHISTORY TARGETS") {
+                out.write_all(b":irc BATCH +t draft/chathistory-targets\r\n:irc BATCH -t\r\n")
+                    .unwrap();
+            } else if line == "JOIN #room" {
+                out.write_all(b":me!m@h JOIN #room\r\n").unwrap();
+            } else if line.starts_with("CHATHISTORY LATEST") {
+                out.write_all(b":irc BATCH +r chathistory #room\r\n@batch=r;time=2026-09-27T23:50:00.000Z;msgid=m5 :bob!b@h PRIVMSG #room :recent\r\n:irc BATCH -r\r\n").unwrap();
+                for i in 0..110 {
+                    write!(out, ":bob!b@h PRIVMSG #room :burst{i}\r\n").unwrap();
+                }
+            } else if line.starts_with("CHATHISTORY BEFORE") {
+                assert_eq!(line, "CHATHISTORY BEFORE #room msgid=m5 20");
+                out.write_all(b":bob!b@h PRIVMSG #room :live\r\n@draft/chathistory-end :irc BATCH +o chathistory #room\r\n@batch=o;time=2026-09-27T23:40:00.000Z;msgid=m3 :bob!b@h PRIVMSG #room :earlier\r\n:irc BATCH -o\r\n").unwrap();
+                // The last history line can be visible while the request is still pending.
+                out.write_all(b":bob!b@h PRIVMSG #room :after-page\r\n")
+                    .unwrap();
+            } else if line.starts_with("QUIT") {
+                return;
+            }
+        }
+        panic!("no quit");
+    });
+    let mut settings = Settings::default();
+    settings.servers.push(profile);
+    let store =
+        CredentialStore::with_backend(Arc::new(MemoryBackend::new(settings.credential_backend)));
+    let mut client = Client::open(settings, &store).unwrap();
+    tokio::time::timeout(WAIT, async {
+        let mut asked = false;
+        loop {
+            client.poll(WAIT).await.unwrap();
+            let Some(row) = client
+                .chat()
+                .conversations()
+                .iter()
+                .find(|r| r.name == "#room")
+            else {
+                continue;
+            };
+            let id = row.id;
+            let lines = client
+                .chat()
+                .lines(id)
+                .unwrap()
+                .iter()
+                .map(|m| m.text.as_str())
+                .collect::<Vec<_>>();
+            if !asked && lines.contains(&"burst109") {
+                assert!(client.request_older_history(id).unwrap());
+                assert!(!client.request_older_history(id).unwrap());
+                asked = true;
+            } else if lines.contains(&"after-page") {
+                assert!(asked);
+                let seen = lines
+                    .into_iter()
+                    .filter(|s| matches!(*s, "earlier" | "recent" | "live"))
+                    .collect::<Vec<_>>();
+                assert_eq!(seen, ["earlier", "recent", "live"]);
+                assert!(!client.request_older_history(id).unwrap());
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop(client);
+    peer.join().unwrap();
+}
+
 struct Window(mpsc::SyncSender<()>);
 impl Wake for Window {
     fn wake(self: Arc<Self>) {
@@ -40,7 +138,10 @@ fn server(listener: TcpListener) {
                 if attempt < 2 {
                     out.write_all(b":irc 464 me :Password required\r\nERROR :Closing link\r\n")
                         .unwrap();
-                    break;
+                    // Finish sending the refusal, then read through EOF. Dropping
+                    // a socket with CAP END pending can reset it before 464 arrives.
+                    out.shutdown(std::net::Shutdown::Write).unwrap();
+                    continue;
                 }
                 assert!(password);
                 out.write_all(b":irc 433 * me :Nickname in use\r\n")
@@ -97,8 +198,7 @@ async fn a_manual_connection_can_answer_a_refusal_join_chat_and_quit() {
             settings.credential_backend,
         )));
         let key = settings.servers[0].server_password_key();
-        let saved = settings.clone();
-        let mut client = Client::open(settings, &store, &|| Ok(Some(saved.clone()))).unwrap();
+        let mut client = Client::open(settings, &store).unwrap();
         let net = client.chat().networks()[0].id;
         let (send, events) = mpsc::sync_channel(1);
         let wake = Waker::from(Arc::new(Window(send)));
@@ -263,8 +363,7 @@ async fn an_unanswered_join_cannot_prompt_on_the_next_connection() {
     });
     let store =
         CredentialStore::with_backend(Arc::new(MemoryBackend::new(settings.credential_backend)));
-    let saved = settings.clone();
-    let mut client = Client::open(settings, &store, &|| Ok(Some(saved.clone()))).unwrap();
+    let mut client = Client::open(settings, &store).unwrap();
     let net = client.chat().networks()[0].id;
     tokio::time::timeout(WAIT, async {
         while client.chat().status(net) != Some(&ConnectionStatus::Online) {
@@ -373,8 +472,7 @@ async fn a_password_saved_later_is_not_sent_to_the_open_clients_server() {
         let store = CredentialStore::with_backend(Arc::new(backend));
         store.set(&manual, &Secret::new("test-manual")).unwrap();
         store.set(&key, &Secret::new("test-original")).unwrap();
-        let saved = settings.clone();
-        let mut client = Client::open(settings, &store, &|| Ok(Some(saved.clone()))).unwrap();
+        let mut client = Client::open(settings, &store).unwrap();
         // Another program changes the destination and saves its password.
         store.delete(&key).unwrap();
         store.set(&key, &Secret::new("test-replacement")).unwrap();

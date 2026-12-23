@@ -34,14 +34,6 @@ fn open_chat(
     profile.use_tls = true;
     profile.sasl_enabled = true;
     profile.sasl_username = "acct".into();
-    // Saved passwords are sent only to what the settings file names. The
-    // earlier file goes first: dropped after the new one, it would clear it.
-    cx.update(|cx| {
-        if cx.has_global::<crate::settings_file::TestFile>() {
-            cx.remove_global::<crate::settings_file::TestFile>();
-        }
-        cx.set_global(crate::settings_file::TestFile::with(&settings));
-    });
     let (chat, cx) = cx.add_window_view(|window, cx| {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
@@ -305,6 +297,43 @@ fn a_dialog_keeps_the_account_saved_while_it_was_open(cx: &mut TestAppContext) {
     });
 }
 
+// #1880: another client writes the file; this window's copy stays as it was.
+#[gpui::test]
+fn a_corrected_account_keeps_what_another_client_saved(cx: &mut TestAppContext) {
+    type Change = fn(&mut cayenchat_storage::ServerProfile);
+    let cases: [(Change, &str); 3] = [
+        (|profile| profile.channels = "#theirs".into(), "other"),
+        (|profile| profile.host = "b.example".into(), "acct"),
+        (|profile| profile.sasl_username = "theirs".into(), "theirs"),
+    ];
+    let (chat, _store, cx) = open_chat(cx);
+    let opened = chat.read_with(cx, |chat, _| chat.saved.clone());
+    for (change, account) in cases {
+        let mut theirs = opened.clone();
+        change(&mut theirs.servers[0]);
+        let _file = crate::settings_file::TestFile::with(&theirs);
+        chat.update_in(cx, |chat, window, cx| {
+            chat.saved = opened.clone();
+            let missing = crate::connect_auth::Missing {
+                sasl: true,
+                ..Default::default()
+            };
+            chat.connect_fresh(NET, config(true), missing, window, cx)
+                .unwrap();
+        });
+        cx.run_until_parked();
+        chat.update_in(cx, |chat, window, cx| {
+            type_account(chat, "other", cx);
+            type_password(chat, true, "typed", cx);
+            chat.submit_credential_prompt(NET, window, cx);
+        });
+        cx.run_until_parked();
+        theirs.servers[0].sasl_username = account.into();
+        assert_eq!(crate::settings_file::load().unwrap().unwrap(), theirs);
+        chat.update(cx, |chat, _| stop(chat));
+    }
+}
+
 #[gpui::test]
 fn a_dialog_uses_the_nickname_saved_while_it_was_open(cx: &mut TestAppContext) {
     let (chat, _store, cx) = open_chat(cx);
@@ -398,6 +427,9 @@ fn a_password_typed_in_the_dialog_is_used_but_not_saved_or_kept(cx: &mut TestApp
 #[gpui::test]
 fn a_checked_password_is_saved_and_then_not_asked_for_again(cx: &mut TestAppContext) {
     let (chat, store, cx) = open_chat(cx);
+    // A password is stored only for what the settings file names (#1874).
+    let saved = chat.read_with(cx, |chat, _| chat.saved.clone());
+    let _file = crate::settings_file::TestFile::with(&saved);
     let key = chat.read_with(cx, |chat, _| chat.saved.servers[0].sasl_password_key());
     chat.update(cx, |chat, cx| chat.start_reconnect(NET, false, cx));
     cx.run_until_parked();

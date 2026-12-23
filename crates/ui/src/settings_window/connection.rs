@@ -865,8 +865,8 @@ impl SettingsWindow {
         ]
     }
 
-    /// The status message and note, and Cancel and Save for a server being
-    /// added (a registered server has no buttons here).
+    /// The note about a connected server, and Cancel and Save for a server
+    /// being added (a registered server has no buttons here).
     fn connection_footer(
         &self,
         adding: bool,
@@ -879,9 +879,6 @@ impl SettingsWindow {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .when_some(this.status_message(), |d, feedback| {
-                    d.child(div().text_color(theme.warning).child(feedback))
-                })
                 .when(connected && !adding, |d| {
                     d.child(
                         div()
