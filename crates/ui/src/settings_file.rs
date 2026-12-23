@@ -1388,6 +1388,70 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_late_delete_result_keeps_the_note_of_a_moved_server(cx: &mut TestAppContext) {
+        let mut settings = connectable("#a");
+        let profile = settings.selected_profile_mut().unwrap();
+        profile.set_server_password_saved(true);
+        profile.sasl_key_saved = true;
+        profile.filehost.bearer_saved = true;
+        let shown = profile.clone();
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+
+        // The store deleted the old entries. Before the window hears of it,
+        // another client moves the server and saves the new one's secrets.
+        let mut theirs = settings.clone();
+        let moved = theirs.profile_mut(&shown.id).unwrap();
+        moved.host = "b.example".into();
+        super::save(&theirs).unwrap();
+
+        form.update(cx, |form, cx| {
+            form.credential_done(Credential::Server, &shown.id, Ok(()), Some(&shown), cx);
+            form.credential_done(
+                Credential::FileHostBearer,
+                &shown.id,
+                Ok(()),
+                Some(&shown),
+                cx,
+            );
+            form.key_done(&shown.id, Ok(()), Some(&shown), cx);
+        });
+        assert_eq!(super::load().unwrap().unwrap(), theirs);
+        // Nor did the window drop its own notes.
+        form.read_with(cx, |form, _| {
+            let state = form.settings.credential_state(Credential::Server);
+            assert_eq!(state, (true, false));
+        });
+        drop(file);
+    }
+
+    #[gpui::test]
+    fn a_delete_result_clears_the_note_of_a_server_that_stayed(cx: &mut TestAppContext) {
+        let mut settings = connectable("#a");
+        let profile = settings.selected_profile_mut().unwrap();
+        profile.set_server_password_saved(true);
+        profile.sasl_key_saved = true;
+        let shown = profile.clone();
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+
+        // The manual FILEHOST endpoint is not where these two are sent.
+        let mut theirs = settings.clone();
+        let edited = theirs.profile_mut(&shown.id).unwrap();
+        edited.filehost.url = "https://b.example/upload".into();
+        super::save(&theirs).unwrap();
+
+        form.update(cx, |form, cx| {
+            form.credential_done(Credential::Server, &shown.id, Ok(()), Some(&shown), cx);
+            form.key_done(&shown.id, Ok(()), Some(&shown), cx);
+        });
+        let written = super::load().unwrap().unwrap();
+        let profile = written.profile(&shown.id).unwrap();
+        assert!(!profile.server_password_saved() && !profile.sasl_key_saved);
+        drop(file);
+    }
+
+    #[gpui::test]
     fn a_password_typed_for_an_unsaved_host_is_not_stored_for_the_old_one(cx: &mut TestAppContext) {
         let settings = connectable("#a");
         let profile = settings.selected_profile().unwrap();
@@ -2019,10 +2083,12 @@ mod tests {
             Credential::FileHostBearer,
         ] {
             for saved in [true, false] {
+                let shown = settings.profile(&a_id).unwrap().clone();
                 form.update(cx, |form, cx| {
                     // Saving or deleting a password, then an ordinary change
                     // that autosaves.
-                    form.credential_done(which, &a_id, Ok(()), saved, cx);
+                    let deleted = (!saved).then_some(&shown);
+                    form.credential_done(which, &a_id, Ok(()), deleted, cx);
                     form.settings.values.appearance.alternate_rows ^= true;
                     assert!(form.save_before_leaving(cx));
                     assert_eq!(form.settings.credential_state(which), (saved, false));
