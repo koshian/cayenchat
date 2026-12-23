@@ -1023,7 +1023,9 @@ saved, never for servers that only the file has. What was read back is also
 applied to the chat window (theme, language, shortcuts, servers, image host,
 notifications) exactly as a save would, because later saves compare with the
 read-back copy and would otherwise find nothing to apply. File watching and
-single-instance locks were not added.
+single-instance locks were not added. A save does hold a write lock from its
+read of the file to its write (`spec/architecture.md`, "Settings write lock",
+#1907), so another client cannot write in between.
 
 **Server settings wait for Save (#209).** The exception to the above: the
 server list and everything stored in a server profile (hostname, port,
@@ -4673,6 +4675,11 @@ otherwise be sent the old host's passwords.
   a password another client saved for the new destination in between. A
   refusal is reported like any failed save. A draft server's passwords are not
   checked: its ID is new.
+  The file check cannot see a change the settings window itself has not saved
+  (a save that failed, such as on the write lock, #1907, or text not taken
+  over): while the shown server connects somewhere other than what is saved,
+  the window stores no password or SASL key for it and asks for the save again
+  (`runtime::connection::same_secret_destination`, the same comparison).
   Not covered: deletions made in the settings window.
 - **Channel keys after a JOIN (#1878).** Saving a typed key, or forgetting a
   stale one, after our JOIN (`channel_keys::StoreChange::apply`) is done only
