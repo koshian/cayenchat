@@ -1726,6 +1726,18 @@ impl ServerProfile {
             && self.sasl_username == other.sasl_username
     }
 
+    /// Stops sharing the peer avatar unless peer avatars are on and `avatar`,
+    /// this server's own one, is still the URL shared: only choosing "Share
+    /// with Peers" again shares a new one (D025). Returns whether it stopped.
+    pub fn stop_sharing_unless(&mut self, avatar: &str) -> bool {
+        let stop = !self.peer_avatar_url.is_empty()
+            && (!self.ircv3.peer_avatars || self.peer_avatar_url != avatar.trim());
+        if stop {
+            self.peer_avatar_url.clear();
+        }
+        stop
+    }
+
     /// Takes over everything that decides where secrets are sent and with
     /// which account: the settings of [`Self::same_destination`] and the
     /// manual FILEHOST ones.

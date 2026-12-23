@@ -661,7 +661,7 @@ impl SettingsForm {
             profile.filehost.url = value(&self.filehost_url);
             profile.filehost.username = value(&self.filehost_username);
             let avatar = value(&self.avatar_url);
-            crate::ircv3_settings::stop_sharing_if_avatar_differs(profile, &avatar);
+            profile.stop_sharing_unless(&avatar);
             profile.avatar_url = avatar;
         }
         Ok(())
@@ -1957,7 +1957,7 @@ impl SettingsWindow {
     /// this window last read or wrote the file, so that saving the form
     /// changes only what was edited here. `saved` is then what the file holds;
     /// the caller hands the chat window the difference
-    /// ([`Self::apply_saved_changes`]). Text being typed stays.
+    /// ([`Self::apply_to_chat_window`]). Text being typed stays.
     ///
     /// An error means that the file cannot be read, and must not be replaced.
     fn follow_file(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
@@ -2083,23 +2083,11 @@ impl SettingsWindow {
         }
     }
 
-    /// Hands the chat window what changed in the file since `previous`, by
-    /// this window or by others: later saves compare with `saved` and would
-    /// not find it (#147).
-    fn apply_saved_changes(&self, previous: &Settings, cx: &mut Context<Self>) {
-        if *previous != self.saved {
-            let servers_changed = previous.servers != self.saved.servers
-                || previous.selected_server != self.saved.selected_server;
-            self.apply_to_chat_window(previous, self.saved.clone(), servers_changed, cx);
-        }
-    }
-
     /// Shows what others saved, without waiting for a save of this window.
     pub(crate) fn reload_changed_settings(&mut self, cx: &mut Context<Self>) {
-        let previous = self.saved.clone();
         // A file that cannot be read is reported by the next save.
         let _ = self.follow_file(cx);
-        self.apply_saved_changes(&previous, cx);
+        self.apply_to_chat_window(cx);
     }
 
     /// Forgets the passwords of profiles removed since `previous` (what this
@@ -2560,10 +2548,9 @@ impl SettingsWindow {
     /// whatever is only typed into the server fields, and stores no
     /// passwords; `Explicit` writes the servers as shown.
     fn save_settings(&mut self, mode: SaveMode, cx: &mut Context<Self>) -> Result<(), String> {
-        let previous = self.saved.clone();
         let result = self.write_form(mode, cx);
         // Also after a refused save: what others saved was taken over.
-        self.apply_saved_changes(&previous, cx);
+        self.apply_to_chat_window(cx);
         if result.is_ok() {
             // Registering the same URL again asks for its image to be
             // fetched again, even with nothing to write.
@@ -2642,55 +2629,46 @@ impl SettingsWindow {
         }
     }
 
-    /// Applies what differs between `previous` and `saved` to the chat window:
-    /// shortcuts, appearance, language, layout and servers. Used for this
-    /// window's own saves and for settings another process wrote.
-    fn apply_to_chat_window(
-        &self,
-        previous: &Settings,
-        saved: Settings,
-        servers_changed: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let device_changed =
-            previous.experimental.translation_device != saved.experimental.translation_device;
-        let _ = self.owner.update(cx, |owner, window, cx| {
-            owner.apply_settings_change(previous, saved, servers_changed, window, cx)
+    /// Has the chat window take over `saved`, the settings now in the file:
+    /// after this window's own saves and for what another process wrote.
+    fn apply_to_chat_window(&self, cx: &mut Context<Self>) {
+        let device_changed = self.owner.update(cx, |owner, window, cx| {
+            let saved = &self.saved;
+            if *saved == owner.saved {
+                return false;
+            }
+            let changed = owner.saved.experimental.translation_device
+                != saved.experimental.translation_device;
+            owner.apply_settings_change(saved.clone(), window, cx);
+            changed
         });
         // The row of the device in use (D122) was last drawn before the
         // translator was given this choice, and the worker says nothing of it.
-        if device_changed {
+        if device_changed.unwrap_or(false) {
             cx.notify();
         }
     }
 }
 
 impl ChatWindow {
-    /// Applies `written`, the file after a change this window made (a channel
-    /// edit, the server order). It is the whole file, so what another program
-    /// saved there is applied too: taking it into `saved` without that would
-    /// hide the difference from later changes (#1943).
-    pub(crate) fn follow_written_settings(
+    /// Applies what differs between this window's `saved` and `saved` to it:
+    /// shortcuts, appearance, language, layout, servers and the rest. The
+    /// settings window's saves, the import of a settings file and this
+    /// window's own writes (a channel edit, the server order) all end here.
+    /// What to apply is decided against what this window has, never against
+    /// another window's copy, which may not hold what it was given. A file
+    /// written here may hold what another program saved: taking it into
+    /// `saved` without applying it would hide the difference from later
+    /// changes (#1943).
+    pub(crate) fn apply_settings_change(
         &mut self,
-        written: Settings,
+        saved: Settings,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let previous = self.saved.clone();
-        self.apply_settings_change(&previous, written, true, window, cx);
-    }
-
-    /// Applies what differs between `previous` and `saved` to this window;
-    /// the settings window's saves and the import of a settings file both end
-    /// here.
-    pub(crate) fn apply_settings_change(
-        &mut self,
-        previous: &Settings,
-        saved: Settings,
-        servers_changed: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+        let servers_changed =
+            previous.servers != saved.servers || previous.selected_server != saved.selected_server;
         let owner = self;
         let appearance_changed =
             previous.appearance != saved.appearance || previous.theme != saved.theme;
@@ -2701,7 +2679,7 @@ impl ChatWindow {
         let restore_layout = saved.restore_window_layout;
         let confirm_quit = saved.confirm_quit;
         let shortcuts = ShortcutPrefs::from(&saved);
-        let shortcuts_changed = ShortcutPrefs::from(previous) != shortcuts;
+        let shortcuts_changed = ShortcutPrefs::from(&previous) != shortcuts;
         let menu_bar_changed = previous.menu_bar_auto_hide != saved.menu_bar_auto_hide;
         let menu_bar_always = !saved.menu_bar_auto_hide;
         let toolbar_changed = previous.show_toolbar != saved.show_toolbar;
@@ -2778,6 +2756,8 @@ impl ChatWindow {
             }
             if servers_changed {
                 owner.apply_servers(saved, cx);
+            } else {
+                owner.saved = saved;
             }
         }
     }
@@ -6461,6 +6441,85 @@ mod escape_tests {
         });
         cx.run_until_parked();
         assert!(!store.contains(&keys[0]).unwrap());
+    }
+
+    /// #1951: a save from a form opened before another client's change keeps
+    /// that change, at this save and at the ones after it.
+    #[gpui::test]
+    fn a_save_keeps_what_another_client_saved_since_the_window_opened(cx: &mut TestAppContext) {
+        use cayenchat_storage::ThemeMode;
+
+        let settings = crate::settings_with_channels("#a");
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = open(cx, settings.clone());
+        let mut theirs = settings.clone();
+        theirs.theme = ThemeMode::Dark;
+        theirs.add_server("irc.example.org");
+        theirs.selected_server = settings.selected_server.clone();
+        crate::settings_file::save(&theirs).unwrap();
+
+        for name in ["first", "second"] {
+            let nickname = form.read_with(cx, |form, _| form.settings.nickname.clone());
+            nickname.update(cx, |field, cx| field.set_text(name, cx));
+            form.update(cx, |form, cx| form.autosave_now(None, cx));
+            cx.run_until_parked();
+
+            let file = crate::settings_file::load().unwrap().unwrap();
+            assert_eq!(file.theme, ThemeMode::Dark);
+            assert_eq!(file.servers.len(), 2);
+            assert_eq!(file.selected_profile().unwrap().nickname, name);
+            let owner = form.read_with(cx, |form, _| form.owner);
+            let chat = owner.update(cx, |owner, _, _| owner.saved.theme).unwrap();
+            assert_eq!(chat, ThemeMode::Dark);
+        }
+    }
+
+    /// #1951: a value another client saved and then put back reaches the chat
+    /// window both times, at this window's saves and when it reads the file.
+    #[gpui::test]
+    fn the_chat_window_follows_a_value_another_client_put_back(cx: &mut TestAppContext) {
+        use cayenchat_storage::ThemeMode;
+
+        let settings = crate::settings_with_channels("#a");
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = open(cx, settings.clone());
+        let theirs = |theme: ThemeMode, webui: bool| {
+            let mut file = crate::settings_file::load().unwrap().unwrap();
+            file.theme = theme;
+            file.experimental.webui_enabled = webui;
+            // Refused by the service, so that the test starts no server.
+            file.experimental.webui_port = 0;
+            crate::settings_file::save(&file).unwrap();
+        };
+        let save = |name: &str, cx: &mut gpui::VisualTestContext| {
+            let nickname = form.read_with(cx, |form, _| form.settings.nickname.clone());
+            nickname.update(cx, |field, cx| field.set_text(name, cx));
+            form.update(cx, |form, cx| form.autosave_now(None, cx));
+            cx.run_until_parked();
+        };
+        let chat = |cx: &mut gpui::VisualTestContext| {
+            let owner = form.read_with(cx, |form, _| form.owner);
+            owner
+                .update(cx, |owner, _, _| {
+                    let webui = owner.webui.status != crate::webui::Status::Disabled;
+                    (owner.saved.theme, webui)
+                })
+                .unwrap()
+        };
+
+        theirs(ThemeMode::Dark, true);
+        save("first", cx);
+        assert_eq!(chat(cx), (ThemeMode::Dark, true));
+        theirs(settings.theme, false);
+        save("second", cx);
+        assert_eq!(chat(cx), (settings.theme, false));
+
+        // Put back to what the form holds, so reading it finds no change there.
+        theirs(ThemeMode::Dark, false);
+        save("third", cx);
+        theirs(settings.theme, false);
+        form.update(cx, |form, cx| form.reload_changed_settings(cx));
+        assert_eq!(chat(cx), (settings.theme, false));
     }
 
     /// #1915: a save from a form holding an older display name keeps the one

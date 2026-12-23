@@ -1724,7 +1724,7 @@ impl ChatWindow {
         let settings = self.edit_saved_profile(profile_id, |settings| {
             merge_into_settings(settings, &job, utf8_only, &self.i18n)
         })?;
-        self.follow_written_settings(settings, window, cx);
+        self.apply_settings_change(settings, window, cx);
         Ok(())
     }
 
@@ -1751,7 +1751,7 @@ impl ChatWindow {
             Ok(())
         })?;
         if removed {
-            self.follow_written_settings(settings, window, cx);
+            self.apply_settings_change(settings, window, cx);
         }
         Ok(())
     }

@@ -27,8 +27,17 @@ pub fn merge(base: &Settings, mine: &Settings, theirs: &Settings) -> Result<Sett
     let mut merged: Settings = merge_values(base, mine, theirs)?;
     merged.servers = merge_servers(&base.servers, &mine.servers, &theirs.servers)?;
     if merged.profile(&merged.selected_server).is_none() {
-        let first = merged.servers.first();
-        merged.selected_server = first.map(|server| server.id.clone()).unwrap_or_default();
+        merged.selected_server = merged
+            .profile(&theirs.selected_server)
+            .or(merged.servers.first())
+            .map(|s| s.id.clone())
+            .unwrap_or_default();
+    }
+    // The switch, icon and shared URL can come from different writers (D025).
+    for server in &mut merged.servers {
+        if !server.peer_avatar_url.is_empty() {
+            server.stop_sharing_unless(&server.avatar_url.clone());
+        }
     }
     Ok(merged)
 }
@@ -238,6 +247,52 @@ mod tests {
         assert_eq!(ids(&merged), ["d", "a", "mine", "theirs"]);
     }
 
+    /// Turning peer avatars off, or changing the icon, ends a sharing that
+    /// another program started meanwhile; turning them on again shares nothing.
+    #[test]
+    fn sharing_ended_here_is_not_restored_by_the_file() {
+        const URL: &str = "https://example.com/me.png";
+        let mut base = with_servers(&["a.example"]);
+        base.servers[0].ircv3.peer_avatars = true;
+        base.servers[0].avatar_url = URL.into();
+        let mut file = base.clone();
+        file.servers[0].peer_avatar_url = URL.into();
+
+        let mut off = base.clone();
+        off.servers[0].ircv3.peer_avatars = false;
+        let result = merge(&base, &off, &file).unwrap();
+        assert_eq!(result.servers[0].peer_avatar_url, "");
+        let again = merge(&off, &base, &result).unwrap();
+        assert!(again.servers[0].ircv3.peer_avatars);
+        assert_eq!(again.servers[0].peer_avatar_url, "");
+
+        let mut changed = base.clone();
+        changed.servers[0].avatar_url = "https://example.com/new.png".into();
+        let result = merge(&base, &changed, &file).unwrap();
+        assert_eq!(result.servers[0].peer_avatar_url, "");
+
+        // Sharing the same icon is kept.
+        assert_eq!(
+            merge(&base, &base, &file).unwrap().servers[0].peer_avatar_url,
+            URL
+        );
+    }
+
+    #[test]
+    fn a_change_back_to_the_default_is_a_change() {
+        let mut base = Settings::default();
+        base.appearance.split_wallpapers = Some(true);
+        base.keybindings.insert("a".into(), "cmd-1".into());
+        let mut ours = base.clone();
+        ours.appearance.split_wallpapers = None;
+        ours.keybindings.clear();
+
+        let result = merge(&base, &ours, &base).unwrap();
+
+        assert_eq!(result.appearance.split_wallpapers, None);
+        assert!(result.keybindings.is_empty());
+    }
+
     #[test]
     fn the_selected_server_exists() {
         let base = with_servers(&["a", "b"]);
@@ -248,5 +303,10 @@ mod tests {
         assert_eq!(merged.selected_server, "b");
         let none = merge(&base, &base, &with_servers(&[])).unwrap();
         assert_eq!(none.selected_server, "");
+
+        let mut file = with_servers(&["a", "c"]);
+        file.selected_server = "c".into();
+        mine.selected_server = "b".into();
+        assert_eq!(merge(&base, &mine, &file).unwrap().selected_server, "c");
     }
 }

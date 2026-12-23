@@ -1019,7 +1019,7 @@ the file and, if that differs from what this window last saved, merges it into
 the form, as every save does first (`spec/architecture.md`, "Settings window
 saves"): only what was edited here is written over the file, and unsaved edits
 and typed passwords stay (#1901, #1910, #1915, #1918). The merge covers all
-settings at once; taking over single fields one by one left every field not
+settings at once (#1951). Taking over single fields one by one left every field not
 listed open to the same loss. Passwords are deleted
 only for servers this window itself removed, i.e. missing from what it last
 saved, never for servers that only the file has. What was read back is also
@@ -1029,7 +1029,9 @@ read-back copy and would otherwise find nothing to apply. File watching and
 single-instance locks were not added. Every save, from this window or any
 other place, does hold a write lock from its read of the file to its write
 (`spec/architecture.md`, "Settings write lock", #1907), so another client
-cannot write in between.
+cannot write in between. The chat window compares the result with its own
+copy, including when a second writer changes a setting back. A disabled
+peer avatar or a changed icon clears the shared URL after the merge (D025).
 
 **Server settings wait for Save (#209).** The exception to the above: the
 server list and everything stored in a server profile (hostname, port,

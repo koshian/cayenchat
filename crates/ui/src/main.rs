@@ -2036,7 +2036,7 @@ impl ChatWindow {
             Ok(true)
         });
         match moved {
-            Ok((settings, true)) => self.follow_written_settings(settings, window, cx),
+            Ok((settings, true)) => self.apply_settings_change(settings, window, cx),
             Ok((_, false)) => {}
             Err(error) => {
                 self.report(Some(error), cx);
