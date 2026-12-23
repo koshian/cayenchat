@@ -200,13 +200,11 @@ impl ChatWindow {
         let Some(prompt) = self.remove_channel_prompt.as_ref() else {
             return;
         };
-        let mut order = vec![&prompt.cancel, &prompt.confirm];
+        let mut order = vec![prompt.cancel.clone(), prompt.confirm.clone()];
         if prompt.listed {
-            order.insert(0, &prompt.auto_join_box);
+            order.insert(0, prompt.auto_join_box.clone());
         }
-        let step = if forward { 1 } else { order.len() - 1 };
-        let at = order.iter().position(|handle| handle.is_focused(window));
-        window.focus(order[at.map_or(0, |at| (at + step) % order.len())], cx);
+        dialog::step_focus(&order, forward, window, cx);
     }
 
     pub(crate) fn render_remove_channel_prompt(
