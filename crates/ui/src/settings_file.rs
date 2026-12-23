@@ -380,6 +380,15 @@ impl TestFile {
         let _ = save(settings);
         Self
     }
+
+    /// No file there, but a save would make one.
+    pub(crate) fn gone() -> Self {
+        with_state(|state| {
+            state.enabled = true;
+            state.file = None;
+        });
+        Self
+    }
 }
 
 #[cfg(test)]
