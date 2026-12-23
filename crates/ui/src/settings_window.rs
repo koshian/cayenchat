@@ -6296,6 +6296,24 @@ mod escape_tests {
         cx.update(|_, cx| color.update(cx, |field, cx| field.set_text(&valid, cx)));
         commit(cx);
 
+        // A name saved along with another host is not for this connection.
+        let mut theirs = crate::settings_file::load().unwrap().unwrap();
+        let profile = theirs.profile_mut(&id).unwrap();
+        profile.host = "127.0.0.2".into();
+        profile.realname = "New host only".into();
+        crate::settings_file::save(&theirs).unwrap();
+        cx.update(|_, cx| username.update(cx, |field, cx| field.set_text("again", cx)));
+        commit(cx);
+        owner
+            .update(cx, |owner, _, _| {
+                let saved = owner.saved.profile(&id).unwrap();
+                assert_eq!(saved.host, "127.0.0.2");
+                assert_eq!(saved.realname, "New host only");
+                let session = &owner.sessions[&cayenchat_model::NetworkId(1)];
+                assert_eq!(session.active_config.as_ref().unwrap().realname, "External");
+            })
+            .unwrap();
+
         owner
             .update(cx, |owner, _, _| {
                 owner.sessions[&cayenchat_model::NetworkId(1)]

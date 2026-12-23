@@ -1102,7 +1102,9 @@ IRCv3 options, the selected server and a confirmed removal:
   chat window at once, also when the save then stops. The server list is
   compared with what the chat window holds. A real name this window still
   edits (typed, or not written yet) is held back there, because applying it
-  sends `SETNAME`.
+  sends `SETNAME`. A connection whose host is no longer the profile's gets no
+  new real name at all (no `SETNAME`, and its reconnects keep the old one);
+  the saved name is for the new host.
 
 ## D022 — Opt-in IRCv3 features and shared CAP negotiation
 

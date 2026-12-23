@@ -2191,7 +2191,9 @@ impl ChatWindow {
                     }
                     // A new realname is sent at once with SETNAME when the
                     // connection has it; the server's answer says otherwise.
-                    if config.realname != profile.realname {
+                    // A profile since moved to another host names the user
+                    // there, not on this connection (#1918).
+                    if !profile.host_differs(&config.host) && config.realname != profile.realname {
                         config.realname = profile.realname.clone();
                         if let Some(connection) = &session.irc
                             && let Err(error) = connection.set_real_name(&profile.realname)
