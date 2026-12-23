@@ -351,7 +351,8 @@ the store worker and pass the result to `finish` with the current session
 and profile. A replaced attempt, a disconnect or a changed destination
 must not supply credentials or update the saved marks. The refused secret
 is skipped. The other password the refused connection sent is kept for the
-retry and not read from the store. Only a
+retry and not read from the store, if the refused connection's destination
+allows the retry's (D090). Only a
 successful store lookup can correct a saved mark. Report read errors and
 ask for the missing passwords. A missing SASL signing key requires settings
 instead of a password prompt.
@@ -3861,7 +3862,8 @@ only for the refused side (the SASL side with an editable account name, written 
 profile's `sasl_username`). The one exception to keeping no unsaved password: the
 passwords a connection sent are held in `ServerSession::sent_secrets` until it registers or
 ends, so a refusal can send the other one again (a saved mark does not mean the store holds
-the value sent, #1868); every other end and Cancel drop them.
+the value sent, #1868); every other end and Cancel drop them. None is sent again to a
+connection with less protection than the refused one had (#1870).
 The IRC library keeps its copy of the server password in its own `Config` for
 as long as the connection lives and cannot be wiped from outside; the worker keeps
 no copy of its own beyond the `PASS` command it sends, and the SASL handshake

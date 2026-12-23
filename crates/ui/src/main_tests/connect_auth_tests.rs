@@ -39,7 +39,10 @@ fn open_chat(
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
     chat.update(cx, |chat, _| {
-        chat.sessions.get_mut(&NET).unwrap().active_config = Some(config(true));
+        let session = chat.sessions.get_mut(&NET).unwrap();
+        session.active_config = Some(config(true));
+        // Where that configuration's connection was made.
+        session.connected_to = Some(cayenchat_runtime::connection::destination(&config(true)));
     });
     (chat, store, cx)
 }
@@ -1629,4 +1632,48 @@ fn a_retry_does_not_ask_to_approve_or_send(cx: &mut TestAppContext) {
         assert!(chat.sessions[&NET].irc.is_none());
     });
     assert!(store.binding(&key).unwrap().is_none());
+}
+
+// #1870: certificate checks switched off while a connection was opening, so
+// neither password goes on to the retry after one of them is refused.
+#[gpui::test]
+fn a_refusal_does_not_carry_a_password_to_a_less_protected_retry(cx: &mut TestAppContext) {
+    for refusal in [
+        ConnectionRefusal::SaslFailed,
+        ConnectionRefusal::ServerPassword,
+    ] {
+        let (chat, store, cx) = open_chat(cx);
+        chat.update(cx, |chat, cx| {
+            let profile = &mut chat.saved.servers[0];
+            profile.set_server_password_saved(true);
+            profile.set_sasl_password_saved(true);
+            seed_saved(&store, &profile.server_password_key(), "server");
+            seed_saved(&store, &profile.sasl_password_key(), "sasl");
+            // What `apply_servers` does to the next connection's settings.
+            profile.verify_tls_certificates = false;
+            let session = chat.sessions.get_mut(&NET).unwrap();
+            session.server_password_used = true;
+            session.sent_secrets = (Some(Secret::new("server")), Some(Secret::new("sasl")));
+            session
+                .active_config
+                .as_mut()
+                .unwrap()
+                .verify_tls_certificates = false;
+            chat.handle_events(
+                NET,
+                vec![Event::Connection(
+                    cayenchat_irc_core::ConnectionEvent::Refused(refusal.clone()),
+                )],
+                Worker::Running,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        chat.update(cx, |chat, _| {
+            let prompt = first_prompt(chat);
+            assert!(prompt.server.is_some() && prompt.sasl.is_some());
+            assert!(chat.sessions[&NET].irc.is_none());
+            stop(chat);
+        });
+    }
 }

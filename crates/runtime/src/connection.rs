@@ -572,10 +572,15 @@ impl ReconnectRead {
         if let Some(rejection) = refused {
             let (server, sasl) = std::mem::take(&mut session.sent_secrets);
             config.forget_secrets();
-            match rejection {
-                Refusal::Server { .. } => fill_secrets(&mut config, None, sasl.as_ref(), false),
-                Refusal::Sasl => fill_secrets(&mut config, server.as_ref(), None, false),
-            };
+            // The settings may have changed where this one goes. A password is
+            // handed on only if the refused connection shows it may be (D090);
+            // otherwise it is read or asked for like any other.
+            if may_follow(session, &config) {
+                match rejection {
+                    Refusal::Server { .. } => fill_secrets(&mut config, None, sasl.as_ref(), false),
+                    Refusal::Sasl => fill_secrets(&mut config, server.as_ref(), None, false),
+                };
+            }
         }
         if profile.is_some_and(|p| p.id != session.profile_id || !matches_profile(p, &config)) {
             return Err(ReadError::SettingsChanged);
@@ -652,12 +657,7 @@ impl ReconnectRead {
         // to this one (D090).
         let previous = std::mem::take(&mut self.config.channel_keys);
         let mut keys = read.keys.keys;
-        let destination = destination(&self.config);
-        if session
-            .connected_to
-            .as_ref()
-            .is_some_and(|connected| connected.allows(&destination))
-        {
+        if may_follow(session, &self.config) {
             for channel in read.keys.unread {
                 if let Some(key) = previous.get(&channel) {
                     keys.insert(channel, key.clone());
@@ -699,6 +699,15 @@ impl ReconnectRead {
             unbound: read.unbound,
         })
     }
+}
+
+/// Whether what the session's last connection was sent may be sent again to
+/// where `config` connects.
+fn may_follow(session: &Session, config: &ConnectionConfig) -> bool {
+    session
+        .connected_to
+        .as_ref()
+        .is_some_and(|connected| connected.allows(&destination(config)))
 }
 
 /// Whether the store holds the secret, for the saved mark. One that exists
@@ -1464,6 +1473,62 @@ mod tests {
         ));
     }
 
+    // #1870: verification switched off while registering keeps the password
+    // the refused connection sent from the retry, typed or saved.
+    #[test]
+    fn a_password_follows_a_refusal_only_to_a_connection_it_may_be_sent_to() {
+        use cayenchat_storage::{CredentialBackendKind, credentials::MemoryBackend};
+        let mut profile = ServerProfile {
+            host: "irc.example".into(),
+            username: "me".into(),
+            sasl_enabled: true,
+            sasl_username: "account".into(),
+            server_saved: true,
+            sasl_saved: true,
+            use_tls: true,
+            verify_tls_certificates: true,
+            ..Default::default()
+        };
+        let verified = profile.destination();
+        let store = CredentialStore::with_backend(std::sync::Arc::new(MemoryBackend::new(
+            CredentialBackendKind::System,
+        )));
+        for key in [profile.server_password_key(), profile.sasl_password_key()] {
+            store
+                .set_for(&key, &Secret::new("saved"), &verified)
+                .unwrap();
+        }
+        for (refusal, verify) in [
+            (Refusal::Sasl, true),
+            (Refusal::Sasl, false),
+            (Refusal::Server { sent: true }, true),
+            (Refusal::Server { sent: true }, false),
+        ] {
+            profile.verify_tls_certificates = verify;
+            let mut session = Session::new(profile.id.clone());
+            session.connected_to = Some(verified.clone());
+            session.server_password_used = true;
+            session.sent_secrets = (Some(Secret::new("typed")), Some(Secret::new("typed")));
+            let config = connection_config(&profile, None).unwrap();
+            let request =
+                ReconnectRead::begin(&mut session, Some(&profile), config, Some(refusal)).unwrap();
+            let read = request.job()(&store);
+            let ready = request
+                .finish(&mut session, Some(&profile), Some(read))
+                .unwrap();
+            let sasl = ready.config.sasl.unwrap().password;
+            let other = match refusal {
+                Refusal::Sasl => ready.config.server_password.unwrap_or_default(),
+                Refusal::Server { .. } => sasl,
+            };
+            assert_eq!(
+                other,
+                if verify { "typed" } else { "" },
+                "{refusal:?} {verify}"
+            );
+        }
+    }
+
     #[test]
     fn rejection_discards_only_the_refused_password_and_skips_its_saved_mark() {
         use cayenchat_storage::{CredentialBackendKind, credentials::MemoryBackend};
@@ -1483,6 +1548,7 @@ mod tests {
             .unwrap();
         let mut session = Session::new(profile.id.clone());
         session.sent_secrets = (None, Some(Secret::new("unsaved")));
+        session.connected_to = Some(profile.destination());
         let request = ReconnectRead::begin(
             &mut session,
             Some(&profile),
