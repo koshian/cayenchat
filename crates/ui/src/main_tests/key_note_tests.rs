@@ -97,8 +97,8 @@ fn connecting_reads_only_the_keys_that_are_noted() {
     let config = connect(&settings, &store);
     assert_eq!(config.channel_keys.len(), 1);
     assert_eq!(config.channel_keys["#b"], "secret");
-    // "#b" alone, for the connection and for an entry to approve.
-    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    // "#b" is read with the connection preparation and its approval check.
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -108,9 +108,8 @@ fn a_file_without_notes_is_scanned_once_so_saved_keys_survive() {
     save_key(&store, &settings, "#b", "secret");
     let config = connect(&settings, &store);
     assert_eq!(config.channel_keys["#b"], "secret");
-    // Twice over (connection, entry to approve): "#b" as saved, and "#a"
-    // under both names.
-    assert_eq!(reads.load(Ordering::SeqCst), 6);
+    // Each channel is classified once; the unsaved note checks both names.
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
 }
 
 #[test]

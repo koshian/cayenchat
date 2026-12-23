@@ -199,12 +199,14 @@ impl Host {
             .settings
             .profile(profile_id)
             .ok_or("The server is not in the settings.")?;
+        let saved = connection::saved_profile_credentials(profile, store);
+        let has_unbound = !saved.unbound.is_empty();
         let (mut config, missing, readable) = connection::prepare_saved_config(
             profile,
             // Sharing an avatar with peers needs the desktop.
             None,
-            connection::saved_connection_secrets(profile, store),
-            connection::stored_channel_keys(profile, store),
+            saved.secrets,
+            saved.keys,
             false,
         )
         .map_err(|error| match error {
@@ -217,7 +219,7 @@ impl Host {
             report("the credential store could not be read");
         }
         // Nobody is here to approve them, so the connection is held.
-        if !connection::unbound_secrets(profile, store).is_empty() {
+        if has_unbound {
             return Err(
                 "Credentials saved by an earlier version are not approved for this server. \
                  Open CayenChat with the same settings, connect this server and choose to use them."

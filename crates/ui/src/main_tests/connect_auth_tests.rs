@@ -793,7 +793,7 @@ fn a_reconnect_reads_only_the_passwords_noted_as_saved(cx: &mut TestAppContext) 
     cx.run_until_parked();
     // For the connection, then for an entry to approve (cached by the real
     // backends).
-    assert_eq!(watch.touches(), 2);
+    assert_eq!(watch.touches(), 1);
     chat.update(cx, |chat, _| {
         assert!(chat.credential_prompts.is_empty());
         stop(chat);

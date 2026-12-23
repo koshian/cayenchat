@@ -82,9 +82,8 @@ fn without_a_startup_server_the_store_is_not_read(cx: &mut TestAppContext) {
     chat.update_in(cx, |chat, window, cx| chat.reconnect(NET, window, cx));
     cx.run_until_parked();
     cx.run_until_parked();
-    // Each is looked at twice, for the connection and for an entry to
-    // approve; the real backends answer the second from their cache.
-    assert_eq!(watch.touches(), 4, "the server and the SASL password");
+    // Server and SASL passwords are classified together once.
+    assert_eq!(watch.touches(), 2, "the server and the SASL password");
     assert!(watch.key_touches() > 0);
     chat.update(cx, |chat, _| stop(chat));
 }
@@ -128,8 +127,8 @@ fn a_startup_server_is_read_after_the_window_is_drawn(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(
         watch.touches(),
-        4,
-        "the server and the SASL password, twice"
+        2,
+        "the server and the SASL password, once each"
     );
     assert!(watch.key_touches() > 0);
     chat.update(cx, |chat, _| {
@@ -147,7 +146,7 @@ fn a_server_connected_by_hand_before_the_start_is_left_alone(cx: &mut TestAppCon
     });
     cx.run_until_parked();
     let by_hand = watch.touches();
-    assert_eq!(by_hand, 4);
+    assert_eq!(by_hand, 2);
     chat.update_in(cx, |chat, window, cx| {
         chat.connect_startup_servers(window, cx)
     });
@@ -317,8 +316,7 @@ fn a_slow_store_does_not_stop_the_window(cx: &mut TestAppContext) {
         assert!(chat.sessions[&NET].irc.is_none(), "not connected yet");
     });
 
-    // The user allows it: the connection goes on by itself. Each is looked
-    // at twice, for the connection and for an entry to approve.
+    // The user allows it: the three saved entries are classified once.
     for _ in 0..6 {
         release.send(()).unwrap();
     }
@@ -349,9 +347,9 @@ fn a_read_for_a_changed_profile_is_read_again(cx: &mut TestAppContext) {
     chat.update_in(cx, |chat, window, cx| chat.reconnect(NET, window, cx));
     chat.update(cx, |chat, _| {
         let id = chat.sessions[&NET].profile_id.clone();
-        chat.saved.profile_mut(&id).unwrap().nickname = "other".into();
+        chat.saved.profile_mut(&id).unwrap().sasl_username = "other".into();
     });
-    for _ in 0..6 {
+    for _ in 0..3 {
         release.send(()).unwrap();
     }
     let wait = |until: &dyn Fn() -> bool| {
@@ -362,18 +360,18 @@ fn a_read_for_a_changed_profile_is_read_again(cx: &mut TestAppContext) {
             cx.run_until_parked();
         }
     };
-    wait(&|| reads() == 6);
+    wait(&|| reads() == 3);
     cx.run_until_parked();
     // The first result was dropped, and the next read waits for its gate.
     chat.read_with(cx, |chat, _| {
         assert!(chat.sessions[&NET].reading_saved, "read again");
         assert!(chat.sessions[&NET].irc.is_none());
     });
-    for _ in 0..6 {
+    for _ in 0..3 {
         release.send(()).unwrap();
     }
     wait(&|| !chat.read_with(cx, |chat, _| chat.sessions[&NET].reading_saved));
-    assert_eq!(reads(), 12);
+    assert_eq!(reads(), 6);
     chat.update(cx, |chat, _| stop(chat));
 }
 

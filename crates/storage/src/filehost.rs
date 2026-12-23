@@ -137,6 +137,9 @@ pub struct FileHostPlan {
     /// The store entry holding the password or token; `None` without
     /// authentication.
     pub secret: Option<SecretKey>,
+    /// IRC destination whose SASL password may be reused for automatic
+    /// FILEHOST authentication. Manual FILEHOST credentials ignore it.
+    pub irc_destination: crate::credentials::Destination,
     /// The server announced the endpoint, so it is used only once the user
     /// approves it ([`ServerProfile::filehost_approved`]).
     pub announced: bool,
@@ -173,6 +176,7 @@ impl ServerProfile {
                         String::new()
                     },
                     secret,
+                    irc_destination: self.destination(),
                     announced: false,
                     unsupported_sasl: None,
                 })
@@ -195,6 +199,7 @@ impl ServerProfile {
                     auth,
                     username,
                     secret,
+                    irc_destination: self.destination(),
                     announced: true,
                     unsupported_sasl: matches!(derived, Some(None)).then_some(self.sasl_mechanism),
                 })
@@ -268,10 +273,17 @@ mod tests {
 
     #[test]
     fn modes_choose_the_endpoint_and_manual_wins_over_the_announcement() {
-        let mut profile = ServerProfile::default();
+        let mut profile = ServerProfile {
+            host: "IRC.Example".into(),
+            use_tls: true,
+            verify_tls_certificates: true,
+            ..ServerProfile::default()
+        };
         assert_eq!(profile.filehost_plan(None), None);
         let plan = profile.filehost_plan(Some(AUTO)).unwrap();
         assert_eq!((plan.endpoint.as_str(), plan.announced), (AUTO, true));
+        assert_eq!(plan.irc_destination.host, "irc.example");
+        assert!(plan.irc_destination.tls && plan.irc_destination.verified);
 
         profile.filehost.mode = FileHostMode::Manual;
         profile.filehost.url = " https://manual.example/u ".into();
@@ -288,6 +300,48 @@ mod tests {
         profile.filehost.url = "https://manual.example/u".into();
         profile.filehost.mode = FileHostMode::Disabled;
         assert_eq!(profile.filehost_plan(Some(AUTO)), None);
+    }
+
+    #[test]
+    fn automatic_filehost_reuses_only_the_sasl_password_for_its_irc_host() {
+        use crate::{CredentialBackendKind, CredentialStore, Secret, credentials::MemoryBackend};
+        use std::sync::Arc;
+
+        let mut profile = plain_profile();
+        profile.host = "irc.example".into();
+        let plan = profile.filehost_plan(Some(AUTO)).unwrap();
+        let key = plan.secret.as_ref().unwrap();
+        let store = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
+            CredentialBackendKind::System,
+        )));
+        store.set(key, &Secret::new("legacy-sasl-secret")).unwrap();
+        let legacy = store.get_for(key, &plan.irc_destination).unwrap();
+        assert!(matches!(legacy, crate::Stored::Unbound(_)));
+        assert!(
+            legacy.found().is_none(),
+            "unapproved legacy value is withheld"
+        );
+        store
+            .bind_unbound_all(
+                &[(key.clone(), Secret::new("legacy-sasl-secret"))],
+                &plan.irc_destination,
+                || true,
+            )
+            .unwrap();
+        store
+            .set_for(key, &Secret::new("sasl-secret"), &plan.irc_destination)
+            .unwrap();
+        assert_eq!(
+            store.get_for(key, &plan.irc_destination).unwrap(),
+            crate::Stored::Found(Secret::new("sasl-secret"))
+        );
+
+        profile.host = "other.example".into();
+        let other = profile.filehost_plan(Some(AUTO)).unwrap();
+        assert_eq!(
+            store.get_for(key, &other.irc_destination).unwrap(),
+            crate::Stored::Elsewhere
+        );
     }
 
     #[test]

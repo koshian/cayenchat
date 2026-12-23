@@ -158,10 +158,14 @@ pub(crate) fn filehost_credential(
     let i18n = i18n.clone();
     let auth = plan.auth;
     let username = plan.username.clone();
-    let reading = plan
-        .secret
-        .clone()
-        .map(|key| secrets::run(cx, move |store| store.get(&key)));
+    let reading = plan.secret.clone().map(|key| {
+        let destination = plan.irc_destination.clone();
+        secrets::run(cx, move |store| {
+            store
+                .get_for(&key, &destination)
+                .map(|stored| stored.found())
+        })
+    });
     async move {
         let secret = match reading {
             Some(reading) => reading

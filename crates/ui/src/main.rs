@@ -136,9 +136,11 @@ use cayenchat_panes::log::{
     message_text, sender_prefix, styled_log_text,
 };
 use cayenchat_panes::screen::{ChatScreen, Layout};
+#[cfg(test)]
+use cayenchat_runtime::connection::saved_connection_secrets;
 use cayenchat_runtime::connection::{
     SavedSecrets, channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options,
-    nick_collision, saved_connection_secrets, unbound_secrets,
+    nick_collision,
 };
 use cayenchat_runtime::host::startup_profiles;
 use cayenchat_runtime::mentions::notification_rules;
@@ -318,10 +320,11 @@ impl StoredConnection {
     /// Reads on the store thread; the store is touched only for what the
     /// profile notes as saved.
     fn read(profile: &ServerProfile, store: &CredentialStore) -> Self {
+        let read = cayenchat_runtime::connection::saved_profile_credentials(profile, store);
         Self {
-            secrets: saved_connection_secrets(profile, store),
-            keys: channel_keys::stored_channel_keys(profile, store),
-            unbound: unbound_secrets(profile, store),
+            secrets: read.secrets,
+            keys: read.keys,
+            unbound: read.unbound,
             read_for: Some(profile.clone()),
         }
     }

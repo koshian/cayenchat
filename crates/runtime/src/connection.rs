@@ -153,13 +153,24 @@ pub fn unbound_secrets(
 ) -> Vec<(SecretKey, Secret)> {
     let (server, sasl) = credential_keys(profile, None);
     let destination = profile.destination();
-    server
+    let keys: Vec<_> = server
         .into_iter()
         .chain(sasl)
         .chain(profile.channel_key_secret_keys())
         .filter(SecretKey::is_host_bound)
-        .filter_map(|key| match store.get_for(&key, &destination) {
-            Ok(Stored::Unbound(value)) => Some((key, value)),
+        .collect();
+    let entries: Vec<_> = keys
+        .iter()
+        .cloned()
+        .map(|key| (key, destination.clone()))
+        .collect();
+    store
+        .get_many_for(&entries)
+        .unwrap_or_default()
+        .into_iter()
+        .zip(keys)
+        .filter_map(|(stored, key)| match stored {
+            Stored::Unbound(value) => Some((key, value)),
             _ => None,
         })
         .collect()
@@ -177,10 +188,8 @@ where
     L: Fn() -> Result<Option<Settings>, String>,
 {
     let destination = typed_for.destination();
-    unbound.iter().try_for_each(|(key, value)| {
-        store.bind_unbound(key, value, &destination, || {
-            still_sent_to(typed_for, key, &load)
-        })
+    store.bind_unbound_all(unbound, &destination, || {
+        still_sent_to_all(typed_for, unbound, &load)
     })
 }
 
@@ -618,13 +627,77 @@ impl ReconnectRead {
             let (server, sasl) = p.map(|p| credential_keys(p, refused)).unwrap_or_default();
             let server = server.filter(|_| !server_carried);
             let sasl = sasl.filter(|_| !sasl_carried);
+            let channel_keys: Vec<_> = p.map(|p| p.channels_to_read_keys_for()).unwrap_or_default();
+            let mut keys = Vec::new();
+            let server_key = server.clone();
+            let sasl_key = sasl.clone();
+            keys.extend(server);
+            keys.extend(sasl);
+            if let Some(profile) = p {
+                keys.extend(
+                    channel_keys
+                        .iter()
+                        .map(|channel| SecretKey::channel_key(&profile.id, channel)),
+                );
+            }
+            let entries: Vec<_> = keys
+                .iter()
+                .cloned()
+                .map(|key| (key, destination.clone()))
+                .collect();
+            let values = match store.get_many_for(&entries) {
+                Ok(values) => values,
+                Err(error) => {
+                    return ReconnectSecrets {
+                        server: server_key.map(|_| Err(error.clone())),
+                        sasl: sasl_key.map(|_| Err(error)),
+                        keys: StoredKeys {
+                            keys: BTreeMap::new(),
+                            complete: false,
+                        },
+                        unbound: Vec::new(),
+                    };
+                }
+            };
+            let mut values = values.into_iter();
+            let server_count = server_key.is_some() as usize;
+            let sasl_count = sasl_key.is_some() as usize;
+            let server = server_key
+                .as_ref()
+                .map(|_| values.next().unwrap_or(Stored::Missing));
+            let sasl = sasl_key
+                .as_ref()
+                .map(|_| values.next().unwrap_or(Stored::Missing));
+            let mut stored_keys = StoredKeys {
+                keys: BTreeMap::new(),
+                complete: true,
+            };
+            let mut unbound = Vec::new();
+            if let (Some(key), Some(Stored::Unbound(secret))) = (&server_key, &server) {
+                unbound.push((key.clone(), secret.clone()));
+            }
+            if let (Some(key), Some(Stored::Unbound(secret))) = (&sasl_key, &sasl) {
+                unbound.push((key.clone(), secret.clone()));
+            }
+            for (key, value) in keys.into_iter().skip(server_count + sasl_count).zip(values) {
+                if let Stored::Found(secret) = &value
+                    && cayenchat_irc_core::valid_channel_key(secret.expose())
+                {
+                    let channel = match &key {
+                        SecretKey::ChannelKey { channel, .. } => channel.clone(),
+                        _ => continue,
+                    };
+                    stored_keys.keys.insert(channel, secret.expose().to_owned());
+                }
+                if let Stored::Unbound(secret) = value {
+                    unbound.push((key, secret));
+                }
+            }
             ReconnectSecrets {
-                server: server.map(|key| store.get_for(&key, &destination)),
-                sasl: sasl.map(|key| store.get_for(&key, &destination)),
-                keys: p
-                    .map(|p| stored_channel_keys_for(p, &destination, store))
-                    .unwrap_or_default(),
-                unbound: p.map(|p| unbound_secrets(p, store)).unwrap_or_default(),
+                server: server.map(Ok),
+                sasl: sasl.map(Ok),
+                keys: stored_keys,
+                unbound,
             }
         }
     }
@@ -783,6 +856,20 @@ where
         .is_some_and(|now| same_secret_destination(now, copy, key))
 }
 
+fn still_sent_to_all<L>(copy: &ServerProfile, entries: &[(SecretKey, Secret)], load: &L) -> bool
+where
+    L: Fn() -> Result<Option<Settings>, String>,
+{
+    let Ok(Some(saved)) = load() else {
+        return false;
+    };
+    saved.profile(&copy.id).is_some_and(|now| {
+        entries
+            .iter()
+            .all(|(key, _)| same_secret_destination(now, copy, key))
+    })
+}
+
 /// Whether the secret named `key` is sent to the same place by `now` as by
 /// `typed_for` (D090).
 pub fn same_secret_destination(
@@ -858,6 +945,93 @@ pub struct SavedSecrets {
     pub server_held: bool,
     /// The same for the SASL password.
     pub sasl_held: bool,
+}
+
+/// All saved values a profile can use at startup, classified from one store
+/// read so migration prompts and connection preparation share the same result.
+pub struct SavedProfileCredentials {
+    pub secrets: Result<SavedSecrets, CredentialError>,
+    pub keys: StoredKeys,
+    pub unbound: Vec<(SecretKey, Secret)>,
+}
+
+pub fn saved_profile_credentials(
+    profile: &ServerProfile,
+    store: &CredentialStore,
+) -> SavedProfileCredentials {
+    let (server_key, sasl_key) = credential_keys(profile, None);
+    let channel_names = profile.channels_to_read_keys_for();
+    let mut keys: Vec<_> = server_key
+        .clone()
+        .into_iter()
+        .chain(sasl_key.clone())
+        .collect();
+    keys.extend(
+        channel_names
+            .iter()
+            .map(|channel| SecretKey::channel_key(&profile.id, channel)),
+    );
+    let entries: Vec<_> = keys
+        .iter()
+        .cloned()
+        .map(|key| (key, profile.destination()))
+        .collect();
+    let values = match store.get_many_for(&entries) {
+        Ok(values) => values,
+        Err(error) => {
+            return SavedProfileCredentials {
+                secrets: Err(error),
+                keys: StoredKeys {
+                    keys: BTreeMap::new(),
+                    complete: false,
+                },
+                unbound: Vec::new(),
+            };
+        }
+    };
+    let mut values = values.into_iter();
+    let server_stored = server_key.as_ref().and_then(|_| values.next());
+    let sasl_stored = sasl_key.as_ref().and_then(|_| values.next());
+    let server = server_stored.clone();
+    let sasl = sasl_stored.clone();
+    let server_held = server.as_ref().is_some_and(held_back);
+    let sasl_held = sasl.as_ref().is_some_and(held_back);
+    let server = server.and_then(Stored::found);
+    let sasl = sasl.and_then(Stored::found).filter(|secret| {
+        !profile.sasl_mechanism.uses_key() || cayenchat_irc_core::sasl_key_is_valid(secret.expose())
+    });
+    let mut stored_keys = StoredKeys {
+        keys: BTreeMap::new(),
+        complete: true,
+    };
+    let mut unbound = Vec::new();
+    if let (Some(key), Some(Stored::Unbound(value))) = (&server_key, server_stored) {
+        unbound.push((key.clone(), value));
+    }
+    if let (Some(key), Some(Stored::Unbound(value))) = (&sasl_key, sasl_stored) {
+        unbound.push((key.clone(), value));
+    }
+    for (channel, value) in channel_names.into_iter().zip(values) {
+        match value {
+            Stored::Found(secret) if cayenchat_irc_core::valid_channel_key(secret.expose()) => {
+                stored_keys.keys.insert(channel, secret.expose().to_owned());
+            }
+            Stored::Unbound(secret) => {
+                unbound.push((SecretKey::channel_key(&profile.id, &channel), secret));
+            }
+            _ => {}
+        }
+    }
+    SavedProfileCredentials {
+        secrets: Ok(SavedSecrets {
+            server,
+            sasl,
+            server_held,
+            sasl_held,
+        }),
+        keys: stored_keys,
+        unbound,
+    }
 }
 
 /// Reads only credentials whose saved marks are set. Invalid SASL keys are

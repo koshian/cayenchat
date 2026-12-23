@@ -98,6 +98,53 @@ impl Stored {
 }
 
 impl CredentialStore {
+    /// Reads several host-bound entries as one store operation. Entries that
+    /// do not match are refreshed together, so a vault is not reopened once
+    /// per credential and callers can use this result for both connection
+    /// preparation and legacy migration prompts.
+    pub fn get_many_for(
+        &self,
+        entries: &[(SecretKey, Destination)],
+    ) -> Result<Vec<Stored>, CredentialError> {
+        let read = |key: &SecretKey, destination: &Destination| {
+            if !key.is_host_bound() {
+                return Ok(self.get(key)?.map_or(Stored::Missing, Stored::Found));
+            }
+            if let Some(stored) = self.get(&key.bound())? {
+                let bound = Bound::decode(&stored)?;
+                return Ok(if bound.destination.allows(destination) {
+                    Stored::Found(bound.value)
+                } else {
+                    Stored::Elsewhere
+                });
+            }
+            Ok(match self.get(key)? {
+                Some(value) if !value.is_empty() => Stored::Unbound(value),
+                _ => Stored::Missing,
+            })
+        };
+        let mut result = entries
+            .iter()
+            .map(|(key, destination)| read(key, destination))
+            .collect::<Result<Vec<_>, _>>()?;
+        let refresh: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(at, (key, _))| {
+                matches!(result[at], Stored::Elsewhere).then_some(key.clone())
+            })
+            .collect();
+        if !refresh.is_empty() {
+            self.forget_many(&refresh);
+            for (at, (key, destination)) in entries.iter().enumerate() {
+                if refresh.contains(key) {
+                    result[at] = read(key, destination)?;
+                }
+            }
+        }
+        Ok(result)
+    }
+
     /// What the store holds of `key` for a connection to `destination`. An
     /// entry that may not be sent is read once more from below any cache,
     /// since another program may have saved since. A key whose secret is not
@@ -178,26 +225,41 @@ impl CredentialStore {
         self.write_bound(key, value, destination, &wanted)
     }
 
-    /// Binds a secret saved by an earlier version to `destination`, which the
-    /// user has approved. Nothing happens to it unless it is still `shown`,
-    /// and `wanted` still holds. The old entry goes only once the new one is
-    /// stored. A key bound meanwhile is left as it is.
-    pub fn bind_unbound(
+    /// Migrates a shown set of earlier-version entries as one operation.
+    /// Every source is checked before writing; on any write or cleanup error,
+    /// bound entries written by this call are removed and the original entries
+    /// remain available for a later approved attempt.
+    pub fn bind_unbound_all(
         &self,
-        key: &SecretKey,
-        shown: &Secret,
+        entries: &[(SecretKey, Secret)],
         destination: &Destination,
         wanted: impl Fn() -> bool,
     ) -> Result<(), CredentialError> {
         let _writes = self.lock_writes()?;
-        self.forget(key);
-        if self.get(&key.bound())?.is_some() {
-            return Ok(());
-        }
-        if self.get(key)?.as_ref() != Some(shown) || !wanted() {
+        if !wanted() {
             return self.refused();
         }
-        self.write_bound(key, shown, destination, &wanted)
+        let bound: Vec<_> = entries
+            .iter()
+            .map(|(key, shown)| Bound::encode(shown, destination).map(|entry| (key.bound(), entry)))
+            .collect::<Result<_, _>>()?;
+        let old: Vec<_> = entries.iter().map(|(key, _)| key.clone()).collect();
+        let mut refresh = old.clone();
+        refresh.extend(bound.iter().map(|(key, _)| key.clone()));
+        self.forget_many(&refresh);
+        match self.counted_result(self.backend.replace_checked_many(entries, &bound, &old)) {
+            Ok(true) => {}
+            Ok(false) => return self.refused(),
+            Err(error) => return Err(error),
+        }
+        if !wanted() {
+            let _ = self.counted(self.backend.set_many(entries));
+            let new: Vec<_> = old.iter().map(SecretKey::bound).collect();
+            let _ = self.counted(self.backend.delete_many(&new));
+            return self.refused();
+        }
+        self.forget_many(&old);
+        Ok(())
     }
 
     /// Moves bound secrets to the destinations the user has approved for
@@ -207,6 +269,17 @@ impl CredentialStore {
         &self,
         moves: &[(SecretKey, Bound, Destination)],
         wanted: impl Fn() -> bool,
+    ) -> Result<(), CredentialError> {
+        self.rebind_all_with_protection(moves, wanted, false)
+    }
+
+    /// Rebinds credentials after the user explicitly approved lowering the
+    /// transport protection for the new destination.
+    pub fn rebind_all_with_protection(
+        &self,
+        moves: &[(SecretKey, Bound, Destination)],
+        wanted: impl Fn() -> bool,
+        allow_weaker_protection: bool,
     ) -> Result<(), CredentialError> {
         let _writes = self.lock_writes()?;
         for (key, shown, _) in moves {
@@ -222,7 +295,18 @@ impl CredentialStore {
             self.counted(self.backend.set(&key.bound(), &entry))
         };
         for (at, (key, shown, destination)) in moves.iter().enumerate() {
-            if let Err(error) = put(key, &shown.value, destination) {
+            // A normal host-change approval retains the saved minimum. Only a
+            // separate explicit confirmation may lower it.
+            let destination = if allow_weaker_protection {
+                destination.clone()
+            } else {
+                Destination {
+                    tls: shown.destination.tls || destination.tls,
+                    verified: shown.destination.verified || destination.verified,
+                    ..destination.clone()
+                }
+            };
+            if let Err(error) = put(key, &shown.value, &destination) {
                 for (key, shown, _) in &moves[..at] {
                     let _ = put(key, &shown.value, &shown.destination);
                 }
@@ -268,6 +352,8 @@ mod tests {
     struct Entries {
         held: Mutex<BTreeMap<String, String>>,
         full: Mutex<bool>,
+        deny_remove: Mutex<bool>,
+        bound_writes_left: Mutex<Option<usize>>,
     }
 
     impl EntryStore for Entries {
@@ -275,13 +361,24 @@ mod tests {
             Ok(self.held.lock().unwrap().get(name).cloned())
         }
         fn write(&self, name: &str, value: &str) -> Result<(), CredentialError> {
-            if *self.full.lock().unwrap() {
+            if *self.full.lock().unwrap() && name.starts_with("bound/") {
                 return Err(CredentialError::Io("full".into()));
+            }
+            if name.starts_with("bound/")
+                && let Some(left) = self.bound_writes_left.lock().unwrap().as_mut()
+            {
+                if *left == 0 {
+                    return Err(CredentialError::Io("full".into()));
+                }
+                *left -= 1;
             }
             self.held.lock().unwrap().insert(name.into(), value.into());
             Ok(())
         }
         fn remove(&self, name: &str) -> Result<(), CredentialError> {
+            if *self.deny_remove.lock().unwrap() {
+                return Err(CredentialError::Io("denied".into()));
+            }
             self.held.lock().unwrap().remove(name);
             Ok(())
         }
@@ -361,33 +458,84 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_without_a_server_waits_for_approval() {
+    fn legacy_entries_move_as_a_group_and_keep_their_sources_on_failure() {
+        let entries = Arc::new(Entries::default());
+        let [[store, _], _] = clients(&entries);
+        let keys = [
+            password(),
+            SecretKey::sasl_password("p"),
+            SecretKey::channel_key("p", "#a"),
+        ];
+        let shown: Vec<_> = keys
+            .iter()
+            .map(|key| (key.clone(), Secret::new(format!("value-{}", key.name()))))
+            .collect();
+        for (key, value) in &shown {
+            store.set(key, value).unwrap();
+        }
+        let dest = at("irc.example");
+        *entries.deny_remove.lock().unwrap() = true;
+        assert!(store.bind_unbound_all(&shown, &dest, || true).is_err());
+        *entries.deny_remove.lock().unwrap() = false;
+        for (key, value) in &shown {
+            assert_eq!(store.get(key).unwrap(), Some(value.clone()));
+            assert!(store.binding(key).unwrap().is_none());
+        }
+        *entries.full.lock().unwrap() = true;
+        assert!(store.bind_unbound_all(&shown, &dest, || true).is_err());
+        for (key, value) in &shown {
+            assert_eq!(store.get(key).unwrap(), Some(value.clone()));
+            assert!(store.binding(key).unwrap().is_none());
+        }
+        *entries.full.lock().unwrap() = false;
+
+        *entries.bound_writes_left.lock().unwrap() = Some(1);
+        assert!(store.bind_unbound_all(&shown, &dest, || true).is_err());
+        *entries.bound_writes_left.lock().unwrap() = None;
+        for (key, value) in &shown {
+            assert_eq!(store.get(key).unwrap(), Some(value.clone()));
+            assert!(store.binding(key).unwrap().is_none());
+        }
+
+        store.bind_unbound_all(&shown, &dest, || true).unwrap();
+        for (key, value) in &shown {
+            assert_eq!(
+                store.get_for(key, &dest).unwrap(),
+                Stored::Found(value.clone())
+            );
+            assert!(!store.get(key).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn moving_a_secret_never_lowers_saved_transport_protection() {
         let entries = Arc::new(Entries::default());
         let [[store, _], _] = clients(&entries);
         let key = password();
-        let here = at("a.example");
-        store.set(&key, &Secret::new("legacy")).unwrap();
-        let shown = Secret::new("legacy");
+        store
+            .set_for(&key, &Secret::new("value"), &at("a.example"))
+            .unwrap();
+        let bound = store.binding(&key).unwrap().unwrap();
+        store
+            .rebind_all(
+                &[(
+                    key.clone(),
+                    bound,
+                    Destination::new("b.example", false, false),
+                )],
+                || true,
+            )
+            .unwrap();
         assert_eq!(
-            store.get_for(&key, &here).unwrap(),
-            Stored::Unbound(shown.clone())
+            store.binding(&key).unwrap().unwrap().destination,
+            Destination::new("b.example", true, true)
         );
-
-        // Refused, or a write that fails: the old entry stays.
-        assert!(store.bind_unbound(&key, &shown, &here, || false).is_err());
-        *entries.full.lock().unwrap() = true;
-        assert!(store.bind_unbound(&key, &shown, &here, || true).is_err());
-        *entries.full.lock().unwrap() = false;
-        assert_eq!(store.get(&key).unwrap(), Some(shown.clone()));
-        assert!(store.binding(&key).unwrap().is_none());
-
-        // Not the value that was shown.
-        let other = Secret::new("other");
-        assert!(store.bind_unbound(&key, &other, &here, || true).is_err());
-
-        store.bind_unbound(&key, &shown, &here, || true).unwrap();
-        assert_eq!(store.get_for(&key, &here).unwrap(), Stored::Found(shown));
-        assert!(!entries.held.lock().unwrap().contains_key(&key.name()));
+        assert_eq!(
+            store
+                .get_for(&key, &Destination::new("b.example", false, false))
+                .unwrap(),
+            Stored::Elsewhere
+        );
     }
 
     #[test]
