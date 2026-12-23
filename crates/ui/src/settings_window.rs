@@ -14,6 +14,7 @@ use crate::{
 use cayenchat_app::attachments::AttachmentFlow;
 use cayenchat_irc_core::{ConnectionConfig, KeyError};
 use cayenchat_model::display;
+use cayenchat_runtime::connection::set_secret_for;
 use cayenchat_storage::{
     Appearance, AutoJoinEntry, CredentialBackendKind, DarkColors, FileHostAuth, FileHostMode,
     FontSet, Language, NickCollision, SaslMechanism, Secret, SecretKey, ServerProfile, Settings,
@@ -2926,11 +2927,11 @@ impl SettingsWindow {
         }
         // The password belongs to a saved server: a server that is not
         // saved yet may never be, which would leave the password behind.
+        // Taken from `saved` as it is now: what the password is typed for,
+        // which the write compares with the file (#1874).
         let Some(profile) = self
-            .settings
-            .values
-            .selected_profile()
-            .filter(|profile| self.saved.profile(&profile.id).is_some())
+            .saved
+            .profile(&self.settings.values.selected_server)
             .cloned()
         else {
             self.feedback = Some(self.i18n.text(Key::CredentialServerUnsaved));
@@ -2938,7 +2939,7 @@ impl SettingsWindow {
             return;
         };
         if secrets::store(cx).kind() == CredentialBackendKind::System {
-            self.store_credential(which, &profile.id, Secret::new(text), cx);
+            self.store_credential(which, profile, Secret::new(text), cx);
             return;
         }
         let answer = self.ask_plaintext_storage(window, cx);
@@ -2955,7 +2956,7 @@ impl SettingsWindow {
                             .text()
                             .to_owned();
                         if !text.is_empty() {
-                            this.store_credential(which, &profile.id, Secret::new(text), cx);
+                            this.store_credential(which, profile, Secret::new(text), cx);
                         }
                     }
                 });
@@ -3116,13 +3117,15 @@ impl SettingsWindow {
     fn store_credential(
         &mut self,
         which: Credential,
-        profile: &str,
+        typed_for: ServerProfile,
         secret: Secret,
         cx: &mut Context<Self>,
     ) {
-        let key = which.key(profile);
-        let writing = secrets::run(cx, move |store| store.set(&key, &secret));
-        let profile = profile.to_owned();
+        let profile = typed_for.id.clone();
+        let key = which.key(&profile);
+        let writing = secrets::run(cx, move |store| {
+            set_secret_for(store, &typed_for, &key, &secret, settings_file::load)
+        });
         self.store_wait(cx);
         cx.spawn(async move |this, cx| {
             let result = writing.await.unwrap_or_else(|| Err(secrets::stopped()));
@@ -3367,12 +3370,12 @@ impl SettingsWindow {
                 cx,
             )
         } else {
-            self.store_key(&profile.id, &secret, cx);
+            self.store_key(profile, &secret, cx);
             return;
         };
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
-                let _ = this.update(cx, |this, cx| this.store_key(&profile.id, &secret, cx));
+                let _ = this.update(cx, |this, cx| this.store_key(profile, &secret, cx));
             }
         })
         .detach();
@@ -3400,15 +3403,17 @@ impl SettingsWindow {
 
     pub(crate) fn store_key(
         &mut self,
-        profile: &str,
+        typed_for: ServerProfile,
         secret: &cayenchat_irc_core::SecretText,
         cx: &mut Context<Self>,
     ) {
-        let key = SecretKey::sasl_key(profile);
+        let profile = typed_for.id.clone();
+        let key = SecretKey::sasl_key(&profile);
         let secret_text = Secret::new(secret.as_str());
-        let writing = secrets::run(cx, move |store| store.set(&key, &secret_text));
+        let writing = secrets::run(cx, move |store| {
+            set_secret_for(store, &typed_for, &key, &secret_text, settings_file::load)
+        });
         let public = cayenchat_irc_core::sasl_public_key(secret).ok();
-        let profile = profile.to_owned();
         self.store_wait(cx);
         cx.spawn(async move |this, cx| {
             let result = writing.await.unwrap_or_else(|| Err(secrets::stopped()));
@@ -5580,7 +5585,9 @@ mod escape_tests {
 
     #[gpui::test]
     fn the_sasl_key_is_made_shown_copied_and_deleted(cx: &mut TestAppContext) {
-        let (form, cx, _app) = open(cx, crate::settings_with_channels("#a"));
+        let settings = crate::settings_with_channels("#a");
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = open(cx, settings);
         let id = form.read_with(cx, |form, _| form.settings.values.selected_server.clone());
         let store = cx.update(|_, cx| crate::secrets::store(cx));
         let note = |cx: &mut gpui::VisualTestContext| {
@@ -5642,6 +5649,7 @@ mod escape_tests {
         let a = settings.selected_server.clone();
         let b = settings.add_server("b.example").id.clone();
         settings.selected_server = a.clone();
+        let _file = crate::settings_file::TestFile::with(&settings);
         let (form, cx, _app) = open(cx, settings);
         let store = cx.update(|_, cx| crate::secrets::store(cx));
         let existing = cayenchat_irc_core::generate_sasl_key().unwrap();
