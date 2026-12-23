@@ -701,6 +701,11 @@ impl ChatWindow {
     /// the note, as nothing else corrects it. A failed write leaves them
     /// pending for the next save.
     pub(crate) fn write_pending_notes(&mut self) {
+        // Held from the read to the write, so no other program writes between
+        // (#1906).
+        let Ok(_writing) = crate::settings_file::writing() else {
+            return;
+        };
         let mut settings = match crate::settings_file::load() {
             Ok(Some(settings)) => settings,
             Ok(None) => self.saved.clone(),

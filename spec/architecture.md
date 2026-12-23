@@ -3726,8 +3726,14 @@ of the whole form, so another client's save lands before that read or after
 that write, never between them. It is waited for at most two seconds, since
 the window saves on the UI thread; a save that cannot take it fails like any
 other write. It is held only across small file operations, never across a
-store copy, a prompt or an await. Not covered: the other read-then-save paths
-(chat window, dialogs, notes) lock only their write, and a hand edit or an
+store copy, a prompt or an await.
+The saved notes are written the same way (#1906): the note of a result in the
+settings window (`note_in_file`) and the chat window's pending notes
+(`write_pending_notes`) hold the lock from the read to the write, and write
+nothing without it. A settings window note left unwritten stays in the window
+only, as after a failed save; the chat window's stay pending for the next
+save. Not covered: the other read-then-save paths (chat window, dialogs,
+the SASL account correction) lock only their write, and a hand edit or an
 older version takes no lock.
 
 **Concurrent writers of the credential notes (CRED-3, CRED-4).** The backend
