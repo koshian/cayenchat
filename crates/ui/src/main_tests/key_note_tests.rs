@@ -131,10 +131,16 @@ struct Opened {
 }
 
 fn open_chat<'a>(
-    settings: Settings,
+    mut settings: Settings,
     keys: &[(&str, &str)],
     cx: &'a mut TestAppContext,
 ) -> (Opened, &'a mut gpui::VisualTestContext) {
+    // The file names the server connected to below, as keys are stored only
+    // while it does (#1878).
+    let server = settings.selected_profile_mut().unwrap();
+    server.host = "irc.example.org".into();
+    server.port = 6697;
+    server.use_tls = true;
     let (store, reads) = counting_store();
     cx.update(|cx| {
         cx.set_global(crate::theme::Theme::new(

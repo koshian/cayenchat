@@ -390,6 +390,9 @@ fn a_password_typed_in_the_dialog_is_used_but_not_saved_or_kept(cx: &mut TestApp
 #[gpui::test]
 fn a_checked_password_is_saved_and_then_not_asked_for_again(cx: &mut TestAppContext) {
     let (chat, store, cx) = open_chat(cx);
+    // A password is stored only for what the settings file names (#1874).
+    let saved = chat.read_with(cx, |chat, _| chat.saved.clone());
+    let _file = crate::settings_file::TestFile::with(&saved);
     let key = chat.read_with(cx, |chat, _| chat.saved.servers[0].sasl_password_key());
     chat.update(cx, |chat, cx| chat.start_reconnect(NET, false, cx));
     cx.run_until_parked();

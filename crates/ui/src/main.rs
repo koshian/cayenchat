@@ -2242,52 +2242,8 @@ impl ChatWindow {
             self.whois_windows.retain(|(network, _), _| *network != id);
             self.avatar_lookups
                 .update(cx, |lookups, _| lookups.clear(id));
-            self.nick_prompts.retain(|prompt| prompt.network != id);
+            self.clear_session_prompts(id);
             self.key_prompts.retain(|prompt| prompt.network != id);
-            self.credential_prompts
-                .retain(|prompt| prompt.network != id);
-            if self
-                .member_prompt
-                .as_ref()
-                .is_some_and(|prompt| prompt.network == id)
-            {
-                self.member_prompt = None;
-            }
-            if self
-                .part_prompt
-                .as_ref()
-                .is_some_and(|prompt| prompt.network() == id)
-            {
-                self.part_prompt = None;
-            }
-            if self
-                .remove_channel_prompt
-                .as_ref()
-                .is_some_and(|prompt| prompt.network() == id)
-            {
-                self.remove_channel_prompt = None;
-            }
-            if self
-                .disconnect_prompt
-                .as_ref()
-                .is_some_and(|prompt| prompt.network() == id)
-            {
-                self.disconnect_prompt = None;
-            }
-            if self
-                .paste_prompt
-                .as_ref()
-                .is_some_and(|prompt| prompt.network() == id)
-            {
-                self.paste_prompt = None;
-            }
-            if self
-                .translate_dialog
-                .as_ref()
-                .is_some_and(|dialog| dialog.network() == id)
-            {
-                self.translate_dialog = None;
-            }
         }
         let mut configured_ids = Vec::new();
         let mut ambiguous = Vec::new();
@@ -2391,6 +2347,20 @@ impl ChatWindow {
         outcome
     }
 
+    /// Shared by server removal and a fresh connection. A channel key
+    /// request has its own retry rules and is cleared separately.
+    fn clear_session_prompts(&mut self, network: NetworkId) {
+        self.nick_prompts.retain(|p| p.network != network);
+        self.credential_prompts.retain(|p| p.network != network);
+        self.member_prompt.take_if(|p| p.network == network);
+        self.part_prompt.take_if(|p| p.network() == network);
+        self.remove_channel_prompt
+            .take_if(|p| p.network() == network);
+        self.disconnect_prompt.take_if(|p| p.network() == network);
+        self.paste_prompt.take_if(|p| p.network() == network);
+        self.translate_dialog.take_if(|p| p.network() == network);
+    }
+
     /// Starts a fresh session on `network`: its channel logs restart from the
     /// configured channels while other servers keep theirs.
     fn apply_connection(
@@ -2426,51 +2396,7 @@ impl ChatWindow {
             self.channel_menu = None;
             self.log_menu = None;
         }
-        if self
-            .member_prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.network == network)
-        {
-            self.member_prompt = None;
-        }
-        if self
-            .part_prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.network() == network)
-        {
-            self.part_prompt = None;
-        }
-        if self
-            .remove_channel_prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.network() == network)
-        {
-            self.remove_channel_prompt = None;
-        }
-        if self
-            .disconnect_prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.network() == network)
-        {
-            self.disconnect_prompt = None;
-        }
-        if self
-            .paste_prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.network() == network)
-        {
-            self.paste_prompt = None;
-        }
-        if self
-            .translate_dialog
-            .as_ref()
-            .is_some_and(|dialog| dialog.network() == network)
-        {
-            self.translate_dialog = None;
-        }
-        self.nick_prompts.retain(|prompt| prompt.network != network);
-        self.credential_prompts
-            .retain(|prompt| prompt.network != network);
+        self.clear_session_prompts(network);
         self.log_ambiguous_channel_settings(&reset.ambiguous, cx);
         // A kept conversation starts with an empty log too.
         let emptied: Vec<_> = reset.removed.iter().chain(&reset.kept).copied().collect();

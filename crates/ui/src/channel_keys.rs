@@ -392,9 +392,13 @@ impl ChatWindow {
         let Some((change, revision)) = session.confirm_key_join(rule, channel) else {
             return;
         };
+        // The server that was joined, which the write is checked against.
+        // Copied only when there is a write; a tracked JOIN has a connection.
+        let Some(joined) = session.active_config.clone() else {
+            return;
+        };
         let generation = session.lifecycle.generation();
         let profile = session.profile_id.clone();
-        let key = SecretKey::channel_key(&profile, channel);
         let channel = channel.to_owned();
         let remembered = match &change {
             StoreChange::Save(typed) => Some(typed.expose().to_owned()),
@@ -405,13 +409,11 @@ impl ChatWindow {
             StoreChange::Save(_) => Key::ChannelKeySaveFailed,
             StoreChange::Forget => Key::ChannelKeyForgetFailed,
         };
-        let writing = secrets::run(cx, move |store| match change {
-            StoreChange::Save(typed) => store
-                .set(&key, &typed)
-                .map_err(|error| (Key::ChannelKeySaveFailed, error)),
-            StoreChange::Forget => store
-                .delete(&key)
-                .map_err(|error| (Key::ChannelKeyForgetFailed, error)),
+        let (id, name) = (profile.clone(), channel.clone());
+        let writing = secrets::run(cx, move |store| {
+            change
+                .apply(store, &id, &name, &joined, crate::settings_file::load)
+                .map_err(|error| (failure, error))
         });
         cx.spawn(async move |this, cx| {
             let result = writing
