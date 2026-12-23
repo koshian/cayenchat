@@ -4677,6 +4677,14 @@ otherwise be sent the old host's passwords.
   `connect_auth::matches_profile` compares the host exactly, so a reconnect
   or dialog after the change neither reuses the passwords held in memory nor
   reads the store for the changed profile; it asks to connect again.
+- **Typed secrets across a settings reload (#1910).** The settings window
+  rebuilds its form from a file another client changed. Secrets typed and not
+  yet stored (the shown server's fields and the hidden servers' `drafts`) are
+  carried over for each server the new file still sends to the same place
+  (`runtime::connection::same_secret_destination`, the test a write makes
+  below; `drafts` hold only server and SASL passwords and use
+  `ServerProfile::same_destination`). The rest is dropped: what moved before
+  the rebuild goes as in "Saves from a stale settings window" below.
 - **Writes by a stale client (#1874).** Another client sharing the settings
   file and the store may have moved the profile since a window took its copy.
   Every password or SASL key typed for a registered server (the settings
@@ -4714,10 +4722,13 @@ otherwise be sent the old host's passwords.
   `same_destination`, and the manual FILEHOST mode, URL, authentication and
   user name). One this window edited keeps its edit, so a changed host is
   asked about against the file's; a cancelled change goes back to the saved
-  host, not the one the window opened with. Secrets typed for a moved server
-  and not yet stored (shown or in `drafts`) are dropped with a notice: the
-  write checks the saved destination (`set_secret_for`), which is now the new
-  one. Other servers' input stays.
+  host, not the one the window opened with. A secret typed and not yet stored
+  (shown or in `drafts`) whose destination moved
+  (`runtime::connection::same_secret_destination`; `drafts`:
+  `ServerProfile::same_destination`) is dropped with a notice: the write checks
+  the saved destination (`set_secret_for`), which is now the new one. All other
+  input stays, so a moved FILEHOST URL drops only the FILEHOST credentials
+  (#1910).
 - **Saved notes after a delete (#1889).** When the settings window hears that
   a password or SASL key was deleted and the file's profile no longer sends it
   where it did when Delete was asked for
