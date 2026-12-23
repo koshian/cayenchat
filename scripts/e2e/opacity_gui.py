@@ -13,6 +13,7 @@ which can be computed:
 - the part right of the text holds exactly the background and the alternate
   color, both at 40 %, so no filler or row covers another and every row has
   the same opacity;
+- the status row of a disconnected log has the background at 40 % too;
 - at 100 % the same part is the plain colors.
 """
 import argparse, os, struct, sys, tempfile, zlib
@@ -63,6 +64,30 @@ def check(app, percent):
             raise PixelMismatch(f"alternate rows down the column at {percent} %: want {want}, "
                                 f"got {shades} ({[hex_color(c) for c in runs]})")
         print(f"ok {percent} %")
+
+
+# Where the status text of a disconnected, empty log lies: its one row, at the
+# bottom left of the pane.
+STATUS_TEXT = Rect(0, 311, 300, 30)
+
+
+def check_status(app, percent):
+    """The status row under an empty log has the pane's background at the
+    same opacity as the space around it (#1952)."""
+    background = over_base(parse_color(BACKGROUND), percent)
+    settings = {"appearance": {"channel_log_background": BACKGROUND,
+                               "channel_log_opacity": percent}}
+
+    def matches(screen):
+        log = screen.cut(LOG_PANE)
+        if all(near(color, background) for color in log.cut(STATUS_TEXT).colors()):
+            raise PixelMismatch(f"status at {percent} %: no status text yet")
+        log.cut(TEXT_FREE).expect_uniform(background, tolerance=TOLERANCE,
+                                          what=f"status row and above at {percent} %")
+
+    with FixtureSession(app, settings, offline=True) as session:
+        session.expect_screen(matches, f"status-{percent}")
+        print(f"ok status {percent} %")
 
 
 # Right of the picture a "contain" wallpaper leaves in the log (the square
@@ -187,6 +212,7 @@ def main():
     try:
         check(args.app, OPACITY)
         check(args.app, 100)
+        check_status(args.app, OPACITY)
         for pane, wallpaper in ((100, 80), (40, 80), (40, 100), (40, 0), (40, 50)):
             check_wallpaper(args.app, pane, wallpaper)
         for pane, wallpaper in ((40, 80), (40, 20), (100, 80)):

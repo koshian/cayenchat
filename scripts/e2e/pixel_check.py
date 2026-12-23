@@ -184,14 +184,15 @@ class Pixels:
 class FixtureSession:
     """The real app, started from a fixed fixture under Xvfb through
     `gui_session.py`: a loopback IRC server that registers the client, joins
-    `channel`, and sends `lines` (from "bob") once, plus the settings the
-    caller gives. The app's own HOME is in the session directory, so the
-    user's settings are never touched."""
+    `channel`, and sends `lines` (from "bob") once (with `offline`, the
+    connection is refused instead), plus the settings the caller gives. The
+    app's own HOME is in the session directory, so the user's settings are
+    never touched."""
 
     def __init__(self, app, settings, lines=(), channel="#demo", window_size="1100x750",
-                 directory=None):
+                 directory=None, offline=False):
         self.app, self.settings, self.lines, self.channel = app, dict(settings), list(lines), channel
-        self.window_size = window_size
+        self.window_size, self.offline = window_size, offline
         self.scratch = tempfile.TemporaryDirectory(prefix="pixel-check-")
         self.directory = directory or os.path.join(self.scratch.name, "gui")
         self.listener = None
@@ -200,8 +201,10 @@ class FixtureSession:
     def __enter__(self):
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
-        self.listener.listen(5)
-        threading.Thread(target=self._accept, daemon=True).start()
+        # A bound port that does not listen refuses the connection.
+        if not self.offline:
+            self.listener.listen(5)
+            threading.Thread(target=self._accept, daemon=True).start()
         port = self.listener.getsockname()[1]
         settings = {
             "version": 15, "language": "english", "theme": "light", "linux_display": "x11",
