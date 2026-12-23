@@ -29,4 +29,5 @@ cayenchat-webui-server = { path = "../webui-server", optional = true }
 tokio.workspace = true
 
 [dev-dependencies]
+cayenchat-app = { workspace = true, features = ["test-support"] }
 tempfile = "3"

@@ -67,8 +67,9 @@ the application across languages and UI toolkits. These are separate goals.
 | Keyboard input, editing, focus, layout, rendering, safe output and integration with the event loop | Each UI using its own toolkit |
 
 Ruby loads the Rust shared library in process with `ffi`. It issues
-operations for its view and reads initial values and ordered changes through
-the [common stream](chat-stream.md). Selection and unread marks belong to
+operations for its view and reads the host's chat data after each batch.
+Remote clients use the [common stream](chat-stream.md) to update a local
+copy of the same model. Selection and unread marks belong to
 the requesting view. The binding exposes these separately from shared
 conversation data. It must not serialize all of `AppState` on each change
 or introduce a Ruby-specific chat model. The client runs without HTTP,
@@ -241,9 +242,12 @@ enter it for client calls. Call `Client::drain` on the GUI thread once at
 startup and whenever its `Waker` posts a window event. The inbox registers
 the waker when empty. At the 16-message limit the client schedules another
 turn so a burst cannot strand work or starve input. A terminal can instead
-use `poll` to wait for a bounded batch. `ChatStateSync` consumes the shared stream
-for the conversation list and selected detail, replacing the subscription
-when selection changes or the stream falls behind. Unread and attention
+use `poll` to wait for a bounded batch. `Client::chat()` borrows the host's
+`ChatState` until the next mutable call. It exposes retained details for
+all conversations without a local subscription. The C example exposes
+only the latest 100 lines of the selection, including during live updates.
+Its string buffer is valid until the next call on that handle or close.
+Unread and attention
 flags come from the view. The desktop and interactive host provide the
 same notification rules to `runtime::events::MessageContext`. The daemon
 opts out. The C ABI is a Cargo example, so the daemon needs no Ruby.
@@ -2340,6 +2344,10 @@ registers a draft writes its checked "save password" boxes (`store_marked_passwo
 or Connect deletes the secrets of removed servers. Saving adds,
 renames or removes networks: a removed server is
 disconnected and its conversations, drafts and scroll state are dropped.
+Server removal and starting a fresh session both clear that network's
+nickname, credential, member, part, channel removal, disconnect, paste
+and translation prompts. More than one can be open. Other networks retain
+their prompts. Channel key requests have separate retry handling.
 Connecting a server replaces only that server's conversations with its
 configured channels; the other servers keep their logs. All servers marked
 Connect when the app starts connect at launch. Servers not used in this run
