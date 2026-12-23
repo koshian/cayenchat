@@ -1285,12 +1285,16 @@ impl SettingsForm {
 /// its notes. `deleted` is the key of a delete and the server as it was when
 /// Delete was asked for. False, with nothing to be noted anywhere, when the
 /// file now sends that key elsewhere: the note stands for the new
-/// destination's entry, which may have been saved since (#1889).
+/// destination's entry, which may have been saved since (#1889). Nothing is
+/// written when the write lock cannot be taken: what was read could be stale
+/// by the time of the write (#1906).
 fn note_in_file(
     id: &str,
     deleted: Option<(&ServerProfile, SecretKey)>,
     note: impl FnOnce(&mut ServerProfile),
 ) -> bool {
+    // Held from the read to the write, so no other program writes between.
+    let writing = settings_file::writing();
     let Ok(Some(mut file)) = settings_file::load() else {
         return true;
     };
@@ -1301,7 +1305,9 @@ fn note_in_file(
         return false;
     }
     note(server);
-    let _ = settings_file::save(&file);
+    if writing.is_ok() {
+        let _ = settings_file::save(&file);
+    }
     true
 }
 
@@ -2216,10 +2222,7 @@ impl SettingsWindow {
                     forget(profile);
                 }
                 let _ = self.owner.update(cx, |owner, _, _| {
-                    owner.update_profile_note(&change.id, |profile| {
-                        forget(profile);
-                        true
-                    });
+                    owner.forget_host_bound_notes(&change.id);
                 });
             }
             // Written at once: a restart must not find notes of passwords
