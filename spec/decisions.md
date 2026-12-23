@@ -4645,6 +4645,13 @@ otherwise be sent the old host's passwords.
   file at once), and only then save the new host. Cancelling, or an entry that
   cannot be deleted, saves nothing: the form goes back to the old host and
   says why. The old passwords are therefore never stored next to the new host.
+- **SASL keys made or imported (#1881).** The settings window keeps the saved
+  profile as it was when Generate or Import was pressed. If the saved profile
+  no longer connects to the same place when the key is ready or a prompt is
+  answered (`ServerProfile::same_destination`: host, port, TLS, certificate
+  check, plaintext `PASS`, SASL switch, mechanism and account), nothing is
+  stored. This covers what the window has already reloaded; what it has not
+  is refused at the write (#1874, below).
 - **Connections.** A session keeps the configuration it connected with.
   `connect_auth::matches_profile` compares the host exactly, so a reconnect
   or dialog after the change neither reuses the passwords held in memory nor
