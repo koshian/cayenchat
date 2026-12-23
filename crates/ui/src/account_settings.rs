@@ -517,9 +517,6 @@ impl SettingsWindow {
                             .credential_local_detail(&secrets::local_path_text()),
                     ),
                 )
-                .when_some(this.status_message(), |d, feedback| {
-                    d.child(div().text_color(theme.warning).child(feedback))
-                })
                 .children(this.render_leftovers(cx))
                 .into_any_element()
         });

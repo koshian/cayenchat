@@ -642,22 +642,6 @@ pub struct PasswordSave {
     pub error: Option<CredentialError>,
 }
 
-/// Whether the profile `now` still sends the secret `key` where `copy`, an
-/// earlier copy of it, does (D090).
-pub fn sends_secret_to_same_place(
-    now: &ServerProfile,
-    copy: &ServerProfile,
-    key: &SecretKey,
-) -> bool {
-    // The manual FILEHOST credentials go to an endpoint of their own.
-    let (new, old) = (&now.filehost, &copy.filehost);
-    now.same_destination(copy)
-        && (!matches!(
-            key,
-            SecretKey::FileHostBasic { .. } | SecretKey::FileHostBearer { .. }
-        ) || (&new.url, new.auth, &new.username) == (&old.url, old.auth, &old.username))
-}
-
 /// Stores a secret typed for `typed_for` only while the saved settings
 /// (`load`) still send it to the same place (D090).
 ///
@@ -683,9 +667,25 @@ where
         };
         saved
             .profile(&typed_for.id)
-            .is_some_and(|now| sends_secret_to_same_place(now, typed_for, key))
+            .is_some_and(|now| same_secret_destination(now, typed_for, key))
     };
     store.set_if(key, secret, unchanged)
+}
+
+/// Whether the secret named `key` is sent to the same place by `now` as by
+/// `typed_for` (D090).
+pub fn same_secret_destination(
+    now: &ServerProfile,
+    typed_for: &ServerProfile,
+    key: &SecretKey,
+) -> bool {
+    // The manual FILEHOST credentials go to an endpoint of their own.
+    let (new, old) = (&now.filehost, &typed_for.filehost);
+    now.same_destination(typed_for)
+        && (!matches!(
+            key,
+            SecretKey::FileHostBasic { .. } | SecretKey::FileHostBearer { .. }
+        ) || (&new.url, new.auth, &new.username) == (&old.url, old.auth, &old.username))
 }
 
 impl PasswordSave {
