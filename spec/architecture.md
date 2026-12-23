@@ -3732,7 +3732,9 @@ and confirmed is noted in `keyed_channels` even when its connection has gone
 Results of one channel are ordered by the order the writes were queued, not by
 the order the callbacks arrive, so an older success cannot undo a newer one; a
 failed write changes no note. A note the file refuses stays pending
-(`pending_notes`) for the next save.
+(`pending_notes`) for the next save. A pending note is written only onto a
+profile that still names the host it was made for (`host_differs`, D090), so
+one that another client moved keeps its own notes (#1886).
 
 A job that lists keys from the notes (the move of the secrets, #1001) is queued
 only when no credential job is outstanding (`secrets::idle`), so a channel key
