@@ -40,7 +40,10 @@ fn server(listener: TcpListener) {
                 if attempt < 2 {
                     out.write_all(b":irc 464 me :Password required\r\nERROR :Closing link\r\n")
                         .unwrap();
-                    break;
+                    // Finish sending the refusal, then read through EOF. Dropping
+                    // a socket with CAP END pending can reset it before 464 arrives.
+                    out.shutdown(std::net::Shutdown::Write).unwrap();
+                    continue;
                 }
                 assert!(password);
                 out.write_all(b":irc 433 * me :Nickname in use\r\n")
