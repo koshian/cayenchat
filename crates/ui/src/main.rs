@@ -7385,7 +7385,7 @@ fn load_settings_at_startup() -> (Settings, Option<String>, bool) {
     let saved = match loaded {
         Ok(saved) => saved.unwrap_or_default(),
         Err(error) => {
-            // The next save replaces the file, so keep what could not be read.
+            // An import may replace the file, so keep what could not be read.
             let error = match cayenchat_storage::keep_unreadable_copy() {
                 Ok(copy) => format!("{error}\nA copy was kept at {}.", copy.display()),
                 Err(_) => error,

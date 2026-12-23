@@ -799,8 +799,9 @@ credentials) goes through `private_file::write`: a fresh `0600` temporary
 file of the call's own, then renamed over the old one, so an interrupted or
 concurrent save leaves a whole file. Missing parent directories are created with mode `0700`.
 Settings that cannot be loaded at startup are copied to
-`settings-unreadable-<seconds>.json` before the defaults are used, since the
-next save replaces the file. The credential and layout files are flushed to
+`settings-unreadable-<seconds>.json` before the defaults are used. Saves do not
+write over a file they cannot read; an import replaces it (Settings write
+lock). The credential and layout files are flushed to
 disk before the rename, which waits for the disk, so the chat window writes
 the layout on the background executor, one write after another, and quitting
 waits for the writes under way. Settings and channel order are saved from the
@@ -3742,6 +3743,10 @@ or dropped. Only an import (`settings_file::replace`) replaces an unreadable
 file, after keeping a backup. The window's `saved` copy takes over only the
 edit itself or goes through `apply_settings_change`; replacing it with the
 file's contents would mark another client's change as applied when it is not.
+So the saved notes are never written over another client's change (#1906):
+a settings window note left unwritten (`note_in_file`) stays in the window
+only, as after a failed save; the chat window's (`write_pending_notes`) stay
+pending for the next save.
 
 **Settings window saves.** The window holds a whole form, so before each save,
 and when it is activated, it merges the file into the form

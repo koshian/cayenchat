@@ -1411,7 +1411,8 @@ fn note_in_file(
     note: impl FnOnce(&mut ServerProfile),
 ) -> bool {
     let mut moved = false;
-    // A note that could not be written stays in the form for its next save.
+    // A note that could not be written stays in this window only, and the
+    // next save takes the file's again (`storage::merge`).
     let _ = settings_file::update(|file| {
         if let Some(server) = file.profile_mut(id) {
             moved =

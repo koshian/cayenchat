@@ -4629,8 +4629,9 @@ the start of the session.
   after it and goes to the new store.
 - **Accepted limitation.** The settings file is read after the copy and
   written at once, so a setting saved by another window during the copy is
-  kept. Only the gap between that read and write remains, like every other
-  read-modify-write of the file; the file is not serialized with the store
+  kept. The read and write are made under the settings write lock, like the
+  writes of the saved notes after a store result (`spec/architecture.md`,
+  "Settings write lock", #1906); the file is not serialized with the store
   queue.
 - **Not done.** Settings file reads and writes stay on the UI thread (the
   move to another backend is the one place that does it on the store thread).
@@ -4702,6 +4703,16 @@ otherwise be sent the old host's passwords.
   window's saved copy, under the same lock (`CredentialStore::delete_if`). A
   refusal keeps the entry and the saved note. A destination only shown, not yet
   saved, does not refuse a delete: the entry belongs to the saved one.
+- **Saves from a stale settings window (#1901).** The window writes the whole
+  file, so before a save or a reload it merges the file into what it holds
+  (`storage::merge`, see `spec/architecture.md`, "Settings write lock").
+  Where a server connects to is taken from one side as a whole when the host
+  changed. A host this window changed is asked about against the file's; a
+  cancelled change goes back to the saved destination, not the one the window
+  opened with. Secrets typed for a moved server and not yet stored (shown or
+  in `drafts`) are dropped with a notice: the write checks the saved
+  destination (`set_secret_for`), which is now the new one. Other servers'
+  input stays.
 - **Saved notes after a delete (#1889).** When the settings window hears that
   a password or SASL key was deleted and the file's profile no longer sends it
   where it did when Delete was asked for

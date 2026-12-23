@@ -510,6 +510,31 @@ mod tests {
         assert_eq!(super::load().unwrap().unwrap(), expected);
     }
 
+    /// The same for the chat window's server order (#1922).
+    #[gpui::test]
+    fn moving_a_server_does_not_bring_back_the_servers_of_a_file_that_is_gone(
+        cx: &mut TestAppContext,
+    ) {
+        crate::support::install_test_globals(cx);
+        let mut settings = settings_with_channels("#a");
+        let mut second = settings.servers[0].clone();
+        second.id = "second".into();
+        settings.servers.push(second);
+        let _file = TestFile::gone();
+        let (chat, cx) = cx.add_window_view(|window, cx| {
+            crate::ChatWindow::with_settings(settings.clone(), None, window, cx)
+        });
+        chat.update(cx, |chat, cx| {
+            let network = chat.network_of_profile("second").unwrap();
+            chat.server_menu = Some(crate::ServerMenu {
+                position: gpui::point(gpui::px(0.), gpui::px(0.)),
+                network,
+            });
+            chat.move_server(true, cx);
+        });
+        assert_eq!(super::load().unwrap(), None);
+    }
+
     #[gpui::test]
     fn the_auto_join_dialog_edits_toggles_reorders_and_deletes(cx: &mut TestAppContext) {
         let settings = settings_with_channels("#a,-#b,#c");
@@ -1535,6 +1560,38 @@ mod tests {
             form.credential_done(Credential::Server, &shown.id, Ok(()), Some(&shown), cx);
             form.key_done(&shown.id, Ok(()), Some(&shown), cx);
         });
+        let written = super::load().unwrap().unwrap();
+        let profile = written.profile(&shown.id).unwrap();
+        assert!(!profile.server_password_saved() && !profile.sasl_key_saved);
+        drop(file);
+    }
+
+    #[gpui::test]
+    fn a_delete_result_keeps_the_file_locked_from_its_read_to_its_write(cx: &mut TestAppContext) {
+        let mut settings = connectable("#a");
+        let profile = settings.selected_profile_mut().unwrap();
+        profile.set_server_password_saved(true);
+        profile.sasl_key_saved = true;
+        let shown = profile.clone();
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let delete_results = |cx: &mut gpui::VisualTestContext| {
+            super::take_events();
+            form.update(cx, |form, cx| {
+                form.credential_done(Credential::Server, &shown.id, Ok(()), Some(&shown), cx);
+                form.key_done(&shown.id, Ok(()), Some(&shown), cx);
+            });
+            super::take_events()
+        };
+
+        // While another program writes, the file is left as it is.
+        super::lock_elsewhere(true);
+        assert!(delete_results(cx).is_empty());
+        assert_eq!(super::load().unwrap().unwrap(), settings);
+        super::lock_elsewhere(false);
+
+        let locked = ["lock", "load", "save", "unlock"];
+        assert_eq!(delete_results(cx), [locked, locked].concat());
         let written = super::load().unwrap().unwrap();
         let profile = written.profile(&shown.id).unwrap();
         assert!(!profile.server_password_saved() && !profile.sasl_key_saved);
