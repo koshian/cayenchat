@@ -3725,7 +3725,13 @@ and confirmed is noted in `keyed_channels` even when its connection has gone
 Results of one channel are ordered by the order the writes were queued, not by
 the order the callbacks arrive, so an older success cannot undo a newer one; a
 failed write changes no note. A note the file refuses stays pending
-(`pending_notes`) for the next save.
+(`pending_notes`) for the next save. What is pending is only what this client
+changed (`PendingNotes`: the channels marked or unmarked, the password notes
+flipped, a finished first scan), made to the file as it is then, so it does not
+drop a note another client wrote meanwhile (#1898); only deleting the old
+host's passwords clears every note. A correction from a read is still pending
+until the next write, so removing a stale mark can undo the same mark saved
+again by another client in between.
 
 A job that lists keys from the notes (the move of the secrets, #1001) is queued
 only when no credential job is outstanding (`secrets::idle`), so a channel key
