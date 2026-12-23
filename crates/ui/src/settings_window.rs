@@ -1296,7 +1296,13 @@ impl SettingsForm {
             .retain(|id, _| profiles(id).is_some_and(|(was, now)| now.same_destination(was)));
         self.drafts = std::mem::take(&mut old.drafts);
         let id = &self.values.selected_server;
-        let Some((was, now)) = profiles(id).filter(|_| *id == old.values.selected_server) else {
+        if *id != old.values.selected_server {
+            // The shown server is gone. Show the one selected instead as a
+            // switch does, with what was typed for it.
+            self.show_selected(i18n, cx);
+            return;
+        }
+        let Some((was, now)) = profiles(id) else {
             return;
         };
         for which in [
@@ -6773,5 +6779,47 @@ mod reload_secret_tests {
                 assert_eq!(typed(form, Credential::Server, cx), "typed");
             },
         );
+    }
+
+    #[gpui::test]
+    fn removing_the_shown_server_shows_what_was_typed_for_the_next(cx: &mut TestAppContext) {
+        let mut settings = crate::settings_with_channels("#a");
+        let id = settings.selected_server.clone();
+        let other = settings.add_server("irc.third.example").id.clone();
+        settings.selected_server.clone_from(&id);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings.clone());
+        cx.update(|_, cx| {
+            form.update(cx, |form, cx| {
+                for (which, text) in [(Credential::Server, "pass"), (Credential::Sasl, "sasl")] {
+                    form.settings
+                        .credential_field(which)
+                        .update(cx, |field, cx| field.set_text(text, cx));
+                }
+                form.settings.set_remember(Credential::Server, true);
+                let next = other.clone();
+                form.settings
+                    .switch_server(|values| values.selected_server = next, &form.i18n, cx)
+                    .unwrap();
+            });
+        });
+        cx.executor().advance_clock(super::AUTOSAVE_DELAY * 2);
+        cx.run_until_parked();
+
+        settings.servers.retain(|server| server.id != other);
+        crate::settings_file::save(&settings).unwrap();
+        cx.update(|window, cx| {
+            form.update(cx, |form, cx| form.reload_changed_settings(window, cx))
+        });
+        cx.run_until_parked();
+
+        form.read_with(cx, |form, cx| {
+            assert_eq!(form.settings.values.selected_server, id);
+            assert_eq!(typed(form, Credential::Server, cx), "pass");
+            assert_eq!(typed(form, Credential::Sasl, cx), "sasl");
+            assert!(form.settings.remember(Credential::Server));
+            assert!(!form.settings.remember(Credential::Sasl));
+            assert!(!form.settings.drafts.contains_key(&other));
+        });
     }
 }
