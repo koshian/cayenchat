@@ -569,15 +569,16 @@ fn pending_notes_are_written_under_the_write_lock(cx: &mut TestAppContext) {
     opened.chat.update(cx, registered);
     cx.run_until_parked();
     opened.chat.update(cx, |chat, _| {
-        let id = chat.saved.selected_profile().unwrap().id.clone();
-        let host = chat.saved.selected_profile().unwrap().host.clone();
-        chat.pending_notes.insert(id, host);
+        // Registration queued the result of the first channel key scan.
+        assert_eq!(noted(chat), Some(Vec::new()));
+        assert_eq!(noted_on_file(chat), None);
 
         // While another program writes, the notes wait.
         settings_file::lock_elsewhere(true);
         settings_file::take_events();
         chat.write_pending_notes();
         assert!(settings_file::take_events().is_empty());
+        assert!(!chat.pending_notes.is_empty());
         settings_file::lock_elsewhere(false);
 
         chat.write_pending_notes();
@@ -585,6 +586,7 @@ fn pending_notes_are_written_under_the_write_lock(cx: &mut TestAppContext) {
             settings_file::take_events(),
             ["lock", "load", "save", "unlock"]
         );
+        assert_eq!(noted_on_file(chat), noted(chat));
         assert!(chat.pending_notes.is_empty());
     });
 }
