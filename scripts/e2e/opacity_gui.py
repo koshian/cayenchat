@@ -69,6 +69,9 @@ def check(app, percent):
 # Where the status text of a disconnected, empty log lies: its one row, at the
 # bottom left of the pane.
 STATUS_TEXT = Rect(0, 311, 300, 30)
+# The status row and the space above it, far right of the text: how far the
+# text reaches depends on the machine's fonts (past x=300 on CI).
+BESIDE_STATUS = Rect(500, 0, 300, 341)
 
 
 def check_status(app, percent):
@@ -82,8 +85,8 @@ def check_status(app, percent):
         log = screen.cut(LOG_PANE)
         if all(near(color, background) for color in log.cut(STATUS_TEXT).colors()):
             raise PixelMismatch(f"status at {percent} %: no status text yet")
-        log.cut(TEXT_FREE).expect_uniform(background, tolerance=TOLERANCE,
-                                          what=f"status row and above at {percent} %")
+        log.cut(BESIDE_STATUS).expect_uniform(background, tolerance=TOLERANCE,
+                                              what=f"status row and above at {percent} %")
 
     with FixtureSession(app, settings, offline=True) as session:
         session.expect_screen(matches, f"status-{percent}")
