@@ -10,7 +10,8 @@ use cayenchat_irc_core::{
 };
 use cayenchat_storage::{
     CredentialBackendKind, CredentialError, CredentialStore, Destination, SaslMechanism, Secret,
-    SecretKey, ServerProfile, Settings, Stored, credentials::CredentialBackend,
+    SecretKey, ServerProfile, Settings, Stored,
+    credentials::{CredentialBackend, ReadGroup},
 };
 
 /// Saved channel keys for a profile's marked auto-join channels.
@@ -479,23 +480,30 @@ pub fn credential_snapshot<'a>(
     profiles: impl IntoIterator<Item = &'a ServerProfile>,
     store: &CredentialStore,
 ) -> CredentialStore {
-    let entries = profiles
-        .into_iter()
-        .flat_map(|profile| {
-            let (server, sasl) = credential_keys(profile, None);
-            let channels = profile.channels_to_read_keys_for().into_iter();
-            server
-                .into_iter()
-                .chain(sasl)
-                .chain(channels.map(|name| SecretKey::channel_key(&profile.id, &name)))
-        })
-        // Copied with their destinations, which the reads of the copy check.
-        .flat_map(|key| {
-            let bound = key.is_host_bound().then(|| key.bound());
-            std::iter::once(key).chain(bound)
-        })
-        .map(|key| (key.name(), store.get(&key)))
-        .collect();
+    let keys = profiles.into_iter().flat_map(|profile| {
+        let (server, sasl) = credential_keys(profile, None);
+        let channels = profile.channels_to_read_keys_for().into_iter();
+        server
+            .into_iter()
+            .chain(sasl)
+            .chain(channels.map(|name| SecretKey::channel_key(&profile.id, &name)))
+    });
+    let mut entries = BTreeMap::new();
+    let mut group = ReadGroup::default();
+    for key in keys {
+        // Copied with its destination, which the reads of the copy check. The
+        // entry of an earlier version is read only when there is none.
+        if key.is_host_bound() {
+            let bound = key.bound();
+            let read = group.read(|| store.get(&bound));
+            let absent = matches!(read, Ok(None));
+            entries.insert(bound.name(), read);
+            if !absent {
+                continue;
+            }
+        }
+        entries.insert(key.name(), group.read(|| store.get(&key)));
+    }
     CredentialStore::with_backend(std::sync::Arc::new(Snapshot {
         kind: store.kind(),
         entries,
@@ -1643,6 +1651,47 @@ mod tests {
             config.sasl.as_ref().map(|sasl| sasl.password.as_str()),
             Some("sasl-secret")
         );
+    }
+
+    #[test]
+    fn the_copy_for_an_embedded_client_stops_at_a_refusal() {
+        use cayenchat_storage::credentials::{EntryStore, VaultBackend};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct Refusing(AtomicUsize);
+        impl EntryStore for Refusing {
+            fn read(&self, _: &str) -> Result<Option<String>, CredentialError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(CredentialError::Access("refused".into()))
+            }
+            fn write(&self, _: &str, _: &str) -> Result<(), CredentialError> {
+                unreachable!("a copy writes nothing")
+            }
+            fn remove(&self, _: &str) -> Result<(), CredentialError> {
+                unreachable!("a copy removes nothing")
+            }
+        }
+
+        let mut profile = ServerProfile {
+            id: "test".into(),
+            channels: "#a,#b,#c,#d".into(),
+            server_saved: true,
+            ..Default::default()
+        };
+        for channel in ["#a", "#b", "#c", "#d"] {
+            profile.note_channel_key(channel, true);
+        }
+        let entries = std::sync::Arc::new(Refusing::default());
+        let store =
+            CredentialStore::with_backend(std::sync::Arc::new(VaultBackend::new(entries.clone())));
+        let copy = credential_snapshot([&profile], &store);
+        assert_eq!(entries.0.load(Ordering::SeqCst), 1);
+        // What was not asked for still reads as failed, not as missing.
+        let saved = saved_profile_credentials(&profile, &copy);
+        assert!(matches!(saved.secrets, Err(CredentialError::Access(_))));
+        assert_eq!(saved.keys.unread.len(), 4);
+        assert_eq!(entries.0.load(Ordering::SeqCst), 1);
     }
 
     #[test]

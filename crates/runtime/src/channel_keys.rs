@@ -7,6 +7,7 @@ use cayenchat_irc_core::ConnectionConfig;
 use cayenchat_model::names::NameRule;
 use cayenchat_storage::{
     CredentialError, CredentialStore, Destination, Secret, SecretKey, ServerProfile, Settings,
+    credentials::ReadGroup,
 };
 use std::collections::{BTreeMap, HashSet};
 
@@ -177,10 +178,12 @@ impl KeyScan {
 
     /// Run on the store thread only if a missing key could be a read error.
     pub fn check(mut self, store: &CredentialStore) -> Self {
+        let mut group = ReadGroup::default();
         for (name, state) in &mut self.channels {
             if matches!(state, Presence::Check) {
                 // For whatever server: the note says that an entry exists.
-                *state = match store.holds(&SecretKey::channel_key(&self.profile, name)) {
+                let key = SecretKey::channel_key(&self.profile, name);
+                *state = match group.read(|| store.holds(&key)) {
                     Ok(held) => Presence::Known(held),
                     Err(_) => Presence::Unknown,
                 };

@@ -269,7 +269,8 @@ including retry cancellation and draining the worker's final events.
 Startup, manual connects and retries use `connection::ReconnectRead` on
 the embedded client's fixed settings and a copy of the saved credentials
 (`connection::credential_snapshot`). `Client::open` takes the copy for
-the startup profiles only, on the calling thread. The store is keyed by
+the startup profiles only, on the calling thread, and asks a store that
+refuses nothing further (D090). The store is keyed by
 profile ID alone and shares no transaction with the settings file, so what
 another program saves for a new destination is refused by the destination
 stored with it (D090). Other profiles never use saved credentials.
