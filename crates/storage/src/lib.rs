@@ -1734,6 +1734,36 @@ impl ServerProfile {
             && self.sasl_username == other.sasl_username
     }
 
+    /// Takes over from `theirs` each setting that decides where secrets are
+    /// sent (those of [`Self::same_destination`], and the manual FILEHOST
+    /// ones) that still has the value of `base`, the copy the edits started
+    /// from. A copy without edits thus gets the newer destination, and one
+    /// with edits keeps them. Returns whether anything changed.
+    pub fn follow_destination(&mut self, base: &Self, theirs: &Self) -> bool {
+        let mut changed = false;
+        macro_rules! follow {
+            ($($field:ident).+) => {
+                if self.$($field).+ == base.$($field).+ && self.$($field).+ != theirs.$($field).+ {
+                    self.$($field).+.clone_from(&theirs.$($field).+);
+                    changed = true;
+                }
+            };
+        }
+        follow!(host);
+        follow!(port);
+        follow!(use_tls);
+        follow!(verify_tls_certificates);
+        follow!(allow_plaintext_pass);
+        follow!(sasl_enabled);
+        follow!(sasl_mechanism);
+        follow!(sasl_username);
+        follow!(filehost.mode);
+        follow!(filehost.url);
+        follow!(filehost.auth);
+        follow!(filehost.username);
+        changed
+    }
+
     /// The channels joined after registration, in order: the enabled
     /// auto-join entries.
     pub fn channels(&self) -> Vec<String> {
