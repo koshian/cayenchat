@@ -1818,21 +1818,22 @@ impl SettingsWindow {
         let _ = self
             .owner
             .update(cx, |owner, _, _| owner.overlay_pending_notes(&mut file));
-        // Kept to tell the chat window of a name another client saved.
+        // Kept to tell the chat window of names another client saved.
         let renamed_from = file
             .servers
             .iter()
             .any(|theirs| {
-                self.saved
-                    .profile(&theirs.id)
-                    .is_some_and(|ours| ours.display_name != theirs.display_name)
+                self.saved.profile(&theirs.id).is_some_and(|ours| {
+                    (&ours.display_name, &ours.nickname, &ours.realname)
+                        != (&theirs.display_name, &theirs.nickname, &theirs.realname)
+                })
             })
             .then(|| self.saved.clone());
         follow_password_notes(&mut self.saved.servers, &file.servers);
         follow_password_notes(&mut self.settings.values.servers, &file.servers);
         // A SASL account corrected in the connection dialog (D068) is taken
-        // over unless this window edited it too, and so is a display name
-        // another client saved.
+        // over unless this window edited it too, and so are a display name,
+        // nickname and real name another client saved.
         let sasl_username = self.settings.sasl_username.clone();
         self.follow_server_text(
             &mut file.servers,
@@ -1847,6 +1848,10 @@ impl SettingsWindow {
             &display_name,
             cx,
         );
+        let nickname = self.settings.nickname.clone();
+        self.follow_server_text(&mut file.servers, |p| &mut p.nickname, &nickname, cx);
+        let realname = self.settings.realname.clone();
+        self.follow_server_text(&mut file.servers, |p| &mut p.realname, &realname, cx);
         self.follow_channel_values(&file.servers, cx);
         // The channel dialog writes the channels' log looks (#928); this
         // window never edits them, but its save writes the whole file back.
@@ -5911,6 +5916,73 @@ mod escape_tests {
         save_name_elsewhere("Theirs");
         commit(cx);
         assert_eq!(names(cx), ["Typed", "Typed", "Typed"]);
+    }
+
+    /// #1918: the nickname and real name another client saved stay through a
+    /// save from this form and reach its chat window, unless this form edited
+    /// them.
+    #[gpui::test]
+    fn a_save_keeps_the_nickname_and_real_name_another_client_saved(cx: &mut TestAppContext) {
+        let settings = crate::settings_with_channels("#a");
+        let id = settings.selected_server.clone();
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = open(cx, settings.clone());
+        let save_names_elsewhere = |nickname: &str, realname: &str| {
+            let mut theirs = crate::settings_file::load().unwrap().unwrap();
+            let profile = theirs.profile_mut(&id).unwrap();
+            profile.nickname = nickname.into();
+            profile.realname = realname.into();
+            crate::settings_file::save(&theirs).unwrap();
+        };
+        let commit = |cx: &mut gpui::VisualTestContext| {
+            form.update(cx, |form, cx| {
+                form.settings.commit_server_text(true, cx).unwrap();
+                form.save_settings(super::SaveMode::Committed, cx).unwrap();
+            });
+            cx.run_until_parked();
+        };
+        // The file, the chat window and the fields.
+        let names = |cx: &mut gpui::VisualTestContext| {
+            let file = crate::settings_file::load().unwrap().unwrap();
+            let owner = form.read_with(cx, |form, _| form.owner);
+            let chat = owner
+                .update(cx, |owner, _, _| owner.saved.profile(&id).unwrap().clone())
+                .unwrap();
+            let shown = form.read_with(cx, |form, cx| {
+                [&form.settings.nickname, &form.settings.realname]
+                    .map(|field| field.read(cx).text().to_owned())
+            });
+            let file = file.profile(&id).unwrap();
+            [
+                [file.nickname.clone(), file.realname.clone()],
+                [chat.nickname, chat.realname],
+                shown,
+            ]
+        };
+        let expected = |nickname: &str, realname: &str| {
+            std::array::from_fn(|_| [nickname.to_owned(), realname.to_owned()])
+        };
+
+        save_names_elsewhere("renamed", "Real");
+        let username = form.read_with(cx, |form, _| form.settings.username.clone());
+        cx.update(|_, cx| username.update(cx, |field, cx| field.set_text("mine", cx)));
+        commit(cx);
+        assert_eq!(names(cx), expected("renamed", "Real"));
+
+        // Names typed here and not yet committed win over later ones.
+        let (nickname, realname) = form.read_with(cx, |form, _| {
+            (
+                form.settings.nickname.clone(),
+                form.settings.realname.clone(),
+            )
+        });
+        cx.update(|_, cx| {
+            nickname.update(cx, |field, cx| field.set_text("typed", cx));
+            realname.update(cx, |field, cx| field.set_text("Typed", cx));
+        });
+        save_names_elsewhere("theirs", "Theirs");
+        commit(cx);
+        assert_eq!(names(cx), expected("typed", "Typed"));
     }
 
     /// #1915: a display name and an auto-join list another client changed

@@ -1098,7 +1098,8 @@ IRCv3 options, the selected server and a confirmed removal:
   window never writes servers it did not itself save or load.
   Before a save, and while edits keep the file from being read back, the
   window takes over a server's display name the file holds unless that name
-  was edited here (#1915), and hands it to its chat window.
+  was edited here (#1915), and hands it to its chat window. The nickname and
+  real name are taken over the same way (#1918).
 
 ## D022 — Opt-in IRCv3 features and shared CAP negotiation
 
