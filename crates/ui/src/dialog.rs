@@ -8,6 +8,13 @@ pub use cayenchat_ui_common::dialog::{
 use cayenchat_ui_common::theme::UiTheme;
 use gpui::{prelude::*, *};
 
+/// Tab / Shift+Tab: the focus goes round `order`, starting at its first.
+pub(crate) fn step_focus(order: &[FocusHandle], forward: bool, window: &mut Window, cx: &mut App) {
+    let step = if forward { 1 } else { order.len() - 1 };
+    let at = order.iter().position(|handle| handle.is_focused(window));
+    window.focus(&order[at.map_or(0, |at| (at + step) % order.len())], cx);
+}
+
 /// A labelled checkbox of a question, reachable by Tab: Enter, Space or a
 /// click toggles it, using CayenChat's native settings palette.
 pub(crate) fn check_row<H: 'static>(

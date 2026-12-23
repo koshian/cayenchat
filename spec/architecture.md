@@ -1681,6 +1681,14 @@ so it keeps the usual centered place; work-area avoidance on macOS and Linux
 is not done. An open settings window is
 only raised. The quit question is drawn inside the chat window (`quit_dialog`).
 
+The dialogs about one server or conversation (part, remove channel, disconnect,
+multi-line paste, translate and send) share one field, `ChatWindow::dialog`
+(`open_dialog`), so at most one is open. Opening one closes the menus and
+remembers the keyboard focus, closing it gives the focus back, and it goes away
+with its server's session; a dialog's module holds only its own question.
+While one is open another does not replace it, and a multi-line paste that
+arrives then goes into the draft as one line.
+
 Pane boundaries use `ui::splitter`: a thin handle that turns pointer drags
 into a pane size within the owner's minimum and maximum, measured from where
 the button went down (GPUI starts a drag only after a small movement). The

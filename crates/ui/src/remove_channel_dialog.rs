@@ -15,8 +15,8 @@ use cayenchat_model::{ConversationId, NetworkId, display::neutralize_bidi};
 use gpui::{prelude::*, *};
 
 use crate::{
-    ChatWindow, button_order, channel_settings_dialog::auto_join_listed, dialog, part_dialog,
-    settings_file, theme,
+    ChatWindow, button_order, channel_settings_dialog::auto_join_listed, dialog,
+    open_dialog::DialogKind, part_dialog, settings_file, theme,
 };
 
 const BOX_WIDTH: Pixels = px(360.);
@@ -35,8 +35,6 @@ pub(crate) struct RemoveChannelPrompt {
     cancel: FocusHandle,
     confirm: FocusHandle,
     auto_join_box: FocusHandle,
-    previous: Option<FocusHandle>,
-    focus_pending: bool,
     pub(crate) error: Option<String>,
 }
 
@@ -99,10 +97,7 @@ impl ChatWindow {
                     == Some(id)
             })
         });
-        self.server_menu = None;
-        self.close_member_menu(cx);
-        self.log_menu = None;
-        self.remove_channel_prompt = Some(RemoveChannelPrompt {
+        let prompt = RemoveChannelPrompt {
             network,
             conversation: menu.conversation,
             shown,
@@ -113,25 +108,10 @@ impl ChatWindow {
             cancel: cx.focus_handle().tab_stop(true),
             confirm: cx.focus_handle().tab_stop(true),
             auto_join_box: cx.focus_handle().tab_stop(true),
-            previous: window.focused(cx),
-            focus_pending: true,
             error: None,
-        });
-        cx.notify();
-    }
-
-    /// Closes the question without removing, putting the focus back.
-    pub(crate) fn close_remove_channel_prompt(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(prompt) = self.remove_channel_prompt.take()
-            && let Some(handle) = prompt.previous
-        {
-            window.focus(&handle, cx);
-        }
-        cx.notify();
+        };
+        let focus = prompt.cancel.clone();
+        self.open_dialog(DialogKind::RemoveChannel(prompt), focus, window, cx);
     }
 
     /// Removes the channel the question was about: PART when joined (not
@@ -143,7 +123,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(prompt) = self.remove_channel_prompt.as_ref() else {
+        let Some(prompt) = self.remove_channel_prompt() else {
             return;
         };
         let (network, id, shown) = (prompt.network, prompt.conversation, prompt.shown.clone());
@@ -158,7 +138,7 @@ impl ChatWindow {
             .conversation(id)
             .is_some_and(|c| c.network == network && !c.is_private())
         {
-            self.close_remove_channel_prompt(window, cx);
+            self.close_dialog(window, cx);
             return;
         }
         let mapping = self.state.read(cx).name_rule(network);
@@ -177,18 +157,18 @@ impl ChatWindow {
             result = self.remove_auto_join_channel(&profile_id, network, id, window, cx);
         }
         if let Err(error) = result {
-            if let Some(prompt) = self.remove_channel_prompt.as_mut() {
+            if let Some(prompt) = self.remove_channel_prompt_mut() {
                 prompt.error = Some(error);
             }
             cx.notify();
             return;
         }
-        self.close_remove_channel_prompt(window, cx);
+        self.close_dialog(window, cx);
         self.run_command(cayenchat_app::Command::RemoveChannel(id), cx);
     }
 
     pub(crate) fn toggle_remove_channel_auto_join(&mut self, cx: &mut Context<Self>) {
-        if let Some(prompt) = self.remove_channel_prompt.as_mut() {
+        if let Some(prompt) = self.remove_channel_prompt_mut() {
             prompt.drop_auto_join = !prompt.drop_auto_join;
             cx.notify();
         }
@@ -197,16 +177,14 @@ impl ChatWindow {
     /// Tab / Shift+Tab: only the checkbox (when shown) and the two buttons
     /// are reachable.
     fn step_remove_channel_focus(&mut self, forward: bool, window: &mut Window, cx: &mut App) {
-        let Some(prompt) = self.remove_channel_prompt.as_ref() else {
+        let Some(prompt) = self.remove_channel_prompt() else {
             return;
         };
-        let mut order = vec![&prompt.cancel, &prompt.confirm];
+        let mut order = vec![prompt.cancel.clone(), prompt.confirm.clone()];
         if prompt.listed {
-            order.insert(0, &prompt.auto_join_box);
+            order.insert(0, prompt.auto_join_box.clone());
         }
-        let step = if forward { 1 } else { order.len() - 1 };
-        let at = order.iter().position(|handle| handle.is_focused(window));
-        window.focus(order[at.map_or(0, |at| (at + step) % order.len())], cx);
+        dialog::step_focus(&order, forward, window, cx);
     }
 
     pub(crate) fn render_remove_channel_prompt(
@@ -214,13 +192,8 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let prompt = self.remove_channel_prompt.as_mut()?;
-        if prompt.focus_pending {
-            prompt.focus_pending = false;
-            window.focus(&prompt.cancel, cx);
-        }
         let theme = theme::current(cx);
-        let prompt = self.remove_channel_prompt.as_ref()?;
+        let prompt = self.remove_channel_prompt()?;
         let title = self
             .i18n
             .remove_channel_dialog_title(&neutralize_bidi(&prompt.shown));
@@ -241,7 +214,7 @@ impl ChatWindow {
             self.i18n.text(Key::Cancel),
             &prompt.cancel,
             &theme,
-            |this, window, cx| this.close_remove_channel_prompt(window, cx),
+            |this, window, cx| this.close_dialog(window, cx),
             cx,
         );
         let auto_join = prompt.listed.then(|| {
@@ -264,7 +237,7 @@ impl ChatWindow {
             dialog::overlay("remove-channel-dialog", &theme)
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     match event.keystroke.key.as_str() {
-                        "escape" => this.close_remove_channel_prompt(window, cx),
+                        "escape" => this.close_dialog(window, cx),
                         "tab" => this.step_remove_channel_focus(
                             !event.keystroke.modifiers.shift,
                             window,

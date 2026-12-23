@@ -1412,7 +1412,7 @@ mod tests {
         ));
         chat.update_in(cx, |chat, window, cx| chat.paste_image(&item, window, cx));
         cx.run_until_parked();
-        assert!(chat.read_with(cx, |chat, _| chat.paste_prompt.is_some()));
+        assert!(chat.read_with(cx, |chat, _| chat.paste_prompt().is_some()));
         assert_eq!(draft(&draft_input, cx), "");
     }
 

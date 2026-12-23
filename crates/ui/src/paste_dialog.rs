@@ -17,7 +17,8 @@ use cayenchat_model::{ConversationId, NetworkId, display::neutralize_bidi};
 use gpui::{prelude::*, *};
 
 use crate::{
-    ChatWindow, FocusNextField, FocusPreviousField, button_order, dialog, input::TextInput, theme,
+    ChatWindow, FocusNextField, FocusPreviousField, button_order, dialog, input::TextInput,
+    open_dialog::DialogKind, theme,
 };
 
 const BOX_WIDTH: Pixels = px(520.);
@@ -107,8 +108,6 @@ pub(crate) struct PastePrompt {
     notice_box: FocusHandle,
     cancel: FocusHandle,
     confirm: FocusHandle,
-    previous: Option<FocusHandle>,
-    focus_pending: bool,
     error: Option<String>,
     /// Redraw when the text or the quote changes (the button's name follows).
     _observers: [Subscription; 2],
@@ -180,7 +179,7 @@ impl ChatWindow {
             });
         let lines = split_lines(text);
         let Some((id, network, name)) =
-            conversation.filter(|_| self.paste_prompt.is_none() && lines.len() <= MAX_LINES)
+            conversation.filter(|_| self.dialog.is_none() && lines.len() <= MAX_LINES)
         else {
             input.update(cx, |input, cx| input.insert_pasted(text, window, cx));
             return;
@@ -202,11 +201,7 @@ impl ChatWindow {
         body.update(cx, |body, _| {
             body.set_line_quote(Some(DEFAULT_QUOTE.to_owned()));
         });
-        self.server_menu = None;
-        self.close_member_menu(cx);
-        self.channel_menu = None;
-        self.log_menu = None;
-        self.paste_prompt = Some(PastePrompt {
+        let prompt = PastePrompt {
             network,
             conversation: id,
             target: name,
@@ -218,22 +213,11 @@ impl ChatWindow {
             notice_box: cx.focus_handle().tab_stop(true),
             cancel: cx.focus_handle().tab_stop(true),
             confirm: cx.focus_handle().tab_stop(true),
-            previous: window.focused(cx),
-            focus_pending: true,
             error: None,
             _observers: observers,
-        });
-        cx.notify();
-    }
-
-    /// Closes the question without sending, putting the focus back.
-    pub(crate) fn close_paste_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(prompt) = self.paste_prompt.take()
-            && let Some(handle) = prompt.previous
-        {
-            window.focus(&handle, cx);
-        }
-        cx.notify();
+        };
+        let focus = prompt.confirm.clone();
+        self.open_dialog(DialogKind::Paste(prompt), focus, window, cx);
     }
 
     /// Enter in the quote field toggles the quote; Ctrl+Enter (or the NOTICE
@@ -243,7 +227,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(prompt) = self.paste_prompt.as_ref() else {
+        let Some(prompt) = self.paste_prompt() else {
             return false;
         };
         if prompt.quote.focus_handle(cx).is_focused(window) {
@@ -258,20 +242,13 @@ impl ChatWindow {
     }
 
     fn paste_quote(&self, cx: &App) -> Option<String> {
-        let quote = self
-            .paste_prompt
-            .as_ref()?
-            .quote
-            .read(cx)
-            .text()
-            .trim()
-            .to_owned();
+        let quote = self.paste_prompt()?.quote.read(cx).text().trim().to_owned();
         (!quote.is_empty()).then_some(quote)
     }
 
     /// Whether the quote button would remove the quote now.
     fn paste_removes_quote(&self, cx: &App) -> bool {
-        self.paste_prompt.as_ref().is_some_and(|prompt| {
+        self.paste_prompt().is_some_and(|prompt| {
             self.paste_quote(cx)
                 .is_some_and(|quote| removes_quote(prompt.body.read(cx).text(), &quote))
         })
@@ -283,7 +260,7 @@ impl ChatWindow {
         let Some(quote) = self.paste_quote(cx) else {
             return;
         };
-        let Some(prompt) = self.paste_prompt.as_ref() else {
+        let Some(prompt) = self.paste_prompt() else {
             return;
         };
         let edited = toggle_quote(prompt.body.read(cx).text(), &quote);
@@ -293,7 +270,7 @@ impl ChatWindow {
     }
 
     pub(crate) fn remove_empty_paste_lines(&mut self, cx: &mut Context<Self>) {
-        let Some(prompt) = self.paste_prompt.as_ref() else {
+        let Some(prompt) = self.paste_prompt() else {
             return;
         };
         let edited = without_empty_lines(prompt.body.read(cx).text());
@@ -303,7 +280,7 @@ impl ChatWindow {
     }
 
     fn toggle_paste_notice(&mut self, cx: &mut Context<Self>) {
-        if let Some(prompt) = self.paste_prompt.as_mut() {
+        if let Some(prompt) = self.paste_prompt_mut() {
             prompt.notice = !prompt.notice;
             cx.notify();
         }
@@ -312,7 +289,7 @@ impl ChatWindow {
     /// Sends the lines to the conversation the paste was made in. A failure
     /// keeps the question open with the reason.
     pub(crate) fn confirm_paste_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(prompt) = self.paste_prompt.as_ref() else {
+        let Some(prompt) = self.paste_prompt() else {
             return;
         };
         if prompt.inputs().any(|input| input.read(cx).is_composing()) {
@@ -328,14 +305,14 @@ impl ChatWindow {
             let error = self
                 .i18n
                 .paste_dialog_too_many(&MAX_LINES.to_string(), &lines.len().to_string());
-            if let Some(prompt) = self.paste_prompt.as_mut() {
+            if let Some(prompt) = self.paste_prompt_mut() {
                 prompt.error = Some(error);
             }
             cx.notify();
             return;
         }
         if self.state.read(cx).conversation(id).is_none() {
-            self.close_paste_prompt(window, cx);
+            self.close_dialog(window, cx);
             return;
         }
         let result = cayenchat_runtime::send::paste(
@@ -355,10 +332,10 @@ impl ChatWindow {
                     lines.iter().map(String::as_str),
                     std::time::Instant::now(),
                 );
-                self.close_paste_prompt(window, cx);
+                self.close_dialog(window, cx);
             }
             Err(error) => {
-                if let Some(prompt) = self.paste_prompt.as_mut() {
+                if let Some(prompt) = self.paste_prompt_mut() {
                     prompt.error = Some(error);
                 }
                 cx.notify();
@@ -368,7 +345,7 @@ impl ChatWindow {
 
     /// Tab / Shift+Tab through the fields, the buttons and the box.
     fn step_paste_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(prompt) = self.paste_prompt.as_ref() else {
+        let Some(prompt) = self.paste_prompt() else {
             return;
         };
         let order = [
@@ -380,9 +357,7 @@ impl ChatWindow {
             prompt.cancel.clone(),
             prompt.confirm.clone(),
         ];
-        let step = if forward { 1 } else { order.len() - 1 };
-        let at = order.iter().position(|handle| handle.is_focused(window));
-        window.focus(&order[at.map_or(0, |at| (at + step) % order.len())], cx);
+        dialog::step_focus(&order, forward, window, cx);
     }
 
     pub(crate) fn render_paste_prompt(
@@ -390,13 +365,8 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let prompt = self.paste_prompt.as_mut()?;
-        if prompt.focus_pending {
-            prompt.focus_pending = false;
-            window.focus(&prompt.confirm, cx);
-        }
         let theme = theme::current(cx);
-        let prompt = self.paste_prompt.as_ref()?;
+        let prompt = self.paste_prompt()?;
         let title = self
             .i18n
             .paste_dialog_title(&neutralize_bidi(&prompt.target));
@@ -414,7 +384,7 @@ impl ChatWindow {
             self.i18n.text(Key::Cancel),
             &prompt.cancel,
             &theme,
-            |this, window, cx| this.close_paste_prompt(window, cx),
+            |this, window, cx| this.close_dialog(window, cx),
             cx,
         );
         let quote_label = if self.paste_removes_quote(cx) {
@@ -459,7 +429,7 @@ impl ChatWindow {
                 }))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
-                        this.close_paste_prompt(window, cx);
+                        this.close_dialog(window, cx);
                         cx.stop_propagation();
                     }
                 }))

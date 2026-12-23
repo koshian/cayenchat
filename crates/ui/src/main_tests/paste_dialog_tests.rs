@@ -16,7 +16,7 @@ fn install_globals(cx: &mut TestAppContext, confirm: bool) {
 }
 
 fn lines_shown(chat: &ChatWindow, cx: &gpui::App) -> Vec<String> {
-    let prompt = chat.paste_prompt.as_ref().unwrap();
+    let prompt = chat.paste_prompt().unwrap();
     prompt
         .body()
         .read(cx)
@@ -52,7 +52,7 @@ fn a_multiline_paste_is_joined_with_spaces_when_switched_off(cx: &mut TestAppCon
         let input = chat.draft_for(chat.state.read(cx).selection(), cx);
         // One space per line break, an empty line included.
         assert_eq!(input.read(cx).text(), "one two  three ");
-        assert!(chat.paste_prompt.is_none());
+        assert!(chat.paste_prompt().is_none());
     });
 }
 
@@ -60,7 +60,7 @@ fn drive_dialog(chat: &mut ChatWindow, window: &mut Window, cx: &mut Context<Cha
     let input = chat.draft_for(chat.state.read(cx).selection(), cx);
     assert_eq!(input.read(cx).text(), "", "nothing inserted");
     assert_eq!(lines_shown(chat, cx), ["one", "two", "", "three"]);
-    let quote = chat.paste_prompt.as_ref().unwrap().quote.clone();
+    let quote = chat.paste_prompt().unwrap().quote.clone();
     assert_eq!(quote.read(cx).text(), ">");
     // One button: it adds a level, then removes it again.
     chat.toggle_paste_quote(cx);
@@ -71,9 +71,9 @@ fn drive_dialog(chat: &mut ChatWindow, window: &mut Window, cx: &mut Context<Cha
     assert_eq!(lines_shown(chat, cx), ["one", "two", "three"]);
     // Not connected: the question stays open with the reason.
     chat.confirm_paste_prompt(window, cx);
-    assert!(chat.paste_prompt.as_ref().unwrap().error().is_some());
-    chat.close_paste_prompt(window, cx);
-    assert!(chat.paste_prompt.is_none());
+    assert!(chat.paste_prompt().unwrap().error().is_some());
+    chat.close_dialog(window, cx);
+    assert!(chat.paste_prompt().is_none());
 }
 
 #[gpui::test]
@@ -114,7 +114,7 @@ fn a_multiline_paste_keeps_its_target_before_the_next_frame(cx: &mut TestAppCont
         cx.defer(move |cx| {
             let chat = view.read(cx);
             assert_eq!(chat.window_renders, renders);
-            assert_eq!(chat.paste_prompt.as_ref().unwrap().conversation(), a);
+            assert_eq!(chat.paste_prompt().unwrap().conversation(), a);
         });
     });
 }
@@ -163,13 +163,12 @@ fn too_many_lines_cannot_be_sent(cx: &mut TestAppContext) {
     cx.run_until_parked();
     chat.update_in(cx, |chat, window, cx| {
         let many = vec!["x"; super::paste_dialog::MAX_LINES + 1].join("\n");
-        chat.paste_prompt
-            .as_ref()
+        chat.paste_prompt()
             .unwrap()
             .body()
             .update(cx, |body, cx| body.replace_text(&many, cx));
         chat.confirm_paste_prompt(window, cx);
-        let error = chat.paste_prompt.as_ref().unwrap().error().unwrap();
+        let error = chat.paste_prompt().unwrap().error().unwrap();
         assert!(error.contains("100") && error.contains("101"), "{error}");
     });
 }
@@ -210,7 +209,7 @@ fn a_paste_from_a_history_only_dm_is_not_sent_to_its_replacement(cx: &mut TestAp
             .rename_private(network, &from, &to, "bob");
 
         chat.confirm_paste_prompt(window, cx);
-        let prompt = chat.paste_prompt.as_ref().unwrap();
+        let prompt = chat.paste_prompt().unwrap();
         assert!(prompt.error().is_some());
         assert_eq!(chat.conversation_ids.peer_name(network, old_bob), None);
         assert_eq!(chat.conversation_ids.peer_name(network, carol), Some("bob"));
@@ -234,7 +233,7 @@ fn space_after_a_click_on_the_box_toggles_it_and_sends_nothing(cx: &mut TestAppC
         cx.run_until_parked();
         let state = |cx: &mut gpui::VisualTestContext| {
             chat.read_with(cx, |chat, _| {
-                let prompt = chat.paste_prompt.as_ref().expect("the question stays");
+                let prompt = chat.paste_prompt().expect("the question stays");
                 // Sending while offline would leave the reason here.
                 assert_eq!(prompt.error(), None);
                 prompt.notice()

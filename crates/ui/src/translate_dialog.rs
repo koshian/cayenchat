@@ -19,7 +19,7 @@ use crate::localization::Key;
 use crate::translate_pair::{self, Host, TranslatePair};
 use crate::{
     ChatWindow, FocusNextField, FocusPreviousField, Selection, TranslateAndSend, button_order,
-    dialog, input::TextInput, theme,
+    dialog, input::TextInput, open_dialog::DialogKind, theme,
 };
 
 #[cfg(test)]
@@ -35,8 +35,6 @@ pub(crate) struct TranslateDialog {
     content: cayenchat_translate_ui::dialog::Dialog,
     cancel: FocusHandle,
     confirm: FocusHandle,
-    previous: Option<FocusHandle>,
-    focus_pending: bool,
 }
 
 impl TranslateDialog {
@@ -92,8 +90,7 @@ impl TranslateDialog {
 
 impl Host for ChatWindow {
     fn pair(&mut self) -> Option<&mut TranslatePair> {
-        self.translate_dialog
-            .as_mut()
+        self.translate_dialog_mut()
             .map(|dialog| &mut dialog.content.pair)
     }
 
@@ -139,11 +136,7 @@ impl ChatWindow {
             return;
         };
         let (from, into) = self.translation.send_languages();
-        self.server_menu = None;
-        self.close_member_menu(cx);
-        self.channel_menu = None;
-        self.log_menu = None;
-        self.translate_dialog = Some(TranslateDialog {
+        let dialog = TranslateDialog {
             selection,
             network,
             content: cayenchat_translate_ui::dialog::Dialog::new(
@@ -156,11 +149,10 @@ impl ChatWindow {
             ),
             cancel: cx.focus_handle().tab_stop(true),
             confirm: cx.focus_handle().tab_stop(true),
-            previous: window.focused(cx),
-            focus_pending: true,
-        });
+        };
+        let focus = dialog.content.pair.source.focus_handle(cx);
+        self.open_dialog(DialogKind::Translate(dialog), focus, window, cx);
         translate_pair::run(self, cx);
-        cx.notify();
     }
 
     /// "Translate again": now, replacing a translation edited by hand.
@@ -172,25 +164,14 @@ impl ChatWindow {
     /// Escape and Cancel: nothing is sent, the original goes back to the
     /// draft.
     pub(crate) fn cancel_translate_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.translate_dialog.as_ref() else {
+        let Some(dialog) = self.translate_dialog() else {
             return;
         };
         let text = dialog.content.pair.source.read(cx).text().to_owned();
         if let Some(input) = self.draft_input.read(cx).input(dialog.selection) {
             input.update(cx, |input, cx| input.set_text(&text, cx));
         }
-        self.close_translate_dialog(window, cx);
-    }
-
-    /// Closes the dialog (cancelling a running translation) and puts the focus
-    /// back.
-    pub(crate) fn close_translate_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.translate_dialog.take()
-            && let Some(handle) = &dialog.previous
-        {
-            window.focus(handle, cx);
-        }
-        cx.notify();
+        self.close_dialog(window, cx);
     }
 
     /// Enter in a field of the dialog. In the original it first brings a
@@ -201,7 +182,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(dialog) = self.translate_dialog.as_mut() else {
+        let Some(dialog) = self.translate_dialog() else {
             return false;
         };
         if matches!(dialog.content.pair.progress, Progress::Waiting)
@@ -222,7 +203,7 @@ impl ChatWindow {
     /// Sends the translation to the conversation the dialog was opened in,
     /// through the draft's own path, then empties the draft.
     pub(crate) fn confirm_translate_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.translate_dialog.as_mut() else {
+        let Some(dialog) = self.translate_dialog() else {
             return;
         };
         if dialog.inputs().any(|input| input.read(cx).is_composing()) {
@@ -247,13 +228,13 @@ impl ChatWindow {
         }
         let selection = dialog.selection;
         if selection != self.state.read(cx).selection() {
-            self.close_translate_dialog(window, cx);
+            self.close_dialog(window, cx);
             return;
         }
         // The text of the dialog is a sentence, never a command.
         if text.starts_with('/') {
             let error = self.i18n.text(Key::TranslateDialogSlash);
-            if let Some(dialog) = self.translate_dialog.as_mut() {
+            if let Some(dialog) = self.translate_dialog_mut() {
                 dialog.content.pair.error = Some(error);
             }
             cx.notify();
@@ -264,10 +245,10 @@ impl ChatWindow {
                 if let Some(input) = self.draft_input.read(cx).input(selection) {
                     input.update(cx, |input, cx| input.clear_after_send(cx));
                 }
-                self.close_translate_dialog(window, cx);
+                self.close_dialog(window, cx);
             }
             Err(error) => {
-                if let Some(dialog) = self.translate_dialog.as_mut() {
+                if let Some(dialog) = self.translate_dialog_mut() {
                     dialog.content.pair.error = Some(error);
                 }
                 cx.notify();
@@ -277,7 +258,7 @@ impl ChatWindow {
 
     /// Tab / Shift+Tab through the whole dialog.
     fn step_translate_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.translate_dialog.as_ref() else {
+        let Some(dialog) = self.translate_dialog() else {
             return;
         };
         dialog
@@ -290,14 +271,8 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let dialog = self.translate_dialog.as_mut()?;
-        if dialog.focus_pending {
-            dialog.focus_pending = false;
-            let source = dialog.content.pair.source.focus_handle(cx);
-            window.focus(&source, cx);
-        }
         let theme = theme::current(cx);
-        let dialog = self.translate_dialog.as_ref()?;
+        let dialog = self.translate_dialog()?;
         let i18n = &self.i18n;
         let box_width = dialog::box_width(BOX_WIDTH, window);
         let confirm = dialog::confirm_button(
@@ -344,8 +319,7 @@ impl ChatWindow {
                     }
                     // Escape ends an input-method conversion first.
                     let composing = this
-                        .translate_dialog
-                        .as_ref()
+                        .translate_dialog()
                         .is_some_and(|dialog| dialog.inputs().any(|i| i.read(cx).is_composing()));
                     if key == "escape" && !composing {
                         if !cayenchat_translate_ui::dialog::Dialog::close_picker(this, cx) {

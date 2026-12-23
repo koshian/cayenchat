@@ -565,13 +565,13 @@ impl ChatWindow {
     /// setting is off.
     fn close_unusable_translate_dialog(&mut self, lost: &[ModelId]) {
         // Turned off or its model gone: the dialog's translation is too.
-        let gone = self.translate_dialog.as_ref().is_some_and(|dialog| {
+        let gone = self.translate_dialog().is_some_and(|dialog| {
             // Only a model the dialog names itself can be lost or missing.
             let named = dialog.named_model();
             !self.translation.usable(named) || named.is_some_and(|model| lost.contains(&model))
         });
         if gone {
-            self.translate_dialog = None;
+            self.dialog = None;
         }
     }
 

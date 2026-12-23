@@ -56,19 +56,21 @@ fn file_channels() -> String {
 }
 
 #[gpui::test]
-fn clearing_a_session_dismisses_all_its_overlapping_prompts(cx: &mut TestAppContext) {
+fn a_dialog_stays_until_it_is_closed_or_its_session_ends(cx: &mut TestAppContext) {
     let (chat, cx, _file) = new_chat(cx, "#a,#b");
     chat.update_in(cx, |chat, window, cx| {
         let channel = id(chat.state.read(cx), "#a");
         let input = chat.draft_for(crate::Selection::Channel(channel), cx);
         ask_to_remove(chat, "#b", window, cx);
-        // A paste request queued earlier can arrive over the confirmation.
+        // A paste request queued earlier can arrive over the confirmation:
+        // it goes into the draft, as when the paste is not asked about.
         chat.open_paste_prompt(&input, "one\ntwo", window, cx);
-        assert!(chat.paste_prompt.is_some() && chat.remove_channel_prompt.is_some());
+        assert!(chat.remove_channel_prompt().is_some());
+        assert_eq!(input.read(cx).text(), "one two");
         chat.clear_session_prompts(NetworkId(2));
-        assert!(chat.paste_prompt.is_some() && chat.remove_channel_prompt.is_some());
+        assert!(chat.remove_channel_prompt().is_some());
         chat.clear_session_prompts(NetworkId(1));
-        assert!(chat.paste_prompt.is_none() && chat.remove_channel_prompt.is_none());
+        assert!(!chat.dialog_open());
     });
 }
 
@@ -97,17 +99,17 @@ fn the_auto_join_choice_is_offered_only_for_listed_channels(cx: &mut TestAppCont
         chat.handle_events(NetworkId(1), events, Worker::Running, cx);
         // Listed off counts as listed.
         ask_to_remove(chat, "#B", window, cx);
-        let prompt = chat.remove_channel_prompt.as_ref().unwrap();
+        let prompt = chat.remove_channel_prompt().unwrap();
         assert!(prompt.listed && !prompt.drop_auto_join);
-        chat.close_remove_channel_prompt(window, cx);
+        chat.close_dialog(window, cx);
         assert!(chat.state.read(cx).channel_id(NetworkId(1), "#B").is_some());
 
         ask_to_remove(chat, "#d", window, cx);
-        assert!(!chat.remove_channel_prompt.as_ref().unwrap().listed);
+        assert!(!chat.remove_channel_prompt().unwrap().listed);
         // The tick of an unlisted channel cannot change the list.
         chat.toggle_remove_channel_auto_join(cx);
         chat.confirm_remove_channel_prompt(window, cx);
-        assert!(chat.remove_channel_prompt.is_none());
+        assert!(chat.remove_channel_prompt().is_none());
         assert!(chat.state.read(cx).channel_id(NetworkId(1), "#d").is_none());
     });
     assert_eq!(file_channels(), "#a,-#B,#c");
@@ -132,9 +134,9 @@ fn the_auto_join_choice_is_offered_only_for_listed_channels(cx: &mut TestAppCont
         ask_to_remove(chat, "#c", window, cx);
         chat.toggle_remove_channel_auto_join(cx);
         chat.confirm_remove_channel_prompt(window, cx);
-        assert!(chat.remove_channel_prompt.as_ref().unwrap().error.is_some());
+        assert!(chat.remove_channel_prompt().unwrap().error.is_some());
         assert!(chat.state.read(cx).channel_id(NetworkId(1), "#c").is_some());
-        chat.close_remove_channel_prompt(window, cx);
+        chat.close_dialog(window, cx);
     });
     crate::settings_file::fail_saves(false);
 }
@@ -327,7 +329,7 @@ fn removing_a_leaves_the_only_entry_which_belongs_to_b(cx: &mut TestAppContext) 
         assert_ne!(a, b);
         ask_to_remove_id(chat, a, window, cx);
         // A's name matches no entry, so no checkbox is offered.
-        assert!(!chat.remove_channel_prompt.as_ref().unwrap().listed);
+        assert!(!chat.remove_channel_prompt().unwrap().listed);
         chat.toggle_remove_channel_auto_join(cx);
         chat.confirm_remove_channel_prompt(window, cx);
         assert!(chat.state.read(cx).conversation(a).is_none());
@@ -343,7 +345,7 @@ fn removing_a_takes_only_its_own_entry_when_both_are_listed(cx: &mut TestAppCont
     chat.update_in(cx, |chat, window, cx| {
         let (a, b) = join_a_and_b(chat, cx);
         ask_to_remove_id(chat, a, window, cx);
-        assert!(chat.remove_channel_prompt.as_ref().unwrap().listed);
+        assert!(chat.remove_channel_prompt().unwrap().listed);
         chat.toggle_remove_channel_auto_join(cx);
         chat.confirm_remove_channel_prompt(window, cx);
         assert!(chat.state.read(cx).conversation(a).is_none());

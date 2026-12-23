@@ -29,7 +29,7 @@ fn a_double_click_on_a_joined_row_asks_before_leaving(cx: &mut TestAppContext) {
     chat.update_in(cx, |chat, window, cx| {
         let a = id(chat.state.read(cx), "#a");
         chat.activate_channel_row(a, window, cx);
-        assert!(chat.part_prompt.is_none());
+        assert!(chat.part_prompt().is_none());
         assert!(chat.notices.all().is_empty());
     });
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -65,42 +65,41 @@ fn a_double_click_on_a_joined_row_asks_before_leaving(cx: &mut TestAppContext) {
             .as_mut(cx)
             .dispatch(cayenchat_app::Command::SelectChannel(b));
         chat.activate_channel_row(a, window, cx);
-        let prompt = chat.part_prompt.as_ref().unwrap();
+        let prompt = chat.part_prompt().unwrap();
         assert_eq!(prompt.channel, "#a");
         assert_eq!(prompt.input.read(cx).text(), "");
         // A second double click does not open another or send anything.
         chat.activate_channel_row(a, window, cx);
         chat.activate_channel_row(b, window, cx);
-        assert_eq!(chat.part_prompt.as_ref().unwrap().channel, "#a");
+        assert_eq!(chat.part_prompt().unwrap().channel, "#a");
 
         // Cancelling leaves nothing pending.
-        chat.close_part_prompt(window, cx);
-        assert!(chat.part_prompt.is_none());
+        chat.close_dialog(window, cx);
+        assert!(chat.part_prompt().is_none());
         assert!(chat.sessions[&NetworkId(1)].pending_parts.is_empty());
 
         // A reason longer than a line is refused and the question stays.
         chat.activate_channel_row(a, window, cx);
-        chat.part_prompt
-            .as_ref()
+        chat.part_prompt()
             .unwrap()
             .input
             .update(cx, |input, cx| input.set_text(&"x".repeat(600), cx));
         chat.confirm_part_prompt(window, cx);
-        let input = chat.part_prompt.as_ref().unwrap().input.clone();
-        assert!(chat.part_prompt.as_ref().unwrap().error.is_some());
+        let input = chat.part_prompt().unwrap().input.clone();
+        assert!(chat.part_prompt().unwrap().error.is_some());
         assert!(chat.sessions[&NetworkId(1)].pending_parts.is_empty());
 
         // Confirming with a reason leaves once; the row is busy until answered.
         input.update(cx, |input, cx| input.set_text("later", cx));
         chat.confirm_part_prompt(window, cx);
-        assert!(chat.part_prompt.is_none());
+        assert!(chat.part_prompt().is_none());
         assert!(
             chat.sessions[&NetworkId(1)]
                 .pending_parts
                 .contains_key("#a")
         );
         chat.activate_channel_row(a, window, cx);
-        assert!(chat.part_prompt.is_none());
+        assert!(chat.part_prompt().is_none());
     });
     chat.update_in(cx, |chat, window, cx| {
         chat.handle_events(
@@ -200,7 +199,7 @@ fn the_reason_is_typed_tabbed_and_sent_literally(cx: &mut TestAppContext) {
     };
     let state = |chat: &gpui::Entity<ChatWindow>, cx: &mut gpui::VisualTestContext| {
         chat.update_in(cx, |chat, window, cx| {
-            let prompt = chat.part_prompt.as_ref().map(|p| p.input.clone());
+            let prompt = chat.part_prompt().map(|p| p.input.clone());
             (
                 prompt
                     .as_ref()
@@ -216,14 +215,14 @@ fn the_reason_is_typed_tabbed_and_sent_literally(cx: &mut TestAppContext) {
     open(cx);
     let dont_ask = |cx: &mut gpui::VisualTestContext| {
         chat.read_with(cx, |chat, _| {
-            chat.part_prompt.as_ref().expect("still asking").dont_ask
+            chat.part_prompt().expect("still asking").dont_ask
         })
     };
     click_checkbox_box(cx, "part-dialog-dont-ask");
     assert!(dont_ask(cx));
     press_and_release(cx, "space");
     assert!(!dont_ask(cx));
-    chat.update_in(cx, |chat, window, cx| chat.close_part_prompt(window, cx));
+    chat.update_in(cx, |chat, window, cx| chat.close_dialog(window, cx));
     cx.run_until_parked();
 
     open(cx);
@@ -240,7 +239,7 @@ fn the_reason_is_typed_tabbed_and_sent_literally(cx: &mut TestAppContext) {
     assert!(state(&chat, cx).1);
     // Enter in the field leaves; the box was never ticked.
     cx.simulate_keystrokes("enter");
-    assert!(chat.read_with(cx, |chat, _| chat.part_prompt.is_none()));
+    assert!(chat.read_with(cx, |chat, _| chat.part_prompt().is_none()));
     assert!(
         commands_received(&socket)
             .iter()

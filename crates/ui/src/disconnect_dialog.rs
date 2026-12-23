@@ -13,7 +13,7 @@ use cayenchat_app::ConnectionStatus;
 use cayenchat_model::{NetworkId, display::neutralize_bidi};
 use gpui::{prelude::*, *};
 
-use crate::{ChatWindow, button_order, dialog, theme};
+use crate::{ChatWindow, button_order, dialog, open_dialog::DialogKind, theme};
 
 const BOX_WIDTH: Pixels = px(340.);
 
@@ -24,8 +24,6 @@ pub(crate) struct DisconnectPrompt {
     cancel: FocusHandle,
     confirm: FocusHandle,
     dont_ask_box: FocusHandle,
-    previous: Option<FocusHandle>,
-    focus_pending: bool,
 }
 
 impl DisconnectPrompt {
@@ -45,7 +43,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.disconnect_prompt.is_some() {
+        if self.dialog.is_some() {
             return;
         }
         let Some(session) = self.sessions.get(&network) else {
@@ -86,31 +84,16 @@ impl ChatWindow {
             .find(|candidate| candidate.id == network)
             .map(|network| self.network_label(network))
             .unwrap_or_default();
-        self.server_menu = None;
-        self.close_member_menu(cx);
-        self.channel_menu = None;
-        self.log_menu = None;
-        self.disconnect_prompt = Some(DisconnectPrompt {
+        let prompt = DisconnectPrompt {
             network,
             server,
             dont_ask: false,
             cancel: cx.focus_handle().tab_stop(true),
             confirm: cx.focus_handle().tab_stop(true),
             dont_ask_box: cx.focus_handle().tab_stop(true),
-            previous: window.focused(cx),
-            focus_pending: true,
-        });
-        cx.notify();
-    }
-
-    /// Closes the question without disconnecting, putting the focus back.
-    pub(crate) fn close_disconnect_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(prompt) = self.disconnect_prompt.take()
-            && let Some(handle) = prompt.previous
-        {
-            window.focus(&handle, cx);
-        }
-        cx.notify();
+        };
+        let focus = prompt.cancel.clone();
+        self.open_dialog(DialogKind::Disconnect(prompt), focus, window, cx);
     }
 
     /// Disconnects the server the question was about, and remembers "Don't
@@ -120,11 +103,11 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(prompt) = self.disconnect_prompt.as_ref() else {
+        let Some(prompt) = self.disconnect_prompt() else {
             return;
         };
         let (network, dont_ask) = (prompt.network, prompt.dont_ask);
-        self.close_disconnect_prompt(window, cx);
+        self.close_dialog(window, cx);
         // Only a disconnect that was really requested remembers the choice.
         if self.is_registered_status(network, cx) && self.disconnect(network, cx) && dont_ask {
             self.confirm_server_dblclick_disconnect = false;
@@ -136,7 +119,7 @@ impl ChatWindow {
     }
 
     pub(crate) fn toggle_disconnect_dont_ask(&mut self, cx: &mut Context<Self>) {
-        if let Some(prompt) = self.disconnect_prompt.as_mut() {
+        if let Some(prompt) = self.disconnect_prompt_mut() {
             prompt.dont_ask = !prompt.dont_ask;
             cx.notify();
         }
@@ -144,13 +127,11 @@ impl ChatWindow {
 
     /// Tab / Shift+Tab: only the two buttons and the checkbox are reachable.
     fn step_disconnect_focus(&mut self, forward: bool, window: &mut Window, cx: &mut App) {
-        let Some(prompt) = self.disconnect_prompt.as_ref() else {
+        let Some(prompt) = self.disconnect_prompt() else {
             return;
         };
-        let order = [&prompt.cancel, &prompt.confirm, &prompt.dont_ask_box];
-        let step = if forward { 1 } else { order.len() - 1 };
-        let at = order.iter().position(|handle| handle.is_focused(window));
-        window.focus(order[at.map_or(0, |at| (at + step) % order.len())], cx);
+        let order = [&prompt.cancel, &prompt.confirm, &prompt.dont_ask_box].map(Clone::clone);
+        dialog::step_focus(&order, forward, window, cx);
     }
 
     pub(crate) fn render_disconnect_prompt(
@@ -158,13 +139,8 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let prompt = self.disconnect_prompt.as_mut()?;
-        if prompt.focus_pending {
-            prompt.focus_pending = false;
-            window.focus(&prompt.cancel, cx);
-        }
         let theme = theme::current(cx);
-        let prompt = self.disconnect_prompt.as_ref()?;
+        let prompt = self.disconnect_prompt()?;
         let title = self
             .i18n
             .disconnect_dialog_title(&neutralize_bidi(&prompt.server));
@@ -182,7 +158,7 @@ impl ChatWindow {
             self.i18n.text(Key::Cancel),
             &prompt.cancel,
             &theme,
-            |this, window, cx| this.close_disconnect_prompt(window, cx),
+            |this, window, cx| this.close_dialog(window, cx),
             cx,
         );
         let dont_ask = dialog::check_row(
@@ -198,7 +174,7 @@ impl ChatWindow {
             dialog::overlay("disconnect-dialog", &theme)
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     match event.keystroke.key.as_str() {
-                        "escape" => this.close_disconnect_prompt(window, cx),
+                        "escape" => this.close_dialog(window, cx),
                         "tab" => {
                             this.step_disconnect_focus(!event.keystroke.modifiers.shift, window, cx)
                         }

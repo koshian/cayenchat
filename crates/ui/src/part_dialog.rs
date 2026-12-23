@@ -17,7 +17,7 @@ use gpui::{prelude::*, *};
 
 use crate::{
     ChatWindow, FocusNextField, FocusPreviousField, button_order, dialog, input::TextInput,
-    notices, theme,
+    notices, open_dialog::DialogKind, theme,
 };
 
 const BOX_WIDTH: Pixels = px(340.);
@@ -37,8 +37,6 @@ pub(crate) struct PartPrompt {
     confirm: FocusHandle,
     dont_ask_box: FocusHandle,
     pub(crate) dont_ask: bool,
-    previous: Option<FocusHandle>,
-    focus_pending: bool,
     pub(crate) error: Option<String>,
 }
 
@@ -66,7 +64,7 @@ impl ChatWindow {
         let Some(conversation) = self.state.read(cx).conversation(id) else {
             return;
         };
-        if conversation.is_private() || self.part_prompt.is_some() {
+        if conversation.is_private() || self.dialog.is_some() {
             return;
         }
         let (network, name) = (conversation.network, conversation.name.clone());
@@ -95,11 +93,19 @@ impl ChatWindow {
         }
     }
 
-    /// Whether the question's reason field has the keyboard focus.
-    pub(crate) fn part_prompt_field_focused(&self, window: &Window, cx: &App) -> bool {
-        self.part_prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.input.focus_handle(cx).is_focused(window))
+    /// Enter in the reason field leaves. Whether that field had the focus.
+    pub(crate) fn submit_part_prompt_field(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let focused = self
+            .part_prompt()
+            .is_some_and(|prompt| prompt.input.focus_handle(cx).is_focused(window));
+        if focused {
+            self.confirm_part_prompt(window, cx);
+        }
+        focused
     }
 
     fn open_part_prompt(
@@ -137,11 +143,7 @@ impl ChatWindow {
             |message| neutralize_bidi(message).into_owned(),
         );
         let input = cx.new(|cx| TextInput::new_field(&placeholder, "", false, cx));
-        self.server_menu = None;
-        self.close_member_menu(cx);
-        self.channel_menu = None;
-        self.log_menu = None;
-        self.part_prompt = Some(PartPrompt {
+        let prompt = PartPrompt {
             network,
             conversation: id,
             channel,
@@ -151,28 +153,17 @@ impl ChatWindow {
             confirm: cx.focus_handle().tab_stop(true),
             dont_ask_box: cx.focus_handle().tab_stop(true),
             dont_ask: false,
-            previous: window.focused(cx),
-            focus_pending: true,
             error: None,
-        });
-        cx.notify();
-    }
-
-    /// Closes the question without leaving, putting the focus back.
-    pub(crate) fn close_part_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(prompt) = self.part_prompt.take()
-            && let Some(handle) = prompt.previous
-        {
-            window.focus(&handle, cx);
-        }
-        cx.notify();
+        };
+        let focus = prompt.cancel.clone();
+        self.open_dialog(DialogKind::Part(prompt), focus, window, cx);
     }
 
     /// Sends the PART the question was about. An empty reason leaves with the
     /// connection's default; a typed one is checked like `/part` and used for
     /// this PART only. A failure keeps the question open with the reason.
     pub(crate) fn confirm_part_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(prompt) = self.part_prompt.as_ref() else {
+        let Some(prompt) = self.part_prompt() else {
             return;
         };
         if prompt.input.read(cx).is_composing() {
@@ -182,7 +173,7 @@ impl ChatWindow {
         let reason = prompt.input.read(cx).text().trim().to_owned();
         // The channel may have been left or the server lost while it was open.
         if !self.state.read(cx).is_active_channel(id) {
-            self.close_part_prompt(window, cx);
+            self.close_dialog(window, cx);
             return;
         }
         let dont_ask = prompt.dont_ask;
@@ -194,7 +185,7 @@ impl ChatWindow {
         ) {
             Ok(()) => {
                 self.prompt_feedback = None;
-                self.close_part_prompt(window, cx);
+                self.close_dialog(window, cx);
                 if dont_ask {
                     self.confirm_channel_dblclick_part = false;
                     self.save_view_setting(
@@ -204,7 +195,7 @@ impl ChatWindow {
                 }
             }
             Err(error) => {
-                if let Some(prompt) = self.part_prompt.as_mut() {
+                if let Some(prompt) = self.part_prompt_mut() {
                     prompt.error = Some(error);
                 }
                 cx.notify();
@@ -250,7 +241,7 @@ impl ChatWindow {
     }
 
     pub(crate) fn toggle_part_dont_ask(&mut self, cx: &mut Context<Self>) {
-        if let Some(prompt) = self.part_prompt.as_mut() {
+        if let Some(prompt) = self.part_prompt_mut() {
             prompt.dont_ask = !prompt.dont_ask;
             cx.notify();
         }
@@ -259,7 +250,7 @@ impl ChatWindow {
     /// Tab / Shift+Tab: only the field, the checkbox and the two buttons are
     /// reachable.
     fn step_part_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(prompt) = self.part_prompt.as_ref() else {
+        let Some(prompt) = self.part_prompt() else {
             return;
         };
         let order = [
@@ -268,9 +259,7 @@ impl ChatWindow {
             prompt.cancel.clone(),
             prompt.confirm.clone(),
         ];
-        let step = if forward { 1 } else { order.len() - 1 };
-        let at = order.iter().position(|handle| handle.is_focused(window));
-        window.focus(&order[at.map_or(0, |at| (at + step) % order.len())], cx);
+        dialog::step_focus(&order, forward, window, cx);
     }
 
     pub(crate) fn render_part_prompt(
@@ -278,13 +267,8 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let prompt = self.part_prompt.as_mut()?;
-        if prompt.focus_pending {
-            prompt.focus_pending = false;
-            window.focus(&prompt.cancel, cx);
-        }
         let theme = theme::current(cx);
-        let prompt = self.part_prompt.as_ref()?;
+        let prompt = self.part_prompt()?;
         let title = self
             .i18n
             .part_dialog_title(&neutralize_bidi(&prompt.channel));
@@ -305,7 +289,7 @@ impl ChatWindow {
             self.i18n.text(Key::Cancel),
             &prompt.cancel,
             &theme,
-            |this, window, cx| this.close_part_prompt(window, cx),
+            |this, window, cx| this.close_dialog(window, cx),
             cx,
         );
         let dont_ask = dialog::check_row(
@@ -329,7 +313,7 @@ impl ChatWindow {
                 }))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
-                        this.close_part_prompt(window, cx);
+                        this.close_dialog(window, cx);
                         cx.stop_propagation();
                     }
                 }))

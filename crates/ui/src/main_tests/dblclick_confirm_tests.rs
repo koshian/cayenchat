@@ -57,15 +57,15 @@ fn a_server_double_click_asks_and_only_a_confirmed_dont_ask_is_saved(cx: &mut Te
     let (chat, cx, _listener) = registered(&settings, cx);
     chat.update_in(cx, |chat, window, cx| {
         chat.activate_server_row(NetworkId(1), window, cx);
-        assert!(chat.disconnect_prompt.is_some());
+        assert!(chat.disconnect_prompt().is_some());
         assert!(!chat.sessions[&NetworkId(1)].lifecycle.manual_disconnect());
         // A second double click does not open another question.
         chat.activate_server_row(NetworkId(1), window, cx);
 
         // Cancelling, even with the box ticked, changes nothing.
         chat.toggle_disconnect_dont_ask(cx);
-        chat.close_disconnect_prompt(window, cx);
-        assert!(chat.disconnect_prompt.is_none());
+        chat.close_dialog(window, cx);
+        assert!(chat.disconnect_prompt().is_none());
         assert!(!chat.sessions[&NetworkId(1)].lifecycle.manual_disconnect());
         assert!(chat.confirm_server_dblclick_disconnect);
         let saved = crate::settings_file::load().unwrap().unwrap();
@@ -75,7 +75,7 @@ fn a_server_double_click_asks_and_only_a_confirmed_dont_ask_is_saved(cx: &mut Te
         chat.activate_server_row(NetworkId(1), window, cx);
         chat.toggle_disconnect_dont_ask(cx);
         chat.confirm_disconnect_prompt(window, cx);
-        assert!(chat.disconnect_prompt.is_none());
+        assert!(chat.disconnect_prompt().is_none());
         assert!(chat.sessions[&NetworkId(1)].lifecycle.manual_disconnect());
         let saved = crate::settings_file::load().unwrap().unwrap();
         assert!(!saved.confirm_server_dblclick_disconnect);
@@ -92,7 +92,7 @@ fn a_server_double_click_disconnects_at_once_when_switched_off(cx: &mut TestAppC
     let (chat, cx, _listener) = registered(&settings, cx);
     chat.update_in(cx, |chat, window, cx| {
         chat.activate_server_row(NetworkId(1), window, cx);
-        assert!(chat.disconnect_prompt.is_none());
+        assert!(chat.disconnect_prompt().is_none());
         assert!(chat.sessions[&NetworkId(1)].lifecycle.manual_disconnect());
     });
 }
@@ -113,7 +113,7 @@ fn a_channel_double_click_leaves_at_once_when_switched_off(cx: &mut TestAppConte
             .unwrap()
             .id;
         chat.activate_channel_row(a, window, cx);
-        assert!(chat.part_prompt.is_none());
+        assert!(chat.part_prompt().is_none());
         assert!(
             chat.sessions[&NetworkId(1)]
                 .pending_parts
@@ -139,7 +139,7 @@ fn the_channel_dont_ask_is_saved_only_when_leaving_is_confirmed(cx: &mut TestApp
             .id;
         chat.activate_channel_row(a, window, cx);
         chat.toggle_part_dont_ask(cx);
-        chat.close_part_prompt(window, cx);
+        chat.close_dialog(window, cx);
         assert!(chat.confirm_channel_dblclick_part);
         assert!(
             crate::settings_file::load()
@@ -151,7 +151,7 @@ fn the_channel_dont_ask_is_saved_only_when_leaving_is_confirmed(cx: &mut TestApp
         chat.activate_channel_row(a, window, cx);
         chat.toggle_part_dont_ask(cx);
         chat.confirm_part_prompt(window, cx);
-        assert!(chat.part_prompt.is_none());
+        assert!(chat.part_prompt().is_none());
         let saved = crate::settings_file::load().unwrap().unwrap();
         assert!(!saved.confirm_channel_dblclick_part);
         assert!(saved.confirm_server_dblclick_disconnect);
@@ -178,7 +178,7 @@ fn a_dont_ask_is_not_saved_when_nothing_was_disconnected(cx: &mut TestAppContext
             cx,
         );
         chat.confirm_disconnect_prompt(window, cx);
-        assert!(chat.disconnect_prompt.is_none());
+        assert!(chat.disconnect_prompt().is_none());
         assert!(!chat.sessions[&NetworkId(1)].lifecycle.manual_disconnect());
         assert!(chat.confirm_server_dblclick_disconnect);
         let saved = crate::settings_file::load().unwrap().unwrap();

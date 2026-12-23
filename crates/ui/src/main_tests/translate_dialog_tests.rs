@@ -96,7 +96,7 @@ fn settle(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) {
     for _ in 0..500 {
         cx.run_until_parked();
         let idle = chat.read_with(cx, |chat, _| {
-            chat.translate_dialog.as_ref().is_none_or(|dialog| {
+            chat.translate_dialog().is_none_or(|dialog| {
                 matches!(dialog.progress(), Progress::Idle | Progress::Failed(_))
             })
         });
@@ -142,7 +142,7 @@ fn dialog_inputs(
     Entity<crate::input::TextInput>,
 ) {
     chat.read_with(cx, |chat, _| {
-        let dialog = chat.translate_dialog.as_ref().expect("the dialog is open");
+        let dialog = chat.translate_dialog().expect("the dialog is open");
         (dialog.source().clone(), dialog.translated().clone())
     })
 }
@@ -155,7 +155,7 @@ fn draft(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> String {
 }
 
 fn dialog_is_open(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> bool {
-    chat.read_with(cx, |chat, _| chat.translate_dialog.is_some())
+    chat.read_with(cx, |chat, _| chat.translate_dialog().is_some())
 }
 
 fn open_dialog(
@@ -243,7 +243,7 @@ fn the_key_opens_the_dialog_with_the_draft_translated_and_sends_nothing(cx: &mut
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     // The defaults: Japanese into English.
     chat.read_with(cx, |chat, _| {
-        let (from, into) = chat.translate_dialog.as_ref().unwrap().languages();
+        let (from, into) = chat.translate_dialog().unwrap().languages();
         assert_eq!(from, Some(Language::Japanese));
         assert_eq!(into, Some(Language::English));
     });
@@ -301,7 +301,7 @@ fn a_translation_edited_by_hand_is_not_replaced_until_asked(cx: &mut TestAppCont
     translated.update(cx, |input, cx| input.set_text("my own words", cx));
     cx.run_until_parked();
     chat.read_with(cx, |chat, _| {
-        assert!(chat.translate_dialog.as_ref().unwrap().manual())
+        assert!(chat.translate_dialog().unwrap().manual())
     });
     source.update(cx, |input, cx| input.set_text("別の文", cx));
     cx.run_until_parked();
@@ -313,7 +313,7 @@ fn a_translation_edited_by_hand_is_not_replaced_until_asked(cx: &mut TestAppCont
     settle(&chat, cx);
     assert_eq!(text_of(&translated, cx), "en:別の文");
     chat.read_with(cx, |chat, _| {
-        assert!(!chat.translate_dialog.as_ref().unwrap().manual())
+        assert!(!chat.translate_dialog().unwrap().manual())
     });
 }
 
@@ -336,7 +336,7 @@ fn changing_a_language_translates_again_without_changing_the_default(cx: &mut Te
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(text_of(&translated, cx), "ja:今日のリリース");
     chat.read_with(cx, |chat, _| {
-        let (from, into) = chat.translate_dialog.as_ref().unwrap().languages();
+        let (from, into) = chat.translate_dialog().unwrap().languages();
         assert_eq!(
             (from, into),
             (Some(Language::English), Some(Language::Japanese))
@@ -357,7 +357,7 @@ fn a_failed_send_keeps_the_dialog_open_with_the_reason(cx: &mut TestAppContext) 
     cx.run_until_parked();
     assert!(dialog_is_open(&chat, cx));
     chat.read_with(cx, |chat, _| {
-        assert!(chat.translate_dialog.as_ref().unwrap().error().is_some());
+        assert!(chat.translate_dialog().unwrap().error().is_some());
     });
     assert_eq!(draft(&chat, cx), "今日のリリース");
 }
@@ -394,7 +394,7 @@ fn a_translation_that_looks_like_a_command_is_not_sent(cx: &mut TestAppContext) 
         chat.confirm_translate_dialog(window, cx)
     });
     chat.read_with(cx, |chat, _| {
-        assert!(chat.translate_dialog.as_ref().unwrap().error().is_some());
+        assert!(chat.translate_dialog().unwrap().error().is_some());
     });
 }
 
@@ -494,7 +494,7 @@ fn a_translation_of_an_older_original_is_not_sent_after_a_failed_retranslation(
     settle(&chat, cx);
     chat.read_with(cx, |chat, _| {
         assert!(matches!(
-            chat.translate_dialog.as_ref().unwrap().progress(),
+            chat.translate_dialog().unwrap().progress(),
             Progress::Failed(_)
         ));
     });
@@ -507,7 +507,7 @@ fn a_translation_of_an_older_original_is_not_sent_after_a_failed_retranslation(
     assert!(dialog_is_open(&chat, cx));
     chat.read_with(cx, |chat, _| {
         // No send was tried (an unconnected send would leave a reason).
-        assert!(chat.translate_dialog.as_ref().unwrap().error().is_none());
+        assert!(chat.translate_dialog().unwrap().error().is_none());
     });
     assert_eq!(draft(&chat, cx), "今日のリリース");
     // Typing a translation by hand makes it sendable again.
@@ -517,7 +517,7 @@ fn a_translation_of_an_older_original_is_not_sent_after_a_failed_retranslation(
         chat.confirm_translate_dialog(window, cx)
     });
     chat.read_with(cx, |chat, _| {
-        assert!(chat.translate_dialog.as_ref().unwrap().error().is_some());
+        assert!(chat.translate_dialog().unwrap().error().is_some());
     });
 }
 

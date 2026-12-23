@@ -61,6 +61,7 @@ mod member_selection;
 mod menu_bar;
 mod notices;
 mod notifier;
+mod open_dialog;
 mod os_text;
 mod part_dialog;
 mod paste_dialog;
@@ -673,21 +674,14 @@ struct ChatWindow {
     /// The export and import of the settings file (#520).
     transfer_dialog: settings_transfer::TransferDialog,
     setup_wizard: setup_wizard::SetupWizard,
-    /// The question a double click on a joined channel row opens (#451).
-    part_prompt: Option<part_dialog::PartPrompt>,
-    /// The question of the channel menu's Remove (#1375).
-    remove_channel_prompt: Option<remove_channel_dialog::RemoveChannelPrompt>,
+    /// The dialog about a server or conversation, if one is open.
+    dialog: Option<open_dialog::OpenDialog>,
     /// The channel settings windows that are open (#781, #950).
     channel_settings_windows: Vec<channel_settings_dialog::OpenChannelSettings>,
-    /// The question a double click on a registered server row opens (#625).
-    disconnect_prompt: Option<disconnect_dialog::DisconnectPrompt>,
     /// Ask before a double click disconnects a server / leaves a channel
     /// (settings; switched off by "Don't ask again").
     confirm_server_dblclick_disconnect: bool,
     confirm_channel_dblclick_part: bool,
-    paste_prompt: Option<paste_dialog::PastePrompt>,
-    /// The "translate and send" dialog (#1167).
-    translate_dialog: Option<translate_dialog::TranslateDialog>,
     layout_file: Option<std::path::PathBuf>,
     /// The channel order chosen by dragging or the menu, and the file it is
     /// written to (`None` writes nothing, as for `layout_file`).
@@ -1274,14 +1268,10 @@ impl ChatWindow {
             quit_dialog: quit_dialog::QuitDialog::new(cx),
             transfer_dialog: settings_transfer::TransferDialog::new(cx),
             setup_wizard: setup_wizard::SetupWizard::new(cx),
-            part_prompt: None,
-            remove_channel_prompt: None,
+            dialog: None,
             channel_settings_windows: Vec::new(),
-            disconnect_prompt: None,
             confirm_server_dblclick_disconnect: saved.confirm_server_dblclick_disconnect,
             confirm_channel_dblclick_part: saved.confirm_channel_dblclick_part,
-            paste_prompt: None,
-            translate_dialog: None,
             layout_file: None,
             channel_orders: Default::default(),
             order_file: None,
@@ -2351,12 +2341,7 @@ impl ChatWindow {
         self.nick_prompts.retain(|p| p.network != network);
         self.credential_prompts.retain(|p| p.network != network);
         self.member_prompt.take_if(|p| p.network == network);
-        self.part_prompt.take_if(|p| p.network() == network);
-        self.remove_channel_prompt
-            .take_if(|p| p.network() == network);
-        self.disconnect_prompt.take_if(|p| p.network() == network);
-        self.paste_prompt.take_if(|p| p.network() == network);
-        self.translate_dialog.take_if(|p| p.network() == network);
+        self.drop_dialog_of(network);
     }
 
     /// Starts a fresh session on `network`: its channel logs restart from the
@@ -3198,13 +3183,7 @@ impl ChatWindow {
                 .member_prompt
                 .iter()
                 .map(|prompt| &prompt.input)
-                .chain(self.part_prompt.iter().map(|prompt| &prompt.input))
-                .chain(self.paste_prompt.iter().flat_map(|prompt| prompt.inputs()))
-                .chain(
-                    self.translate_dialog
-                        .iter()
-                        .flat_map(|dialog| dialog.inputs()),
-                )
+                .chain(self.dialog_inputs())
                 .chain(self.nick_prompts.iter().map(|prompt| &prompt.input))
                 .chain(self.key_prompts.iter().map(|prompt| prompt.input()))
                 .chain(
@@ -4686,12 +4665,8 @@ impl ChatWindow {
     fn dialog_open(&self) -> bool {
         self.quit_prompt_open
             || self.quit_dialog.is_waiting()
-            || self.part_prompt.is_some()
-            || self.remove_channel_prompt.is_some()
-            || self.disconnect_prompt.is_some()
-            || self.paste_prompt.is_some()
+            || self.dialog.is_some()
             || self.upload_dialog.is_some()
-            || self.translate_dialog.is_some()
             || self.member_prompt.is_some()
             || !self.nick_prompts.is_empty()
             || !self.key_prompts.is_empty()
@@ -5192,11 +5167,7 @@ impl ChatWindow {
             self.wizard_connect(window, cx);
         } else if self.group_edit_focused(window, cx) {
             self.commit_group_edit(window, cx);
-        } else if self.part_prompt_field_focused(window, cx) {
-            self.confirm_part_prompt(window, cx);
-        } else if self.submit_paste_prompt_field(window, cx)
-            || self.submit_translate_dialog(window, cx)
-        {
+        } else if self.submit_dialog(window, cx) {
         } else if let Some(network) = self.focused_nick_prompt(window, cx) {
             self.submit_nick_prompt(network, window, cx);
         } else if let Some((network, channel)) = self.focused_key_prompt(window, cx) {
@@ -6431,11 +6402,7 @@ impl ChatWindow {
         let key_prompts = self.render_key_prompts(origin, window, cx);
         let credential_prompts = self.render_credential_prompts(origin, window, cx);
         let quit_dialog = self.render_quit_dialog(window, cx);
-        let part_prompt = self.render_part_prompt(window, cx);
-        let remove_channel_prompt = self.render_remove_channel_prompt(window, cx);
-        let disconnect_prompt = self.render_disconnect_prompt(window, cx);
-        let paste_prompt = self.render_paste_prompt(window, cx);
-        let translate_dialog = self.render_translate_dialog(window, cx);
+        let dialog = self.render_dialog(window, cx);
         let upload_dialog = self.render_upload_dialog(window, cx);
         let transfer_dialog = self.render_transfer_dialog(window, cx);
         let setup_wizard = self.render_setup_wizard(window, cx);
@@ -6546,11 +6513,7 @@ impl ChatWindow {
             .when_some(nick_prompts, |d, prompts| d.child(prompts))
             .when_some(key_prompts, |d, prompts| d.child(prompts))
             .when_some(credential_prompts, |d, prompts| d.child(prompts))
-            .when_some(part_prompt, |d, dialog| d.child(dialog))
-            .when_some(remove_channel_prompt, |d, dialog| d.child(dialog))
-            .when_some(disconnect_prompt, |d, dialog| d.child(dialog))
-            .when_some(paste_prompt, |d, dialog| d.child(dialog))
-            .when_some(translate_dialog, |d, dialog| d.child(dialog))
+            .when_some(dialog, |d, dialog| d.child(dialog))
             .when_some(upload_dialog, |d, dialog| d.child(dialog))
             .when_some(setup_wizard, |d, dialog| d.child(dialog))
             .when_some(transfer_dialog, |d, dialog| d.child(dialog))
