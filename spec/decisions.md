@@ -1980,7 +1980,10 @@ D021 that stored typed passwords with Save of the server.
   configuration's validation). The account is no secret: the corrected name
   is written to the profile's `sasl_username` and to the session's
   configuration at once when the dialog is answered, and an open settings
-  window takes it over unless it edited the field itself.
+  window takes it over unless it edited the field itself. Only the account is
+  changed, in the file as read at that moment, so another client's saves are
+  kept (#1880). The file is left alone if the account there, or where the
+  connection being made sends it, differs from this window's copy.
 
 ## D070 — Showing settings never reads the credential store; the upload token has a note (#642)
 
