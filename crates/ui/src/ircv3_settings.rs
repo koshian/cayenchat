@@ -474,8 +474,8 @@ impl SettingsWindow {
         items
     }
 
-    /// The status message, Save for a server not yet registered (a registered
-    /// one saves as it is edited, #634) and the reset button.
+    /// Save for a server not yet registered (a registered one saves as it is
+    /// edited, #634) and the reset button.
     fn ircv3_footer(&self, this: &WeakEntity<Self>) -> SettingItem {
         let unsaved = !self.shown_server_registered();
         element_item(this, move |this, _, cx| {
@@ -484,9 +484,6 @@ impl SettingsWindow {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .when_some(this.status_message(), |d, feedback| {
-                    d.child(div().text_color(theme.warning).child(feedback))
-                })
                 .when(unsaved, |d| {
                     d.child(
                         div()
