@@ -98,51 +98,42 @@ impl Stored {
 }
 
 impl CredentialStore {
-    /// Reads several host-bound entries as one store operation. Entries that
-    /// do not match are refreshed together, so a vault is not reopened once
-    /// per credential and callers can use this result for both connection
-    /// preparation and legacy migration prompts.
+    /// [`Self::get_for`] for several secrets, each with its own result, so
+    /// one unreadable entry hides no other. A store that refuses or cannot be
+    /// used is not asked again for the rest. Only entries saved for another
+    /// server are read once more, all after one refresh, so a vault is not
+    /// reopened once per secret.
     pub fn get_many_for(
         &self,
         entries: &[(SecretKey, Destination)],
-    ) -> Result<Vec<Stored>, CredentialError> {
-        let read = |key: &SecretKey, destination: &Destination| {
-            if !key.is_host_bound() {
-                return Ok(self.get(key)?.map_or(Stored::Missing, Stored::Found));
-            }
-            if let Some(stored) = self.get(&key.bound())? {
-                let bound = Bound::decode(&stored)?;
-                return Ok(if bound.destination.allows(destination) {
-                    Stored::Found(bound.value)
-                } else {
-                    Stored::Elsewhere
-                });
-            }
-            Ok(match self.get(key)? {
-                Some(value) if !value.is_empty() => Stored::Unbound(value),
-                _ => Stored::Missing,
-            })
-        };
-        let mut result = entries
+    ) -> Vec<Result<Stored, CredentialError>> {
+        let mut refused: Option<CredentialError> = None;
+        let mut result: Vec<_> = entries
             .iter()
-            .map(|(key, destination)| read(key, destination))
-            .collect::<Result<Vec<_>, _>>()?;
-        let refresh: Vec<_> = entries
-            .iter()
-            .enumerate()
-            .filter_map(|(at, (key, _))| {
-                matches!(result[at], Stored::Elsewhere).then_some(key.clone())
+            .map(|(key, destination)| {
+                if let Some(error) = &refused {
+                    return Err(error.clone());
+                }
+                let read = self.classify(key, destination);
+                if let Err(error @ (CredentialError::Access(_) | CredentialError::Unavailable(_))) =
+                    &read
+                {
+                    refused = Some(error.clone());
+                }
+                read
             })
             .collect();
-        if !refresh.is_empty() {
+        let elsewhere: Vec<_> = (0..entries.len())
+            .filter(|&at| matches!(result[at], Ok(Stored::Elsewhere)))
+            .collect();
+        if !elsewhere.is_empty() {
+            let refresh: Vec<_> = elsewhere.iter().map(|&at| entries[at].0.clone()).collect();
             self.forget_many(&refresh);
-            for (at, (key, destination)) in entries.iter().enumerate() {
-                if refresh.contains(key) {
-                    result[at] = read(key, destination)?;
-                }
+            for at in elsewhere {
+                result[at] = self.classify(&entries[at].0, &entries[at].1);
             }
         }
-        Ok(result)
+        result
     }
 
     /// What the store holds of `key` for a connection to `destination`. An
@@ -154,30 +145,35 @@ impl CredentialStore {
         key: &SecretKey,
         destination: &Destination,
     ) -> Result<Stored, CredentialError> {
-        if !key.is_host_bound() {
-            return Ok(self.get(key)?.map_or(Stored::Missing, Stored::Found));
-        }
-        let read = || -> Result<Stored, CredentialError> {
-            if let Some(stored) = self.get(&key.bound())? {
-                let bound = Bound::decode(&stored)?;
-                return Ok(if bound.destination.allows(destination) {
-                    Stored::Found(bound.value)
-                } else {
-                    Stored::Elsewhere
-                });
-            }
-            Ok(match self.get(key)? {
-                Some(value) if !value.is_empty() => Stored::Unbound(value),
-                _ => Stored::Missing,
-            })
-        };
-        match read()? {
+        match self.classify(key, destination)? {
             Stored::Elsewhere | Stored::Unbound(_) => {
                 self.forget(key);
-                read()
+                self.classify(key, destination)
             }
             stored => Ok(stored),
         }
+    }
+
+    fn classify(
+        &self,
+        key: &SecretKey,
+        destination: &Destination,
+    ) -> Result<Stored, CredentialError> {
+        if !key.is_host_bound() {
+            return Ok(self.get(key)?.map_or(Stored::Missing, Stored::Found));
+        }
+        if let Some(stored) = self.get(&key.bound())? {
+            let bound = Bound::decode(&stored)?;
+            return Ok(if bound.destination.allows(destination) {
+                Stored::Found(bound.value)
+            } else {
+                Stored::Elsewhere
+            });
+        }
+        Ok(match self.get(key)? {
+            Some(value) if !value.is_empty() => Stored::Unbound(value),
+            _ => Stored::Missing,
+        })
     }
 
     /// Whether anything is stored for `key`, for whatever destination.
@@ -225,10 +221,12 @@ impl CredentialStore {
         self.write_bound(key, value, destination, &wanted)
     }
 
-    /// Migrates a shown set of earlier-version entries as one operation.
-    /// Every source is checked before writing; on any write or cleanup error,
-    /// bound entries written by this call are removed and the original entries
-    /// remain available for a later approved attempt.
+    /// Moves a shown set of earlier-version entries to bound ones. Nothing
+    /// moves unless every one is still as shown and `wanted` holds; an old
+    /// entry is removed only once all bound ones are stored.
+    ///
+    /// `wanted` is not asked again after the write: what is stored names the
+    /// approved server, so a change made meanwhile cannot redirect it.
     pub fn bind_unbound_all(
         &self,
         entries: &[(SecretKey, Secret)],
@@ -244,21 +242,11 @@ impl CredentialStore {
             .map(|(key, shown)| Bound::encode(shown, destination).map(|entry| (key.bound(), entry)))
             .collect::<Result<_, _>>()?;
         let old: Vec<_> = entries.iter().map(|(key, _)| key.clone()).collect();
-        let mut refresh = old.clone();
-        refresh.extend(bound.iter().map(|(key, _)| key.clone()));
-        self.forget_many(&refresh);
-        match self.counted_result(self.backend.replace_checked_many(entries, &bound, &old)) {
-            Ok(true) => {}
-            Ok(false) => return self.refused(),
-            Err(error) => return Err(error),
-        }
-        if !wanted() {
-            let _ = self.counted(self.backend.set_many(entries));
-            let new: Vec<_> = old.iter().map(SecretKey::bound).collect();
-            let _ = self.counted(self.backend.delete_many(&new));
+        // Compared with what the store holds now, not an earlier read.
+        self.forget_many(&old);
+        if !self.counted_result(self.backend.replace_checked_many(entries, &bound, &old))? {
             return self.refused();
         }
-        self.forget_many(&old);
         Ok(())
     }
 
@@ -361,7 +349,7 @@ mod tests {
             Ok(self.held.lock().unwrap().get(name).cloned())
         }
         fn write(&self, name: &str, value: &str) -> Result<(), CredentialError> {
-            if *self.full.lock().unwrap() && name.starts_with("bound/") {
+            if *self.full.lock().unwrap() {
                 return Err(CredentialError::Io("full".into()));
             }
             if name.starts_with("bound/")
@@ -459,52 +447,80 @@ mod tests {
 
     #[test]
     fn legacy_entries_move_as_a_group_and_keep_their_sources_on_failure() {
+        for layout in 0..2 {
+            let entries = Arc::new(Entries::default());
+            let [store, _] = clients(&entries).into_iter().nth(layout).unwrap();
+            let keys = [
+                password(),
+                SecretKey::sasl_password("p"),
+                SecretKey::channel_key("p", "#a"),
+            ];
+            let shown: Vec<_> = keys
+                .iter()
+                .map(|key| (key.clone(), Secret::new(format!("value-{}", key.name()))))
+                .collect();
+            for (key, value) in &shown {
+                store.set(key, value).unwrap();
+            }
+            let dest = at("irc.example");
+            // Whatever a program reads after a failed move, from below its
+            // own cache, is what it held before.
+            let unmoved = || {
+                let fresh = clients(&entries).into_iter().nth(layout).unwrap();
+                for (key, value) in &shown {
+                    assert_eq!(
+                        fresh[0].get_for(key, &dest).unwrap(),
+                        Stored::Unbound(value.clone()),
+                        "{layout} {key:?}"
+                    );
+                }
+            };
+            // Removing works, writing anything does not.
+            *entries.full.lock().unwrap() = true;
+            assert!(store.bind_unbound_all(&shown, &dest, || true).is_err());
+            unmoved();
+            *entries.full.lock().unwrap() = false;
+            assert!(store.bind_unbound_all(&shown, &dest, || false).is_err());
+            unmoved();
+            // A store that fails part way through the new entries.
+            if layout == 0 {
+                *entries.bound_writes_left.lock().unwrap() = Some(1);
+                assert!(store.bind_unbound_all(&shown, &dest, || true).is_err());
+                *entries.bound_writes_left.lock().unwrap() = None;
+                unmoved();
+            }
+
+            // Old entries that cannot be removed do not undo a stored move.
+            *entries.deny_remove.lock().unwrap() = true;
+            store.bind_unbound_all(&shown, &dest, || true).unwrap();
+            for (key, value) in &shown {
+                assert_eq!(
+                    store.get_for(key, &dest).unwrap(),
+                    Stored::Found(value.clone())
+                );
+                assert_eq!(
+                    store.get_for(key, &at("other.example")).unwrap(),
+                    Stored::Elsewhere
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn one_unreadable_entry_hides_no_other() {
         let entries = Arc::new(Entries::default());
         let [[store, _], _] = clients(&entries);
-        let keys = [
-            password(),
-            SecretKey::sasl_password("p"),
-            SecretKey::channel_key("p", "#a"),
-        ];
-        let shown: Vec<_> = keys
-            .iter()
-            .map(|key| (key.clone(), Secret::new(format!("value-{}", key.name()))))
-            .collect();
-        for (key, value) in &shown {
-            store.set(key, value).unwrap();
-        }
-        let dest = at("irc.example");
-        *entries.deny_remove.lock().unwrap() = true;
-        assert!(store.bind_unbound_all(&shown, &dest, || true).is_err());
-        *entries.deny_remove.lock().unwrap() = false;
-        for (key, value) in &shown {
-            assert_eq!(store.get(key).unwrap(), Some(value.clone()));
-            assert!(store.binding(key).unwrap().is_none());
-        }
-        *entries.full.lock().unwrap() = true;
-        assert!(store.bind_unbound_all(&shown, &dest, || true).is_err());
-        for (key, value) in &shown {
-            assert_eq!(store.get(key).unwrap(), Some(value.clone()));
-            assert!(store.binding(key).unwrap().is_none());
-        }
-        *entries.full.lock().unwrap() = false;
-
-        *entries.bound_writes_left.lock().unwrap() = Some(1);
-        assert!(store.bind_unbound_all(&shown, &dest, || true).is_err());
-        *entries.bound_writes_left.lock().unwrap() = None;
-        for (key, value) in &shown {
-            assert_eq!(store.get(key).unwrap(), Some(value.clone()));
-            assert!(store.binding(key).unwrap().is_none());
-        }
-
-        store.bind_unbound_all(&shown, &dest, || true).unwrap();
-        for (key, value) in &shown {
-            assert_eq!(
-                store.get_for(key, &dest).unwrap(),
-                Stored::Found(value.clone())
-            );
-            assert!(!store.get(key).unwrap().is_some());
-        }
+        let channel = SecretKey::channel_key("p", "#a");
+        store.set(&password(), &Secret::new("legacy")).unwrap();
+        store
+            .set(&channel.bound(), &Secret::new("not an entry"))
+            .unwrap();
+        let read = store.get_many_for(&[
+            (channel, at("irc.example")),
+            (password(), at("irc.example")),
+        ]);
+        assert!(matches!(read[0], Err(CredentialError::Format(_))));
+        assert_eq!(read[1], Ok(Stored::Unbound(Secret::new("legacy"))));
     }
 
     #[test]

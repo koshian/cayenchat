@@ -254,23 +254,11 @@ pub trait CredentialBackend: Send + Sync {
     }
     fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError>;
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError>;
-    /// Applies a group of changes. Backends with a shared item can commit the
-    /// group with one read and one write; others use the safe per-entry path.
-    fn set_many(&self, entries: &[(SecretKey, Secret)]) -> Result<(), CredentialError> {
-        for (key, value) in entries {
-            self.set(key, value)?;
-        }
-        Ok(())
-    }
-    fn delete_many(&self, keys: &[SecretKey]) -> Result<(), CredentialError> {
-        for key in keys {
-            self.delete(key)?;
-        }
-        Ok(())
-    }
-    /// Checks the legacy source values and replaces them while the backend
-    /// holds its own item lock. A shared vault can do this with one read and
-    /// one write; per-entry backends use the checked fallback.
+    /// Stores `entries` and removes `deletes`, when every `expected` value is
+    /// still stored and none of `entries` is; `false` otherwise. A `deletes`
+    /// entry is removed only once all of `entries` are stored, so a failed
+    /// write loses nothing. A shared vault does this with one read and one
+    /// write; per-entry backends use this fallback.
     fn replace_checked_many(
         &self,
         expected: &[(SecretKey, Secret)],
@@ -287,18 +275,18 @@ pub trait CredentialBackend: Send + Sync {
                 return Ok(false);
             }
         }
-        // On per-entry stores, remove sources before creating bound entries.
-        // A partial removal can then be rolled back without exposing a new
-        // credential. Shared vaults override this with one atomic write.
-        if let Err(error) = self.delete_many(deletes) {
-            let _ = self.set_many(expected);
-            return Err(error);
+        for (key, value) in entries {
+            if let Err(error) = self.set(key, value) {
+                for (key, _) in entries {
+                    let _ = self.delete(key);
+                }
+                return Err(error);
+            }
         }
-        if let Err(error) = self.set_many(entries) {
-            let _ = self.set_many(expected);
-            let new: Vec<_> = entries.iter().map(|(key, _)| key.clone()).collect();
-            let _ = self.delete_many(&new);
-            return Err(error);
+        // Nothing reads an old entry once there is a bound one, so one that
+        // cannot be removed does not undo the move.
+        for key in deletes {
+            let _ = self.delete(key);
         }
         Ok(true)
     }
@@ -946,38 +934,6 @@ impl CredentialBackend for VaultBackend {
         }
         if !matches!(key, SecretKey::Bound(_)) {
             self.clear_separate(&mut state, &name);
-        }
-        Ok(())
-    }
-
-    fn set_many(&self, entries: &[(SecretKey, Secret)]) -> Result<(), CredentialError> {
-        let mut state = self.lock();
-        let _programs = ProgramsLock::take(self.lock_path.as_deref())?;
-        let mut secrets = self.reload(&mut state)?.clone();
-        for (key, value) in entries {
-            secrets.insert(key.name(), value.expose().to_owned());
-        }
-        self.store(&mut state, secrets)?;
-        for (key, _) in entries {
-            if !matches!(key, SecretKey::Bound(_)) {
-                self.clear_separate(&mut state, &key.name());
-            }
-        }
-        Ok(())
-    }
-
-    fn delete_many(&self, keys: &[SecretKey]) -> Result<(), CredentialError> {
-        let mut state = self.lock();
-        let _programs = ProgramsLock::take(self.lock_path.as_deref())?;
-        let mut secrets = self.reload(&mut state)?.clone();
-        let changed = keys.iter().any(|key| secrets.remove(&key.name()).is_some());
-        if changed {
-            self.store(&mut state, secrets)?;
-        }
-        for key in keys {
-            if !matches!(key, SecretKey::Bound(_)) {
-                self.clear_separate(&mut state, &key.name());
-            }
         }
         Ok(())
     }
@@ -1664,7 +1620,11 @@ mod tests {
             .cloned()
             .map(|key| (key, destination.clone()))
             .collect();
-        let classified = second.get_many_for(&requests).unwrap();
+        let classified: Vec<_> = second
+            .get_many_for(&requests)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
         let migration: Vec<_> = keys
             .into_iter()
             .zip(classified)
@@ -1681,6 +1641,14 @@ mod tests {
             .unwrap();
         assert_eq!(entries.prompts() - before_reads, 2);
         assert_eq!(entries.writes() - before_writes, 1);
+        // The connection that follows the approval is answered by the cache.
+        let after: Vec<_> = second.get_many_for(&requests).into_iter().collect();
+        assert!(
+            after
+                .iter()
+                .all(|read| matches!(read, Ok(Stored::Found(_))))
+        );
+        assert_eq!(entries.prompts() - before_reads, 2);
     }
 
     /// CayenChat and Cayenslate are two processes over one vault (#1587): a

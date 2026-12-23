@@ -3687,8 +3687,8 @@ the one asked about (retry token, shown server, `reading_saved`, a dialog's
 server password, SASL password and auto-join keys are classified together by
 `get_many_for`; the same result supplies connection preparation and any legacy
 approval prompt. Automatic FILEHOST HTTP Basic authentication that reuses the
-SASL password also uses `get_for` with the IRC connection destination before
-upload. Tests install an in-memory store without a thread (the job runs at
+SASL password also uses `get_for`, with the server the session's connection
+was made to, before upload. Tests install an in-memory store without a thread (the job runs at
 once, its result still
 arrives through the future, so a test calls `run_until_parked`); a test of a
 slow store installs `secrets::Worker::start()` with a gated backend. The

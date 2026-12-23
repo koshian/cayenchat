@@ -256,8 +256,9 @@ fn replacing_a_profile_before_saving_never_inherits_its_passwords() {
         next.selected_profile_mut().unwrap().sasl_enabled = true;
 
         // Connecting reads saved credentials before committing settings.
-        let saved =
-            super::saved_connection_secrets(next.selected_profile().unwrap(), &store).unwrap();
+        let saved = super::saved_profile_credentials(next.selected_profile().unwrap(), &store)
+            .secrets
+            .unwrap();
         assert!(saved.server.is_none());
         assert!(saved.sasl.is_none());
         assert_ne!(next.selected_profile().unwrap().id, removed.id);
@@ -488,7 +489,9 @@ fn the_store_is_touched_only_for_passwords_noted_as_saved() {
     // Nothing noted: connecting at startup reads nothing, and asks for SASL.
     let (_, missing) = super::saved_connection_config(&profile, previous.language, &store).unwrap();
     assert!(missing.sasl);
-    let saved = super::saved_connection_secrets(&profile, &store).unwrap();
+    let saved = super::saved_profile_credentials(&profile, &store)
+        .secrets
+        .unwrap();
     assert!(saved.server.is_none() && saved.sasl.is_none());
     // Neither does removing the server delete anything.
     let mut next = previous.clone();
@@ -500,7 +503,9 @@ fn the_store_is_touched_only_for_passwords_noted_as_saved() {
     let mut noted = profile.clone();
     noted.set_server_password_saved(true);
     noted.set_sasl_password_saved(true);
-    let saved = super::saved_connection_secrets(&noted, &store).unwrap();
+    let saved = super::saved_profile_credentials(&noted, &store)
+        .secrets
+        .unwrap();
     assert!(saved.server.is_some() && saved.sasl.is_some());
     assert_eq!(touches(), 2);
     let mut previous = previous.clone();

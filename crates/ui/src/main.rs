@@ -137,7 +137,7 @@ use cayenchat_panes::log::{
 };
 use cayenchat_panes::screen::{ChatScreen, Layout};
 #[cfg(test)]
-use cayenchat_runtime::connection::saved_connection_secrets;
+use cayenchat_runtime::connection::saved_profile_credentials;
 use cayenchat_runtime::connection::{
     SavedSecrets, channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options,
     nick_collision,

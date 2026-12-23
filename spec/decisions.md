@@ -4659,8 +4659,10 @@ value.
   Every connection path goes through it: startup, manual connect, reconnect,
   automatic retry, manual JOIN (#1873), `cayenchatd` and the embedded client.
   Automatic FILEHOST HTTP Basic authentication that reuses a SASL password
-  applies the same check against the IRC connection destination before upload;
-  manual FILEHOST credentials remain bound by D119 to their HTTP endpoint.
+  applies the same check against the server the session's connection was made
+  to (`Session::connected_to`), not the saved profile, which may have moved
+  while the connection stayed; manual FILEHOST credentials remain bound by
+  D119 to their HTTP endpoint.
 - **Writes.** A secret is bound to the destination it was typed for
   (`set_for`). Deleting removes both names.
 - **Changing the host.** `save_settings` (autosave and the Save button) asks in
@@ -4686,17 +4688,27 @@ value.
 - **Entries from earlier versions** have no destination, and none is guessed
   from the current settings. Connecting by hand (or a startup connection) shows
   the destination and asks, saying that where they were saved is not recorded.
-  Approval classifies all entries in one read and verifies the whole shown set.
+  Approval verifies the whole shown set before writing (`bind_unbound_all`).
   The vault replaces the old values with bound entries in one write. Per-entry
-  backends remove old values first, then write bound entries; on failure they
-  restore the old values and remove any new entries (`bind_unbound_all`). Not
-  approved, or failed: kept and not sent. An
+  backends write every bound entry first and remove the old ones only after
+  that, so a failed write loses nothing; the bound entries written before the
+  failure are removed. An old entry that cannot be removed stays unread (a
+  bound entry comes first) and does not undo the move. The saved settings are
+  not asked again after the write: what is stored names the approved server,
+  so a change made meanwhile cannot send it elsewhere. A program that dies or
+  a store that also refuses the removal part way can leave some entries
+  moved, for the approved server only. Not approved, or failed: kept and not
+  sent. An
   automatic retry connects without them and does not ask. `cayenchatd` holds the
   connection and the embedded client's connect fails
   (`Failure::StoredApproval`), both saying to approve in CayenChat.
-- **Cost.** Startup preparation classifies noted server, SASL and channel
-  entries once and reuses that result for the approval prompt. A mismatched
-  entry triggers one grouped refresh below the backend cache.
+- **Cost.** Startup and reconnect classify noted server, SASL and channel
+  entries in one grouped read (`get_many_for`) and reuse that result for the
+  approval prompt. A mismatched entry triggers one grouped refresh below the
+  backend cache. The vault reads once more to move approved entries, and the
+  connection that follows is answered from what it wrote. Each entry has its
+  own result: an unreadable one hides no other, and a store that refuses or
+  cannot be used is not asked again for the rest.
 - **Limitations.** Versions from before this change do not see bound entries
   and report the password as not saved. Entries of removed profiles are deleted
   as before.
