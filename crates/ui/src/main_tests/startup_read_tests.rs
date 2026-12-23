@@ -527,8 +527,8 @@ fn quit_during_a_write(
     });
     // The note of the save is waiting to be written.
     chat.update(cx, |c, _| {
-        c.pending_notes
-            .insert(settings(false).servers[0].id.clone())
+        let server = settings(false).servers.remove(0);
+        c.pending_notes.insert(server.id, server.host)
     });
     crate::settings_file::fail_saves(note_fails);
     app.update(crate::quit_app);
@@ -704,8 +704,8 @@ fn an_unwritten_note_holds_a_later_quit_until_the_user_answers(cx: &mut TestAppC
     let (chat, cx) = cx
         .add_window_view(|window, cx| ChatWindow::with_settings(settings(false), None, window, cx));
     chat.update(cx, |c, _| {
-        c.pending_notes
-            .insert(settings(false).servers[0].id.clone())
+        let server = settings(false).servers.remove(0);
+        c.pending_notes.insert(server.id, server.host)
     });
     crate::settings_file::fail_saves(true);
     app.update(crate::quit_app);

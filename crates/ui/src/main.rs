@@ -626,8 +626,9 @@ struct ChatWindow {
     /// Profiles whose notes of stored credentials were corrected in `saved`
     /// but are not in the settings file yet (K-03). The next save by the
     /// settings window writes them, or a first scan after a restart
-    /// corrects them again.
-    pending_notes: std::collections::BTreeSet<String>,
+    /// corrects them again. Each profile ID maps to the host it had when
+    /// noted: the notes are not written onto another one.
+    pending_notes: std::collections::BTreeMap<String, String>,
     /// Store writes may finish after their connection has gone away.
     key_note_orders: cayenchat_runtime::channel_keys::KeyNoteOrders,
     /// JOIN key reads waiting for the credential worker's current writes.

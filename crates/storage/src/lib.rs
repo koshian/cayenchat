@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -3248,6 +3249,50 @@ pub fn save_durable(settings: &Settings) -> Result<(), String> {
     write_settings(&settings_path()?, settings, private_file::Flush::Disk)
 }
 
+/// How long [`lock_writes`] waits for another holder. A write takes
+/// milliseconds, and the settings window waits on the UI thread.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// Excludes every other holder, in this process or another, from writing the
+/// settings file until dropped. Hold it from a read of the file to the write
+/// that depends on it (#1907). It is not reentrant.
+pub fn lock_writes() -> Result<SettingsLock, String> {
+    lock_writes_at(&settings_path()?, LOCK_WAIT)
+}
+
+/// [`lock_writes`] for the settings file at `path`, giving up after `wait`.
+/// The lock is on a file of its own beside it, since a write replaces the
+/// settings file, and the system releases it when its holder dies.
+pub fn lock_writes_at(path: &Path, wait: Duration) -> Result<SettingsLock, String> {
+    let failed = |error: std::io::Error| format!("Could not lock the settings file: {error}");
+    if let Some(directory) = path.parent() {
+        private_file::create_dir(directory).map_err(failed)?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .map_err(failed)?;
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(SettingsLock(file)),
+            Err(fs::TryLockError::WouldBlock) if started.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err("Another program is writing the settings file; try again.".into());
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(failed(error)),
+        }
+    }
+}
+
+/// See [`lock_writes`].
+#[derive(Debug)]
+pub struct SettingsLock(#[allow(dead_code)] fs::File);
+
 /// Writes settings to `path`, readable only by the user, replacing the file
 /// whole or not at all.
 pub fn save_to(path: &Path, settings: &Settings) -> Result<(), String> {
@@ -4214,6 +4259,20 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
         assert!(clear_saved_passwords_from(&path, IRCNET_ID).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn the_settings_lock_excludes_other_holders_until_dropped() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let held = lock_writes_at(&path, Duration::ZERO).unwrap();
+        // A second handle on the file stands for another program.
+        assert!(lock_writes_at(&path, Duration::from_millis(20)).is_err());
+        // The settings file itself is replaced under the lock.
+        save_to(&path, &Settings::default()).unwrap();
+        assert!(lock_writes_at(&path, Duration::ZERO).is_err());
+        drop(held);
+        lock_writes_at(&path, Duration::ZERO).unwrap();
     }
 
     #[test]
