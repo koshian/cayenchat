@@ -216,9 +216,7 @@ impl ChatWindow {
         which: crate::settings_window::Credential,
         saved: bool,
     ) {
-        if let Some(profile) = self.saved.profile_mut(profile_id) {
-            which.note(profile, saved);
-        }
+        self.follow_profile_note(profile_id, |profile| which.note(profile, saved));
     }
 
     fn reconnect_read_error(
@@ -241,9 +239,7 @@ impl ChatWindow {
     /// Like `follow_credential_note`, for the SASL key the settings window
     /// saved or deleted.
     pub(crate) fn follow_key_note(&mut self, profile_id: &str, saved: bool) {
-        if let Some(profile) = self.saved.profile_mut(profile_id) {
-            profile.sasl_key_saved = saved;
-        }
+        self.follow_profile_note(profile_id, |profile| profile.sasl_key_saved = saved);
     }
 
     fn stored_secrets_read(
