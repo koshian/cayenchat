@@ -311,6 +311,9 @@ impl ChatWindow {
         // thread; the running state follows only when that succeeded.
         let stand_in = self.saved.clone();
         let replacing = cx.background_spawn(async move {
+            // What the import keeps of the current settings is read under
+            // the lock it is written back under.
+            let _writing = settings_file::writing()?;
             let current = settings_file::load().ok().flatten().unwrap_or(stand_in);
             let settings = pending.import.into_settings(Some(&current));
             settings_file::replace(&settings).map(|backup| (settings, backup))

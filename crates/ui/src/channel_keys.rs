@@ -639,19 +639,11 @@ impl ChatWindow {
     /// A file that is gone is not made again from this window's copy, which
     /// may be old (#1894): with no file there is no note to correct.
     pub(crate) fn write_pending_notes(&mut self) {
-        // Held from the read to the write, so no other program writes between
-        // (#1906).
-        let Ok(_writing) = crate::settings_file::writing() else {
-            return;
-        };
-        let mut settings = match crate::settings_file::load() {
-            Ok(Some(settings)) => settings,
-            Ok(None) => return self.pending_notes.clear(),
-            // Saving over a file that cannot be read could destroy it.
-            Err(_) => return,
-        };
-        self.overlay_pending_notes(&mut settings);
-        if crate::settings_file::save(&settings).is_ok() {
+        let written = crate::settings_file::update(|settings| {
+            self.overlay_pending_notes(settings);
+            Ok(())
+        });
+        if written.is_ok() {
             self.notes_written();
         }
     }

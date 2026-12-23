@@ -3355,9 +3355,9 @@ fn write_settings(
         .map_err(|error| format!("Could not write settings: {error}"))
 }
 
-/// Copies a settings file that could not be loaded next to it, so the next
-/// save, which replaces it, does not lose it (for example settings from a
-/// newer version, or a file edited by hand). Returns the copy's path.
+/// Copies a settings file that could not be loaded next to it, so replacing it
+/// does not lose it (for example settings from a newer version, or a file
+/// edited by hand). Returns the copy's path.
 pub fn keep_unreadable_copy() -> Result<PathBuf, String> {
     keep_unreadable_copy_of(&settings_path()?)
 }

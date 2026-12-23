@@ -2042,26 +2042,21 @@ impl ChatWindow {
         else {
             return;
         };
-        // Start from the file, which a settings window may have updated.
-        let mut settings = match settings_file::load() {
-            Ok(Some(settings)) => settings,
-            Ok(None) => self.saved.clone(),
-            Err(error) => {
-                self.report(Some(error), cx);
-                cx.notify();
-                return;
-            }
-        };
-        let Some(at) = settings.servers.iter().position(|p| p.id == profile_id) else {
-            return;
-        };
-        let to = if up { at.checked_sub(1) } else { Some(at + 1) };
-        let Some(to) = to.filter(|to| *to < settings.servers.len()) else {
-            return;
-        };
-        settings.servers.swap(at, to);
-        match settings_file::save(&settings) {
-            Ok(()) => self.apply_servers(settings, cx),
+        let moved = settings_file::update(|settings| {
+            let servers = &mut settings.servers;
+            let Some(at) = servers.iter().position(|p| p.id == profile_id) else {
+                return Ok(false);
+            };
+            let to = if up { at.checked_sub(1) } else { Some(at + 1) };
+            let Some(to) = to.filter(|to| *to < servers.len()) else {
+                return Ok(false);
+            };
+            servers.swap(at, to);
+            Ok(true)
+        });
+        match moved {
+            Ok((settings, true)) => self.apply_servers(settings, cx),
+            Ok((_, false)) => {}
             Err(error) => {
                 self.report(Some(error), cx);
                 cx.notify();
@@ -3741,36 +3736,20 @@ impl ChatWindow {
                         );
                     }
                 };
-                // Start from the file, which a settings window may have
-                // updated (or from what this window knows, when the file
-                // does not have the server).
-                let mut settings = match settings_file::load() {
-                    Ok(Some(settings)) if settings.profile(&profile_id).is_some() => settings,
-                    Ok(_) => self.saved.clone(),
+                let saved = settings_file::update(|settings| {
+                    let profile = settings
+                        .profile_mut(&profile_id)
+                        .ok_or_else(|| self.i18n.text(Key::ServerNotInFile))?;
+                    profile.set_channel_charset(&name, decode, encode, char_refs, same)?;
+                    Ok(profile.channel_charsets.clone())
+                });
+                let channel_charsets = match saved {
+                    Ok((_, charsets)) => charsets,
                     Err(error) => {
                         revert(self);
                         return Err(error);
                     }
                 };
-                let saved = settings
-                    .servers
-                    .iter_mut()
-                    .find(|profile| profile.id == profile_id)
-                    .ok_or_else(|| {
-                        revert(self);
-                        not_channel()
-                    })?;
-                if let Err(error) =
-                    saved.set_channel_charset(&name, decode, encode, char_refs, same)
-                {
-                    revert(self);
-                    return Err(error);
-                }
-                let channel_charsets = saved.channel_charsets.clone();
-                if let Err(error) = settings_file::save(&settings) {
-                    revert(self);
-                    return Err(error);
-                }
                 if let Some(profile) = self
                     .saved
                     .servers
@@ -4473,26 +4452,16 @@ impl ChatWindow {
         self.set_menu_bar_auto_hide(auto_hide, cx);
     }
 
-    /// Saves a View menu choice, starting from the settings file, which a
-    /// settings window may have updated.
-    fn save_view_setting(&mut self, apply: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
-        let mut settings = match settings_file::load() {
-            Ok(Some(settings)) => settings,
-            Ok(None) => self.saved.clone(),
-            Err(error) => {
-                self.report(Some(error), cx);
-                return;
-            }
-        };
-        apply(&mut settings);
-        if let Err(error) = settings_file::save(&settings) {
+    /// Saves one choice made in this window, in the file and in its copy.
+    fn save_view_setting(&mut self, apply: impl Fn(&mut Settings), cx: &mut Context<Self>) {
+        apply(&mut self.saved);
+        let written = settings_file::update(|settings| {
+            apply(settings);
+            Ok(())
+        });
+        if let Err(error) = written {
             self.report(Some(error), cx);
         }
-        self.saved.show_toolbar = settings.show_toolbar;
-        self.saved.connection_diagnostics = settings.connection_diagnostics;
-        self.saved.menu_bar_auto_hide = settings.menu_bar_auto_hide;
-        self.saved.confirm_server_dblclick_disconnect = settings.confirm_server_dblclick_disconnect;
-        self.saved.confirm_channel_dblclick_part = settings.confirm_channel_dblclick_part;
     }
 
     fn set_toolbar_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
@@ -5339,22 +5308,11 @@ impl ChatWindow {
     }
 
     /// Switches the preference the way the settings window's checkbox does:
-    /// it is saved (starting from the file, which that window may have
-    /// updated) and applied to the open windows. An open settings window
+    /// it is saved and applied to the open windows. An open settings window
     /// shows the new value.
     fn toolbar_always_on_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let enabled = !self.always_on_top;
-        match settings_file::load() {
-            Ok(file) => {
-                let mut settings = file.unwrap_or_else(|| self.saved.clone());
-                settings.always_on_top = enabled;
-                if let Err(error) = settings_file::save(&settings) {
-                    self.report(Some(error), cx);
-                }
-            }
-            Err(error) => self.report(Some(error), cx),
-        }
-        self.saved.always_on_top = enabled;
+        self.save_view_setting(|settings| settings.always_on_top = enabled, cx);
         self.apply_always_on_top(enabled, window, cx);
         if let Some(handle) = self.settings_window {
             cx.defer(move |cx| {
@@ -7440,7 +7398,7 @@ fn load_settings_at_startup() -> (Settings, Option<String>, bool) {
     let saved = match loaded {
         Ok(saved) => saved.unwrap_or_default(),
         Err(error) => {
-            // The next save replaces the file, so keep what could not be read.
+            // An import may replace the file, so keep what could not be read.
             let error = match cayenchat_storage::keep_unreadable_copy() {
                 Ok(copy) => format!("{error}\nA copy was kept at {}.", copy.display()),
                 Err(_) => error,

@@ -326,18 +326,20 @@ impl ChatWindow {
             }
         };
         if filehost.needs_approval {
-            match crate::settings_file::load() {
-                Ok(settings) => {
-                    let mut settings = settings.unwrap_or_else(|| self.saved.clone());
-                    if let Some(profile) = settings.profile_mut(&filehost.profile_id) {
-                        profile.approve_filehost(&filehost.plan);
-                        if let Err(error) = crate::settings_file::save(&settings) {
-                            self.report(Some(error), cx);
-                        }
-                        self.saved = settings;
-                    }
+            let approve = |settings: &mut cayenchat_storage::Settings| {
+                if let Some(profile) = settings.profile_mut(&filehost.profile_id) {
+                    profile.approve_filehost(&filehost.plan);
                 }
-                Err(error) => self.report(Some(error), cx),
+            };
+            // Only the approval is taken over: what else the file holds has
+            // not been applied to this window.
+            approve(&mut self.saved);
+            let written = crate::settings_file::update(|settings| {
+                approve(settings);
+                Ok(())
+            });
+            if let Err(error) = written {
+                self.report(Some(error), cx);
             }
         }
         let uploader = match &self.filehost_override {

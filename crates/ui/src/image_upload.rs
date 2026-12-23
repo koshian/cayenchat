@@ -1630,6 +1630,28 @@ mod tests {
         })
     }
 
+    /// The approval is the only thing taken over: what another client saved
+    /// stays in the file and is not taken for applied here.
+    #[gpui::test]
+    fn an_approval_does_not_mark_another_clients_change_as_applied(cx: &mut TestAppContext) {
+        let (chat, _, _, cx) = open_chat(cx, None, None);
+        confirm_manual_filehost(&chat, cayenchat_storage::FileHostAuth::None, cx);
+        let plan = dialog_filehost(&chat, cx).plan;
+        let mut theirs = chat.read_with(cx, |chat, _| chat.saved.clone());
+        theirs.notifications.mentions = !theirs.notifications.mentions;
+        let _file = crate::settings_file::TestFile::with(&theirs);
+
+        accept(cx);
+        cx.run_until_parked();
+        let file = crate::settings_file::load().unwrap().unwrap();
+        assert_eq!(file.notifications, theirs.notifications);
+        assert!(file.servers[0].filehost_approved(&plan));
+        chat.read_with(cx, |chat, _| {
+            assert_ne!(chat.saved.notifications, theirs.notifications);
+            assert!(chat.saved.servers[0].filehost_approved(&plan));
+        });
+    }
+
     #[gpui::test]
     fn a_connection_ending_by_itself_reoffers_a_manual_filehost(cx: &mut TestAppContext) {
         let (chat, _, _, cx) = open_chat(cx, None, None);

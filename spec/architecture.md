@@ -801,8 +801,9 @@ credentials) goes through `private_file::write`: a fresh `0600` temporary
 file of the call's own, then renamed over the old one, so an interrupted or
 concurrent save leaves a whole file. Missing parent directories are created with mode `0700`.
 Settings that cannot be loaded at startup are copied to
-`settings-unreadable-<seconds>.json` before the defaults are used, since the
-next save replaces the file. The credential and layout files are flushed to
+`settings-unreadable-<seconds>.json` before the defaults are used. Saves do not
+write over a file they cannot read; an import replaces it (Settings write
+lock). The credential and layout files are flushed to
 disk before the rename, which waits for the disk, so the chat window writes
 the layout on the background executor, one write after another, and quitting
 waits for the writes under way. Settings and channel order are saved from the
@@ -3737,15 +3738,25 @@ of the whole form, so another client's save lands before that read or after
 that write, never between them. It is waited for at most two seconds, since
 the window saves on the UI thread; a save that cannot take it fails like any
 other write. It is held only across small file operations, never across a
-store copy, a prompt or an await.
-The saved notes are written the same way (#1906): the note of a result in the
-settings window (`note_in_file`) and the chat window's pending notes
-(`write_pending_notes`) hold the lock from the read to the write, and write
-nothing without it. A settings window note left unwritten stays in the window
-only, as after a failed save; the chat window's stay pending for the next
-save. Not covered: the other read-then-save paths (chat window, dialogs,
-the SASL account correction) lock only their write, and a hand edit or an
-older version takes no lock.
+store copy, a prompt or an await. Not covered: a hand edit or an older version
+takes no lock.
+
+Everything else that changes a part of the settings (the chat window, dialogs,
+notes) goes through `settings_file::update`: it reads the file, applies the
+edit and writes the result under one lock, and writes nothing when the edit
+changed nothing. An edit states only what the user changed and never starts
+from a window's own copy, so nothing another client saved is undone. A file
+that cannot be read is an error and is never written over. A missing file is
+one with default settings: an old copy does not bring back servers the user
+moved away (#1922), and an edit of a server the file does not hold is refused
+or dropped. Only an import (`settings_file::replace`) replaces an unreadable
+file, after keeping a backup. The window's `saved` copy takes over only the
+edit itself or goes through `apply_settings_change`; replacing it with the
+file's contents would mark another client's change as applied when it is not.
+So the saved notes are never written over another client's change (#1906):
+a settings window note left unwritten (`note_in_file`) stays in the window
+only, as after a failed save; the chat window's (`write_pending_notes`) stay
+pending for the next save.
 
 **Concurrent writers of the credential notes (CRED-3, CRED-4).** The backend
 choice is changed only by `settings_file::set_credential_backend`, a short
