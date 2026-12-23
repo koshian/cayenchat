@@ -1984,6 +1984,10 @@ D021 that stored typed passwords with Save of the server.
   changed, in the file as read at that moment, so another client's saves are
   kept (#1880). The file is left alone if the account there, or where the
   connection being made sends it, differs from this window's copy.
+  A file that is gone (moved away while the dialog was open) is not made
+  again from this window's copy (#1894): the corrected account is used by
+  this run's connections, and the user is told it was not saved. The notes
+  of saved secrets do not make the file again either.
 
 ## D070 — Showing settings never reads the credential store; the upload token has a note (#642)
 

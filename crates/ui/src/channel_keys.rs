@@ -700,10 +700,13 @@ impl ChatWindow {
     /// store was written or emptied (not merely read): a restart must find
     /// the note, as nothing else corrects it. A failed write leaves them
     /// pending for the next save.
+    ///
+    /// A file that is gone is not made again from this window's copy, which
+    /// may be old (#1894): with no file there is no note to correct.
     pub(crate) fn write_pending_notes(&mut self) {
         let mut settings = match crate::settings_file::load() {
             Ok(Some(settings)) => settings,
-            Ok(None) => self.saved.clone(),
+            Ok(None) => return self.pending_notes.clear(),
             // Saving over a file that cannot be read could destroy it.
             Err(_) => return,
         };
