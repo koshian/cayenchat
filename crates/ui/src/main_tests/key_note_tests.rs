@@ -550,8 +550,8 @@ fn notes_of_an_old_server_are_not_written_onto_a_moved_one(cx: &mut TestAppConte
 
         // Nor after this window took the new server over, and the other
         // client wrote again.
-        let old = chat.saved.selected_profile().unwrap();
-        chat.pending_notes.insert(old.id.clone(), old.host.clone());
+        let old = chat.saved.selected_profile().unwrap().id.clone();
+        chat.update_profile_note(&old, |profile| profile.note_channel_key("#old", true));
         chat.saved = moved.clone();
         moved.selected_profile_mut().unwrap().keyed_channels = Some(vec!["#a".into(), "#b".into()]);
         settings_file::save(&moved).unwrap();
@@ -598,5 +598,24 @@ fn notes_converge_on_the_first_scan_after_a_restart(cx: &mut TestAppContext) {
     cx.run_until_parked();
     restarted.update(cx, |chat, _| {
         assert_eq!(noted(chat), Some(vec!["#b".to_owned()]));
+    });
+}
+
+/// #1898: another client sharing the settings and the store saved a key while
+/// this one's first scan, which found none, was not written yet.
+#[gpui::test]
+fn an_older_first_scan_keeps_the_note_another_client_saved(cx: &mut TestAppContext) {
+    let (opened, cx) = open_chat(settings("#demo", None), &[], cx);
+    opened.chat.update(cx, registered);
+    cx.run_until_parked();
+    opened.chat.update(cx, |chat, _| {
+        assert_eq!(noted(chat), Some(Vec::new()));
+        let mut other = settings_file::load().unwrap().unwrap();
+        other.selected_profile_mut().unwrap().keyed_channels = Some(vec!["#demo".into()]);
+        settings_file::save(&other).unwrap();
+        // Quitting writes what is pending.
+        chat.write_pending_notes();
+        assert!(chat.pending_notes.is_empty());
+        assert_eq!(noted_on_file(chat), Some(vec!["#demo".to_owned()]));
     });
 }
