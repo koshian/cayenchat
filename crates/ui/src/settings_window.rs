@@ -1285,14 +1285,16 @@ impl SettingsForm {
 /// its notes. `deleted` is the key of a delete and the server as it was when
 /// Delete was asked for. False, with nothing to be noted anywhere, when the
 /// file now sends that key elsewhere: the note stands for the new
-/// destination's entry, which may have been saved since (#1889).
+/// destination's entry, which may have been saved since (#1889). Without the
+/// write lock the file is neither read nor written (#1906).
 fn note_in_file(
     id: &str,
     deleted: Option<(&ServerProfile, SecretKey)>,
     note: impl FnOnce(&mut ServerProfile),
 ) -> bool {
     let mut moved = false;
-    // A note that could not be written stays in the form for its next save.
+    // A note that could not be written stays in this window only, and the
+    // next save takes the file's again (`follow_password_notes`).
     let _ = settings_file::update(|file| {
         if let Some(server) = file.profile_mut(id) {
             moved =

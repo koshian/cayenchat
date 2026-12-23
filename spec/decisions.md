@@ -4626,8 +4626,9 @@ the start of the session.
   after it and goes to the new store.
 - **Accepted limitation.** The settings file is read after the copy and
   written at once, so a setting saved by another window during the copy is
-  kept. Only the gap between that read and write remains, like every other
-  read-modify-write of the file; the file is not serialized with the store
+  kept. The read and write are made under the settings write lock, like the
+  writes of the saved notes after a store result (`spec/architecture.md`,
+  "Settings write lock", #1906); the file is not serialized with the store
   queue.
 - **Not done.** Settings file reads and writes stay on the UI thread (the
   move to another backend is the one place that does it on the store thread).

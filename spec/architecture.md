@@ -3742,6 +3742,10 @@ or dropped. Only an import (`settings_file::replace`) replaces an unreadable
 file, after keeping a backup. The window's `saved` copy takes over only the
 edit itself or goes through `apply_settings_change`; replacing it with the
 file's contents would mark another client's change as applied when it is not.
+So the saved notes are never written over another client's change (#1906):
+a settings window note left unwritten (`note_in_file`) stays in the window
+only, as after a failed save; the chat window's (`write_pending_notes`) stay
+pending for the next save.
 
 **Concurrent writers of the credential notes (CRED-3, CRED-4).** The backend
 choice is changed only by `settings_file::set_credential_backend`, a short
