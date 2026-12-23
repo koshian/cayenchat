@@ -3024,8 +3024,10 @@ it, "Stop Sharing" when one is shared, and the reconnect line from
 `ircv3_settings::peer_reconnect_needed`. Share copies the checked draft
 (`share_draft_with_peers`; `peer_avatar_url_problem` adds the `{size}`
 refusal); `toggle_feature` clears the shared URL when the option goes off, and
-`stop_sharing_if_avatar_differs` clears it when the draft, an upload or a
-snapshot gives an own avatar other than the shared one.
+`ServerProfile::stop_sharing_unless` clears it when the draft, an upload or a
+snapshot gives an own avatar other than the shared one. A settings merge
+(#1951) applies it to its result, where it also clears the URL when the option
+is off.
 `ChatWindow::apply_servers` (autosave) writes `shared_peer_avatar(profile)`
 into `active_config` and, when the current connection was made with the
 option (`ServerSession::peer_avatars`, recorded by
@@ -3741,9 +3743,12 @@ only what the form changed from what the window last saved or read
 decided on its own and servers are matched by ID; one removed on either side
 stays removed. `saved` stays what the form holds, the chat window is given
 what was written, and the form takes the other values over when it is next
-read back. A new setting needs nothing for this. The lock is waited for at most two seconds, since
-the window saves on the UI thread; a save that cannot take it fails like any
-other write. It is held only across small file operations, never across a
+read back. `apply_settings_change` decides what to apply by comparing with the
+chat window's own `saved`, never with the form's: the two differ by what other
+clients saved. A new setting needs nothing for this. A rule between settings
+(ended avatar sharing) is applied to the merged result. The lock is waited for
+at most two seconds, since the window saves on the UI thread; a save that
+cannot take it fails like any other write. It is held only across small file operations, never across a
 store copy, a prompt or an await. Not covered: a hand edit or an older version
 takes no lock.
 

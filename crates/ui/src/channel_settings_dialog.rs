@@ -1784,8 +1784,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let previous = self.saved.clone();
-        self.apply_settings_change(&previous, settings, true, window, cx);
+        self.apply_settings_change(settings, window, cx);
     }
 }
 

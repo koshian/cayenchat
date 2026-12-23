@@ -11,6 +11,7 @@ impl Settings {
     /// is the file's, one that it changed is ours. Servers are matched by ID:
     /// one added on either side is kept, one removed on either side stays
     /// removed, and they are in the file's order. Other lists are one value.
+    /// Peer avatar sharing that either side ended stays ended.
     pub fn merge_changes(base: &Self, ours: &Self, file: &Self) -> Result<Self, String> {
         let value = |settings: &Self| {
             let mut value = serde_json::to_value(settings)
@@ -28,6 +29,12 @@ impl Settings {
         merged["servers"] = merge_servers(&base_servers, our_servers, &file_servers).into();
         let mut merged: Self = serde_json::from_value(merged)
             .map_err(|error| format!("Could not merge settings: {error}"))?;
+        // The switch, the icon and the shared URL may each come from a
+        // different side.
+        for profile in &mut merged.servers {
+            let avatar = profile.avatar_url.clone();
+            profile.stop_sharing_unless(&avatar);
+        }
         if merged.profile(&merged.selected_server).is_none() {
             merged.selected_server = file.selected_server.clone();
         }
@@ -84,7 +91,7 @@ fn merge_servers(base: &[Value], ours: Vec<Value>, file: &[Value]) -> Vec<Value>
         .chain(added_elsewhere)
         .collect();
     // The order is changed only outside the writers that merge (D041).
-    merged.sort_by_key(|server| {
+    merged.sort_by_cached_key(|server| {
         file.iter()
             .position(|theirs| theirs["id"] == server["id"])
             .unwrap_or(usize::MAX)
@@ -137,6 +144,34 @@ mod tests {
         let profile = result.profile(&id).unwrap();
         assert_eq!(profile.nickname, "theirs");
         assert_eq!(profile.realname, "ours");
+    }
+
+    /// Turning peer avatars off, or changing the icon, ends a sharing that
+    /// another program started meanwhile; turning them on again shares nothing.
+    #[test]
+    fn sharing_ended_here_is_not_restored_by_the_file() {
+        const URL: &str = "https://example.com/me.png";
+        let mut base = with_servers(&["a.example"]);
+        base.servers[0].ircv3.peer_avatars = true;
+        base.servers[0].avatar_url = URL.into();
+        let mut file = base.clone();
+        file.servers[0].peer_avatar_url = URL.into();
+
+        let mut off = base.clone();
+        off.servers[0].ircv3.peer_avatars = false;
+        let result = merged(&base, &off, &file);
+        assert_eq!(result.servers[0].peer_avatar_url, "");
+        let again = merged(&off, &base, &result);
+        assert!(again.servers[0].ircv3.peer_avatars);
+        assert_eq!(again.servers[0].peer_avatar_url, "");
+
+        let mut changed = base.clone();
+        changed.servers[0].avatar_url = "https://example.com/new.png".into();
+        let result = merged(&base, &changed, &file);
+        assert_eq!(result.servers[0].peer_avatar_url, "");
+
+        // Sharing the same icon is kept.
+        assert_eq!(merged(&base, &base, &file).servers[0].peer_avatar_url, URL);
     }
 
     #[test]
