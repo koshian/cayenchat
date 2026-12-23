@@ -1485,9 +1485,12 @@ when synchronizing the list and when resolving a visible row. It synchronizes
 before drawing, search jumps, revealing a message and scrolling to the end.
 The list keys need no rescan while the selection, revision, status row and
 Reiwa grouping rule match the previous sync and the list still exists.
-The log also observes the window for host settings and menu changes.
-At the start of a draw, `ChannelDraw` takes the display settings, status label, localizer,
-search highlights and avatar preferences from the window. The search bar
+The channel log compares `ChannelData` on state notifications. The desktop
+binding compares only `ChannelOptions` on window notifications (auto phrase,
+open menu and wallpaper). Its callback supplies `ChannelDraw` once per draw,
+including the display settings, status label, localizer, search highlights
+and avatar preferences. Neither the log nor its rows require a window
+controller. The search bar
 shares its compiled query and reveal target. Each virtual row computes only
 its own matches. The channel log owns the bounded `ReceivedTranslations`
 and reads results by conversation and sequence. The window coordinates
@@ -1546,10 +1549,11 @@ unread and highlight marks taken from its own `ViewId`, including on folded
 headings. Shared `panes::tree` still owns row order, keys, list synchronization
 and drawing the common rows. Selection, folding, moving and
 group changes go through the chat window's existing command or saved-layout
-paths. The channel log (`ChannelData`): the selection, the selected
+paths. The channel log tracks the selection, the selected
 conversation's revision (or the newest line of the selected server's log), the
-own nickname, connection status and name rule of its network,
-automatic phrase breaks, the open log menu and the wallpaper picture. The
+own nickname, connection status and name rule of its network in `ChannelData`.
+`ChannelOptions` tracks automatic phrase breaks, the open log menu and
+the wallpaper picture. The
 combined log compares `CombinedSource` for its own `ViewId`. It excludes the
 selected conversation, counts remaining nonempty conversations, and checks
 their maximum revision and the length and latest sequence of the system log.

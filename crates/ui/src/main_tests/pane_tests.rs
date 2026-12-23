@@ -503,6 +503,18 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     let after_history = renders(cx);
     assert!(after_history.0 > after_other.0);
     assert_eq!(after_history.1, after_other.1);
+
+    // A change to a window option has no corresponding state event.
+    chat.update(cx, |chat, cx| {
+        chat.auto_phrase = !chat.auto_phrase;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let after_option = renders(cx);
+    assert_eq!(after_option, (after_history.0 + 1, after_history.1));
+    chat.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(renders(cx), after_option);
 }
 
 #[gpui::test]

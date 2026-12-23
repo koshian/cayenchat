@@ -38,19 +38,32 @@ impl StoreChange {
         L: Fn() -> Result<Option<Settings>, String>,
     {
         let key = SecretKey::channel_key(profile, channel);
-        let unchanged = || {
-            let Ok(Some(saved)) = load() else {
-                return false;
-            };
-            saved
-                .profile(profile)
-                .is_some_and(|now| matches_profile(now, joined))
-        };
+        let unchanged = || still_names(&load, profile, joined);
         match self {
             Self::Save(typed) => store.set_if(&key, &typed, unchanged),
             Self::Forget => store.delete_if(&key, unchanged),
         }
     }
+}
+
+/// Whether the saved settings (`load`) still send `profile`'s secrets to where
+/// `connected` goes. A missing or unreadable file does not.
+pub fn still_names<L>(load: L, profile: &str, connected: &ConnectionConfig) -> bool
+where
+    L: Fn() -> Result<Option<Settings>, String>,
+{
+    let Ok(Some(settings)) = load() else {
+        return false;
+    };
+    let Some(mut saved) = settings.profile(profile).cloned() else {
+        return false;
+    };
+    // Without TLS there is no certificate to check, and a saved file always
+    // holds the default.
+    if !connected.use_tls {
+        saved.verify_tls_certificates = connected.verify_tls_certificates;
+    }
+    matches_profile(&saved, connected)
 }
 
 /// The store executes writes in queue order, but the host may receive their
