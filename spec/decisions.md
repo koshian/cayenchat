@@ -4696,6 +4696,14 @@ otherwise be sent the old host's passwords.
   the window stores no password or SASL key for it and asks for the save again
   (`runtime::connection::same_secret_destination`, the same comparison).
   Not covered: deletions made in the settings window.
+- **Saved notes after a delete (#1889).** When the settings window hears that
+  a password or SASL key was deleted and the file's profile no longer sends it
+  where it did when Delete was asked for
+  (`runtime::connection::same_secret_destination`), no saved note is changed: it may
+  stand for the new destination's secret, saved since. The profile compared is
+  the one the note is written to, from a single read of the file. A server or
+  SASL note left for an entry that is gone is corrected by the next
+  connection's read; a manual FILEHOST note is not.
 - **Channel keys after a JOIN (#1878).** Saving a typed key, or forgetting a
   stale one, after our JOIN (`channel_keys::StoreChange::apply`) is done only
   while the file's profile still matches the connection that was joined
