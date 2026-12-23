@@ -144,21 +144,25 @@ impl SettingsWindow {
                     let (shown, target) = (shown.clone(), window_entity.clone());
                     move |window, cx| {
                         let input = cx.new(|cx| InputState::new(window, cx).default_value(shown));
-                        let _subscription =
-                            cx.subscribe(&input, move |_, input, event: &InputEvent, cx| {
+                        let _subscription = cx.subscribe_in(
+                            &input,
+                            window,
+                            move |_, input, event: &InputEvent, window, cx| {
                                 if !matches!(event, InputEvent::Change) {
                                     return;
                                 }
                                 let value = input.read(cx).value();
+                                let handle = input.read(cx).focus_handle(cx);
                                 let _ = target.update(cx, |this, cx| {
                                     let field = field(&this.settings).clone();
                                     if field.read(cx).text() == value.as_ref() {
                                         return;
                                     }
                                     field.update(cx, |field, cx| field.set_text(&value, cx));
-                                    this.watch_kit_input(cx);
+                                    this.watch_kit_input(handle, window, cx);
                                 });
-                            });
+                            },
+                        );
                         KitTextState {
                             input,
                             _subscription,
