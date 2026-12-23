@@ -4,8 +4,8 @@
 //! Each owns what only its log needs: the scroll positions, the rows, the
 //! text selection, the hover and the jump emphasis. A change of that state
 //! redraws that log alone. Both logs borrow messages directly from the
-//! shared [`AppState`]. The channel log reads [`ChatWindow`] once per draw
-//! for settings and search highlights. Channel row renderers share the preview and
+//! shared [`AppState`]. The host supplies settings and search highlights
+//! once per draw. Channel row renderers share the preview and
 //! avatar caches with the host and emit events for loads and user actions.
 //! The host resolves each log's appearance and wallpaper once per draw
 //! ([`LogStyle`]); its rows do not read them from the window.
@@ -14,9 +14,9 @@
 //! GPUI's own notifications for hovering over the window's elements), so a
 //! notification alone redraws no log:
 //!
-//! - Both logs observe state directly. The channel log also observes the
-//!   host for presentation changes. They compare [`ChannelData`] and
-//!   [`CombinedSource`] respectively.
+//! - Both logs observe state directly. They compare [`ChannelData`] and
+//!   [`CombinedSource`] respectively. Window notifications only compare
+//!   [`ChannelOptions`], without rebuilding the channel data.
 //! - Everything else a row shows asks for the redraw where it changes, with
 //!   [`ChatWindow::redraw_logs`] or [`ChatWindow::redraw_channel_log`]. A new
 //!   input of a row needs one of the two.
@@ -159,6 +159,10 @@ struct ChannelData {
     own_nickname: Option<String>,
     status: Option<ConnectionStatus>,
     name_rule: Option<names::NameRule>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct ChannelOptions {
     auto_phrase: bool,
     /// The open log menu leaves the rows without hover bubbles.
     menu_open: bool,
@@ -166,7 +170,7 @@ struct ChannelData {
 }
 
 impl ChannelData {
-    fn of(chat: &ChatWindow, state: &AppState) -> Self {
+    fn of(state: &AppState) -> Self {
         let network = state.selected_network().map(|n| n.id);
         Self {
             rows: ChannelRows::of(state),
@@ -175,9 +179,6 @@ impl ChannelData {
                 .map(str::to_owned),
             status: network.and_then(|network| state.status(network).cloned()),
             name_rule: network.map(|network| state.name_rule(network)),
-            auto_phrase: chat.auto_phrase,
-            menu_open: chat.log_menu.is_some(),
-            wallpaper: chat.wallpapers.channel_log.image_id(),
         }
     }
 }
@@ -191,36 +192,69 @@ struct ChannelDraw {
     status: SharedString,
     highlights: log_search::Highlights,
     translation_ready: bool,
-    auto_phrase: bool,
-    menu_open: bool,
+    options: ChannelOptions,
     avatars: Option<avatars::AvatarDraw>,
 }
 
-impl ChannelDraw {
-    fn new(chat: &ChatWindow, data: &ChannelData, theme: Theme, cx: &App) -> Self {
-        let state = chat.state.read(cx);
+impl ChatWindow {
+    /// Bind window settings here. The log can also be built directly from
+    /// app state and a per-draw source of presentation inputs.
+    pub(crate) fn new_channel_log(
+        chat: &Entity<Self>,
+        state: Entity<AppState>,
+        focus: FocusHandle,
+        previews: Rc<previews::PreviewRows>,
+        avatars: Rc<avatars::AvatarRows>,
+        cx: &mut Context<ChannelLog>,
+    ) -> ChannelLog {
+        cx.observe(chat, |log, chat, cx| {
+            if log.options != chat.read(cx).channel_options() {
+                cx.notify();
+            }
+        })
+        .detach();
+        let chat = chat.downgrade();
+        ChannelLog::new(
+            state,
+            focus,
+            previews,
+            avatars,
+            move |data, theme, cx| Some(chat.upgrade()?.read(cx).channel_draw(data, theme, cx)),
+            cx,
+        )
+    }
+
+    fn channel_options(&self) -> ChannelOptions {
+        ChannelOptions {
+            auto_phrase: self.auto_phrase,
+            menu_open: self.log_menu.is_some(),
+            wallpaper: self.wallpapers.channel_log.image_id(),
+        }
+    }
+
+    fn channel_draw(&self, data: &ChannelData, theme: Theme, cx: &App) -> ChannelDraw {
+        let state = self.state.read(cx);
         let status = if !data.rows.status {
             SharedString::default()
         } else if state.selected_network().is_some() {
-            chat.status_text(data.status.as_ref()).into()
+            self.status_text(data.status.as_ref()).into()
         } else {
             format!(
                 "{} — {}",
-                chat.i18n.text(Key::NoServers),
-                chat.i18n.text(Key::NoServersHint)
+                self.i18n.text(Key::NoServers),
+                self.i18n.text(Key::NoServersHint)
             )
             .into()
         };
-        Self {
+        ChannelDraw {
             rows: data.rows,
-            style: chat.channel_log_style(theme, cx),
-            i18n: chat.i18n.clone(),
+            style: self.channel_log_style(theme, cx),
+            i18n: self.i18n.clone(),
             status,
-            highlights: chat.log_highlights(),
-            translation_ready: chat.translation.ready(),
-            auto_phrase: data.auto_phrase,
-            menu_open: data.menu_open,
-            avatars: avatars::AvatarDraw::selected(chat, state),
+            highlights: self.log_highlights(),
+            translation_ready: self.translation.ready(),
+            options: self.channel_options(),
+            avatars: avatars::AvatarDraw::selected(self, state),
         }
     }
 }
@@ -282,11 +316,13 @@ pub(crate) enum ChannelLogEvent {
 impl EventEmitter<avatars::Queued> for ChannelLog {}
 impl EventEmitter<ChannelLogEvent> for ChannelLog {}
 
+type DrawInputs = dyn Fn(&ChannelData, Theme, &App) -> Option<ChannelDraw>;
+
 /// The log of the selected conversation or server.
 pub(crate) struct ChannelLog {
     state: Entity<AppState>,
     pub(crate) translations: cayenchat_translate_ui::ReceivedTranslations,
-    chat: WeakEntity<ChatWindow>,
+    inputs: Box<DrawInputs>,
     previews: Rc<previews::PreviewRows>,
     avatars: Rc<avatars::AvatarRows>,
     focus: FocusHandle,
@@ -306,13 +342,14 @@ pub(crate) struct ChannelLog {
     // The inputs of the last list sync. In Reiwa mode a sender's name
     // mapping also affects whether consecutive messages share a heading.
     synced: Option<(ChannelRows, Option<names::NameRule>)>,
-    _changes: [Subscription; 2],
+    _state_changed: Subscription,
     phrase_joins: PhraseJoins,
     /// Whether the last draw included the jump button.
     #[cfg(test)]
     pub(crate) latest_button_drawn: bool,
     /// What the last draw showed.
     drawn: Option<ChannelData>,
+    options: ChannelOptions,
     #[cfg(test)]
     pub(crate) renders: usize,
 }
@@ -329,22 +366,23 @@ impl ChannelLog {
     }
 
     /// `focus` is the focus of the log's frame, which a selection takes.
-    pub(crate) fn new(
-        chat: &Entity<ChatWindow>,
+    fn new(
         state: Entity<AppState>,
         focus: FocusHandle,
         previews: Rc<previews::PreviewRows>,
         avatars: Rc<avatars::AvatarRows>,
+        inputs: impl Fn(&ChannelData, Theme, &App) -> Option<ChannelDraw> + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
-            _changes: [
-                cx.observe(&state, |log, _, cx| log.notify_if_changed(cx)),
-                cx.observe(chat, |log, _, cx| log.notify_if_changed(cx)),
-            ],
+            _state_changed: cx.observe(&state, |log, state, cx| {
+                if log.drawn.as_ref() != Some(&ChannelData::of(state.read(cx))) {
+                    cx.notify();
+                }
+            }),
             state,
             translations: Default::default(),
-            chat: chat.downgrade(),
+            inputs: Box::new(inputs),
             previews,
             avatars,
             focus,
@@ -359,6 +397,7 @@ impl ChannelLog {
             #[cfg(test)]
             latest_button_drawn: false,
             drawn: None,
+            options: ChannelOptions::default(),
             #[cfg(test)]
             renders: 0,
         }
@@ -375,14 +414,6 @@ impl ChannelLog {
             list.message_rows_above(first_visible) <= OLDER_HISTORY_TRIGGER_ROWS
         }) {
             cx.emit(ChannelLogEvent::OlderHistory(id));
-        }
-    }
-
-    fn notify_if_changed(&self, cx: &mut Context<Self>) {
-        if let Some(chat) = self.chat.upgrade()
-            && self.drawn.as_ref() != Some(&ChannelData::of(chat.read(cx), self.state.read(cx)))
-        {
-            cx.notify();
         }
     }
 
@@ -695,8 +726,8 @@ impl ChannelLog {
             avatar,
             search: draw.highlights.line(&message.text, message.sequence),
             translatable: draw.translation_ready && !message.activity,
-            auto_phrase: draw.auto_phrase,
-            menu_open: draw.menu_open,
+            auto_phrase: draw.options.auto_phrase,
+            menu_open: draw.options.menu_open,
             i18n: &draw.i18n,
         }
     }
@@ -1296,7 +1327,6 @@ impl LogSource for DesktopLog {
 
 impl ChannelLog {
     fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<LogRows> {
-        let chat = self.chat.upgrade()?;
         let theme = theme::current(cx);
         #[cfg(test)]
         {
@@ -1305,13 +1335,13 @@ impl ChannelLog {
         self.previews.begin_draw(window);
         self.avatars
             .begin_draw(avatars::Pane::ChannelLog, window, cx);
-        let chat = chat.read(cx);
-        self.sync(chat.appearance.reiwa_mode, cx);
-        let data = ChannelData::of(chat, self.state.read(cx));
-        let draw = ChannelDraw::new(chat, &data, theme, cx);
+        let data = ChannelData::of(self.state.read(cx));
+        let draw = (self.inputs)(&data, theme, cx)?;
+        self.sync(draw.style.reiwa_mode, cx);
         let latest_name = SharedString::from(draw.i18n.text(Key::ShortcutScrollToLatest));
         let selection = draw.rows.selection;
         self.drawn = Some(data);
+        self.options = draw.options;
         let this = cx.weak_entity();
         let main = self
             .lists
@@ -1642,6 +1672,73 @@ mod row_tests {
         NetworkId, Selection, TimelineLine, names, server_lines,
     };
 
+    fn two_channels() -> (AppState, [super::ConversationId; 2]) {
+        let network = NetworkId(1);
+        let state = AppState::with_networks(vec![NetworkConfig {
+            id: network,
+            name: "test".into(),
+            channels: vec!["#a".into(), "#b".into()],
+            name_rule: cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
+        }]);
+        let channels = ["#a", "#b"].map(|name| state.channel_id(network, name).unwrap());
+        (state, channels)
+    }
+
+    #[gpui::test]
+    fn channel_log_follows_the_selection_without_a_chat_window(cx: &mut gpui::TestAppContext) {
+        use super::{ChannelDraw, ChannelLog, DesktopLog, Localizer, LogPane, LogStyle};
+        use cayenchat_app::Command;
+        use gpui::AppContext as _;
+
+        crate::support::install_test_globals(cx);
+        let (mut state, [a, b]) = two_channels();
+        state.set_status(NetworkId(1), ConnectionStatus::Online);
+        state.dispatch(Command::SelectChannel(a));
+        state.append_conversation_activity(a, "first".into());
+        let state = cx.new(|_| state);
+        let log = cx.new(|cx| {
+            let id = cx.entity_id();
+            ChannelLog::new(
+                state.clone(),
+                cx.focus_handle(),
+                crate::previews::Previews::new(false).rows,
+                crate::avatars::Avatars::new(false, id, id).rows,
+                |data, theme, _| {
+                    Some(ChannelDraw {
+                        rows: data.rows,
+                        style: LogStyle::new(&Default::default(), theme),
+                        i18n: Localizer::new(cayenchat_storage::Language::System),
+                        status: Default::default(),
+                        highlights: Default::default(),
+                        translation_ready: false,
+                        options: Default::default(),
+                        avatars: None,
+                    })
+                },
+                cx,
+            )
+        });
+        cx.add_window_view(|_, cx| LogPane::new(DesktopLog::Channel(log.clone()), cx));
+        cx.run_until_parked();
+        let shown = |id, cx: &gpui::TestAppContext| {
+            cx.read(|cx| {
+                let log = log.read(cx);
+                let selected = Selection::Channel(id);
+                assert_eq!(log.drawn.as_ref().unwrap().rows.selection, selected);
+                log.lists[&selected].state.item_count()
+            })
+        };
+        assert_eq!(shown(a, cx), 1);
+        cx.update(|cx| {
+            let mut state = state.as_mut(cx);
+            state.dispatch(Command::SelectChannel(b));
+            state.append_conversation_activity(b, "second".into());
+            state.append_conversation_activity(b, "third".into());
+        });
+        cx.run_until_parked();
+        assert_eq!(shown(b, cx), 2);
+    }
+
     #[gpui::test]
     fn combined_logs_exclude_each_views_selection_without_a_chat_window(
         cx: &mut gpui::TestAppContext,
@@ -1652,13 +1749,7 @@ mod row_tests {
 
         crate::support::install_test_globals(cx);
         let network = NetworkId(1);
-        let mut state = AppState::with_networks(vec![NetworkConfig {
-            id: network,
-            name: "test".into(),
-            channels: vec!["#a".into(), "#b".into()],
-            name_rule: cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
-        }]);
-        let [a, b] = ["#a", "#b"].map(|name| state.channel_id(network, name).unwrap());
+        let (mut state, [a, b]) = two_channels();
         let other = state.open_view();
         state.dispatch(Command::SelectChannel(a));
         state.dispatch_in(other, Command::SelectChannel(b));
@@ -1756,8 +1847,8 @@ mod row_tests {
                     );
                 });
                 let state = chat.state.read(cx);
-                let data = super::ChannelData::of(chat, state);
-                let draw = super::ChannelDraw::new(chat, &data, crate::theme::current(cx), cx);
+                let data = super::ChannelData::of(state);
+                let draw = chat.channel_draw(&data, crate::theme::current(cx), cx);
                 let mapping = state.name_rule(network);
                 chat.channel_log.update(cx, |log, cx| {
                     log.sync(false, cx);

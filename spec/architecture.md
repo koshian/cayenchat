@@ -200,7 +200,8 @@ forget a channel key. Hosts perform the store operation with
 longer names the joined server (D090), and call `Session::finish_key_write`
 to check whether the connection may still use that result. Across reconnects, `channel_keys::KeyNoteOrders` tracks
 the newest successful write per profile and channel in store queue order.
-`KeyScan` reconciles saved marks using channel names and presence alone.
+`KeyScan` writes down the saved marks of a file without them, using channel
+names and presence alone.
 On the credential worker, `connection::PasswordSave::job` writes the selected
 passwords. Record each success on its original profile as a password even
 if the SASL mechanism now uses a key. Passwords and SASL keys typed for a
@@ -1484,9 +1485,12 @@ when synchronizing the list and when resolving a visible row. It synchronizes
 before drawing, search jumps, revealing a message and scrolling to the end.
 The list keys need no rescan while the selection, revision, status row and
 Reiwa grouping rule match the previous sync and the list still exists.
-The log also observes the window for host settings and menu changes.
-At the start of a draw, `ChannelDraw` takes the display settings, status label, localizer,
-search highlights and avatar preferences from the window. The search bar
+The channel log compares `ChannelData` on state notifications. The desktop
+binding compares only `ChannelOptions` on window notifications (auto phrase,
+open menu and wallpaper). Its callback supplies `ChannelDraw` once per draw,
+including the display settings, status label, localizer, search highlights
+and avatar preferences. Neither the log nor its rows require a window
+controller. The search bar
 shares its compiled query and reveal target. Each virtual row computes only
 its own matches. The channel log owns the bounded `ReceivedTranslations`
 and reads results by conversation and sequence. The window coordinates
@@ -1545,10 +1549,11 @@ unread and highlight marks taken from its own `ViewId`, including on folded
 headings. Shared `panes::tree` still owns row order, keys, list synchronization
 and drawing the common rows. Selection, folding, moving and
 group changes go through the chat window's existing command or saved-layout
-paths. The channel log (`ChannelData`): the selection, the selected
+paths. The channel log tracks the selection, the selected
 conversation's revision (or the newest line of the selected server's log), the
-own nickname, connection status and name rule of its network,
-automatic phrase breaks, the open log menu and the wallpaper picture. The
+own nickname, connection status and name rule of its network in `ChannelData`.
+`ChannelOptions` tracks automatic phrase breaks, the open log menu and
+the wallpaper picture. The
 combined log compares `CombinedSource` for its own `ViewId`. It excludes the
 selected conversation, counts remaining nonempty conversations, and checks
 their maximum revision and the length and latest sequence of the system log.
@@ -3708,10 +3713,10 @@ password on macOS (#643). Saving settings, or connecting a server that has no
 noted channel key, therefore never reads it. For channel keys the note is
 `ServerProfile::keyed_channels`: connecting and the refresh after an auto-join
 change read only the noted channels, the refresh runs only when a noted channel
-was added to the list, and the note is corrected from what the store returned
-(D052). A key saved while the first scan is pending is noted in
-`early_keyed_channels`; finishing the scan moves every such note it did not
-look up into `keyed_channels` (#1864).
+was added to the list, and a read that finds no key leaves the note (D052,
+#1905). A key saved while the first scan is pending is noted in
+`early_keyed_channels`; finishing the scan moves those notes into
+`keyed_channels` (#1864).
 
 **Settings write lock (#1907).** Every write of the settings file holds
 `settings.lock` beside it (`storage::lock_writes`, through
