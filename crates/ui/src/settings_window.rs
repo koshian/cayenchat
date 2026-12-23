@@ -1150,13 +1150,10 @@ fn follow_password_notes(servers: &mut [ServerProfile], file: &[ServerProfile]) 
 
 /// A saved server whose host the settings change (#973).
 struct HostChange {
-    id: String,
-    old: String,
+    /// The saved profile the change was found against: the old host, and
+    /// what the deletion compares with the settings file (#1888).
+    shown: ServerProfile,
     new: String,
-    /// The store entries sent to the server as they are.
-    keys: Vec<SecretKey>,
-    /// Some of them are noted as saved, so the change is asked about.
-    ask: bool,
 }
 
 /// What follows once a host change's old passwords are deleted (#973).
@@ -2189,11 +2186,8 @@ impl SettingsWindow {
                 (saved.host_differs(&server.host)
                     && (saved.has_host_bound_secrets() || saved.channel_key_scan_pending()))
                 .then(|| HostChange {
-                    id: saved.id.clone(),
-                    old: saved.host.clone(),
+                    shown: saved.clone(),
                     new: server.host.clone(),
-                    keys: saved.host_bound_secret_keys(),
-                    ask: saved.has_host_bound_secrets(),
                 })
             })
             .collect()
@@ -2219,19 +2213,19 @@ impl SettingsWindow {
         // pending) is asked about when the store holds one of its entries.
         let probe: Vec<Vec<SecretKey>> = changes
             .iter()
-            .filter(|change| !change.ask)
-            .map(|change| change.keys.clone())
+            .filter(|change| !change.shown.has_host_bound_secrets())
+            .map(|change| change.shown.host_bound_secret_keys())
             .collect();
         let detail_of = |i18n: &Localizer, change: &HostChange| {
-            i18n.host_change_detail(&change.old, &change.new)
+            i18n.host_change_detail(&change.shown.host, &change.new)
         };
         let asked = changes
             .iter()
-            .find(|change| change.ask)
+            .find(|change| change.shown.has_host_bound_secrets())
             .map(|change| detail_of(&self.i18n, change));
         let probed_detail: Vec<String> = changes
             .iter()
-            .filter(|change| !change.ask)
+            .filter(|change| !change.shown.has_host_bound_secrets())
             .map(|change| detail_of(&self.i18n, change))
             .collect();
         self.store_wait(cx);
@@ -2274,13 +2268,25 @@ impl SettingsWindow {
                     }
                 }
             };
-            let keys: Vec<SecretKey> = changes
-                .iter()
-                .flat_map(|change| change.keys.clone())
-                .collect();
+            let shown: Vec<ServerProfile> =
+                changes.iter().map(|change| change.shown.clone()).collect();
             let deleting = if confirmed {
                 this.update(cx, |_, cx| {
-                    secrets::run(cx, move |store| delete_secrets(keys, store))
+                    // Another client may have moved a server while the dialog
+                    // was open: its entries then hold the new one's secrets.
+                    secrets::run(cx, move |store| {
+                        let mut failed = Vec::new();
+                        for shown in &shown {
+                            for key in shown.host_bound_secret_keys() {
+                                if let Err(error) =
+                                    delete_secret_for(store, shown, &key, settings_file::load)
+                                {
+                                    failed.push((key, error));
+                                }
+                            }
+                        }
+                        failed
+                    })
                 })
                 .ok()
             } else {
@@ -2317,14 +2323,14 @@ impl SettingsWindow {
         if confirmed && failure.is_none() {
             for change in changes {
                 let forget = |profile: &mut ServerProfile| profile.forget_host_bound_secrets();
-                if let Some(profile) = self.settings.values.profile_mut(&change.id) {
+                if let Some(profile) = self.settings.values.profile_mut(&change.shown.id) {
                     forget(profile);
                 }
-                if let Some(profile) = self.saved.profile_mut(&change.id) {
+                if let Some(profile) = self.saved.profile_mut(&change.shown.id) {
                     forget(profile);
                 }
                 let _ = self.owner.update(cx, |owner, _, _| {
-                    owner.forget_host_bound_notes(&change.id);
+                    owner.forget_host_bound_notes(&change.shown.id);
                 });
             }
             // Written at once: a restart must not find notes of passwords
@@ -2346,12 +2352,12 @@ impl SettingsWindow {
         for change in changes {
             let kept = self
                 .saved
-                .profile(&change.id)
-                .map_or_else(|| change.old.clone(), |saved| saved.host.clone());
-            if let Some(profile) = self.settings.values.profile_mut(&change.id) {
+                .profile(&change.shown.id)
+                .map_or_else(|| change.shown.host.clone(), |saved| saved.host.clone());
+            if let Some(profile) = self.settings.values.profile_mut(&change.shown.id) {
                 profile.host.clone_from(&kept);
             }
-            if self.settings.values.selected_server == change.id {
+            if self.settings.values.selected_server == change.shown.id {
                 self.settings
                     .custom_host
                     .update(cx, |field, cx| field.set_text(&kept, cx));
@@ -6900,6 +6906,38 @@ mod host_change_tests {
         });
         let file = crate::settings_file::load().unwrap().unwrap();
         assert_eq!(file.profile(&id).unwrap().host, "irc.other.example");
+    }
+
+    #[gpui::test]
+    fn a_server_moved_while_the_host_change_asks_keeps_its_passwords(cx: &mut TestAppContext) {
+        let (settings, id) = saved_secrets(cx);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings.clone());
+        let store = fill_store(cx, &id);
+        edit_host(&form, cx, "irc.new.example");
+        assert!(cx.has_pending_prompt());
+
+        // Another client moves the server and saves the new one's passwords.
+        let mut theirs = settings;
+        theirs.profile_mut(&id).unwrap().host = "irc.theirs.example".into();
+        crate::settings_file::save(&theirs).unwrap();
+        fill_store(cx, &id);
+
+        let confirm = form.read_with(cx, |form, _| form.i18n.text(Key::HostChangeConfirm));
+        cx.simulate_prompt_answer(&confirm);
+        cx.run_until_parked();
+        for key in [
+            SecretKey::server_password(&id),
+            SecretKey::sasl_password(&id),
+            SecretKey::channel_key(&id, "#a"),
+        ] {
+            assert!(store.contains(&key).unwrap());
+        }
+        form.read_with(cx, |form, _| {
+            let refused = form.i18n.text(Key::CredentialDestinationChanged);
+            assert!(form.feedback.as_ref().unwrap().contains(&refused));
+        });
+        assert_eq!(crate::settings_file::load().unwrap().unwrap(), theirs);
     }
 
     #[gpui::test]
