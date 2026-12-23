@@ -108,21 +108,21 @@ impl CredentialStore {
         entries: &[(SecretKey, Destination)],
     ) -> Vec<Result<Stored, CredentialError>> {
         let mut refused: Option<CredentialError> = None;
-        let mut result: Vec<_> = entries
-            .iter()
-            .map(|(key, destination)| {
-                if let Some(error) = &refused {
-                    return Err(error.clone());
-                }
-                let read = self.classify(key, destination);
-                if let Err(error @ (CredentialError::Access(_) | CredentialError::Unavailable(_))) =
-                    &read
-                {
-                    refused = Some(error.clone());
-                }
-                read
-            })
-            .collect();
+        // Both passes read through this, so neither asks a store that has
+        // refused.
+        let mut read = |(key, destination): &(SecretKey, Destination)| {
+            if let Some(error) = &refused {
+                return Err(error.clone());
+            }
+            let read = self.classify(key, destination);
+            if let Err(error @ (CredentialError::Access(_) | CredentialError::Unavailable(_))) =
+                &read
+            {
+                refused = Some(error.clone());
+            }
+            read
+        };
+        let mut result: Vec<_> = entries.iter().map(&mut read).collect();
         let elsewhere: Vec<_> = (0..entries.len())
             .filter(|&at| matches!(result[at], Ok(Stored::Elsewhere)))
             .collect();
@@ -130,7 +130,11 @@ impl CredentialStore {
             let refresh: Vec<_> = elsewhere.iter().map(|&at| entries[at].0.clone()).collect();
             self.forget_many(&refresh);
             for at in elsewhere {
-                result[at] = self.classify(&entries[at].0, &entries[at].1);
+                // A re-read that fails leaves the mismatch standing: this is
+                // not an entry whose server is unknown.
+                if let Ok(again) = read(&entries[at]) {
+                    result[at] = Ok(again);
+                }
             }
         }
         result
@@ -521,6 +525,57 @@ mod tests {
         ]);
         assert!(matches!(read[0], Err(CredentialError::Format(_))));
         assert_eq!(read[1], Ok(Stored::Unbound(Secret::new("legacy"))));
+    }
+
+    #[test]
+    fn a_store_that_refuses_the_re_read_is_not_asked_again() {
+        use crate::credentials::{CredentialBackend, CredentialBackendKind, MemoryBackend};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Answers until it is told to forget, then refuses, counting how
+        /// often it was asked since.
+        struct Locking(MemoryBackend, Arc<AtomicUsize>, Arc<Mutex<bool>>);
+        impl CredentialBackend for Locking {
+            fn kind(&self) -> CredentialBackendKind {
+                self.0.kind()
+            }
+            fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+                if *self.2.lock().unwrap() {
+                    self.1.fetch_add(1, Ordering::SeqCst);
+                    return Err(CredentialError::Access("locked".into()));
+                }
+                self.0.get(key)
+            }
+            fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
+                self.0.set(key, value)
+            }
+            fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
+                self.0.delete(key)
+            }
+            fn forget(&self, _: &SecretKey) {
+                *self.2.lock().unwrap() = true;
+            }
+        }
+        let asked = Arc::new(AtomicUsize::new(0));
+        let locked = Arc::new(Mutex::new(false));
+        let store = CredentialStore::with_backend(Arc::new(Locking(
+            MemoryBackend::new(CredentialBackendKind::System),
+            asked.clone(),
+            locked.clone(),
+        )));
+        let requests: Vec<_> = (0..10)
+            .map(|n| {
+                let key = SecretKey::channel_key("p", &format!("#{n}"));
+                store
+                    .set_for(&key, &Secret::new("join"), &at("a.example"))
+                    .unwrap();
+                (key, at("b.example"))
+            })
+            .collect();
+        *locked.lock().unwrap() = false;
+        let read = store.get_many_for(&requests);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(read.iter().all(|read| *read == Ok(Stored::Elsewhere)));
     }
 
     #[test]
