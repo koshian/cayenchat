@@ -4664,6 +4664,12 @@ otherwise be sent the old host's passwords.
   refusal is reported like any failed save. A draft server's passwords are not
   checked: its ID is new.
   Not covered: deletions made in the settings window.
+- **Saved notes after a delete (#1889).** When the settings window hears that
+  a password or SASL key was deleted and the file's profile no longer sends it
+  where it did when Delete was asked for
+  (`connection::sends_secret_to_same_place`), no saved note is changed: it may
+  stand for the new destination's secret, saved since. A note left for an
+  entry that is gone is corrected by the next connection's read.
 - **Channel keys after a JOIN (#1878).** Saving a typed key, or forgetting a
   stale one, after our JOIN (`channel_keys::StoreChange::apply`) is done only
   while the file's profile still matches the connection that was joined

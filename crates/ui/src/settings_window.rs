@@ -14,7 +14,7 @@ use crate::{
 use cayenchat_app::attachments::AttachmentFlow;
 use cayenchat_irc_core::{ConnectionConfig, KeyError};
 use cayenchat_model::display;
-use cayenchat_runtime::connection::set_secret_for;
+use cayenchat_runtime::connection::{sends_secret_to_same_place, set_secret_for};
 use cayenchat_storage::{
     Appearance, AutoJoinEntry, CredentialBackendKind, DarkColors, FileHostAuth, FileHostMode,
     FontSet, Language, NickCollision, SaslMechanism, Secret, SecretKey, ServerProfile, Settings,
@@ -1278,6 +1278,17 @@ impl SettingsForm {
             field.set_placeholder(&placeholder, cx);
         });
     }
+}
+
+/// Whether another client has moved the server since `shown`, so that the
+/// saved note of `key` now stands for the new destination's entry, which may
+/// have been saved after `shown`'s was deleted (#1889).
+fn moved_since(shown: &ServerProfile, key: &SecretKey) -> bool {
+    let Ok(Some(file)) = settings_file::load() else {
+        return false;
+    };
+    file.profile(&shown.id)
+        .is_some_and(|now| !sends_secret_to_same_place(now, shown, key))
 }
 
 /// Whether the profile is noted as having saved server and SASL passwords.
@@ -3210,25 +3221,38 @@ impl SettingsWindow {
 
     /// Delete: removes the saved password. A failure keeps it.
     pub(crate) fn delete_credential(&mut self, which: Credential, cx: &mut Context<Self>) {
-        let Some(id) = self
-            .settings
-            .values
-            .selected_profile()
-            .map(|profile| profile.id.clone())
-        else {
+        let Some(selected) = self.settings.values.selected_profile() else {
             return;
         };
-        let key = which.key(&id);
+        // What the server was saved as when the delete was asked for.
+        let shown = self.saved.profile(&selected.id).unwrap_or(selected).clone();
+        let key = which.key(&shown.id);
         let deleting = secrets::run(cx, move |store| store.delete(&key));
         self.store_wait(cx);
         cx.spawn(async move |this, cx| {
             let result = deleting.await.unwrap_or_else(|| Err(secrets::stopped()));
             let _ = this.update(cx, |this, cx| {
                 this.store_done(cx);
-                this.credential_done(which, &id, result, false, cx)
+                this.credential_deleted(which, &shown, result, cx)
             });
         })
         .detach();
+    }
+
+    /// Shows the outcome of a delete asked for while the server was `shown`.
+    pub(crate) fn credential_deleted(
+        &mut self,
+        which: Credential,
+        shown: &ServerProfile,
+        result: Result<(), cayenchat_storage::CredentialError>,
+        cx: &mut Context<Self>,
+    ) {
+        if result.is_ok() && moved_since(shown, &which.key(&shown.id)) {
+            self.feedback = Some(self.i18n.text(Key::CredentialDeletedDone));
+            cx.notify();
+            return;
+        }
+        self.credential_done(which, &shown.id, result, false, cx);
     }
 
     /// The saved server the key buttons act on. A server that is not saved
@@ -3449,16 +3473,20 @@ impl SettingsWindow {
                 let deleting = this
                     .update(cx, |this, cx| {
                         this.store_wait(cx);
-                        secrets::run(cx, move |store| store.delete(&key))
+                        // As saved now, not the fields, which may be edited.
+                        let shown = this.saved.profile(&profile.id).unwrap_or(&profile);
+                        let shown = shown.clone();
+                        let deleting = secrets::run(cx, move |store| store.delete(&key));
+                        (shown, deleting)
                     })
                     .ok();
-                let Some(deleting) = deleting else {
+                let Some((shown, deleting)) = deleting else {
                     return;
                 };
                 let result = deleting.await.unwrap_or_else(|| Err(secrets::stopped()));
                 let _ = this.update(cx, |this, cx| {
                     this.store_done(cx);
-                    this.key_done(&profile.id, result, false, cx);
+                    this.key_deleted(&shown, result, cx);
                     if this.settings.values.selected_server == profile.id {
                         this.settings.sasl_public_key = None;
                     }
@@ -3467,6 +3495,20 @@ impl SettingsWindow {
             }
         })
         .detach();
+    }
+
+    /// [`Self::credential_deleted`] for the SASL key.
+    pub(crate) fn key_deleted(
+        &mut self,
+        shown: &ServerProfile,
+        result: Result<(), cayenchat_storage::CredentialError>,
+        cx: &mut Context<Self>,
+    ) {
+        if result.is_ok() && moved_since(shown, &SecretKey::sasl_key(&shown.id)) {
+            self.feedback = Some(self.i18n.text(Key::SaslKeyDeletedDone));
+            return;
+        }
+        self.key_done(&shown.id, result, false, cx);
     }
 
     /// Notes the outcome of a store write or delete of a key like a

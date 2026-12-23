@@ -1313,6 +1313,59 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_late_delete_result_keeps_the_note_of_a_moved_server(cx: &mut TestAppContext) {
+        let mut settings = connectable("#a");
+        let profile = settings.selected_profile_mut().unwrap();
+        profile.set_server_password_saved(true);
+        profile.sasl_key_saved = true;
+        profile.filehost.bearer_saved = true;
+        let shown = profile.clone();
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+
+        // The store deleted the old entries. Before the window hears of it,
+        // another client moves the server and saves the new one's secrets.
+        let mut theirs = settings.clone();
+        let moved = theirs.profile_mut(&shown.id).unwrap();
+        moved.host = "b.example".into();
+        super::save(&theirs).unwrap();
+
+        form.update(cx, |form, cx| {
+            form.credential_deleted(Credential::Server, &shown, Ok(()), cx);
+            form.credential_deleted(Credential::FileHostBearer, &shown, Ok(()), cx);
+            form.key_deleted(&shown, Ok(()), cx);
+        });
+        assert_eq!(super::load().unwrap().unwrap(), theirs);
+        drop(file);
+    }
+
+    #[gpui::test]
+    fn a_delete_result_clears_the_note_of_a_server_that_stayed(cx: &mut TestAppContext) {
+        let mut settings = connectable("#a");
+        let profile = settings.selected_profile_mut().unwrap();
+        profile.set_server_password_saved(true);
+        profile.sasl_key_saved = true;
+        let shown = profile.clone();
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+
+        // The manual FILEHOST endpoint is not where these two are sent.
+        let mut theirs = settings.clone();
+        let edited = theirs.profile_mut(&shown.id).unwrap();
+        edited.filehost.url = "https://b.example/upload".into();
+        super::save(&theirs).unwrap();
+
+        form.update(cx, |form, cx| {
+            form.credential_deleted(Credential::Server, &shown, Ok(()), cx);
+            form.key_deleted(&shown, Ok(()), cx);
+        });
+        let written = super::load().unwrap().unwrap();
+        let profile = written.profile(&shown.id).unwrap();
+        assert!(!profile.server_password_saved() && !profile.sasl_key_saved);
+        drop(file);
+    }
+
+    #[gpui::test]
     fn the_window_stays_on_its_server_while_the_store_is_written(cx: &mut TestAppContext) {
         let mut settings = connectable("#a");
         let a_id = settings.selected_server.clone();
