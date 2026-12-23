@@ -665,18 +665,27 @@ where
         let Ok(Some(saved)) = load() else {
             return false;
         };
-        saved.profile(&typed_for.id).is_some_and(|now| {
-            if matches!(
-                key,
-                SecretKey::FileHostBasic { .. } | SecretKey::FileHostBearer { .. }
-            ) {
-                now.same_filehost_destination(typed_for)
-            } else {
-                now.same_destination(typed_for)
-            }
-        })
+        saved
+            .profile(&typed_for.id)
+            .is_some_and(|now| same_secret_destination(now, typed_for, key))
     };
     store.set_if(key, secret, unchanged)
+}
+
+/// Whether the secret named `key` is sent to the same place by `now` as by
+/// `typed_for` (D090).
+pub fn same_secret_destination(
+    now: &ServerProfile,
+    typed_for: &ServerProfile,
+    key: &SecretKey,
+) -> bool {
+    // The manual FILEHOST credentials go to an endpoint of their own.
+    let (new, old) = (&now.filehost, &typed_for.filehost);
+    now.same_destination(typed_for)
+        && (!matches!(
+            key,
+            SecretKey::FileHostBasic { .. } | SecretKey::FileHostBearer { .. }
+        ) || (&new.url, new.auth, &new.username) == (&old.url, old.auth, &old.username))
 }
 
 impl PasswordSave {

@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -666,9 +667,6 @@ impl ChannelCharset {
 /// Overrides kept per server. A settings file can hold more, but the extra
 /// entries are dropped when it is read.
 pub const MAX_CHANNEL_CHARSETS: usize = 256;
-/// Channels noted per server as having a saved key (#643). A settings file
-/// can hold more, but the extra entries are dropped when it is read.
-pub const MAX_KEYED_CHANNELS: usize = 256;
 /// The longest channel name an override is kept for, in bytes.
 const MAX_CHARSET_CHANNEL_BYTES: usize = 200;
 
@@ -1650,10 +1648,10 @@ pub struct ServerProfile {
     /// Channels whose key is noted as saved in the credential store (#643).
     /// Only a note: the store is read for these channels alone, so a server
     /// without a saved key never touches it (which can ask the user for a
-    /// permission). The store decides when connecting, and the note is
-    /// corrected then. `None` is a file from before the note existed: the
-    /// first connection reads every auto-join channel once and writes down
-    /// what it finds. Added without a version change.
+    /// permission). The store decides when connecting; a read that finds no
+    /// key leaves the note (#1905). `None` is a file from before the note
+    /// existed: the first connection reads every auto-join channel once and
+    /// writes down what it finds. Added without a version change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyed_channels: Option<Vec<String>>,
     /// Keys saved while the first scan (`keyed_channels` `None`) was still
@@ -1711,15 +1709,6 @@ impl ServerProfile {
             keyed_channels: Some(Vec::new()),
             early_keyed_channels: Vec::new(),
         }
-    }
-
-    /// [`Self::same_destination`] for the manual FILEHOST credentials, which
-    /// go to an endpoint of their own.
-    pub fn same_filehost_destination(&self, other: &Self) -> bool {
-        let (mine, theirs) = (&self.filehost, &other.filehost);
-        self.same_destination(other)
-            && (&mine.url, mine.auth, &mine.username)
-                == (&theirs.url, theirs.auth, &theirs.username)
     }
 
     /// Whether `other` has the same secrets sent to the same place under the
@@ -1862,18 +1851,32 @@ impl ServerProfile {
     /// connecting: the enabled auto-join channels noted as keyed, or all of
     /// them once for a file from before the note existed.
     pub fn channels_to_read_keys_for(&self) -> Vec<String> {
-        let mut read: Vec<String> = self
-            .channels()
-            .into_iter()
-            .filter(|channel| self.channel_key_noted(channel))
-            .collect();
-        // Keys saved during the pending scan are read by the scan too (#997).
-        for channel in &self.early_keyed_channels {
-            if !read.iter().any(|name| name.eq_ignore_ascii_case(channel)) {
-                read.push(channel.clone());
-            }
+        // Sets, not searches of the lists: the notes have no limit.
+        let noted: Option<HashSet<String>> = self
+            .keyed_channels
+            .as_ref()
+            .map(|noted| noted.iter().map(|name| name.to_ascii_lowercase()).collect());
+        let mut read = self.channels();
+        if let Some(noted) = noted {
+            read.retain(|channel| noted.contains(&channel.to_ascii_lowercase()));
         }
+        // Keys saved during the pending scan are read by the scan too (#997).
+        let mut seen: HashSet<String> = read.iter().map(|name| name.to_ascii_lowercase()).collect();
+        read.extend(
+            self.early_keyed_channels
+                .iter()
+                .filter(|channel| seen.insert(channel.to_ascii_lowercase()))
+                .cloned(),
+        );
         read
+    }
+
+    /// Ends the first scan: the notes are the channels it `found` a key for
+    /// and those whose key was saved while it was pending.
+    pub fn finish_channel_key_scan(&mut self, found: impl IntoIterator<Item = String>) {
+        let early = std::mem::take(&mut self.early_keyed_channels);
+        self.keyed_channels = Some(found.into_iter().chain(early).collect());
+        self.clean_keyed_channels();
     }
 
     /// The store entries that may hold this profile's channel keys: the noted
@@ -1904,11 +1907,15 @@ impl ServerProfile {
         }
     }
 
-    /// Notes `channel` as keyed or not. False when nothing changed, when
-    /// there is no room for one more. While the first scan is pending a note
-    /// would hide the other saved keys from it, so a channel the scan does
-    /// not read is kept apart in `early_keyed_channels` for the scan to read
-    /// (#997).
+    /// Notes `channel` as keyed or not. False when nothing changed. While the
+    /// first scan is pending a note would hide the other saved keys from it,
+    /// so a channel the scan does not read is kept apart in
+    /// `early_keyed_channels` for the scan to read (#997).
+    ///
+    /// The notes have no limit: a note that found no room would leave a saved
+    /// key that is never read, moved or deleted, and a note of a key that
+    /// vanished from the store stays (#1905). Only a key the user typed and
+    /// chose to remember adds one, so a server cannot grow the list.
     pub fn note_channel_key(&mut self, channel: &str, saved: bool) -> bool {
         let Some(noted) = &mut self.keyed_channels else {
             if self
@@ -1927,7 +1934,7 @@ impl ServerProfile {
                     early.remove(at);
                     true
                 }
-                (None, true) if early.len() < MAX_KEYED_CHANNELS => {
+                (None, true) => {
                     early.push(channel.to_owned());
                     true
                 }
@@ -1942,7 +1949,7 @@ impl ServerProfile {
                 noted.remove(at);
                 true
             }
-            (None, true) if noted.len() < MAX_KEYED_CHANNELS => {
+            (None, true) => {
                 noted.push(channel.to_owned());
                 true
             }
@@ -1995,13 +2002,12 @@ impl ServerProfile {
         self.early_keyed_channels.clear();
     }
 
-    /// Drops notes a settings file should not hold: an unusable name, a
-    /// repeated name or more than the limit.
+    /// Drops notes a settings file should not hold: an unusable name or a
+    /// repeated one.
     fn clean_keyed_channels(&mut self) {
         let mut seen = HashSet::new();
         self.early_keyed_channels
             .retain(|name| valid_note_name(name) && seen.insert(name.to_ascii_lowercase()));
-        self.early_keyed_channels.truncate(MAX_KEYED_CHANNELS);
         let Some(noted) = &mut self.keyed_channels else {
             return;
         };
@@ -2009,7 +2015,6 @@ impl ServerProfile {
         self.early_keyed_channels.clear();
         let mut seen = HashSet::new();
         noted.retain(|name| valid_note_name(name) && seen.insert(name.to_ascii_lowercase()));
-        noted.truncate(MAX_KEYED_CHANNELS);
     }
 
     pub fn server_password_key(&self) -> SecretKey {
@@ -3257,6 +3262,50 @@ pub fn save_durable(settings: &Settings) -> Result<(), String> {
     write_settings(&settings_path()?, settings, private_file::Flush::Disk)
 }
 
+/// How long [`lock_writes`] waits for another holder. A write takes
+/// milliseconds, and the settings window waits on the UI thread.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// Excludes every other holder, in this process or another, from writing the
+/// settings file until dropped. Hold it from a read of the file to the write
+/// that depends on it (#1907). It is not reentrant.
+pub fn lock_writes() -> Result<SettingsLock, String> {
+    lock_writes_at(&settings_path()?, LOCK_WAIT)
+}
+
+/// [`lock_writes`] for the settings file at `path`, giving up after `wait`.
+/// The lock is on a file of its own beside it, since a write replaces the
+/// settings file, and the system releases it when its holder dies.
+pub fn lock_writes_at(path: &Path, wait: Duration) -> Result<SettingsLock, String> {
+    let failed = |error: std::io::Error| format!("Could not lock the settings file: {error}");
+    if let Some(directory) = path.parent() {
+        private_file::create_dir(directory).map_err(failed)?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .map_err(failed)?;
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(SettingsLock(file)),
+            Err(fs::TryLockError::WouldBlock) if started.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err("Another program is writing the settings file; try again.".into());
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(failed(error)),
+        }
+    }
+}
+
+/// See [`lock_writes`].
+#[derive(Debug)]
+pub struct SettingsLock(#[allow(dead_code)] fs::File);
+
 /// Writes settings to `path`, readable only by the user, replacing the file
 /// whole or not at all.
 pub fn save_to(path: &Path, settings: &Settings) -> Result<(), String> {
@@ -3500,6 +3549,46 @@ mod tests {
         fs::write(&path, value.to_string()).unwrap();
         let loaded = load_from(&path).unwrap().unwrap();
         assert!(loaded.profile(&id).unwrap().channel_key_scan_pending());
+    }
+
+    /// #1905: notes of vanished keys stay, so they must not take the room of
+    /// a new one.
+    #[test]
+    fn many_channel_key_notes_do_not_keep_a_new_one_out() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut settings = Settings::default();
+        let server = settings.add_server("irc.example.net");
+        server.keyed_channels = Some((0..256).map(|n| format!("#old{n}")).collect());
+        assert!(server.note_channel_key("#demo", true));
+        let id = server.id.clone();
+        save_to(&path, &settings).unwrap();
+        let loaded = load_from(&path).unwrap().unwrap();
+        let profile = loaded.profile(&id).unwrap();
+        assert!(profile.channel_key_noted("#demo"));
+        assert_eq!(profile.channel_key_secret_keys().len(), 257);
+    }
+
+    /// Every note saved while the first scan was pending survives it, once
+    /// each, however many there are.
+    #[test]
+    fn many_early_channel_key_notes_survive_the_first_scan() {
+        let mut profile = ServerProfile {
+            keyed_channels: None,
+            channels: "#A,#b".into(),
+            early_keyed_channels: (0..20_000).map(|n| format!("#early{n}")).collect(),
+            ..Default::default()
+        };
+        profile.early_keyed_channels.push("#a".into());
+        profile.early_keyed_channels.push("#Early0".into());
+        let read = profile.channels_to_read_keys_for();
+        assert_eq!(read.len(), 20_002);
+        assert_eq!(read[..3], ["#A", "#b", "#early0"]);
+        profile.finish_channel_key_scan(["#A".to_owned()]);
+        let noted = profile.keyed_channels.as_ref().unwrap();
+        assert_eq!(noted.len(), 20_001);
+        assert_eq!(noted[..2], ["#A", "#early0"]);
+        assert!(profile.early_keyed_channels.is_empty());
     }
 
     #[test]
@@ -4223,6 +4312,20 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
         assert!(clear_saved_passwords_from(&path, IRCNET_ID).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn the_settings_lock_excludes_other_holders_until_dropped() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let held = lock_writes_at(&path, Duration::ZERO).unwrap();
+        // A second handle on the file stands for another program.
+        assert!(lock_writes_at(&path, Duration::from_millis(20)).is_err());
+        // The settings file itself is replaced under the lock.
+        save_to(&path, &Settings::default()).unwrap();
+        assert!(lock_writes_at(&path, Duration::ZERO).is_err());
+        drop(held);
+        lock_writes_at(&path, Duration::ZERO).unwrap();
     }
 
     #[test]

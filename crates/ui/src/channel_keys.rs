@@ -298,15 +298,13 @@ impl ChatWindow {
         let Some(config) = session.active_config.as_ref() else {
             return;
         };
-        let scan = self
-            .saved
-            .profile(&session.profile_id)
-            .map(|profile| KeyScan::new(session, profile, &config.channels, &config.channel_keys));
-        // What the connection was configured with is what the store held for
-        // the channels it was read for: correct the notes to it, and finish
-        // the first scan of a file without notes.
+        let scan = self.saved.profile(&session.profile_id).and_then(|profile| {
+            KeyScan::new(session, profile, &config.channels, &config.channel_keys)
+        });
+        // What the connection was configured with is what the store held:
+        // finish the first scan of a file without notes.
         if let Some(scan) = scan {
-            self.correct_key_notes(network, scan, cx);
+            self.finish_first_key_scan(network, scan, cx);
         }
     }
 
@@ -594,17 +592,17 @@ impl ChatWindow {
         let scan = self
             .saved
             .profile(&profile.id)
-            .map(|current| KeyScan::new(session, current, read, &stored.keys));
+            .and_then(|current| KeyScan::new(session, current, read, &stored.keys));
         if let Some(config) = session.active_config.as_mut() {
             update_keys_if_valid(config, stored);
         }
         if let Some(scan) = scan {
-            self.correct_key_notes(network, scan, cx);
+            self.finish_first_key_scan(network, scan, cx);
         }
     }
 
     /// Only an ambiguous read needs a trip back to the store worker.
-    fn correct_key_notes(&mut self, network: NetworkId, scan: KeyScan, cx: &mut Context<Self>) {
+    fn finish_first_key_scan(&mut self, network: NetworkId, scan: KeyScan, cx: &mut Context<Self>) {
         if !scan.needs_read() {
             self.finish_key_scan(network, scan);
             return;
@@ -623,7 +621,8 @@ impl ChatWindow {
             && let Some(profile) = self.saved.profile_mut(&session.profile_id)
             && scan.finish(session, profile)
         {
-            self.pending_notes.insert(profile.id.clone());
+            self.pending_notes
+                .insert(profile.id.clone(), profile.host.clone());
         }
     }
 
@@ -638,16 +637,24 @@ impl ChatWindow {
         if let Some(profile) = self.saved.profile_mut(profile_id)
             && change(profile)
         {
-            self.pending_notes.insert(profile_id.to_owned());
+            self.pending_notes
+                .insert(profile_id.to_owned(), profile.host.clone());
         }
     }
 
     /// Puts the corrected notes into `settings`, about to be written by a
     /// save that started from the file or the settings form. Nothing is
     /// pending afterwards (`notes_written`).
+    ///
+    /// Notes made for another host (D090) are left out: another client may
+    /// have moved the profile since, and what the file says then is about the
+    /// new server's secrets (#1886).
     pub(crate) fn overlay_pending_notes(&self, settings: &mut cayenchat_storage::Settings) {
-        for id in &self.pending_notes {
-            if let (Some(ours), Some(theirs)) = (self.saved.profile(id), settings.profile_mut(id)) {
+        for (id, host) in &self.pending_notes {
+            if let (Some(ours), Some(theirs)) = (self.saved.profile(id), settings.profile_mut(id))
+                && !ours.host_differs(host)
+                && !theirs.host_differs(host)
+            {
                 theirs.server_saved = ours.server_saved;
                 theirs.sasl_saved = ours.sasl_saved;
                 theirs.sasl_key_saved = ours.sasl_key_saved;
