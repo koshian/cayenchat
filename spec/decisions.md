@@ -2663,8 +2663,8 @@ menus and prompts) and, at connection start, by the auto-join list; `/join
   Re-checking the store at write time would touch it again (at quit) only to
   tidy a hint. So a note whose key vanished from the store stays. It costs a
   read when connecting, and it still counts as a saved secret
-  (`has_host_bound_secrets`): changing the server's host asks about deleting
-  saved secrets although the entry is gone, and deleting it does nothing.
+  (`has_host_bound_secrets`): changing the server's host looks for entries
+  bound to the old one (D090), and finds none for it.
   For the same reason the list has no limit (it had 256): stale notes would
   fill it, and a key saved after that would never be read, moved or deleted.
   Only a key the user typed and chose to remember adds a note.
@@ -4626,34 +4626,57 @@ the start of the session.
 - **Not done.** Settings file reads and writes stay on the UI thread (the
   move to another backend is the one place that does it on the store thread).
 
-## D090 — Changing a server's host deletes the passwords sent to it (#973)
+## D090 — Passwords sent to a server are stored with that server (#973, #1870)
 
-Passwords are stored under the server profile's ID, so a changed host would
-otherwise be sent the old host's passwords.
+Entries are named by server profile ID, and the settings file and the store
+share no transaction. A changed host, or a password another client saved while
+this one was reading (#1870), would otherwise reach the wrong server. Comparing
+the settings before and after a read cannot close that (changes undone within
+the read, cached values, other programs), so the destination travels with the
+value.
 
-- **What goes.** The server password, the SASL password and the channel keys:
-  the values sent to the server as they are (`ServerProfile::host_bound_secret_keys`).
-  The SASL ECDSA private key stays: only signatures leave, and a new key
-  would have to be registered with the network again.
-- **What counts as a change.** `ServerProfile::host_differs`: the host after
-  trimming and lower-casing. The port, TLS and every other field never delete.
-- **Where.** `save_settings` (autosave and the Save button alike) and Connect
-  (after the marked passwords are written, before anything is read for the
-  connection) compare the settings with the saved ones. All go through
-  `start_host_change`; Connect goes on once the old passwords are deleted, and
-  a cancel or a failure starts no connection. A change with passwords noted
-  as saved (`has_host_bound_secrets`) asks in an OS dialog. For a profile whose
-  channel key scan is still pending (`channel_key_scan_pending`) the notes do
-  not say, so the store thread looks for the possible entries first and the
-  dialog is shown when one exists (an entry that cannot be read counts as
-  existing); none, no dialog. Either way the possible entries are deleted.
-  The possible entries include the disabled auto-join channels, which the
-  scan skips but a key may be stored for (`host_bound_secret_keys`).
-- **Order.** Confirm, delete the entries on the store thread, clear the notes
-  (`server_saved`, `sasl_saved`, the keyed channels; written to the settings
-  file at once), and only then save the new host. Cancelling, or an entry that
-  cannot be deleted, saves nothing: the form goes back to the old host and
-  says why. The old passwords are therefore never stored next to the new host.
+- **What is bound.** The server password, the SASL password and the channel
+  keys: the values sent to the server as they are (`SecretKey::is_host_bound`).
+  One entry, `bound/<name>`, holds the value, the host (trimmed, lower-cased),
+  whether TLS was on and whether certificates were checked
+  (`credentials::Destination`). The SASL ECDSA private key is not bound: only
+  signatures leave, and a new key would have to be registered again.
+- **Checked at use.** `CredentialStore::get_for` hands the value out only when
+  the connection's host matches and TLS and certificate checking are no weaker
+  than when it was saved. The port and turning TLS on never ask again. A
+  mismatch is read once more below the backend's cache, then nothing is sent.
+  Every connection path goes through it: startup, manual connect, reconnect,
+  automatic retry, manual JOIN (#1873), `cayenchatd` and the embedded client.
+- **Writes.** A secret is bound to the destination it was typed for
+  (`set_for`). Deleting removes both names.
+- **Changing the host.** `save_settings` (autosave and the Save button) asks in
+  an OS dialog when an entry is bound to another host than the new one
+  (`start_host_change`), once per committed change, not per keystroke. It names
+  the host the entry is bound to, the new destination and the kinds carried
+  over. **Use them** rebinds the entries to the new destination; **Do not use**
+  saves the host and leaves them for the old one (used again if the host goes
+  back, replaced by a new value otherwise); **Cancel** puts the old host back.
+  No list of approved hosts is kept (`kept_hosts` only stops the same window
+  asking again for the save that follows the answer). An answer is not applied
+  if the form's destination changed (asked again), an entry changed, or the
+  file no longer has the old host (nothing is saved). An unreadable store also
+  keeps the old host. Another client's change to the file never carries an
+  entry over: the check at use still applies.
+- **Entries from earlier versions** have no destination, and none is guessed
+  from the current settings. Connecting by hand (or a startup connection) shows
+  the destination and asks, saying that where they were saved is not recorded.
+  Approval writes the bound entry and deletes the old one only after that write
+  succeeded, and only if the value and the saved destination are still the ones
+  shown (`bind_unbound`). Not approved, or failed: kept and not sent. An
+  automatic retry connects without them and does not ask. `cayenchatd` holds the
+  connection and the embedded client's connect fails
+  (`Failure::StoredApproval`), both saying to approve in CayenChat.
+- **Cost.** A connection looks at each noted entry twice (once to connect, once
+  for entries to approve); the system backends answer the second from cache.
+- **Limitations.** Versions from before this change do not see bound entries
+  and report the password as not saved. The bound entry is one write, but
+  removing the old one is a second: stopped in between, the old entry stays
+  unused. Entries of removed profiles are deleted as before.
 - **SASL keys made or imported (#1881).** The settings window keeps the saved
   profile as it was when Generate or Import was pressed. If the saved profile
   no longer connects to the same place when the key is ready or a prompt is
@@ -4703,15 +4726,9 @@ otherwise be sent the old host's passwords.
   again afterwards. The connection is compared, not the window's copy of the
   profile: the session keeps its old server after the profile moved.
 - **Manual JOIN on an open connection (#1873).** Another client can move the
-  profile and save the new server's channel keys under the same names. The
-  desktop asks `channel_keys::still_names` before and after reading the keys,
-  and sends none unless both answers are yes; a file that is missing or
-  unreadable counts as changed. The JOIN itself is sent without a key. A change
-  made and undone within one read is not noticed, nor is a value the credential
-  backend cached earlier.
-- **Accepted limitation.** If some of the entries were deleted before another
-  one failed, the notes are not changed; the entries that are gone are
-  reported missing at the next connection, as after any outside change.
+  profile and save the new server's channel keys under the same names. They are
+  bound to that server, so `get_for` with the open connection's destination
+  sends none; the JOIN goes without a key.
 
 ## D091 — Background blur is one window-wide switch (#1018)
 

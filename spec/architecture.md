@@ -260,12 +260,12 @@ Startup, manual connects and retries use `connection::ReconnectRead` on
 the embedded client's fixed settings and a copy of the saved credentials
 (`connection::credential_snapshot`). `Client::open` takes the copy for
 the startup profiles only, on the calling thread. The store is keyed by
-profile ID alone and shares no transaction with the settings file, so a
-later read could send what another program saved for a new destination
-to the old one. Other profiles therefore never use saved credentials.
-Changes to either need a new client. A change while `open` is reading can
-still be mismatched, as in the daemon's startup; closing that needs
-credentials bound to their destination.
+profile ID alone and shares no transaction with the settings file, so what
+another program saves for a new destination is refused by the destination
+stored with it (D090). Other profiles never use saved credentials.
+Changes to either need a new client. Entries of an earlier version are not
+sent: connect fails with `Failure::StoredApproval`, and `cayenchatd` holds
+the connection, until CayenChat has asked the user.
 
 After `open`, `connect` and each batch, check `password_request(network)`
 for each network. Pass the original request to `answer_passwords` with
@@ -3625,7 +3625,12 @@ IDs: `connection/<profile-id>/server-password`,
 `connection/<profile-id>/filehost-basic` and
 `connection/<profile-id>/filehost-bearer` (manual FILEHOST credentials),
 `connection/<profile-id>/channel-key/<channel>` (D052) and
-`uploader/<provider-id>/<account>/credential`. Profile IDs are the existing
+`uploader/<provider-id>/<account>/credential`. The server password, SASL
+password and channel keys are sent as they are, so they are stored under
+`bound/<that name>` as one JSON entry with the value, host, TLS and
+certificate check, and read for a connection only with `get_for`, which
+refuses another host or weaker protection (D090). The plain name is an entry
+of an earlier version, used only after the user approves it. Profile IDs are the existing
 `ircnet`, `ircnet-ipv6` and legacy `custom-N` IDs remain unchanged. New custom
 profiles use `custom-<UUID v4>` so deleting and adding a profile before saving,
 or a failed credential cleanup, cannot make a new server inherit old passwords.
