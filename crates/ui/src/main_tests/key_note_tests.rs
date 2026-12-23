@@ -568,6 +568,32 @@ fn notes_of_an_old_server_are_not_written_onto_a_moved_one(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn pending_notes_are_written_under_the_write_lock(cx: &mut TestAppContext) {
+    let (opened, cx) = open_chat(settings("#a", None), &[], cx);
+    opened.chat.update(cx, registered);
+    cx.run_until_parked();
+    opened.chat.update(cx, |chat, _| {
+        let id = chat.saved.selected_profile().unwrap().id.clone();
+        let host = chat.saved.selected_profile().unwrap().host.clone();
+        chat.pending_notes.insert(id, host);
+
+        // While another program writes, the notes wait.
+        settings_file::lock_elsewhere(true);
+        settings_file::take_events();
+        chat.write_pending_notes();
+        assert!(settings_file::take_events().is_empty());
+        settings_file::lock_elsewhere(false);
+
+        chat.write_pending_notes();
+        assert_eq!(
+            settings_file::take_events(),
+            ["lock", "load", "save", "unlock"]
+        );
+        assert!(chat.pending_notes.is_empty());
+    });
+}
+
+#[gpui::test]
 fn notes_converge_on_the_first_scan_after_a_restart(cx: &mut TestAppContext) {
     // The notes of the last run never reached the file: it still has
     // no notes, and the key is saved.
