@@ -298,15 +298,13 @@ impl ChatWindow {
         let Some(config) = session.active_config.as_ref() else {
             return;
         };
-        let scan = self
-            .saved
-            .profile(&session.profile_id)
-            .map(|profile| KeyScan::new(session, profile, &config.channels, &config.channel_keys));
-        // What the connection was configured with is what the store held for
-        // the channels it was read for: correct the notes to it, and finish
-        // the first scan of a file without notes.
+        let scan = self.saved.profile(&session.profile_id).and_then(|profile| {
+            KeyScan::new(session, profile, &config.channels, &config.channel_keys)
+        });
+        // What the connection was configured with is what the store held:
+        // finish the first scan of a file without notes.
         if let Some(scan) = scan {
-            self.correct_key_notes(network, scan, cx);
+            self.finish_first_key_scan(network, scan, cx);
         }
     }
 
@@ -594,17 +592,17 @@ impl ChatWindow {
         let scan = self
             .saved
             .profile(&profile.id)
-            .map(|current| KeyScan::new(session, current, read, &stored.keys));
+            .and_then(|current| KeyScan::new(session, current, read, &stored.keys));
         if let Some(config) = session.active_config.as_mut() {
             update_keys_if_valid(config, stored);
         }
         if let Some(scan) = scan {
-            self.correct_key_notes(network, scan, cx);
+            self.finish_first_key_scan(network, scan, cx);
         }
     }
 
     /// Only an ambiguous read needs a trip back to the store worker.
-    fn correct_key_notes(&mut self, network: NetworkId, scan: KeyScan, cx: &mut Context<Self>) {
+    fn finish_first_key_scan(&mut self, network: NetworkId, scan: KeyScan, cx: &mut Context<Self>) {
         if !scan.needs_read() {
             self.finish_key_scan(network, scan);
             return;
