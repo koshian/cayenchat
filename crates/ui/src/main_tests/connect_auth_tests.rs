@@ -334,6 +334,50 @@ fn a_corrected_account_keeps_what_another_client_saved(cx: &mut TestAppContext) 
     }
 }
 
+// #1894: the file was moved away while the dialog was open.
+#[gpui::test]
+fn a_corrected_account_does_not_recreate_a_settings_file_that_is_gone(cx: &mut TestAppContext) {
+    // With the password box checked too: its refused save writes no file.
+    for remember in [false, true] {
+        let (chat, store, cx) = open_chat(cx);
+        let key = chat.read_with(cx, |chat, _| chat.saved.servers[0].sasl_password_key());
+        chat.update(cx, |chat, cx| chat.start_reconnect(NET, false, cx));
+        cx.run_until_parked();
+        // Accepts writes, but holds no file.
+        let file = crate::settings_file::TestFile::gone();
+        chat.update_in(cx, |chat, window, cx| {
+            chat.credential_prompts[0].sasl.as_mut().unwrap().remember = remember;
+            type_account(chat, "other", cx);
+            type_password(chat, true, "typed", cx);
+            chat.submit_credential_prompt(NET, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(crate::settings_file::load().unwrap(), None);
+        assert!(!store.contains(&key).unwrap());
+        chat.update(cx, |chat, cx| {
+            assert!(chat.credential_prompts.is_empty());
+            let session = &chat.sessions[&NET];
+            assert!(session.irc.is_some(), "the attempt went ahead");
+            let used = session.active_config.as_ref().unwrap();
+            assert_eq!(used.sasl.as_ref().unwrap().username, "other");
+            let told = chat.i18n.text(Key::SaslAccountNotSaved);
+            let log = chat.state.read(cx).server_messages(NET);
+            assert!(log.iter().any(|line| line.text == told), "told");
+            assert!(format!("{:?}", chat.notices.all()).contains(&told));
+            stop(chat);
+            // A later reconnect of this run still goes on.
+            chat.start_reconnect(NET, false, cx);
+        });
+        cx.run_until_parked();
+        chat.update(cx, |chat, _| {
+            let error = chat.i18n.text(Key::ReconnectSettingsChanged);
+            assert!(!format!("{:?}", chat.notices.all()).contains(&error));
+            stop(chat);
+        });
+        drop(file);
+    }
+}
+
 #[gpui::test]
 fn a_dialog_uses_the_nickname_saved_while_it_was_open(cx: &mut TestAppContext) {
     let (chat, _store, cx) = open_chat(cx);
