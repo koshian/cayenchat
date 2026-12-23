@@ -4664,6 +4664,13 @@ otherwise be sent the old host's passwords.
   refusal is reported like any failed save. A draft server's passwords are not
   checked: its ID is new.
   Not covered: deletions made in the settings window.
+- **Saves from a stale settings window (#1901).** The window writes the whole
+  file, so before a save it takes over, per server, the destination settings
+  the file holds (`ServerProfile::follow_destination`: those of
+  `same_destination`, and the manual FILEHOST mode, URL, authentication and
+  user name). One this window edited keeps its edit, so a changed host is
+  asked about against the file's; a cancelled change goes back to the saved
+  host, not the one the window opened with.
 - **Channel keys after a JOIN (#1878).** Saving a typed key, or forgetting a
   stale one, after our JOIN (`channel_keys::StoreChange::apply`) is done only
   while the file's profile still matches the connection that was joined
