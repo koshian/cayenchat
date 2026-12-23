@@ -16,6 +16,7 @@
   "credential_deleted_done": "The saved password was deleted.",
   "credential_enter": "Enter the password to save.",
   "credential_server_unsaved": "Save the server first, then save its password.",
+  "credential_destination_changed": "The server's connection settings were changed elsewhere or cannot be read. Reopen Settings and check where it connects.",
   "credential_save_failed": "Could not save the password: {error}",
   "credential_delete_failed": "Could not delete the saved password: {error}",
   "credential_prompt_title": "A password is needed to connect",
