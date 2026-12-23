@@ -807,15 +807,12 @@ impl ChannelSettingsView {
         {
             return;
         }
-        let Ok(Some(mut settings)) = settings_file::load() else {
-            return;
-        };
-        if settings.profile(&job.profile_id).is_none() {
-            return;
-        }
-        if merge_into_settings(&mut settings, &job, self.utf8_only, &self.i18n).is_ok() {
-            let _ = settings_file::save(&settings);
-        }
+        let _ = settings_file::update(|settings| {
+            if settings.profile(&job.profile_id).is_none() {
+                return Ok(());
+            }
+            merge_into_settings(settings, &job, self.utf8_only, &self.i18n)
+        });
     }
 
     /// Marks how the channel treats the wallpaper. Inheriting or none
@@ -1713,7 +1710,6 @@ impl ChatWindow {
         if !self.channel_settings_current(channel, mapping, target, cx) {
             return Err(self.i18n.text(Key::ChannelSettingsStale));
         }
-        let mut settings = self.channel_settings_source(profile_id)?;
         let utf8_only = self.channel_settings_context(profile_id, cx).1;
         let job = SaveJob {
             owner: window.window_handle().downcast::<ChatWindow>().unwrap(),
@@ -1725,8 +1721,11 @@ impl ChatWindow {
             choices,
             look,
         };
-        merge_into_settings(&mut settings, &job, utf8_only, &self.i18n)?;
-        self.commit_channel_settings(settings, window, cx)
+        let settings = self.edit_saved_profile(profile_id, |settings| {
+            merge_into_settings(settings, &job, utf8_only, &self.i18n)
+        })?;
+        self.follow_channel_edit(settings, window, cx);
+        Ok(())
     }
 
     /// Takes the entries naming conversation `id` out of the auto-join list of profile `profile_id`
@@ -1740,46 +1739,53 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let mut settings = self.channel_settings_source(profile_id)?;
-        let Some(profile) = settings.profile_mut(profile_id) else {
-            return Err(format!("unknown server profile: {profile_id}"));
-        };
         let conversation_ids = &self.conversation_ids;
         let state = self.state.read(cx);
-        if !remove_auto_join(profile, |name| {
-            conversation_ids.configured_match(state, network, name) == Some(id)
-        }) {
-            return Ok(());
+        let mut removed = false;
+        let settings = self.edit_saved_profile(profile_id, |settings| {
+            if let Some(profile) = settings.profile_mut(profile_id) {
+                removed = remove_auto_join(profile, |name| {
+                    conversation_ids.configured_match(state, network, name) == Some(id)
+                });
+            }
+            Ok(())
+        })?;
+        if removed {
+            self.follow_channel_edit(settings, window, cx);
         }
-        self.commit_channel_settings(settings, window, cx)
+        Ok(())
     }
 
-    /// The settings a channel edit starts from: the file, which other windows
-    /// and `/charset` may have changed, or the saved copy when the file does
-    /// not hold the profile. Refused while a settings transfer runs.
-    fn channel_settings_source(&self, profile_id: &str) -> Result<Settings, String> {
+    /// Saves a channel edit into the file as it is now, which other windows
+    /// and `/charset` may have changed. Refused while a settings transfer
+    /// runs, and when the file does not hold the profile.
+    fn edit_saved_profile(
+        &self,
+        profile_id: &str,
+        edit: impl FnOnce(&mut Settings) -> Result<(), String>,
+    ) -> Result<Settings, String> {
         if self.transfer_dialog_busy() {
             return Err(self.i18n.text(Key::ChannelSettingsBusy));
         }
-        Ok(match settings_file::load()? {
-            Some(settings) if settings.profile(profile_id).is_some() => settings,
-            _ => self.saved.clone(),
+        settings_file::update(|settings| {
+            if settings.profile(profile_id).is_none() {
+                return Err(self.i18n.text(Key::ServerNotInFile));
+            }
+            edit(settings)
         })
+        .map(|(settings, ())| settings)
     }
 
-    /// Saves a channel edit to the file and applies it as the settings
-    /// window's save does.
-    fn commit_channel_settings(
+    /// Applies a saved channel edit as the settings window's save does. An
+    /// open settings window takes the file's values over itself.
+    fn follow_channel_edit(
         &mut self,
         settings: Settings,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        settings_file::save(&settings)?;
+    ) {
         let previous = self.saved.clone();
         self.apply_settings_change(&previous, settings, true, window, cx);
-        // An open settings window takes the file's values over itself.
-        Ok(())
     }
 }
 
