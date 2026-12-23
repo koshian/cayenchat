@@ -814,10 +814,10 @@ fn a_saved_key_that_works_is_left_alone(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn an_unreadable_store_keeps_the_note_and_a_readable_empty_one_clears_it(cx: &mut TestAppContext) {
+fn an_unreadable_store_leaves_the_first_scan_pending_until_it_can_be_read(cx: &mut TestAppContext) {
     let (chat, _store, cx) = open_chat(None, cx);
     chat.update(cx, |chat, _| {
-        chat.saved.servers[0].keyed_channels = Some(vec!["#Secret".into()]);
+        chat.saved.servers[0].keyed_channels = None;
     });
     cx.update(|_, cx| {
         let broken = CredentialStore::with_backend(std::sync::Arc::new(
@@ -830,25 +830,25 @@ fn an_unreadable_store_keeps_the_note_and_a_readable_empty_one_clears_it(cx: &mu
     chat.update(cx, |chat, cx| event(chat, registered(), cx));
     cx.run_until_parked();
     chat.update(cx, |chat, _| {
-        assert!(chat.saved.servers[0].channel_key_noted("#Secret"));
+        assert!(chat.saved.servers[0].channel_key_scan_pending());
         assert!(chat.sessions[&NET].key_read_failed.contains("#secret"));
     });
     // The store works again, but the failed read is not repeated in this
-    // session: the note stays.
+    // session: the scan stays pending.
     cx.update(|_, cx| {
         crate::secrets::install_memory(cx);
     });
     chat.update(cx, |chat, cx| chat.start_key_tracking(NET, cx));
     cx.run_until_parked();
     chat.update(cx, |chat, _| {
-        assert!(chat.saved.servers[0].channel_key_noted("#Secret"));
-        // A new session reads again and finds no key: the note goes.
+        assert!(chat.saved.servers[0].channel_key_scan_pending());
+        // A new session reads again and finds no key: the scan is done.
         chat.sessions.get_mut(&NET).unwrap().key_read_failed.clear();
     });
     chat.update(cx, |chat, cx| chat.start_key_tracking(NET, cx));
     cx.run_until_parked();
     chat.update(cx, |chat, _| {
-        assert!(!chat.saved.servers[0].channel_key_noted("#Secret"));
+        assert_eq!(chat.saved.servers[0].keyed_channels, Some(Vec::new()));
     });
 }
 

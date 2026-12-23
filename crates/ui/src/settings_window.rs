@@ -4779,6 +4779,26 @@ impl SettingsWindow {
                     })
                     .child(settings),
             )
+            // Outside the scrolling page too, so why a change was refused is
+            // seen wherever it was made (#1904). Below the page: a line that
+            // appears does not move the rows under the pointer.
+            .when_some(self.status_message(), |d, message| {
+                d.child(
+                    div()
+                        .id("settings-status")
+                        .debug_selector(|| "settings-status".into())
+                        .flex_shrink_0()
+                        .w_full()
+                        .max_h(px(96.))
+                        .overflow_y_scroll()
+                        .px_4()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .text_color(theme.warning)
+                        .child(message),
+                )
+            })
             .children(auto_join)
             .on_action(cx.listener(Self::open_settings_action))
             .when(
@@ -6449,6 +6469,14 @@ mod host_change_tests {
         );
         assert!(store.contains(&SecretKey::server_password(&id)).unwrap());
         assert!(store.contains(&SecretKey::channel_key(&id, "#a")).unwrap());
+        // The reason is in view without scrolling to the end of the page
+        // (#1904).
+        let bounds = cx.debug_bounds("settings-status").expect("status is drawn");
+        let viewport = cx.update(|window, _| window.viewport_size());
+        assert!(
+            bounds.bottom() <= viewport.height,
+            "{bounds:?} {viewport:?}"
+        );
 
         // Confirming deletes them, keeps the SASL key and notes it all.
         edit_host(&form, cx, "irc.new.example");
