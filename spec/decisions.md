@@ -4653,6 +4653,13 @@ otherwise be sent the old host's passwords.
   `connect_auth::matches_profile` compares the host exactly, so a reconnect
   or dialog after the change neither reuses the passwords held in memory nor
   reads the store for the changed profile; it asks to connect again.
+- **Typed secrets across a settings reload (#1910).** The settings window
+  rebuilds its form from a file another client changed. Secrets typed and not
+  yet stored (the shown server's fields and the hidden servers' `drafts`) are
+  carried over for each server the new file still sends to the same place
+  (`ServerProfile::same_destination`, `same_filehost_destination` for the
+  FILEHOST ones, the tests a write makes below), compared with what the window
+  had before it took anything over from the file. The rest is dropped.
 - **Writes by a stale client (#1874).** Another client sharing the settings
   file and the store may have moved the profile since a window took its copy.
   Every password or SASL key typed for a registered server (the settings

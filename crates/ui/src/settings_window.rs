@@ -1278,6 +1278,62 @@ impl SettingsForm {
             field.set_placeholder(&placeholder, cx);
         });
     }
+
+    /// Takes over the unsaved secrets of `old`, the form this one replaces at
+    /// a reload, for each server that `now` still sends them to the same
+    /// place as `was` (#1910). The rest is dropped with `old`: it was typed
+    /// for another destination.
+    fn keep_typed_secrets(
+        &mut self,
+        mut old: Self,
+        was: &[ServerProfile],
+        now: &Settings,
+        i18n: &Localizer,
+        cx: &mut App,
+    ) {
+        let profiles = |id: &str| was.iter().find(|p| p.id == id).zip(now.profile(id));
+        old.drafts
+            .retain(|id, _| profiles(id).is_some_and(|(was, now)| now.same_destination(was)));
+        self.drafts = std::mem::take(&mut old.drafts);
+        let id = &self.values.selected_server;
+        let Some((was, now)) = profiles(id).filter(|_| *id == old.values.selected_server) else {
+            return;
+        };
+        for which in [
+            Credential::Server,
+            Credential::Sasl,
+            Credential::FileHostBasic,
+            Credential::FileHostBearer,
+        ] {
+            let same = match which {
+                Credential::Server | Credential::Sasl => now.same_destination(was),
+                Credential::FileHostBasic | Credential::FileHostBearer => {
+                    now.same_filehost_destination(was)
+                }
+            };
+            if !same {
+                continue;
+            }
+            let (saved, _) = self.credential_state(which);
+            let (_, changing) = old.credential_state(which);
+            let field = old.credential_field(which).clone();
+            *self.changing_mut(which) = saved && changing;
+            self.set_remember(which, !saved && old.remember(which));
+            let placeholder = i18n.text(which.placeholder(saved));
+            field.update(cx, |field, cx| field.set_placeholder(&placeholder, cx));
+            // The input itself, so its cursor and the focus stay too.
+            *self.credential_field_mut(which) = field;
+        }
+    }
+
+    fn credential_field_mut(&mut self, which: Credential) -> &mut Entity<TextInput> {
+        match which {
+            Credential::Server => &mut self.server_password,
+            Credential::Sasl => &mut self.sasl_password,
+            Credential::FileHostBasic => &mut self.filehost_basic,
+            Credential::FileHostBearer => &mut self.filehost_bearer,
+        }
+    }
 }
 
 /// Whether the profile is noted as having saved server and SASL passwords.
@@ -1969,6 +2025,9 @@ impl SettingsWindow {
     }
 
     fn reload_changed_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Where the typed secrets were meant to go, before anything of the
+        // file is taken over.
+        let was = self.saved.servers.clone();
         self.follow_saved_server_order(cx);
         if self.autosave.is_some() || self.autosave_error.is_some() || self.servers_unsaved(cx) {
             return;
@@ -1990,7 +2049,10 @@ impl SettingsWindow {
             self.i18n = Localizer::new(loaded.language);
             window.os_set_title(&self.i18n.text(Key::SettingsTitle));
         }
-        self.settings = SettingsForm::new(loaded.clone(), &self.i18n, cx);
+        let form = SettingsForm::new(loaded.clone(), &self.i18n, cx);
+        let old = std::mem::replace(&mut self.settings, form);
+        self.settings
+            .keep_typed_secrets(old, &was, &loaded, &self.i18n, cx);
         self._field_subscriptions = Self::observe_fields(&self.settings, window, cx);
         let servers_changed = previous.servers != loaded.servers
             || previous.selected_server != loaded.selected_server;
@@ -6553,5 +6615,163 @@ mod host_change_tests {
         edit_host(&form, cx, "irc.new.example");
         assert!(!cx.has_pending_prompt());
         assert_eq!(saved_host(&form, cx), "irc.new.example");
+    }
+}
+
+#[cfg(test)]
+mod reload_secret_tests {
+    use super::{Credential, Draft, Settings, SettingsWindow};
+    use gpui::{Focusable as _, TestAppContext};
+
+    const ALL: [Credential; 4] = [
+        Credential::Server,
+        Credential::Sasl,
+        Credential::FileHostBasic,
+        Credential::FileHostBearer,
+    ];
+
+    /// Types into every password field of the shown server, then has another
+    /// client write `change` and reloads.
+    fn typed_across_a_reload(
+        cx: &mut TestAppContext,
+        change: impl FnOnce(&mut Settings, &str),
+        check: impl FnOnce(&SettingsWindow, &str, &str, &gpui::App),
+    ) {
+        let mut settings = crate::settings_with_channels("#a");
+        let other = settings.add_server("irc.third.example").id.clone();
+        let id = settings.servers[0].id.clone();
+        settings.selected_server.clone_from(&id);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings.clone());
+        form.update(cx, |form, cx| {
+            for which in ALL {
+                form.settings
+                    .credential_field(which)
+                    .update(cx, |field, cx| field.set_text("typed", cx));
+            }
+            form.settings.set_remember(Credential::Server, true);
+            let draft = Draft {
+                server: "hidden".into(),
+                ..Default::default()
+            };
+            form.settings.drafts.insert(other.clone(), draft);
+        });
+        // The pause of a pending autosave is over, so that the reload runs.
+        cx.executor().advance_clock(super::AUTOSAVE_DELAY * 2);
+        cx.run_until_parked();
+
+        change(&mut settings, &id);
+        crate::settings_file::save(&settings).unwrap();
+        cx.update(|window, cx| {
+            form.update(cx, |form, cx| form.reload_changed_settings(window, cx))
+        });
+        cx.run_until_parked();
+
+        form.read_with(cx, |form, cx| check(form, &id, &other, cx));
+    }
+
+    fn typed(form: &SettingsWindow, which: Credential, cx: &gpui::App) -> String {
+        form.settings
+            .credential_field(which)
+            .read(cx)
+            .text()
+            .to_owned()
+    }
+
+    #[gpui::test]
+    fn typed_passwords_survive_a_reload_that_moves_nothing(cx: &mut TestAppContext) {
+        typed_across_a_reload(
+            cx,
+            |settings, id| settings.profile_mut(id).unwrap().display_name = "Renamed".into(),
+            |form, _, other, cx| {
+                assert_eq!(form.settings.display_name.read(cx).text(), "Renamed");
+                for which in ALL {
+                    assert_eq!(typed(form, which, cx), "typed");
+                }
+                assert!(form.settings.remember(Credential::Server));
+                assert!(!form.settings.remember(Credential::Sasl));
+                assert_eq!(form.settings.drafts[other].server, "hidden");
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn a_password_being_changed_survives_a_reload(cx: &mut TestAppContext) {
+        let mut settings = crate::settings_with_channels("#a");
+        let profile = settings.selected_profile_mut().unwrap();
+        profile.set_server_password_saved(true);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings.clone());
+        cx.update(|window, cx| {
+            form.update(cx, |form, cx| {
+                form.change_credential(Credential::Server, window, cx);
+                form.settings
+                    .credential_field(Credential::Server)
+                    .update(cx, |field, cx| field.set_text("new", cx));
+            });
+        });
+        cx.executor().advance_clock(super::AUTOSAVE_DELAY * 2);
+        cx.run_until_parked();
+
+        settings.selected_profile_mut().unwrap().display_name = "Renamed".into();
+        crate::settings_file::save(&settings).unwrap();
+        cx.update(|window, cx| {
+            form.update(cx, |form, cx| {
+                form.reload_changed_settings(window, cx);
+                let field = form.settings.credential_field(Credential::Server);
+                assert!(field.focus_handle(cx).is_focused(window));
+                assert_eq!(field.read(cx).text(), "new");
+                let state = form.settings.credential_state(Credential::Server);
+                assert_eq!(state, (true, true));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn typed_passwords_are_dropped_when_their_server_moves(cx: &mut TestAppContext) {
+        typed_across_a_reload(
+            cx,
+            |settings, id| settings.profile_mut(id).unwrap().port = 7000,
+            |form, _, other, cx| {
+                for which in ALL {
+                    assert_eq!(typed(form, which, cx), "");
+                }
+                assert!(!form.settings.remember(Credential::Server));
+                // Another server's input does not go anywhere new.
+                assert_eq!(form.settings.drafts[other].server, "hidden");
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn a_moved_filehost_drops_only_its_own_credentials(cx: &mut TestAppContext) {
+        typed_across_a_reload(
+            cx,
+            |settings, id| {
+                let profile = settings.profile_mut(id).unwrap();
+                profile.filehost.url = "https://files.example/".into();
+            },
+            |form, _, _, cx| {
+                assert_eq!(typed(form, Credential::Server, cx), "typed");
+                assert_eq!(typed(form, Credential::Sasl, cx), "typed");
+                assert_eq!(typed(form, Credential::FileHostBasic, cx), "");
+                assert_eq!(typed(form, Credential::FileHostBearer, cx), "");
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn a_hidden_server_password_is_dropped_when_its_server_moves(cx: &mut TestAppContext) {
+        typed_across_a_reload(
+            cx,
+            |settings, _| {
+                let other = settings.servers[1].id.clone();
+                settings.profile_mut(&other).unwrap().host = "irc.new.example".into();
+            },
+            |form, _, other, cx| {
+                assert!(!form.settings.drafts.contains_key(other));
+                assert_eq!(typed(form, Credential::Server, cx), "typed");
+            },
+        );
     }
 }
