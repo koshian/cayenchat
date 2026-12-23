@@ -240,17 +240,26 @@ headless dependency to omit the daemon, WebUI server and HTTP listener.
 The default `daemon` feature keeps the usual `cayenchatd` build.
 
 For a GUI, keep the Tokio runtime running independently of the GUI loop and
-enter it for client calls. Call `Client::drain` on the GUI thread once at
-startup and whenever its `Waker` posts a window event. The inbox registers
-the waker when empty. At the 16-message limit the client schedules another
+enter it for client calls. For example, enable Tokio's `rt-multi-thread`
+feature in the GUI crate, build a runtime with
+`Builder::new_multi_thread().enable_all().build()` and keep the guard from
+`runtime.enter()` on the GUI thread. Entering a current-thread runtime
+alone does not drive its tasks while the GUI loop runs.
+
+Call `Client::drain` on the GUI thread once at startup and whenever its
+`Waker` posts a window event. The waker can run on any thread. Schedule
+a later drain (e.g. with GLib's `g_idle_add`). Never call the client
+directly from the waker. The inbox registers the waker when empty.
+At the 16-message limit the client schedules another
 turn so a burst cannot strand work or starve input. A terminal can instead
 use `poll` to wait for a bounded batch. `Client::chat()` borrows the host's
 `ChatState` until the next mutable call. It exposes retained details for
 all conversations without a local subscription. The C example exposes
 only the latest 100 lines of the selection, including during live updates.
 Its string buffer is valid until the next call on that handle or close.
-Unread and attention
-flags come from the view. The desktop and interactive host provide the
+Unread and attention flags come from the view. A successful `Client::select`
+updates the selection and clears both flags for that conversation before
+returning. The desktop and interactive host provide the
 same notification rules to `runtime::events::MessageContext`. The daemon
 opts out. The C ABI is a Cargo example, so the daemon needs no Ruby.
 
@@ -269,13 +278,14 @@ sent: connect fails with `Failure::StoredApproval`, and `cayenchatd` holds
 the connection, until CayenChat has asked the user.
 
 After `open`, `connect` and each batch, check `password_request(network)`
-for each network. Pass the original request to `answer_passwords` with
-only the missing fields, or disconnect to cancel. Requests stay pending
+for each network. Pass the original request to `answer_passwords`, supplying
+only the passwords indicated by `request.missing.server` and
+`request.missing.sasl`, or disconnect to cancel. Requests stay pending
 independently of the latest status error (`take_problem`, or
 `take_failure` for the terminal). An answer goes to one connection attempt
-and is never saved. A SASL private key cannot be asked for, so only a
-startup profile can use one. The daemon retains its startup
-configuration. See the
+and is never saved. A retry can therefore prompt again. A SASL private
+key cannot be asked for, so only a startup profile can use one. The
+daemon retains its startup configuration. See the
 [event-driven example test](../crates/headless/tests/interactive.rs).
 
 For a rejected registration nickname, get `nickname_request(network)`
