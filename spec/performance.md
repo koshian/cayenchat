@@ -53,7 +53,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | WHOIS collection capped (32 pending nicknames, 512 items each, 256 KiB total channel-entry bytes and 256 KiB total extra-line bytes); rosters cached only for joined channels | `irc-core` `MAX_PENDING_WHOIS`, `MAX_WHOIS_ITEMS`, `MAX_WHOIS_CHANNEL_BYTES`, `MAX_WHOIS_EXTRA_BYTES` | Same. |
 | Virtualized panes: both logs, member list and channel tree use GPUI `list`/`uniform_list` with 400 px overdraw | `ui-common::log_list` | Only rows near the viewport are laid out. |
 | `LogList::sync` splices only rows whose sequences appeared or disappeared | `ui-common::log_list` | Measured row heights and scroll position survive appends, trims and channel switches. |
-| The four panes are separate views drawn with `AnyView::cached`; the member list and combined log observe app state and the window routes channel log and tree updates | `ui` `ChatWindow::notify_changed_panes`, `log_view`, `member_list`, `tree_view` | A keystroke redraws only the window shell and the draft; a GPUI test (`typing_reuses_panes_and_new_messages_redraw_them`) asserts it. The logs own their selection, hover, emphasis and scroll state, and a change of it redraws that log alone. The member list compares its view's roster inputs once per state notification, so line-only changes leave it cached. |
+| The four cached panes observe app state. The channel log checks only three presentation options on window notifications. | `ui` `log_view`, `member_list`, `tree_view` | A keystroke redraws only the window shell and the draft (`typing_reuses_panes_and_new_messages_redraw_them`). The logs own their selection, hover, emphasis and scroll state. A change redraws that log alone. The member list compares its view's roster inputs once per state notification, so line-only changes leave it cached. |
 | Message times stored as minutes (`TimeOfDay`); a retained `Message` is 64 bytes plus its sender and text | `model` | Smaller logs, one fewer allocation per line. |
 | Member changes are sent as deltas (the whole list only at the end of NAMES); a QUIT or NICK touches only the channels that listed the user; a delta is placed by binary search in the sorted list; roster sort keys computed once per member; IRC channel lookup uses the exact JOIN spelling or a folded-name index (an ambiguous fold resolves to nothing) | `irc-core` `MemberTable` and `PresenceIndex`, `sorted_members` | Large channels and late CASEMAPPING changes. |
 | Linux: bounded per-word shaping cache (swept every 128 lines, entries unused for four sweeps dropped). **Not applied since GPUI 0.3.12 (D094):** the cache key lacks the text direction | `vendor/gpui` (0.2.2 reference), see `PATCHES.md` | A channel switch does not reshape every newly visible line from scratch (issue #5). |
@@ -159,6 +159,39 @@ scenarios. `--load-only` runs just S2–S4b (about three minutes per run) for a
 session in which someone keeps the window visible. Record the machine, OS,
 compiler, commit and whether the build was clean (`run_baseline.py` stores
 these; `git_dirty` also counts uncommitted script changes).
+
+## Channel log inputs (#1854, 2026-12-23)
+
+Compared 388086cd with the log changes on that base. Linux x86_64, rustc
+1.99.1, shared host, CPU 6. Ran the release tests `perf_baseline` and
+`perf_baseline_avatars` in 20 alternating pairs each, reversing the order
+of modes after 10 pairs. Times are medians of run medians (p95) in µs.
+Changes use the median of within-pair ratios. The last column counts
+pairs with a higher median after the change.
+
+| Avatars | Operation | Before | After | Change | First / second 10 | Slower / 20 |
+|---|---|---:|---:|---:|---:|---:|
+| Off | typing | 298 (359) | 278 (369) | -0.4% | -0.1% / -0.9% | 9 |
+| Off | channel_switch | 2359 (3283) | 2326 (3161) | -2.5% | -2.8% / 0.8% | 9 |
+| Off | scroll_20_rows | 1733 (2243) | 1668 (2319) | -3.2% | -7.7% / 1.2% | 7 |
+| Off | event_batch_256 | 2280 (3178) | 2136 (2759) | -13.2% | -5.9% / -19.9% | 7 |
+| Off | roster_burst_32 | 1967 (2422) | 2100 (2405) | -2.0% | -4.6% / -0.9% | 8 |
+| On | typing | 307 (369) | 369 (498) | 18.6% | 16.3% / 27.9% | 15 |
+| On | channel_switch | 2682 (3536) | 3215 (4437) | 21.5% | 8.1% / 25.9% | 15 |
+| On | scroll_20_rows | 2349 (2955) | 2094 (2981) | -3.5% | -3.6% / 6.3% | 9 |
+| On | event_batch_256 | 2443 (3271) | 2408 (3114) | 1.6% | -1.2% / 7.8% | 11 |
+| On | roster_burst_32 | 2318 (2644) | 1991 (2627) | -1.0% | -1.0% / -6.0% | 9 |
+
+With avatars, both typing and switching were slower in 15/20 pairs.
+Ten more pairs without CPU pinning gave +4.7% and +8.1% respectively
+(6/10 slower for each). To compare under concurrent load, started both
+binaries together on CPU 6 for another 12 avatar pairs with separate
+home directories, alternating which started first. Median paired changes
+were −1.5% for typing, −0.1% for switching and −0.2% for 256 events.
+Sharing a CPU also changes scheduling and inflates tail latencies.
+The sequential slowdown remains unexplained. Recheck on an idle machine
+before attributing a timing change to this patch. In all 124 runs the
+cached panes preserved their render counts during repeated typing.
 
 ## Ordered IRC delivery (#1854, 2026-12-22)
 
