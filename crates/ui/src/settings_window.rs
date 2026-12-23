@@ -14,7 +14,7 @@ use crate::{
 use cayenchat_app::attachments::AttachmentFlow;
 use cayenchat_irc_core::{ConnectionConfig, KeyError};
 use cayenchat_model::display;
-use cayenchat_runtime::connection::{delete_secret_for, set_secret_for};
+use cayenchat_runtime::connection::{delete_secret_for, same_secret_destination, set_secret_for};
 use cayenchat_storage::{
     Appearance, AutoJoinEntry, CredentialBackendKind, DarkColors, FileHostAuth, FileHostMode,
     FontSet, Language, NickCollision, SaslMechanism, Secret, SecretKey, ServerProfile, Settings,
@@ -1522,7 +1522,7 @@ struct TabWrap {
 }
 
 /// Pause after the last edit before settings are written.
-const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
+pub(crate) const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
 
 pub(crate) fn settings_field(label: &str, input: Entity<TextInput>) -> Div {
     div()
@@ -2470,6 +2470,9 @@ impl SettingsWindow {
     /// whatever is only typed into the server fields, and stores no
     /// passwords; `Explicit` writes the servers as shown.
     fn save_settings(&mut self, mode: SaveMode, cx: &mut Context<Self>) -> Result<(), String> {
+        // From what is taken over from the file to the write of the whole
+        // form, no other program writes the file (#1907).
+        let writing = settings_file::writing()?;
         self.follow_saved_server_order(cx);
         let explicit = mode == SaveMode::Explicit;
         let mut settings = self.settings.snapshot_with(cx, explicit)?;
@@ -2527,6 +2530,8 @@ impl SettingsWindow {
                 return Err(error);
             }
         };
+        // Written: what follows does not depend on the file read above.
+        drop(writing);
         if explicit {
             self.saved = saved.clone();
         }
@@ -3119,6 +3124,34 @@ impl SettingsWindow {
         Ok(())
     }
 
+    /// Refuses to store `key` of the server `id` while the form shows it
+    /// connecting somewhere not saved yet (a save that failed, or text not
+    /// taken over): the secret is meant for what is shown, and would be
+    /// stored for the saved destination (#1907). The save is asked for again.
+    fn refuse_unsaved_destination(
+        &mut self,
+        id: &str,
+        key: &SecretKey,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut shown = self.settings.values.clone();
+        let read =
+            shown.selected_server != id || self.settings.read_server_text(&mut shown, cx).is_ok();
+        let saved = self.saved.profile(id);
+        if read
+            && shown
+                .profile(id)
+                .zip(saved)
+                .is_none_or(|(shown, saved)| same_secret_destination(shown, saved, key))
+        {
+            return false;
+        }
+        self.feedback = Some(self.i18n.text(Key::CredentialDestinationUnsaved));
+        self.schedule_autosave(cx);
+        cx.notify();
+        true
+    }
+
     /// Writes the password. A failure is reported and leaves a saved
     /// password as it was.
     fn store_credential(
@@ -3130,6 +3163,9 @@ impl SettingsWindow {
     ) {
         let profile = typed_for.id.clone();
         let key = which.key(&profile);
+        if self.refuse_unsaved_destination(&profile, &key, cx) {
+            return;
+        }
         let writing = secrets::run(cx, move |store| {
             set_secret_for(store, &typed_for, &key, &secret, settings_file::load)
         });
@@ -3445,6 +3481,9 @@ impl SettingsWindow {
         }
         let profile = typed_for.id.clone();
         let key = SecretKey::sasl_key(&profile);
+        if self.refuse_unsaved_destination(&profile, &key, cx) {
+            return;
+        }
         let secret_text = Secret::new(secret.as_str());
         let writing = secrets::run(cx, move |store| {
             set_secret_for(store, &typed_for, &key, &secret_text, settings_file::load)
@@ -6350,6 +6389,46 @@ mod host_change_tests {
         form.read_with(cx, |form, _| {
             form.saved.selected_profile().unwrap().host.clone()
         })
+    }
+
+    #[gpui::test]
+    fn a_save_keeps_the_file_locked_from_its_read_to_its_write(cx: &mut TestAppContext) {
+        let (settings, id) = saved_secrets(cx);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings);
+        let rename = |cx: &mut gpui::VisualTestContext, name: &str| {
+            form.update(cx, |form, cx| {
+                form.settings
+                    .display_name
+                    .update(cx, |field, cx| field.set_text(name, cx));
+                form.autosave_now(None, cx);
+            });
+            cx.run_until_parked();
+        };
+        let saved_name = || {
+            let file = crate::settings_file::load().unwrap().unwrap();
+            file.profile(&id).unwrap().display_name.clone()
+        };
+
+        crate::settings_file::take_events();
+        rename(cx, "Renamed");
+        let events = crate::settings_file::take_events();
+        let write = events.iter().position(|event| *event == "save").unwrap();
+        let locked = &events[..write];
+        // Nothing was read before the lock, and it was not given back between.
+        assert_eq!(locked.first(), Some(&"lock"), "{events:?}");
+        assert!(locked.contains(&"load"), "{events:?}");
+        assert!(!locked.contains(&"unlock"), "{events:?}");
+        assert!(events[write..].contains(&"unlock"), "{events:?}");
+
+        // While another program writes, nothing is written over it.
+        crate::settings_file::lock_elsewhere(true);
+        rename(cx, "Again");
+        assert_eq!(saved_name(), "Renamed");
+        form.read_with(cx, |form, _| assert!(form.autosave_error.is_some()));
+        crate::settings_file::lock_elsewhere(false);
+        rename(cx, "Once more");
+        assert_eq!(saved_name(), "Once more");
     }
 
     #[gpui::test]

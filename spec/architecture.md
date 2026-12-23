@@ -3714,6 +3714,18 @@ was added to the list, and the note is corrected from what the store returned
 `early_keyed_channels`; finishing the scan moves every such note it did not
 look up into `keyed_channels` (#1864).
 
+**Settings write lock (#1907).** Every write of the settings file holds
+`settings.lock` beside it (`storage::lock_writes`, through
+`settings_file::writing`), across programs as well as threads. A settings
+window save holds it from the values it takes over from the file to the write
+of the whole form, so another client's save lands before that read or after
+that write, never between them. It is waited for at most two seconds, since
+the window saves on the UI thread; a save that cannot take it fails like any
+other write. It is held only across small file operations, never across a
+store copy, a prompt or an await. Not covered: the other read-then-save paths
+(chat window, dialogs, notes) lock only their write, and a hand edit or an
+older version takes no lock.
+
 **Concurrent writers of the credential notes (CRED-3, CRED-4).** The backend
 choice is changed only by `settings_file::set_credential_backend`, a short
 read-modify-write that sets that one field and, on the store thread, flushes
