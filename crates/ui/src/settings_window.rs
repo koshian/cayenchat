@@ -2222,10 +2222,7 @@ impl SettingsWindow {
                     forget(profile);
                 }
                 let _ = self.owner.update(cx, |owner, _, _| {
-                    owner.update_profile_note(&change.shown.id, |profile| {
-                        forget(profile);
-                        true
-                    });
+                    owner.forget_host_bound_notes(&change.shown.id);
                 });
             }
             // Written at once: a restart must not find notes of passwords
