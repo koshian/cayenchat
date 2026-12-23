@@ -380,6 +380,15 @@ impl TestFile {
         let _ = save(settings);
         Self
     }
+
+    /// No file there, but a save would make one.
+    pub(crate) fn gone() -> Self {
+        with_state(|state| {
+            state.enabled = true;
+            state.file = None;
+        });
+        Self
+    }
 }
 
 #[cfg(test)]
@@ -1383,6 +1392,35 @@ mod tests {
             assert!(form.feedback.as_ref().unwrap().contains(&refused));
         });
         // Nothing of the old server is written back either.
+        assert_eq!(super::load().unwrap().unwrap(), theirs);
+        drop(file);
+    }
+
+    #[gpui::test]
+    fn a_stale_window_does_not_delete_the_password_of_a_moved_server(cx: &mut TestAppContext) {
+        let mut settings = connectable("#a");
+        let profile = settings.selected_profile_mut().unwrap();
+        profile.set_server_password_saved(true);
+        let (id, key) = (profile.id.clone(), profile.server_password_key());
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let store = cx.update(|_, cx| secrets::store(cx));
+
+        let mut theirs = settings.clone();
+        theirs.profile_mut(&id).unwrap().host = "b.example".into();
+        super::save(&theirs).unwrap();
+        store.set(&key, &Secret::new("for-b")).unwrap();
+
+        form.update(cx, |form, cx| {
+            form.delete_credential(Credential::Server, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "for-b");
+        form.update(cx, |form, _| {
+            let refused = form.i18n.text(Key::CredentialDestinationChanged);
+            assert!(form.feedback.as_ref().unwrap().contains(&refused));
+        });
+        // B's saved note stays.
         assert_eq!(super::load().unwrap().unwrap(), theirs);
         drop(file);
     }

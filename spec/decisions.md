@@ -1984,6 +1984,10 @@ D021 that stored typed passwords with Save of the server.
   changed, in the file as read at that moment, so another client's saves are
   kept (#1880). The file is left alone if the account there, or where the
   connection being made sends it, differs from this window's copy.
+  A file that is gone (moved away while the dialog was open) is not made
+  again from this window's copy (#1894): the corrected account is used by
+  this run's connections, and the user is told it was not saved. The notes
+  of saved secrets do not make the file again either.
 
 ## D070 — Showing settings never reads the credential store; the upload token has a note (#642)
 
@@ -4690,7 +4694,12 @@ otherwise be sent the old host's passwords.
   over): while the shown server connects somewhere other than what is saved,
   the window stores no password or SASL key for it and asks for the save again
   (`runtime::connection::same_secret_destination`, the same comparison).
-  Not covered: deletions made in the settings window.
+- **Deletes by a stale client (#1879).** The settings window's Delete buttons
+  (passwords, manual FILEHOST credentials, SASL key) go through
+  `connection::delete_secret_for`: the same destination check against the
+  window's saved copy, under the same lock (`CredentialStore::delete_if`). A
+  refusal keeps the entry and the saved note. A destination only shown, not yet
+  saved, does not refuse a delete: the entry belongs to the saved one.
 - **Saved notes after a delete (#1889).** When the settings window hears that
   a password or SASL key was deleted and the file's profile no longer sends it
   where it did when Delete was asked for
