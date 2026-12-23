@@ -22,7 +22,7 @@ use gpui::{prelude::*, *};
 
 use crate::{ChatWindow, button_order, dialog, input::TextInput, secrets, settings_theme, theme};
 
-use cayenchat_runtime::channel_keys::{KeyScan, StoreChange};
+use cayenchat_runtime::channel_keys::{KeyScan, StoreChange, still_names};
 
 // The `generation` captured by the structs below is the connection an
 // asynchronous key operation started on. A profile can reconnect to a
@@ -141,6 +141,31 @@ pub(crate) fn join_keys(
         .collect()
 }
 
+/// [`join_keys`] for a connection that is already open: no saved key unless
+/// the settings file still names `connected`'s destination for `profile`.
+/// Another client may have moved the profile and saved the new server's keys
+/// under the same name (D090), so the file is read before and after the
+/// store, and the store is left alone when it already differs.
+fn join_keys_for_connection(
+    store: &CredentialStore,
+    profile: &str,
+    connected: Option<&ConnectionConfig>,
+    channels: Vec<(String, bool)>,
+) -> Vec<(String, Option<Secret>)> {
+    let still_there =
+        || connected.is_some_and(|config| still_names(crate::settings_file::load, profile, config));
+    let read = channels.iter().any(|(_, noted)| *noted) && still_there();
+    let channels = channels
+        .into_iter()
+        .map(|(channel, noted)| (channel, noted && read))
+        .collect();
+    let mut keyed = join_keys(store, profile, channels);
+    if read && !still_there() {
+        keyed.iter_mut().for_each(|(_, key)| *key = None);
+    }
+    keyed
+}
+
 impl ChatWindow {
     /// Sends `JOIN` for each channel with its saved key, if there is one.
     /// The keys are read off the UI thread; the JOINs go out when they are in.
@@ -197,10 +222,14 @@ impl ChatWindow {
     /// Starts the saved-key read for a manual JOIN.
     fn spawn_join_read(&mut self, network: NetworkId, request: JoinRead, cx: &mut Context<Self>) {
         let request_id = request.request_id;
+        let connected = self
+            .sessions
+            .get(&network)
+            .and_then(|session| session.active_config.clone());
         let reading = secrets::run(cx, {
             let profile = request.profile.clone();
             let channels = request.channels.clone();
-            move |store| join_keys(store, &profile, channels)
+            move |store| join_keys_for_connection(store, &profile, connected.as_ref(), channels)
         });
         cx.spawn(async move |this, cx| {
             let Some(keyed) = reading.await else {
