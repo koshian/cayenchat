@@ -275,11 +275,7 @@ impl ChatWindow {
         // The credential is read now, so one removed while the dialog was
         // open is not sent; the destination is checked again once it is read.
         let reading = if self.filehost_upload_is_current(&filehost) {
-            Some(image_upload::filehost_credential(
-                &filehost.plan,
-                &self.i18n,
-                cx,
-            ))
+            Some(image_upload::filehost_credential(&filehost, &self.i18n, cx))
         } else {
             None
         };

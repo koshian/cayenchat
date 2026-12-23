@@ -197,10 +197,12 @@ pub fn connect(
     config: ConnectionConfig,
     configure: impl FnOnce(&Connection),
 ) -> Result<Pump, String> {
+    let connected_to = destination(&config);
     let mut connection = Connection::connect(config)?;
     configure(&connection);
     let events = connection.take_events().ok_or("No IRC event receiver")?;
     session.irc = Some(connection);
+    session.connected_to = Some(connected_to);
     Ok(Pump {
         events,
         generation: session.lifecycle.generation(),

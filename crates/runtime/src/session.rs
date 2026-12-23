@@ -17,7 +17,7 @@ use cayenchat_irc_core::{
 };
 use cayenchat_model::NetworkId;
 use cayenchat_model::names::NameRule;
-use cayenchat_storage::Secret;
+use cayenchat_storage::{Destination, Secret};
 
 /// A connection stage log line with the elapsed time since it started.
 pub fn stage_line(elapsed: Option<std::time::Duration>, text: &str) -> String {
@@ -233,6 +233,9 @@ pub struct Session {
     pub own_avatar: OwnAvatar,
     pub metadata_requested: bool,
     pub filehost: Option<String>,
+    /// Where the connection that `irc` holds, or last held, was made to. The
+    /// settings may have moved the server since (D090).
+    pub connected_to: Option<Destination>,
     pub peer_avatars: PeerAvatarConnection,
 }
 
@@ -293,6 +296,7 @@ impl Session {
         Self {
             profile_id,
             irc: None,
+            connected_to: None,
             active_config: None,
             server_password_used: false,
             sent_secrets: (None, None),

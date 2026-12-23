@@ -21,7 +21,9 @@ use cayenchat_model::attachment::{
     Attachment, AttachmentError, AttachmentSource, FileAttachment, ImageFormat,
     MAX_ATTACHMENT_BYTES, Outgoing, SNIFF_BYTES, format_size,
 };
-use cayenchat_storage::{FileHostAuth, FileHostPlan, SecretKey, ServerProfile};
+use cayenchat_storage::{
+    Destination, FileHostAuth, FileHostPlan, SecretKey, ServerProfile, Stored,
+};
 use cayenchat_upload::{ExternalUploader, ImageMetadata, Prepared, ProviderInfo, UploadError};
 use gpui::{prelude::*, *};
 
@@ -116,6 +118,8 @@ pub(crate) struct FileHostUpload {
     /// offered; one that ends by itself keeps the generation.
     pub connected: bool,
     pub plan: FileHostPlan,
+    /// Where the connection that would use the upload was made to.
+    pub connected_to: Option<Destination>,
     pub strip_metadata: bool,
     pub needs_approval: bool,
     /// Chosen for an image because the server's images prefer FILEHOST, so
@@ -149,21 +153,23 @@ fn configured_filehost(profile: &ServerProfile, filehost: FileHostUpload) -> Con
     }
 }
 
-/// The credential `plan` sends, read from the store now.
+/// The credential the plan of `filehost` sends, read from the store now. A
+/// SASL password reused for an announced endpoint is read only for the server
+/// the connection was made to, whatever the settings say since (D090).
 pub(crate) fn filehost_credential(
-    plan: &FileHostPlan,
+    filehost: &FileHostUpload,
     i18n: &Localizer,
     cx: &App,
 ) -> impl Future<Output = Result<Option<cayenchat_upload::FileHostCredential>, String>> + use<> {
     let i18n = i18n.clone();
-    let auth = plan.auth;
-    let username = plan.username.clone();
-    let reading = plan.secret.clone().map(|key| {
-        let destination = plan.irc_destination.clone();
-        secrets::run(cx, move |store| {
-            store
-                .get_for(&key, &destination)
-                .map(|stored| stored.found())
+    let auth = filehost.plan.auth;
+    let username = filehost.plan.username.clone();
+    let reading = filehost.plan.secret.clone().map(|key| {
+        let destination = filehost.connected_to.clone();
+        secrets::run(cx, move |store| match destination {
+            Some(destination) => store.get_for(&key, &destination).map(Stored::found),
+            None if key.is_host_bound() => Ok(None),
+            None => store.get(&key),
         })
     });
     async move {
@@ -596,6 +602,7 @@ impl ChatWindow {
             network,
             generation: session.lifecycle.generation(),
             connected: session.irc.is_some(),
+            connected_to: session.connected_to.clone(),
             plan,
             strip_metadata: profile.filehost.strip_image_metadata,
             needs_approval: false,
@@ -1656,6 +1663,55 @@ mod tests {
             "the new confirmation is for the state there is now"
         );
         dismiss(cx);
+    }
+
+    /// #1870: the settings move the server while the connection to the old
+    /// one stays, and the new server's password is saved. An upload through
+    /// the old connection's FILEHOST must not get it.
+    #[gpui::test]
+    fn an_announced_filehost_gets_only_the_connected_servers_password(cx: &mut TestAppContext) {
+        let (chat, _, store, cx) = open_chat(cx, None, None);
+        let network = cayenchat_model::NetworkId(1);
+        let profile = chat.update(cx, |chat, _| {
+            let id = chat.sessions[&network].profile_id.clone();
+            let profile = chat.saved.profile_mut(&id).unwrap();
+            profile.host = "a.example".into();
+            profile.sasl_enabled = true;
+            profile.sasl_username = "account".into();
+            let profile = profile.clone();
+            let session = chat.sessions.get_mut(&network).unwrap();
+            session.filehost = Some("https://files.example/upload".into());
+            session.connected_to = Some(profile.destination());
+            profile
+        });
+        let key = profile.sasl_password_key();
+        let credential = |cx: &mut VisualTestContext| {
+            let reading = chat.read_with(cx, |chat, cx| {
+                let (_, filehost) = chat.filehost_upload(network, false).unwrap();
+                super::filehost_credential(&filehost, &chat.i18n, cx)
+            });
+            let task = cx.executor().spawn(reading);
+            cx.run_until_parked();
+            cx.foreground_executor().block_test(task)
+        };
+        store
+            .set_for(&key, &Secret::new("for-a"), &profile.destination())
+            .unwrap();
+        assert!(matches!(
+            credential(cx),
+            Ok(Some(cayenchat_upload::FileHostCredential::Basic { password, .. }))
+                if password.expose() == "for-a"
+        ));
+
+        let moved = chat.update(cx, |chat, _| {
+            let profile = chat.saved.profile_mut(&profile.id).unwrap();
+            profile.host = "b.example".into();
+            profile.clone()
+        });
+        store
+            .set_for(&key, &Secret::new("for-b"), &moved.destination())
+            .unwrap();
+        assert!(credential(cx).is_err());
     }
 
     #[gpui::test]
