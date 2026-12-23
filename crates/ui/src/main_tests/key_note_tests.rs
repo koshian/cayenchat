@@ -272,26 +272,53 @@ fn the_first_connection_of_an_old_file_writes_the_notes_down(cx: &mut TestAppCon
         assert_eq!(noted(chat), Some(vec!["#b".to_owned()]));
     });
     cx.run_until_parked();
-    // Only "#a", which the connection found no key for, is read again.
+    // Only "#a", which the connection found no key for, is checked.
     assert_eq!(opened.reads.load(Ordering::SeqCst), 1);
 }
 
 #[gpui::test]
-fn a_note_without_a_key_is_corrected_when_connecting(cx: &mut TestAppContext) {
-    let (opened, cx) = open_chat(settings("#a,#b", Some(&["#a", "#b", "#gone"])), &[], cx);
+fn a_read_that_found_no_key_does_not_remove_the_note_saved_again(cx: &mut TestAppContext) {
+    // #1905: the key vanished from the store this client connected with.
+    let (opened, cx) = open_chat(settings("#demo", Some(&["#demo"])), &[], cx);
+    opened.chat.update(cx, registered);
+    cx.run_until_parked();
+    // Another client sharing the settings and the store saves it again,
+    // under the note the file still has.
+    let saved = settings_file::load().unwrap().unwrap();
+    save_key(&opened.store, &saved, "#demo", "secret");
+    opened.chat.update(cx, |chat, _| {
+        // Quitting writes what is pending: nothing.
+        assert!(chat.pending_notes.is_empty());
+        assert_eq!(noted(chat), Some(vec!["#demo".to_owned()]));
+        assert_eq!(noted_on_file(chat), Some(vec!["#demo".to_owned()]));
+    });
+}
+
+#[gpui::test]
+fn notes_of_vanished_keys_do_not_keep_a_new_key_from_being_used(cx: &mut TestAppContext) {
+    let old: Vec<String> = (0..256).map(|n| format!("#old{n}")).collect();
+    let old: Vec<&str> = old.iter().map(String::as_str).collect();
+    let (opened, cx) = open_chat(settings("#old0,#demo", Some(&old)), &[], cx);
     opened.chat.update(cx, |chat, cx| {
-        let config = chat.sessions.get_mut(&NET).unwrap().active_config.as_mut();
-        config
-            .unwrap()
-            .channel_keys
-            .insert("#b".into(), "secret".into());
         registered(chat, cx);
+        chat.sessions.get_mut(&NET).unwrap().key_joins = vec![KeyJoin {
+            channel: "#demo".into(),
+            typed: Some(Secret::new("secret")),
+            remember: true,
+            stale: false,
+        }];
+        let joined = cayenchat_irc_core::ChannelEvent::Joined {
+            channel: "#demo".into(),
+        };
+        chat.handle_events(NET, vec![Event::Channel(joined)], Worker::Running, cx);
     });
     cx.run_until_parked();
-    opened.chat.update(cx, |chat, _| {
-        // "#gone" is not in the list, so it was not read and stays.
-        assert_eq!(noted(chat), Some(vec!["#b".to_owned(), "#gone".to_owned()]));
-    });
+    // The next start reads the file.
+    let restarted = settings_file::load().unwrap().unwrap();
+    assert_eq!(
+        connect(&restarted, &opened.store).channel_keys["#demo"],
+        "secret"
+    );
 }
 
 #[gpui::test]
@@ -409,7 +436,7 @@ fn a_join_reads_the_store_only_for_a_noted_channel() {
 }
 
 #[gpui::test]
-fn a_corrected_note_still_lets_the_connection_use_the_key(cx: &mut TestAppContext) {
+fn a_scanned_note_still_lets_the_connection_use_the_key(cx: &mut TestAppContext) {
     // The key is saved but the file has no note of it.
     let (opened, cx) = open_chat(settings("#a,#b", None), &[("#b", "secret")], cx);
     opened.chat.update(cx, |chat, cx| {
@@ -428,7 +455,7 @@ fn a_corrected_note_still_lets_the_connection_use_the_key(cx: &mut TestAppContex
     cx.run_until_parked();
     opened.chat.update(cx, |chat, _| {
         assert_eq!(noted(chat), Some(vec!["#b".to_owned()]));
-        // The reconnect, which reads the corrected note, finds the same key.
+        // The reconnect, which reads the noted channel, finds the same key.
         let again = connect(&chat.saved, &opened.store);
         assert_eq!(again.channel_keys.len(), 1);
         assert_eq!(again.channel_keys["#b"], "secret");
@@ -437,11 +464,7 @@ fn a_corrected_note_still_lets_the_connection_use_the_key(cx: &mut TestAppContex
 
 #[gpui::test]
 fn reading_the_store_does_not_save_the_settings_file(cx: &mut TestAppContext) {
-    let (opened, cx) = open_chat(
-        settings("#a,#b", Some(&["#a", "#b"])),
-        &[("#b", "secret")],
-        cx,
-    );
+    let (opened, cx) = open_chat(settings("#a,#b", None), &[("#b", "secret")], cx);
     let before = settings_file::load().unwrap().unwrap();
     opened.chat.update(cx, |chat, cx| {
         let config = chat.sessions.get_mut(&NET).unwrap().active_config.as_mut();
@@ -453,24 +476,17 @@ fn reading_the_store_does_not_save_the_settings_file(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     opened.chat.update(cx, |chat, _| {
-        // Corrected here, not in the file.
+        // Noted here, not in the file.
         assert_eq!(noted(chat), Some(vec!["#b".to_owned()]));
-        assert_eq!(
-            noted_on_file(chat),
-            Some(vec!["#a".to_owned(), "#b".to_owned()])
-        );
+        assert_eq!(noted_on_file(chat), None);
     });
     cx.run_until_parked();
     assert_eq!(settings_file::load().unwrap().unwrap(), before);
 }
 
 #[gpui::test]
-fn corrected_notes_are_written_with_the_next_settings_save(cx: &mut TestAppContext) {
-    let (opened, cx) = open_chat(
-        settings("#a,#b", Some(&["#a", "#b"])),
-        &[("#b", "secret")],
-        cx,
-    );
+fn scanned_notes_are_written_with_the_next_settings_save(cx: &mut TestAppContext) {
+    let (opened, cx) = open_chat(settings("#a,#b", None), &[("#b", "secret")], cx);
     opened.chat.update(cx, |chat, cx| {
         let config = chat.sessions.get_mut(&NET).unwrap().active_config.as_mut();
         config
@@ -493,11 +509,7 @@ fn corrected_notes_are_written_with_the_next_settings_save(cx: &mut TestAppConte
 
 #[gpui::test]
 fn a_reload_keeps_the_notes_not_written_yet(cx: &mut TestAppContext) {
-    let (opened, cx) = open_chat(
-        settings("#a,#b", Some(&["#a", "#b"])),
-        &[("#b", "secret")],
-        cx,
-    );
+    let (opened, cx) = open_chat(settings("#a,#b", None), &[("#b", "secret")], cx);
     opened.chat.update(cx, |chat, cx| {
         let config = chat.sessions.get_mut(&NET).unwrap().active_config.as_mut();
         config
@@ -509,7 +521,7 @@ fn a_reload_keeps_the_notes_not_written_yet(cx: &mut TestAppContext) {
     cx.run_until_parked();
     opened.chat.update(cx, |chat, cx| {
         assert_eq!(noted(chat), Some(vec!["#b".to_owned()]));
-        // The settings window reloads the file, which lacks the correction.
+        // The settings window reloads the file, which lacks the notes.
         let file = settings_file::load().unwrap().unwrap();
         chat.apply_servers(file, cx);
         assert_eq!(noted(chat), Some(vec!["#b".to_owned()]));
@@ -553,7 +565,7 @@ fn notes_of_an_old_server_are_not_written_onto_a_moved_one(cx: &mut TestAppConte
 
 #[gpui::test]
 fn notes_converge_on_the_first_scan_after_a_restart(cx: &mut TestAppContext) {
-    // The corrections of the last run never reached the file: it still has
+    // The notes of the last run never reached the file: it still has
     // no notes, and the key is saved.
     let (opened, cx) = open_chat(settings("#a,#b", None), &[("#b", "secret")], cx);
     let restarted = cx.add_window_view(|window, cx| {

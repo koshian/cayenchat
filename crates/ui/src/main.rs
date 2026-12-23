@@ -1200,7 +1200,7 @@ impl ChatWindow {
             conversation_ids,
             webui,
             channel_log: cx.insert_entity(log, |cx| {
-                ChannelLog::new(
+                Self::new_channel_log(
                     &chat,
                     state.clone(),
                     log_focus.clone(),
