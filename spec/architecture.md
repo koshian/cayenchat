@@ -3319,11 +3319,18 @@ app::AppState::push_older_history_line / finish_older_history / older_history_fa
 LogList::sync keeps the top row (sequence + pixel offset) in place
 ```
 
-Trigger: the channel log's GPUI scroll handler (a user's wheel or trackpad
+On desktop the channel log's GPUI scroll handler (a user's wheel or trackpad
 scroll, never a redraw, a timer or merely opening the channel) reports the
 first visible row. Once GPUI releases the list, the log checks the distance
-from the top and requests an older page for that conversation. The host
-ignores a request if the user has switched away.
+from the top and requests an older page for that conversation. Desktop
+ignores a request if the user has switched away. An embedded Rust UI
+calls `Client::request_older_history(id)` for the conversation it displays.
+Both use `runtime::host::older_history` to resolve the channel, enqueue a
+request and report a failed enqueue to app state. The client returns
+`Ok(true)` when queued, `Ok(false)` when unavailable and `Failure::Send`
+if the queue rejected the request. Drain updates and read `chat().lines(id)`
+for the result. The Ruby example still presents only the latest 100 lines.
+
 `AppState::request_older_history`
 decides whether a page may be asked for: the network can page
 (`Event::HistoryAvailable(true)`: registered with `draft/chathistory`), the
