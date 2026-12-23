@@ -571,6 +571,10 @@ access list on every update. The data protection Keychain would avoid the
 prompts but needs a keychain access group entitlement, which requires a
 Developer ID signature. One item costs one prompt per launch and rewrites the
 whole map on change, which is negligible for a handful of passwords.
+Connection preparation classifies a profile's host-bound credentials in one
+batch. An approved legacy migration refreshes the vault once and replaces all
+of that profile's entries in one write, preserving D014's one-Keychain-item
+access pattern (D090).
 
 Sources: [keyring 4.2 crate](https://crates.io/crates/keyring),
 [keyring-rs wiki](https://github.com/open-source-cooperative/keyring-rs/wiki/Keyring),
@@ -4651,6 +4655,9 @@ value.
   mismatch is read once more below the backend's cache, then nothing is sent.
   Every connection path goes through it: startup, manual connect, reconnect,
   automatic retry, manual JOIN (#1873), `cayenchatd` and the embedded client.
+  Automatic FILEHOST HTTP Basic authentication that reuses a SASL password
+  applies the same check against the IRC connection destination before upload;
+  manual FILEHOST credentials remain bound by D119 to their HTTP endpoint.
 - **Writes.** A secret is bound to the destination it was typed for
   (`set_for`). Deleting removes both names.
 - **Changing the host.** `save_settings` (autosave and the Save button) asks in
@@ -4663,25 +4670,33 @@ value.
   No list of approved hosts is kept (`kept_hosts` only stops the same window
   asking again for the save that follows the answer). An answer is not applied
   if the form's destination changed (asked again), an entry changed, or the
-  file no longer has the old host (nothing is moved or saved; a write that
-  fails puts back the entries already moved, `rebind_all`). An unreadable store
-  also keeps the old host. Another client's change to the file never carries an
+  file no longer has the old host and protection settings (nothing is moved or
+  saved; a write that fails puts back the entries already moved, `rebind_all`). An unreadable store
+  also keeps the old host. Rebinding normally retains the TLS or
+  certificate-check protection recorded with an entry. If proposed settings
+  lower either one, a second explicit confirmation names the lost protection,
+  destination and credential kinds; cancelling keeps the old settings and
+  entries, and Enter does not approve the downgrade. Only that second explicit
+  answer can rebind entries to weaker settings. Another client's change to
+  the file never carries an
   entry over: the check at use still applies.
 - **Entries from earlier versions** have no destination, and none is guessed
   from the current settings. Connecting by hand (or a startup connection) shows
   the destination and asks, saying that where they were saved is not recorded.
-  Approval writes the bound entry and deletes the old one only after that write
-  succeeded, and only if the value and the saved destination are still the ones
-  shown (`bind_unbound`). Not approved, or failed: kept and not sent. An
+  Approval classifies all entries in one read and verifies the whole shown set.
+  The vault replaces the old values with bound entries in one write. Per-entry
+  backends remove old values first, then write bound entries; on failure they
+  restore the old values and remove any new entries (`bind_unbound_all`). Not
+  approved, or failed: kept and not sent. An
   automatic retry connects without them and does not ask. `cayenchatd` holds the
   connection and the embedded client's connect fails
   (`Failure::StoredApproval`), both saying to approve in CayenChat.
-- **Cost.** A connection looks at each noted entry twice (once to connect, once
-  for entries to approve); the system backends answer the second from cache.
+- **Cost.** Startup preparation classifies noted server, SASL and channel
+  entries once and reuses that result for the approval prompt. A mismatched
+  entry triggers one grouped refresh below the backend cache.
 - **Limitations.** Versions from before this change do not see bound entries
-  and report the password as not saved. The bound entry is one write, but
-  removing the old one is a second: stopped in between, the old entry stays
-  unused. Entries of removed profiles are deleted as before.
+  and report the password as not saved. Entries of removed profiles are deleted
+  as before.
 - **SASL keys made or imported (#1881).** The settings window keeps the saved
   profile as it was when Generate or Import was pressed. If the saved profile
   no longer connects to the same place when the key is ready or a prompt is

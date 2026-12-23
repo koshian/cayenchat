@@ -1155,6 +1155,7 @@ fn follow_password_notes(servers: &mut [ServerProfile], file: &[ServerProfile]) 
 struct HostChange {
     id: String,
     old: String,
+    old_destination: Destination,
     new: String,
     /// The new host and port, as asked about.
     shown: String,
@@ -1165,9 +1166,10 @@ struct HostChange {
 }
 
 /// The answer to whether the saved secrets are used for a new host (D090).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum HostAnswer {
     Use,
+    UseWithWeakerProtection,
     Keep,
     Cancel,
 }
@@ -2103,6 +2105,7 @@ impl SettingsWindow {
                 .then(|| HostChange {
                     id: saved.id.clone(),
                     old: saved.host.clone(),
+                    old_destination: saved.destination(),
                     new: server.host.clone(),
                     shown: format!("{}:{}", server.host, server.port),
                     destination: server.destination(),
@@ -2201,6 +2204,68 @@ impl SettingsWindow {
                 // Nothing to ask about.
                 _ => HostAnswer::Keep,
             };
+            let answer = if answer == HostAnswer::Use
+                && let Ok(found) = &found
+                && found.iter().any(|(at, _, bound)| {
+                    let next = &changes[*at].destination;
+                    (bound.destination.tls && !next.tls)
+                        || (bound.destination.verified && !next.verified)
+                }) {
+                let mut lost = Vec::new();
+                if found
+                    .iter()
+                    .any(|(at, _, bound)| bound.destination.tls && !changes[*at].destination.tls)
+                {
+                    lost.push(i18n.text(Key::Tls));
+                }
+                if found.iter().any(|(at, _, bound)| {
+                    bound.destination.verified && !changes[*at].destination.verified
+                }) {
+                    lost.push(i18n.text(Key::VerifyCertificates));
+                }
+                let detail = i18n.format(
+                    Key::HostChangeProtectionDetail,
+                    &[
+                        ("lost", &lost.join(&i18n.text(Key::ListSeparator))),
+                        (
+                            "new",
+                            &changes
+                                .iter()
+                                .map(|change| {
+                                    cayenchat_model::display::neutralize_bidi(&change.shown)
+                                })
+                                .collect::<Vec<_>>()
+                                .join(&i18n.text(Key::ListSeparator)),
+                        ),
+                        (
+                            "kinds",
+                            &i18n.secret_kinds(found.iter().map(|item| &item.1)),
+                        ),
+                    ],
+                );
+                let confirm = i18n.text(Key::HostChangeProtectionConfirm);
+                let cancel = i18n.text(Key::Cancel);
+                match cx
+                    .update_window(window, |_, window, cx| {
+                        window.os_prompt(
+                            PromptLevel::Warning,
+                            &title,
+                            Some(&detail),
+                            &[PromptButton::cancel(cancel), PromptButton::new(confirm)],
+                            cx,
+                        )
+                    })
+                    .ok()
+                {
+                    Some(prompt) => match prompt.await {
+                        Ok(1) => HostAnswer::UseWithWeakerProtection,
+                        _ => HostAnswer::Cancel,
+                    },
+                    None => HostAnswer::Cancel,
+                }
+            } else {
+                answer
+            };
             let _ = cx.update_window(window, |_, _, cx| {
                 this.update(cx, |this, cx| match found {
                     Ok(found) => this.host_change_answered(changes, found, answer, then, cx),
@@ -2224,8 +2289,9 @@ impl SettingsWindow {
         match answer {
             HostAnswer::Cancel => return self.host_change_done(&changes, Err(None), then, cx),
             HostAnswer::Keep => return self.host_change_done(&changes, Ok(()), then, cx),
-            HostAnswer::Use => {}
+            HostAnswer::Use | HostAnswer::UseWithWeakerProtection => {}
         }
+        let allow_weaker_protection = answer == HostAnswer::UseWithWeakerProtection;
         // Edited while the question was open: ask about what is there now.
         // Compared with what the save that follows would write.
         let now = self
@@ -2247,19 +2313,23 @@ impl SettingsWindow {
             .collect();
         let olds: Vec<_> = changes
             .iter()
-            .map(|change| (change.id.clone(), change.old.clone()))
+            .map(|change| (change.id.clone(), change.old_destination.clone()))
             .collect();
         let moving = secrets::run(cx, move |store| {
-            store.rebind_all(&moves, || {
-                // Another program may have moved a server.
-                settings_file::load().ok().flatten().is_some_and(|saved| {
-                    olds.iter().all(|(id, old)| {
-                        saved
-                            .profile(id)
-                            .is_some_and(|server| !server.host_differs(old))
+            store.rebind_all_with_protection(
+                &moves,
+                || {
+                    // Another program may have moved a server.
+                    settings_file::load().ok().flatten().is_some_and(|saved| {
+                        olds.iter().all(|(id, old)| {
+                            saved
+                                .profile(id)
+                                .is_some_and(|server| server.destination() == *old)
+                        })
                     })
-                })
-            })
+                },
+                allow_weaker_protection,
+            )
         });
         cx.spawn(async move |this, cx| {
             let moved = moving.await.unwrap_or_else(|| Err(secrets::stopped()));
@@ -6466,6 +6536,8 @@ mod host_change_tests {
         let mut settings = crate::settings_with_channels("#a");
         let profile = settings.selected_profile_mut().unwrap();
         profile.host = "irc.old.example".into();
+        profile.use_tls = true;
+        profile.verify_tls_certificates = true;
         profile.set_server_password_saved(true);
         profile.set_sasl_password_saved(true);
         profile.sasl_key_saved = true;
@@ -6523,6 +6595,26 @@ mod host_change_tests {
         host: &str,
     ) {
         form.update(cx, |form, cx| {
+            form.settings
+                .custom_host
+                .update(cx, |field, cx| field.set_text(host, cx));
+            form.autosave_now(None, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn edit_host_with_protection(
+        form: &gpui::Entity<SettingsWindow>,
+        cx: &mut gpui::VisualTestContext,
+        host: &str,
+        tls: bool,
+        verify: bool,
+    ) {
+        form.update(cx, |form, cx| {
+            let profile = form.settings.values.selected_profile_mut().unwrap();
+            profile.host = host.into();
+            profile.use_tls = tls;
+            profile.verify_tls_certificates = verify;
             form.settings
                 .custom_host
                 .update(cx, |field, cx| field.set_text(host, cx));
@@ -6626,6 +6718,71 @@ mod host_change_tests {
     }
 
     #[gpui::test]
+    fn a_tls_downgrade_needs_a_second_explicit_confirmation(cx: &mut TestAppContext) {
+        let (settings, id) = saved_secrets(cx);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings);
+        let store = fill_store(cx, &id);
+        edit_host_with_protection(&form, cx, "irc.new.example", false, false);
+        answer(cx, &form, Key::HostChangeConfirm);
+        assert!(cx.has_pending_prompt(), "TLS loss needs its own question");
+        answer(cx, &form, Key::Cancel);
+        assert_eq!(host_on_file(&id), "irc.old.example");
+        assert_eq!(
+            saved_for(&store, &SecretKey::server_password(&id)),
+            "irc.old.example"
+        );
+    }
+
+    #[gpui::test]
+    fn a_tls_downgrade_is_saved_only_after_the_second_confirmation(cx: &mut TestAppContext) {
+        let (settings, id) = saved_secrets(cx);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings);
+        let store = fill_store(cx, &id);
+        edit_host_with_protection(&form, cx, "irc.new.example", false, false);
+        answer(cx, &form, Key::HostChangeConfirm);
+        answer(cx, &form, Key::HostChangeProtectionConfirm);
+        let key = SecretKey::server_password(&id);
+        assert_eq!(host_on_file(&id), "irc.new.example");
+        assert_eq!(
+            store
+                .get_for(&key, &Destination::new("irc.new.example", false, false))
+                .unwrap(),
+            Stored::Found(Secret::new("secret"))
+        );
+    }
+
+    #[gpui::test]
+    fn a_certificate_verification_downgrade_can_only_be_approved_explicitly(
+        cx: &mut TestAppContext,
+    ) {
+        let (settings, id) = saved_secrets(cx);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings);
+        let store = fill_store(cx, &id);
+        edit_host_with_protection(&form, cx, "irc.new.example", true, false);
+        answer(cx, &form, Key::HostChangeConfirm);
+        assert!(
+            cx.has_pending_prompt(),
+            "certificate loss needs its own question"
+        );
+        answer(cx, &form, Key::HostChangeProtectionConfirm);
+        assert_eq!(host_on_file(&id), "irc.new.example");
+        let key = SecretKey::server_password(&id);
+        assert_eq!(
+            store
+                .get_for(&key, &Destination::new("irc.new.example", true, false))
+                .unwrap(),
+            Stored::Found(Secret::new("secret"))
+        );
+        assert_eq!(
+            store.binding(&key).unwrap().unwrap().destination,
+            Destination::new("irc.new.example", true, false)
+        );
+    }
+
+    #[gpui::test]
     fn not_using_them_saves_the_host_and_keeps_them_for_the_old_one(cx: &mut TestAppContext) {
         let (settings, id) = saved_secrets(cx);
         let _file = crate::settings_file::TestFile::with(&settings);
@@ -6682,6 +6839,25 @@ mod host_change_tests {
             assert_eq!(saved_for(&store, &key), "irc.old.example");
         }
         assert_eq!(host_on_file(&id), "irc.other.example");
+    }
+
+    #[gpui::test]
+    fn an_approval_is_not_applied_after_another_client_changes_protection(cx: &mut TestAppContext) {
+        let (settings, id) = saved_secrets(cx);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings.clone());
+        let store = fill_store(cx, &id);
+        edit_host(&form, cx, "irc.new.example");
+
+        let mut theirs = settings;
+        theirs.profile_mut(&id).unwrap().verify_tls_certificates = false;
+        crate::settings_file::save(&theirs).unwrap();
+        answer(cx, &form, Key::HostChangeConfirm);
+        assert_eq!(
+            saved_for(&store, &SecretKey::server_password(&id)),
+            "irc.old.example"
+        );
+        assert_eq!(host_on_file(&id), "irc.old.example");
     }
 
     #[gpui::test]

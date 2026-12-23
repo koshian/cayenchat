@@ -3683,8 +3683,13 @@ keys, the upload service's token, Connect and the draft's Save in settings)
 is split at the read: the part before it is synchronous, the rest runs in the
 continuation, which re-checks that its connection, server or dialog is still
 the one asked about (retry token, shown server, `reading_saved`, a dialog's
-`submitting`). Startup reads all its servers in one job. Tests install an
-in-memory store without a thread (the job runs at once, its result still
+`submitting`). Startup reads all its servers in one job. Each profile's saved
+server password, SASL password and auto-join keys are classified together by
+`get_many_for`; the same result supplies connection preparation and any legacy
+approval prompt. Automatic FILEHOST HTTP Basic authentication that reuses the
+SASL password also uses `get_for` with the IRC connection destination before
+upload. Tests install an in-memory store without a thread (the job runs at
+once, its result still
 arrives through the future, so a test calls `run_until_parked`); a test of a
 slow store installs `secrets::Worker::start()` with a gated backend. The
 settings file stays small synchronous I/O on the UI thread. Deleting the

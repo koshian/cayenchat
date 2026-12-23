@@ -810,6 +810,8 @@
   "host_change_detail": "保存済みの認証情報を新しい接続先でも使用しますか？\n保存値が紐付いている接続先: {old}\n新しい接続先: {new}\n引き継ぐ情報: {kinds}",
   "host_change_confirm": "使用する",
   "host_change_keep": "使用しない",
+  "host_change_protection_detail": "次の保存済み情報は、保存時より通信の保護が弱くなります。\n失われる保護: {lost}\n新しい接続先: {new}\n対象: {kinds}\n設定を見直してください。",
+  "host_change_protection_confirm": "保護を弱めて保存する",
   "host_change_failed": "接続先は変更しませんでした。保存済みの認証情報を確認または更新できませんでした: {error}",
   "secret_kind_channel_keys": "チャンネルキー",
   "list_separator": "、",

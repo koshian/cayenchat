@@ -810,6 +810,8 @@
   "host_change_detail": "Use the saved credentials for the new server too?\nSaved for: {old}\nNew server: {new}\nCredentials: {kinds}",
   "host_change_confirm": "Use them",
   "host_change_keep": "Do not use",
+  "host_change_protection_detail": "These saved credentials would have weaker transport protection than when they were saved.\nProtection lost: {lost}\nNew server: {new}\nCredentials: {kinds}\nReview the settings before continuing.",
+  "host_change_protection_confirm": "Save with weaker protection",
   "host_change_failed": "The host was not changed because the saved credentials could not be checked or updated: {error}",
   "secret_kind_channel_keys": "channel keys",
   "list_separator": ", ",
