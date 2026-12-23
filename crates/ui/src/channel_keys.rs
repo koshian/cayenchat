@@ -668,7 +668,7 @@ impl ChatWindow {
     }
 
     /// The old host's passwords and channel keys were deleted: clears their
-    /// notes, also those another client made.
+    /// notes, also those another client made. The caller writes them.
     pub(crate) fn forget_host_bound_notes(&mut self, profile_id: &str) {
         if let Some(profile) = self.saved.profile_mut(profile_id) {
             profile.forget_host_bound_secrets();
@@ -676,7 +676,6 @@ impl ChatWindow {
                 .entry(profile_id.to_owned())
                 .or_default()
                 .forget_host_bound();
-            self.write_pending_notes();
         }
     }
 

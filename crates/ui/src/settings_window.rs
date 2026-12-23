@@ -2190,12 +2190,15 @@ impl SettingsWindow {
                 if let Some(profile) = self.saved.profile_mut(&change.id) {
                     forget(profile);
                 }
-                // Written at once: a restart must not find notes of passwords
-                // that are gone.
                 let _ = self.owner.update(cx, |owner, _, _| {
                     owner.forget_host_bound_notes(&change.id);
                 });
             }
+            // Written at once: a restart must not find notes of passwords
+            // that are gone.
+            let _ = self
+                .owner
+                .update(cx, |owner, _, _| owner.write_pending_notes());
             self.autosave_error = None;
             match then {
                 AfterHostChange::Save => self.save_servers(cx),
