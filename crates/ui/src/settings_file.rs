@@ -380,6 +380,15 @@ impl TestFile {
         let _ = save(settings);
         Self
     }
+
+    /// No file there, but a save would make one.
+    pub(crate) fn gone() -> Self {
+        with_state(|state| {
+            state.enabled = true;
+            state.file = None;
+        });
+        Self
+    }
 }
 
 #[cfg(test)]
@@ -1388,6 +1397,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_stale_window_does_not_delete_the_password_of_a_moved_server(cx: &mut TestAppContext) {
+        let mut settings = connectable("#a");
+        let profile = settings.selected_profile_mut().unwrap();
+        profile.set_server_password_saved(true);
+        let (id, key) = (profile.id.clone(), profile.server_password_key());
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let store = cx.update(|_, cx| secrets::store(cx));
+
+        let mut theirs = settings.clone();
+        theirs.profile_mut(&id).unwrap().host = "b.example".into();
+        super::save(&theirs).unwrap();
+        store.set(&key, &Secret::new("for-b")).unwrap();
+
+        form.update(cx, |form, cx| {
+            form.delete_credential(Credential::Server, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "for-b");
+        form.update(cx, |form, _| {
+            let refused = form.i18n.text(Key::CredentialDestinationChanged);
+            assert!(form.feedback.as_ref().unwrap().contains(&refused));
+        });
+        // B's saved note stays.
+        assert_eq!(super::load().unwrap().unwrap(), theirs);
+        drop(file);
+    }
+
+    #[gpui::test]
     fn a_late_delete_result_keeps_the_note_of_a_moved_server(cx: &mut TestAppContext) {
         let mut settings = connectable("#a");
         let profile = settings.selected_profile_mut().unwrap();
@@ -1445,6 +1483,38 @@ mod tests {
             form.credential_done(Credential::Server, &shown.id, Ok(()), Some(&shown), cx);
             form.key_done(&shown.id, Ok(()), Some(&shown), cx);
         });
+        let written = super::load().unwrap().unwrap();
+        let profile = written.profile(&shown.id).unwrap();
+        assert!(!profile.server_password_saved() && !profile.sasl_key_saved);
+        drop(file);
+    }
+
+    #[gpui::test]
+    fn a_delete_result_keeps_the_file_locked_from_its_read_to_its_write(cx: &mut TestAppContext) {
+        let mut settings = connectable("#a");
+        let profile = settings.selected_profile_mut().unwrap();
+        profile.set_server_password_saved(true);
+        profile.sasl_key_saved = true;
+        let shown = profile.clone();
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let delete_results = |cx: &mut gpui::VisualTestContext| {
+            super::take_events();
+            form.update(cx, |form, cx| {
+                form.credential_done(Credential::Server, &shown.id, Ok(()), Some(&shown), cx);
+                form.key_done(&shown.id, Ok(()), Some(&shown), cx);
+            });
+            super::take_events()
+        };
+
+        // While another program writes, the copy read is not written back.
+        super::lock_elsewhere(true);
+        assert_eq!(delete_results(cx), ["load", "load"]);
+        assert_eq!(super::load().unwrap().unwrap(), settings);
+        super::lock_elsewhere(false);
+
+        let locked = ["lock", "load", "save", "unlock"];
+        assert_eq!(delete_results(cx), [locked, locked].concat());
         let written = super::load().unwrap().unwrap();
         let profile = written.profile(&shown.id).unwrap();
         assert!(!profile.server_password_saved() && !profile.sasl_key_saved);

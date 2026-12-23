@@ -216,9 +216,7 @@ impl ChatWindow {
         which: crate::settings_window::Credential,
         saved: bool,
     ) {
-        if let Some(profile) = self.saved.profile_mut(profile_id) {
-            which.note(profile, saved);
-        }
+        self.follow_profile_note(profile_id, |profile| which.note(profile, saved));
     }
 
     fn reconnect_read_error(
@@ -241,9 +239,7 @@ impl ChatWindow {
     /// Like `follow_credential_note`, for the SASL key the settings window
     /// saved or deleted.
     pub(crate) fn follow_key_note(&mut self, profile_id: &str, saved: bool) {
-        if let Some(profile) = self.saved.profile_mut(profile_id) {
-            profile.sasl_key_saved = saved;
-        }
+        self.follow_profile_note(profile_id, |profile| profile.sasl_key_saved = saved);
     }
 
     fn stored_secrets_read(
@@ -564,7 +560,7 @@ impl ChatWindow {
         }
         self.close_credential_prompt(index, window, cx);
         if let Some(account) = &account {
-            self.save_sasl_account(network, account, &config);
+            self.save_sasl_account(network, account, &config, cx);
         }
         self.save_prompted_secrets(network, saves, cx);
         match resume {
@@ -587,7 +583,16 @@ impl ChatWindow {
     /// may have saved since this copy was taken (#1880). It is not written
     /// if that client changed the account or where `config`, the connection
     /// being made, sends it.
-    fn save_sasl_account(&mut self, network: NetworkId, account: &str, config: &ConnectionConfig) {
+    ///
+    /// A file that is gone is not made again (#1894): the account is only
+    /// used in this run, and the user is told it was not saved.
+    fn save_sasl_account(
+        &mut self,
+        network: NetworkId,
+        account: &str,
+        config: &ConnectionConfig,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
@@ -612,7 +617,19 @@ impl ChatWindow {
         let Ok(file) = settings_file::load() else {
             return;
         };
-        let mut file = file.unwrap_or_else(|| self.saved.clone());
+        let Some(mut file) = file else {
+            // This window's copy still follows: a reconnect refuses a
+            // session whose account differs from it.
+            if let Some(ours) = self.saved.profile_mut(&session.profile_id) {
+                ours.sasl_username = account.to_owned();
+            }
+            let text = self.i18n.text(Key::SaslAccountNotSaved);
+            self.state
+                .as_mut(cx)
+                .append_server_message(network, text.clone());
+            self.raise_error(Some(network), text, crate::notices::Origin::User, cx);
+            return;
+        };
         let Some(theirs) = file.profile_mut(&session.profile_id) else {
             return;
         };
