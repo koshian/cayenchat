@@ -213,16 +213,19 @@ impl ChatWindow {
     /// A read of the credential store showed which passwords of the profile
     /// it holds (`None`: not read). The note in the settings file, which
     /// lets the settings window show the state without reading the store,
-    /// is corrected when it differs, in this window's copy only: the file is
-    /// written by the settings window's next save, and a note lost before
-    /// that is corrected again by the next read.
+    /// is corrected when it differs, in this window's copy only, so that
+    /// reconnects stop reading a password that is gone. It is not pending:
+    /// another client sharing the file may save the password again before
+    /// this one writes its settings (#1912).
     pub(crate) fn note_stored_passwords(
         &mut self,
         profile_id: &str,
         server: Option<bool>,
         sasl: Option<bool>,
     ) {
-        self.update_profile_note(profile_id, |profile| note_found(profile, server, sasl));
+        if let Some(profile) = self.saved.profile_mut(profile_id) {
+            note_found(profile, server, sasl);
+        }
     }
 
     /// The settings window saved or deleted a password and wrote the note to

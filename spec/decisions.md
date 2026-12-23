@@ -1907,12 +1907,14 @@ D021 that stored typed passwords with Save of the server.
   connection changed meanwhile. An import clears the notes (and the upload token note, #970), as the passwords
   do not travel. A note can differ from the store (a store emptied
   elsewhere); Connect then asks for the password. A correction made by a
-  read (a connection's or a channel-key read) changes only the chat window's
-  copy of the settings and marks the profile pending; the file is not written
-  on a read. Recording a write to the store (a password saved in the dialog, a
+  read changes only the chat window's copy of the settings; the file is not
+  written on a read. A channel-key read also marks the profile pending. A
+  connection's password read does not (#1912): another client sharing the file
+  may save the password again before this one writes its settings, and the old
+  correction would remove that client's note. Recording a write to the store (a password saved in the dialog, a
   key saved on JOIN) is written at once, with the pending notes. The settings
   window lays the pending notes over what it reads from the file, and its next
-  save (`commit_settings`) writes them, and after a restart that never saved, the notes are corrected again
+  save (`commit_settings`) writes them, and after a restart the notes are corrected again
   by the next read (channel keys: the first scan). Removing a server deletes
   the passwords noted as saved.
 - **The store is touched only when the note says saved, or on request.**
@@ -3192,7 +3194,9 @@ channel shortcuts (D009), so the user can change it.
   moves between servers. Servers are reordered one place at a time with
   Move up / Move down in the server's context menu (no dragging: the
   distance is too large); this reorders the saved profiles, so it is also the
-  order in the settings window.
+  order in the settings window. The chat window applies the file as written
+  through `apply_settings_change`, so what another program saved meanwhile
+  takes effect with the new order (#1943).
 - **Drag.** Pressing a channel row and moving more than GPUI's drag threshold
   starts a drag (a plain click still selects); there is no long-press mode.
   While dragging, every row shows the digit that numbered shortcut reaches
@@ -4731,9 +4735,17 @@ value.
   stored. This covers what the window has already reloaded; what it has not
   is refused at the write (#1874, below).
 - **Connections.** A session keeps the configuration it connected with.
-  `connect_auth::matches_profile` compares the host exactly, so a reconnect
+  `runtime::connection::matches_profile` compares the host exactly, so a reconnect
   or dialog after the change neither reuses the passwords held in memory nor
   reads the store for the changed profile; it asks to connect again.
+- **Typed secrets across a settings reload (#1910).** The settings window
+  rebuilds its form from a file another client changed. Secrets typed and not
+  yet stored (the shown server's fields and the hidden servers' `drafts`) are
+  carried over for each server the new file still sends to the same place
+  (`runtime::connection::same_secret_destination`, the test a write makes
+  below; `drafts` hold only server and SASL passwords and use
+  `ServerProfile::same_destination`). The rest is dropped: what moved before
+  the rebuild goes as in "Saves from a stale settings window" below.
 - **Writes by a stale client (#1874).** Another client sharing the settings
   file and the store may have moved the profile since a window took its copy.
   Every password or SASL key typed for a registered server (the settings
@@ -4770,10 +4782,13 @@ value.
   `same_destination`, and the manual FILEHOST mode, URL, authentication and
   user name). One this window edited keeps its edit, so a changed host is
   asked about against the file's; a cancelled change goes back to the saved
-  host, not the one the window opened with. Secrets typed for a moved server
-  and not yet stored (shown or in `drafts`) are dropped with a notice: the
-  write checks the saved destination (`set_secret_for`), which is now the new
-  one. Other servers' input stays.
+  host, not the one the window opened with. A secret typed and not yet stored
+  (shown or in `drafts`) whose destination moved
+  (`runtime::connection::same_secret_destination`; `drafts`:
+  `ServerProfile::same_destination`) is dropped with a notice: the write checks
+  the saved destination (`set_secret_for`), which is now the new one. All other
+  input stays, so a moved FILEHOST URL drops only the FILEHOST credentials
+  (#1910).
 - **Saved notes after a delete (#1889).** When the settings window hears that
   a password or SASL key was deleted and the file's profile no longer sends it
   where it did when Delete was asked for

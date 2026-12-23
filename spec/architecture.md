@@ -362,9 +362,10 @@ the store worker and pass the result to `finish` with the current session
 and profile. A replaced attempt, a disconnect or a changed destination
 must not supply credentials or update the saved marks. The refused secret
 is skipped. The other password the refused connection sent is kept for the
-retry and not read from the store, if the refused connection's destination
-allows the retry's (D090). Only a
-successful store lookup can correct a saved mark. Report read errors and
+retry without reading the store again only if the original destination
+allows sending it to the retry's destination (D090). Only a successful
+store lookup can correct a saved mark. A connection's correction stays
+in memory (D068). Report read errors and
 ask for the missing passwords. A missing SASL signing key requires settings
 instead of a password prompt.
 
@@ -1810,10 +1811,10 @@ re-judges our role for operator regain, so a promotion ends a pending rejoin.
 
 The worker keeps who is in each joined channel itself (#1463): a
 `MemberTable` (`irc-core/src/members.rs`) holds each channel's members with their
-roles (`Ranks`, one bit per mode letter, so a NICK carries it over). Every line that changes a list is reported as a delta event
-(`MemberJoined`, `MemberLeft` for PART, KICK and QUIT, `MemberRenamed`,
-`MemberRole`); the whole list is published only at the end of a NAMES reply
-(`Event::Names`, from `MemberTable::names_end`); the reply contains the members
+roles (`Ranks`, one bit per mode letter, so a NICK carries it over). Every line that changes a list reports the changes as `MemberChange`s
+(`Joined`, `Left` for PART, KICK and QUIT, `Renamed`, `Role`) with its
+`RosterEvent::ChannelActivity`; the whole list is published only at the end of a NAMES reply
+(`RosterEvent::Names`, from `MemberTable::names_end`); the reply contains the members
 that the application receives, not merely the table's completion flag. Our own
 JOIN starts an empty table and our own PART or KICK
 drops it with everything the stay had left in the presence index, so a rejoin
@@ -1825,7 +1826,7 @@ back). A member past a limit is left out of the list, without ending the
 connection; the channel's list is then marked truncated until its
 next NAMES list, the regain logic does not take it for "alone" (a count of
 one from a cut list must not trigger a PART and JOIN), and a NICK whose new
-name no longer fits ends as a `MemberLeft` after the `MemberRenamed`. A MODE changes a role only
+name no longer fits ends as a `MemberChange::Left` after the `Renamed`. A MODE changes a role only
 when `CHANMODES` and `PREFIX` pair every argument (a line with a surplus
 argument changes nothing); only the letters in `PREFIX` carry roles (at most
 16). A member is reported as `model::Member`: the nickname, the symbol of the
@@ -2063,7 +2064,7 @@ as `MODE <channel> +ooo a b c` lines of at most the server's announced
 `-MODES`, never more than 12) and
 a bounded length, validating everything and checking that the queue has room
 for every line before queuing anything. NAMES entries without a nickname
-(servers padding with spaces) are dropped from rosters in `names_snapshot`.
+(servers padding with spaces) are dropped from rosters (`Prefixes::parse_entry`).
 The channel tree context menu sends `/join` or `/part` for the clicked channel;
 only the action matching its current joined state is enabled while registered.
 A channel row's menu also offers Remove (issue #1375; not on server rows or
@@ -2147,7 +2148,7 @@ macOS.
 The WHOIS icon slot shows the user's avatar image (for ourselves
 `own_avatar_for`: the saved icon of the server's settings), nothing
 while it loads, and otherwise the nickname's default icon (the log's
-`default_for`). The chat window pushes both into the window; unmarked users and
+`AvatarRows::default_sized`). The chat window pushes both into the window; unmarked users and
 ourselves are never queried for it.
 A member's roles stay with the member across nick changes, because the core's
 member table keeps them per member.
@@ -2169,7 +2170,7 @@ characters), letters and digits give the UAX #29 word, white space gives its
 run, and any other symbol gives the run of such symbols next to it; a line
 break ends every unit. A drag that follows a double or triple click widens
 the selection by whole units from the clicked one (the input keeps the unit in
-`drag_unit`, the log in `ChatWindow::log_unit`, reset by every new
+`drag_unit`, the log in `ChannelLog::unit`, reset by every new
 selection). In the log the unit is found in the drawn text and mapped back to
 original bytes like a click. A double click on a link there still opens the
 URL and selects nothing; the nickname prefix and the combined log keep their
@@ -2360,7 +2361,7 @@ has no Save button: its choices are saved with the autosave pause and its
 text fields when they lose focus (`SettingsForm::commit_server_text`, valid
 values only), and the autosave (`SaveMode::Committed`) never writes a draft
 or text still being typed. They store no password: only the Save or Connect that
-registers a draft writes its checked "save password" boxes (`store_marked_passwords`, D068). Save (`SaveMode::Explicit`)
+registers a draft writes its checked "save password" boxes (`write_marked_passwords`, D068). Save (`SaveMode::Explicit`)
 or Connect deletes the secrets of removed servers. Saving adds,
 renames or removes networks: a removed server is
 disconnected and its conversations, drafts and scroll state are dropped.
@@ -2442,7 +2443,7 @@ A bouncer that answers for the server counts, since the link to it works.
 A server that answers is left alone, with no log
 line in the chat. A silent one ends with `Event::Disconnected("No response
 from the server after waking from sleep.")`, which takes the usual path:
-`record_disconnect`, the activity line in every channel, and the retry
+`runtime::events::apply_session_end`, the activity line in every channel, and the retry
 schedule. A check cannot start before registration or while another runs (the
 deadline is not extended), and the timer exists only during a check. While a
 check runs, messages and commands are held in the worker (at most the command
@@ -2517,7 +2518,7 @@ joining again gets it back (`crates/irc-core/src/regain.rs`, D055, D056).
   nickname prompt running, our JOIN synced (end of NAMES seen), the roster
   holds only us and shows no rank above voice for us, and the channel modes are known
   (324 received; there is no time limit, the check goes on until they are).
-  Every roster change (the member delta events and `Event::Names`: JOIN,
+  Every roster change (the member changes and `RosterEvent::Names`: JOIN,
   PART, KICK, QUIT, NICK, MODE, end of NAMES) re-evaluates; the state must hold for 5 s (`STABLE`). Only
   `#` and `&` channels qualify; `+` (no operators) and `!` (safe channels)
   never do. Names are used as the server gave them, so IRCnet server-mask
@@ -3657,7 +3658,7 @@ bytes, are dropped. The settings file records only the backend choice
 store (`server_saved`, `sasl_saved`, and `sasl_key_saved` for the SASL key;
 the old `remember_passwords` counts as both passwords). Settings shows the saved state from the note, so opening it, picking or
 adding a server never reads the store (D068); a connection reads the store and
-corrects the note. The manual FILEHOST Basic password and Bearer token have
+corrects the note in memory only (#1912). The manual FILEHOST Basic password and Bearer token have
 the same kind of notes (`filehost.basic_saved`, `filehost.bearer_saved`) and
 the same Save, Change and Delete buttons on the Connection tab, without the
 "save password" box: they are not used to connect, so only a registered
@@ -4572,7 +4573,7 @@ if no further server line arrives.
 
 `irc-core::accounts::Accounts` sees each incoming line before translation
 (JOIN, ACCOUNT, PART, KICK, QUIT, NICK, its WHOX reply), the member lists
-published at the end of NAMES (`Event::Names`) and our own JOINs, and emits `Event::UserAccount` /
+published at the end of NAMES (`RosterEvent::Names`) and our own JOINs, and emits `Event::UserAccount` /
 `UserAccountForgotten`. `AppState::apply` keeps them in the network's
 `events::NetworkSession::user_accounts`; the desktop's `complete_whois` uses
 it. Active only with the "User accounts" preference.
@@ -4580,7 +4581,7 @@ it. Active only with the "User accounts" preference.
 ## account-tag (D033)
 
 `tags::account` reads the `account` tag; `irc-core` events carry it,
-`irc_message_meta` in the UI turns it into `model::ServicesAccount`, and
+`runtime::events::message_meta` turns it into `model::ServicesAccount`, and
 `new_message` retains it in `Message::account`. There is no per-user account
 table in this step.
 

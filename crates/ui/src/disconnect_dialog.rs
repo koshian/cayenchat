@@ -147,10 +147,8 @@ impl ChatWindow {
         let Some(prompt) = self.disconnect_prompt.as_ref() else {
             return;
         };
-        let order = [&prompt.cancel, &prompt.confirm, &prompt.dont_ask_box];
-        let step = if forward { 1 } else { order.len() - 1 };
-        let at = order.iter().position(|handle| handle.is_focused(window));
-        window.focus(order[at.map_or(0, |at| (at + step) % order.len())], cx);
+        let order = [&prompt.cancel, &prompt.confirm, &prompt.dont_ask_box].map(Clone::clone);
+        dialog::step_focus(&order, forward, window, cx);
     }
 
     pub(crate) fn render_disconnect_prompt(

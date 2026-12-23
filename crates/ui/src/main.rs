@@ -108,6 +108,7 @@ mod wake;
 mod wallpaper_crop;
 mod webui;
 mod whois;
+mod window_backdrop;
 mod window_layout;
 
 use cayenchat_app::combined::{
@@ -711,19 +712,9 @@ struct ChatWindow {
     window_display: Option<String>,
     /// The native window title last set from `render`.
     shown_title: String,
-    /// The background appearance last set on the native window from `render`:
-    /// transparent while a pane background is see-through, blurred when the
-    /// background blur is on as well (#1018).
-    window_background: WindowBackgroundAppearance,
-    /// The blur radius last given to the native window, where the platform
-    /// lets the app choose it (macOS, #1018); 0 before the first render.
-    window_blur_radius: u8,
-    /// Whether a pane was see-through when the window last asked the platform
-    /// whether it composites; asked again when this changes (#930).
-    translucent_seen: bool,
-    /// Whether a transparent window shows what is behind it. Without it the
-    /// window keeps its opaque base and the panes show over that.
-    window_compositing: bool,
+    /// Transparency and blur of the native window, brought up to date by
+    /// `render`.
+    backdrop: window_backdrop::WindowBackdrop,
     /// Keep every CayenChat window above ordinary windows (Windows only).
     /// Applied to the windows opened later; the native state is set by
     /// `apply_always_on_top`, never while building a window.
@@ -1298,10 +1289,7 @@ impl ChatWindow {
             window_bounds: None,
             window_display: None,
             shown_title: String::new(),
-            window_background: WindowBackgroundAppearance::Opaque,
-            window_blur_radius: 0,
-            translucent_seen: false,
-            window_compositing: true,
+            backdrop: Default::default(),
             whois_windows: HashMap::new(),
             avatar_lookups: cx.new(|_| avatar_diagnostics::UserLog::default()),
             whois_replies: Vec::new(),
@@ -2030,8 +2018,9 @@ impl ChatWindow {
     }
 
     /// Moves a server one place up or down the tree by reordering the saved
-    /// profiles.
-    fn move_server(&mut self, up: bool, cx: &mut Context<Self>) {
+    /// profiles. What another program wrote to the file meanwhile is applied
+    /// with the new order (#1943).
+    fn move_server(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.server_menu.take() else {
             return;
         };
@@ -2055,7 +2044,7 @@ impl ChatWindow {
             Ok(true)
         });
         match moved {
-            Ok((settings, true)) => self.apply_servers(settings, cx),
+            Ok((settings, true)) => self.follow_written_settings(settings, window, cx),
             Ok((_, false)) => {}
             Err(error) => {
                 self.report(Some(error), cx);
@@ -5493,38 +5482,7 @@ impl Render for ChatWindow {
             window.os_set_title(&title);
             self.shown_title = title.clone();
         }
-        // A see-through pane needs a window without an opaque base. Where the
-        // platform cannot show the desktop through (X11 without a
-        // compositor, which would compose it over black), the window keeps
-        // its base and the pane shows over it.
-        let translucent = self.appearance.has_translucent_pane();
-        if translucent != self.translucent_seen {
-            self.translucent_seen = translucent;
-            self.window_compositing = !translucent || window.is_compositing();
-        }
-        let transparent = translucent && self.window_compositing;
-        // The platform blurs the whole window, not the panes, so the blur
-        // asks for a see-through pane and a platform that can (#1018).
-        let background = if !transparent {
-            WindowBackgroundAppearance::Opaque
-        } else if self.appearance.background_blur && window.supports_background_blur() {
-            WindowBackgroundAppearance::Blurred
-        } else {
-            WindowBackgroundAppearance::Transparent
-        };
-        // The radius goes first so a blur that starts uses it at once.
-        let radius = self.appearance.background_blur_radius.clamp(
-            cayenchat_storage::MIN_BACKGROUND_BLUR_RADIUS,
-            cayenchat_storage::MAX_BACKGROUND_BLUR_RADIUS,
-        );
-        if radius != self.window_blur_radius {
-            window.set_background_blur_radius(u32::from(radius));
-            self.window_blur_radius = radius;
-        }
-        if background != self.window_background {
-            window.set_background_appearance(background);
-            self.window_background = background;
-        }
+        self.backdrop.apply(&self.appearance, window);
         self.check_double_enter(window, cx);
         let content = self.render_chat(window, cx);
         // The dialogs' backdrops start below the menu bar and the toolbar,
@@ -5719,7 +5677,7 @@ impl ChatWindow {
         let (members_shown, tree_shown) = (members_wallpaper.is_some(), tree_wallpaper.is_some());
         let appearance = &self.appearance;
         let fonts = appearance.fonts(theme.dark);
-        let translucent = appearance.has_translucent_pane() && self.window_compositing;
+        let translucent = self.backdrop.see_through();
         let draft_row_height = self.draft_row_height(theme.dark);
         let input_size = pane_text_size(fonts.input_font_size, None);
         // The input draws its own text size, so the pane's size goes to it.
@@ -6092,8 +6050,8 @@ impl ChatWindow {
                                 .when(enabled, |d| {
                                     d.cursor_pointer()
                                         .hover(|d| d.bg(theme.hover_strong))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.move_server(up, cx)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.move_server(up, window, cx)
                                         }))
                                 })
                                 .when(!enabled, |d| d.text_color(theme.text_muted))

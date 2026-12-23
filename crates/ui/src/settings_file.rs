@@ -525,15 +525,47 @@ mod tests {
         let (chat, cx) = cx.add_window_view(|window, cx| {
             crate::ChatWindow::with_settings(settings.clone(), None, window, cx)
         });
-        chat.update(cx, |chat, cx| {
+        chat.update_in(cx, |chat, window, cx| {
             let network = chat.network_of_profile("second").unwrap();
             chat.server_menu = Some(crate::ServerMenu {
                 position: gpui::point(gpui::px(0.), gpui::px(0.)),
                 network,
             });
-            chat.move_server(true, cx);
+            chat.move_server(true, window, cx);
         });
         assert_eq!(super::load().unwrap(), None);
+    }
+
+    /// A theme another program saved is shown when the order is saved, not
+    /// only taken into the window's copy (#1943).
+    #[gpui::test]
+    fn moving_a_server_applies_what_another_program_saved(cx: &mut TestAppContext) {
+        crate::support::install_test_globals(cx);
+        let mut settings = settings_with_channels("#a");
+        settings.theme = ThemeMode::Light;
+        let mut second = settings.servers[0].clone();
+        second.id = "second".into();
+        settings.servers.push(second);
+        let _file = TestFile::with(&settings);
+        let (chat, cx) = cx.add_window_view(|window, cx| {
+            crate::ChatWindow::with_settings(settings.clone(), None, window, cx)
+        });
+        super::update(|file| {
+            file.theme = ThemeMode::Dark;
+            Ok(())
+        })
+        .unwrap();
+        chat.update_in(cx, |chat, window, cx| {
+            let network = chat.network_of_profile("second").unwrap();
+            chat.server_menu = Some(crate::ServerMenu {
+                position: gpui::point(gpui::px(0.), gpui::px(0.)),
+                network,
+            });
+            chat.move_server(true, window, cx);
+            assert_eq!(chat.theme_mode, ThemeMode::Dark);
+            assert_eq!(chat.saved.theme, ThemeMode::Dark);
+            assert_eq!(chat.saved.servers[0].id, "second");
+        });
     }
 
     #[gpui::test]
