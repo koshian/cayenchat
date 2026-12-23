@@ -1099,7 +1099,9 @@ IRCv3 options, the selected server and a confirmed removal:
   Before a save, and while edits keep the file from being read back, the
   window takes over a server's display name the file holds unless that name
   was edited here (#1915), and hands it to its chat window. The nickname and
-  real name are taken over the same way (#1918).
+  real name are taken over the same way (#1918). During a save, the chat
+  window receives the final saved profile once; it does not receive the
+  intermediate file value before this window's edits are applied.
 
 ## D022 — Opt-in IRCv3 features and shared CAP negotiation
 

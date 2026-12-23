@@ -1841,7 +1841,7 @@ impl SettingsWindow {
     /// The notes of saved passwords are taken over too: a connection that
     /// saved one (D068) wrote the file, and a save from this window must not
     /// write the older note back.
-    fn follow_saved_server_order(&mut self, cx: &mut Context<Self>) {
+    fn follow_saved_server_order(&mut self, apply_external_names: bool, cx: &mut Context<Self>) {
         let Ok(Some(mut file)) = settings_file::load() else {
             return;
         };
@@ -1931,7 +1931,7 @@ impl SettingsWindow {
         // Told here, with everything above taken over: the reload finds no
         // difference once `saved` holds what the file does, and a save only
         // tells of changes made since.
-        if let Some(previous) = renamed_from {
+        if apply_external_names && let Some(previous) = renamed_from {
             let saved = self.saved.clone();
             self.apply_to_chat_window(&previous, saved, true, cx);
             cx.notify();
@@ -2042,7 +2042,7 @@ impl SettingsWindow {
     }
 
     fn reload_changed_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.follow_saved_server_order(cx);
+        self.follow_saved_server_order(true, cx);
         if self.autosave.is_some() || self.autosave_error.is_some() || self.servers_unsaved(cx) {
             return;
         }
@@ -2536,7 +2536,8 @@ impl SettingsWindow {
         // From what is taken over from the file to the write of the whole
         // form, no other program writes the file (#1907).
         let writing = settings_file::writing()?;
-        self.follow_saved_server_order(cx);
+        let before_follow = self.saved.clone();
+        self.follow_saved_server_order(false, cx);
         let explicit = mode == SaveMode::Explicit;
         let mut settings = self.settings.snapshot_with(cx, explicit)?;
         if explicit {
@@ -2581,6 +2582,11 @@ impl SettingsWindow {
         if settings == self.saved && !(explicit && self.servers_unsaved(cx)) {
             // Nothing to write: registering the same URL again still asks
             // for its image to be fetched again.
+            if before_follow != self.saved {
+                let servers_changed = before_follow.servers != self.saved.servers
+                    || before_follow.selected_server != self.saved.selected_server;
+                self.apply_to_chat_window(&before_follow, self.saved.clone(), servers_changed, cx);
+            }
             self.refresh_registered_avatars(cx);
             return Ok(());
         }
@@ -2590,6 +2596,16 @@ impl SettingsWindow {
             Err(error) => {
                 // Try again on the next edit.
                 self.saved = previous;
+                let servers_changed = before_follow.servers != self.saved.servers
+                    || before_follow.selected_server != self.saved.selected_server;
+                if before_follow != self.saved {
+                    self.apply_to_chat_window(
+                        &before_follow,
+                        self.saved.clone(),
+                        servers_changed,
+                        cx,
+                    );
+                }
                 return Err(error);
             }
         };
@@ -2598,9 +2614,9 @@ impl SettingsWindow {
         if explicit {
             self.saved = saved.clone();
         }
-        let servers_changed = previous.servers != self.saved.servers
-            || previous.selected_server != self.saved.selected_server;
-        self.apply_to_chat_window(&previous, saved, servers_changed, cx);
+        let servers_changed = before_follow.servers != self.saved.servers
+            || before_follow.selected_server != self.saved.selected_server;
+        self.apply_to_chat_window(&before_follow, saved, servers_changed, cx);
         self.refresh_registered_avatars(cx);
         Ok(())
     }
@@ -6058,6 +6074,152 @@ mod escape_tests {
         save_names_elsewhere("theirs", "Theirs");
         commit(cx);
         assert_eq!(names(cx), expected("typed", "Typed"));
+    }
+
+    /// A file reload during a save must not apply the competing real name
+    /// before this form's pending edit. Only the value that wins the save is
+    /// sent to the connected server.
+    #[gpui::test]
+    fn a_save_sends_only_the_real_name_that_wins_a_conflict(cx: &mut TestAppContext) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let mut settings = crate::settings_with_channels("#a");
+        let id = settings.selected_server.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let profile = settings.profile_mut(&id).unwrap();
+        profile.host = "127.0.0.1".into();
+        profile.port = port;
+        profile.use_tls = false;
+        profile.nickname = "alice".into();
+        profile.realname = "Original".into();
+        profile.ircv3.server_time = true;
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = open(cx, settings.clone());
+
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut commands = Vec::new();
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            assert_eq!(line.trim_end(), "CAP LS 302");
+            socket
+                .write_all(b":server CAP * LS :server-time setname\r\n")
+                .unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let line = line.trim_end().to_owned();
+                if let Some(requested) = line.strip_prefix("CAP REQ ") {
+                    socket
+                        .write_all(format!(":server CAP * ACK :{requested}\r\n").as_bytes())
+                        .unwrap();
+                } else if line == "CAP END" {
+                    socket.write_all(b":server 001 alice :Welcome\r\n").unwrap();
+                }
+                commands.push(line);
+            }
+            commands_tx.send(commands).unwrap();
+        });
+        let mut config = cayenchat_irc_core::ConnectionConfig::tls(
+            "127.0.0.1".into(),
+            settings.profile(&id).unwrap().nickname.clone(),
+            Vec::new(),
+        );
+        config.port = port;
+        config.use_tls = false;
+        config.realname = "Original".into();
+        config.ircv3.server_time = true;
+        let connection = cayenchat_irc_core::Connection::connect(config.clone()).unwrap();
+        let owner = form.read_with(cx, |form, _| form.owner);
+        owner
+            .update(cx, |owner, _, _| {
+                let session = owner
+                    .sessions
+                    .get_mut(&cayenchat_model::NetworkId(1))
+                    .unwrap();
+                session.irc = Some(connection);
+                session.active_config = Some(config);
+            })
+            .unwrap();
+
+        let registered_by = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let registered = owner
+                .update(cx, |owner, _, _| {
+                    owner
+                        .sessions
+                        .get_mut(&cayenchat_model::NetworkId(1))
+                        .unwrap()
+                        .irc
+                        .as_mut()
+                        .unwrap()
+                        .try_recv()
+                        .is_some_and(|event| {
+                            matches!(
+                                event,
+                                cayenchat_irc_core::Event::Connection(
+                                    cayenchat_irc_core::ConnectionEvent::Registered { .. }
+                                )
+                            )
+                        })
+                })
+                .unwrap();
+            if registered {
+                break;
+            }
+            assert!(std::time::Instant::now() < registered_by, "not registered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let commit = |cx: &mut gpui::VisualTestContext| {
+            form.update(cx, |form, cx| {
+                form.settings.commit_server_text(true, cx).unwrap();
+                form.save_settings(super::SaveMode::Committed, cx).unwrap();
+            });
+            cx.run_until_parked();
+        };
+        let mut theirs = crate::settings_file::load().unwrap().unwrap();
+        theirs.profile_mut(&id).unwrap().realname = "Theirs".into();
+        crate::settings_file::save(&theirs).unwrap();
+        let username = form.read_with(cx, |form, _| form.settings.username.clone());
+        cx.update(|_, cx| username.update(cx, |field, cx| field.set_text("changed", cx)));
+        commit(cx);
+
+        let realname = form.read_with(cx, |form, _| form.settings.realname.clone());
+        cx.update(|_, cx| realname.update(cx, |field, cx| field.set_text("Mine", cx)));
+        let mut theirs = crate::settings_file::load().unwrap().unwrap();
+        theirs.profile_mut(&id).unwrap().realname = "Other".into();
+        crate::settings_file::save(&theirs).unwrap();
+        commit(cx);
+
+        owner
+            .update(cx, |owner, _, _| {
+                owner.sessions[&cayenchat_model::NetworkId(1)]
+                    .irc
+                    .as_ref()
+                    .unwrap()
+                    .disconnect()
+                    .unwrap();
+            })
+            .unwrap();
+        let commands = commands_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        server.join().unwrap();
+        let setnames: Vec<_> = commands
+            .iter()
+            .filter(|line| line.starts_with("SETNAME "))
+            .cloned()
+            .collect();
+        assert_eq!(setnames, ["SETNAME Theirs", "SETNAME Mine"]);
     }
 
     /// #1915: a display name and an auto-join list another client changed
