@@ -1099,9 +1099,11 @@ IRCv3 options, the selected server and a confirmed removal:
   that has stored passwords asks first, since the registered server saves the
   change, and deleting them, at once. Passwords get their own save / change /
   delete controls in a later issue.
-- Another process's changes and the #147 protection are unchanged: the file is
-  read back on activation unless something here is pending or failing, and a
-  window never writes servers it did not itself save or load.
+- The window merges the file on activation and before each save (#147).
+  A real name still being edited does not trigger `SETNAME` (#1918).
+  Once the edit is settled the live connection follows the saved name for
+  its host only. Until then it keeps its own name, including for retries,
+  even if the saved profile moved to another host and back.
 
 ## D022 — Opt-in IRCv3 features and shared CAP negotiation
 

@@ -2629,17 +2629,36 @@ impl SettingsWindow {
         }
     }
 
+    /// Compare with the form's own base. A channel edit can bring in a
+    /// newer file before the settings window has read it.
+    fn editing_real_name(&self, id: &str, cx: &App) -> bool {
+        let Some(base) = self.saved.profile(id) else {
+            return false;
+        };
+        if self.settings.values.selected_server == id {
+            self.settings.realname.read(cx).text().trim() != base.realname
+        } else {
+            self.settings
+                .values
+                .profile(id)
+                .is_some_and(|ours| ours.realname != base.realname)
+        }
+    }
+
     /// Has the chat window take over `saved`, the settings now in the file:
     /// after this window's own saves and for what another process wrote.
     fn apply_to_chat_window(&self, cx: &mut Context<Self>) {
         let device_changed = self.owner.update(cx, |owner, window, cx| {
             let saved = &self.saved;
+            // Committing the draft can release a deferred SETNAME even
+            // when another client already saved exactly that spelling.
+            owner.apply_real_names(saved, Some(self), cx);
             if *saved == owner.saved {
                 return false;
             }
             let changed = owner.saved.experimental.translation_device
                 != saved.experimental.translation_device;
-            owner.apply_settings_change(saved.clone(), window, cx);
+            owner.apply_merged_settings(saved.clone(), window, cx);
             changed
         });
         // The row of the device in use (D122) was last drawn before the
@@ -2651,6 +2670,50 @@ impl SettingsWindow {
 }
 
 impl ChatWindow {
+    /// A live connection follows the saved name only for its own host.
+    /// Compare with the connection, since the file may have visited another
+    /// host in between. Never substitute an older name in the saved copy.
+    fn apply_real_names(
+        &mut self,
+        saved: &Settings,
+        form: Option<&SettingsWindow>,
+        cx: &mut Context<Self>,
+    ) {
+        for (&id, session) in &mut self.sessions {
+            let Some(config) = &mut session.active_config else {
+                continue;
+            };
+            let Some(profile) = saved.profile(&session.profile_id) else {
+                continue;
+            };
+            if config.realname == profile.realname || profile.host_differs(&config.host) {
+                continue;
+            }
+            // A save from the form supplies it directly. Other writers
+            // (e.g. a channel edit) can read the open settings window.
+            let form = form.or_else(|| self.settings_window?.read(cx).ok());
+            if form.is_some_and(|form| form.editing_real_name(&profile.id, cx)) {
+                continue;
+            }
+            config.realname.clone_from(&profile.realname);
+            if let Some(connection) = &session.irc
+                && let Err(error) = connection.set_real_name(&profile.realname)
+            {
+                self.state.as_mut(cx).append_server_message(id, error);
+            }
+        }
+    }
+
+    pub(crate) fn apply_settings_change(
+        &mut self,
+        saved: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_real_names(&saved, None, cx);
+        self.apply_merged_settings(saved, window, cx);
+    }
+
     /// Applies what differs between this window's `saved` and `saved` to it:
     /// shortcuts, appearance, language, layout, servers and the rest. The
     /// settings window's saves, the import of a settings file and this
@@ -2660,7 +2723,7 @@ impl ChatWindow {
     /// written here may hold what another program saved: taking it into
     /// `saved` without applying it would hide the difference from later
     /// changes (#1943).
-    pub(crate) fn apply_settings_change(
+    fn apply_merged_settings(
         &mut self,
         saved: Settings,
         window: &mut Window,
@@ -6635,6 +6698,209 @@ mod escape_tests {
         save_names_elsewhere("theirs", "Theirs");
         commit(cx);
         assert_eq!(names(cx), expected("typed", "Typed"));
+    }
+
+    /// A file reload during a save must not apply the competing real name
+    /// before this form's pending edit. Only the value that wins the save is
+    /// sent to the connected server.
+    #[gpui::test]
+    fn a_save_sends_only_the_real_name_that_wins_a_conflict(cx: &mut TestAppContext) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let mut settings = crate::settings_with_channels("#a");
+        let id = settings.selected_server.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let profile = settings.profile_mut(&id).unwrap();
+        profile.host = "127.0.0.1".into();
+        profile.port = port;
+        profile.use_tls = false;
+        profile.nickname = "alice".into();
+        profile.realname = "Original".into();
+        profile.ircv3.server_time = true;
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = open(cx, settings.clone());
+
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut setnames = Vec::new();
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            assert_eq!(line.trim_end(), "CAP LS 302");
+            socket
+                .write_all(b":server CAP * LS :server-time setname\r\n")
+                .unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let line = line.trim_end().to_owned();
+                if let Some(requested) = line.strip_prefix("CAP REQ ") {
+                    socket
+                        .write_all(format!(":server CAP * ACK :{requested}\r\n").as_bytes())
+                        .unwrap();
+                } else if line == "CAP END" {
+                    socket.write_all(b":server 001 alice :Welcome\r\n").unwrap();
+                } else if line.starts_with("SETNAME ") {
+                    setnames.push(line);
+                }
+            }
+            setnames
+        });
+        let mut config = cayenchat_irc_core::ConnectionConfig::tls(
+            "127.0.0.1".into(),
+            settings.profile(&id).unwrap().nickname.clone(),
+            Vec::new(),
+        );
+        config.port = port;
+        config.use_tls = false;
+        config.realname = "Original".into();
+        config.ircv3.server_time = true;
+        let connection = cayenchat_irc_core::Connection::connect(config.clone()).unwrap();
+        let owner = form.read_with(cx, |form, _| form.owner);
+        owner
+            .update(cx, |owner, _, _| {
+                let session = owner
+                    .sessions
+                    .get_mut(&cayenchat_model::NetworkId(1))
+                    .unwrap();
+                session.irc = Some(connection);
+                session.active_config = Some(config);
+            })
+            .unwrap();
+
+        let registered_by = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let registered = owner
+                .update(cx, |owner, _, _| {
+                    owner
+                        .sessions
+                        .get_mut(&cayenchat_model::NetworkId(1))
+                        .unwrap()
+                        .irc
+                        .as_mut()
+                        .unwrap()
+                        .try_recv()
+                        .is_some_and(|event| {
+                            matches!(
+                                event,
+                                cayenchat_irc_core::Event::Connection(
+                                    cayenchat_irc_core::ConnectionEvent::Registered { .. }
+                                )
+                            )
+                        })
+                })
+                .unwrap();
+            if registered {
+                break;
+            }
+            assert!(std::time::Instant::now() < registered_by, "not registered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let commit = |cx: &mut gpui::VisualTestContext| {
+            form.update(cx, |form, cx| {
+                form.settings.commit_server_text(true, cx).unwrap();
+                form.save_settings(super::SaveMode::Committed, cx).unwrap();
+            });
+            cx.run_until_parked();
+        };
+        let mut theirs = crate::settings_file::load().unwrap().unwrap();
+        theirs.profile_mut(&id).unwrap().realname = "Theirs".into();
+        crate::settings_file::save(&theirs).unwrap();
+        let username = form.read_with(cx, |form, _| form.settings.username.clone());
+        cx.update(|_, cx| username.update(cx, |field, cx| field.set_text("changed", cx)));
+        commit(cx);
+
+        let save_elsewhere = |name: &str| {
+            let mut theirs = crate::settings_file::load().unwrap().unwrap();
+            theirs.profile_mut(&id).unwrap().realname = name.into();
+            crate::settings_file::save(&theirs).unwrap();
+        };
+        let realname = form.read_with(cx, |form, _| form.settings.realname.clone());
+        cx.update(|_, cx| realname.update(cx, |field, cx| field.set_text("Mine", cx)));
+        save_elsewhere("Other");
+        // The autosave runs while the name is still being typed.
+        form.update(cx, |form, cx| form.autosave_pause_elapsed(cx));
+        cx.run_until_parked();
+        commit(cx);
+
+        // A name taken over by a save that stopped on an invalid value is
+        // sent once the value is corrected.
+        let color = form.read_with(cx, |form, _| form.settings.notice_color.clone());
+        let valid = color.read_with(cx, |field, _| field.text().to_owned());
+        cx.update(|_, cx| color.update(cx, |field, cx| field.set_text("bad", cx)));
+        save_elsewhere("External");
+        form.update(cx, |form, cx| {
+            assert!(!form.autosave_committed(cx));
+        });
+        cx.update(|_, cx| color.update(cx, |field, cx| field.set_text(&valid, cx)));
+        commit(cx);
+
+        // A name saved along with another host is not for this connection.
+        let mut theirs = crate::settings_file::load().unwrap().unwrap();
+        let profile = theirs.profile_mut(&id).unwrap();
+        profile.host = "127.0.0.2".into();
+        profile.realname = "New host only".into();
+        crate::settings_file::save(&theirs).unwrap();
+        cx.update(|_, cx| username.update(cx, |field, cx| field.set_text("again", cx)));
+        commit(cx);
+        owner
+            .update(cx, |owner, _, _| {
+                let saved = owner.saved.profile(&id).unwrap();
+                assert_eq!(saved.host, "127.0.0.2");
+                assert_eq!(saved.realname, "New host only");
+                let session = &owner.sessions[&cayenchat_model::NetworkId(1)];
+                assert_eq!(session.active_config.as_ref().unwrap().realname, "External");
+            })
+            .unwrap();
+
+        // A → B → A while still connected to A. Neither B’s name nor
+        // a competing name for A should leak through the pending edit.
+        cx.update(|_, cx| realname.update(cx, |field, cx| field.set_text("LastEdit", cx)));
+        let mut back = crate::settings_file::load().unwrap().unwrap();
+        let back_profile = back.profile_mut(&id).unwrap();
+        back_profile.host = "127.0.0.1".into();
+        back_profile.realname = "BackAgain".into();
+        crate::settings_file::save(&back).unwrap();
+        form.update(cx, |form, cx| form.autosave_pause_elapsed(cx));
+        cx.run_until_parked();
+        realname.read_with(cx, |field, _| assert_eq!(field.text(), "LastEdit"));
+        owner
+            .update(cx, |owner, _, _| {
+                assert_eq!(owner.saved.profile(&id).unwrap().realname, "BackAgain");
+                let session = &owner.sessions[&cayenchat_model::NetworkId(1)];
+                assert_eq!(session.active_config.as_ref().unwrap().realname, "External");
+            })
+            .unwrap();
+        commit(cx);
+
+        owner
+            .update(cx, |owner, _, _| {
+                owner.sessions[&cayenchat_model::NetworkId(1)]
+                    .irc
+                    .as_ref()
+                    .unwrap()
+                    .disconnect()
+                    .unwrap();
+            })
+            .unwrap();
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                "SETNAME Theirs",
+                "SETNAME Mine",
+                "SETNAME External",
+                "SETNAME LastEdit"
+            ]
+        );
     }
 
     /// #1915: a display name and an auto-join list another client changed
