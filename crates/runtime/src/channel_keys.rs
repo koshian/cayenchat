@@ -2,14 +2,11 @@
 //! A channel key is eligible for storage only after the matching JOIN.
 //! The host owns the credential store and its asynchronous I/O.
 
-use crate::{
-    KeyJoin, Session,
-    connection::{destination, matches_profile},
-};
+use crate::{KeyJoin, Session, connection::matches_profile};
 use cayenchat_irc_core::ConnectionConfig;
 use cayenchat_model::names::NameRule;
 use cayenchat_storage::{
-    CredentialError, CredentialStore, Secret, SecretKey, ServerProfile, Settings,
+    CredentialError, CredentialStore, Destination, Secret, SecretKey, ServerProfile, Settings,
 };
 use std::collections::{BTreeMap, HashSet};
 
@@ -29,12 +26,16 @@ impl StoreChange {
     /// client may have moved the profile since, and the entry is then the new
     /// server's (#1878). Checked under the store's write lock, as
     /// [`set_secret_for`](crate::connection::set_secret_for) does.
+    ///
+    /// A key is bound to `connected`, where the connection that used it was
+    /// really made: `joined` follows settings meant for the next one.
     pub fn apply<L>(
         self,
         store: &CredentialStore,
         profile: &str,
         channel: &str,
         joined: &ConnectionConfig,
+        connected: &Destination,
         load: L,
     ) -> Result<(), CredentialError>
     where
@@ -43,7 +44,7 @@ impl StoreChange {
         let key = SecretKey::channel_key(profile, channel);
         let unchanged = || still_names(&load, profile, joined);
         match self {
-            Self::Save(typed) => store.set_for_if(&key, &typed, &destination(joined), unchanged),
+            Self::Save(typed) => store.set_for_if(&key, &typed, connected, unchanged),
             Self::Forget => store.delete_if(&key, unchanged),
         }
     }

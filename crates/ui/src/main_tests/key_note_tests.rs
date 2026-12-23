@@ -161,6 +161,8 @@ fn open_chat<'a>(
     let channels = settings.selected_profile().unwrap().channels();
     chat.update(cx, |chat, _| {
         let config = ConnectionConfig::tls("irc.example.org".into(), "me".into(), channels);
+        let connected = cayenchat_runtime::connection::destination(&config);
+        chat.sessions.get_mut(&NET).unwrap().connected_to = Some(connected);
         chat.sessions.get_mut(&NET).unwrap().active_config = Some(config);
     });
     reads.store(0, Ordering::SeqCst);
@@ -233,24 +235,15 @@ fn saving_settings_does_not_read_the_store_without_a_saved_key(cx: &mut TestAppC
     assert_eq!(opened.reads.load(Ordering::SeqCst), 0);
 }
 
+/// The keys are read when a connection starts, for where it goes (D090).
 #[gpui::test]
-fn saving_settings_with_a_saved_key_reads_only_when_a_keyed_channel_is_added(
-    cx: &mut TestAppContext,
-) {
-    let (opened, cx) = open_chat(
-        settings("#a", Some(&["#b"])),
-        &[("#b", "secret"), ("#a", "unnoted")],
-        cx,
-    );
-    apply(&opened, |p| p.quit_message = "bye".into(), cx);
-    apply(&opened, |p| p.channels = "#a,#c".into(), cx);
-    assert_eq!(opened.reads.load(Ordering::SeqCst), 0);
+fn saving_settings_leaves_the_keys_to_the_next_connection(cx: &mut TestAppContext) {
+    let (opened, cx) = open_chat(settings("#a", Some(&["#b"])), &[("#b", "secret")], cx);
     apply(&opened, |p| p.channels = "#a,#c,#B".into(), cx);
-    assert_eq!(opened.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(opened.reads.load(Ordering::SeqCst), 0);
     opened.chat.update(cx, |chat, _| {
         let config = chat.sessions[&NET].active_config.as_ref().unwrap();
-        assert_eq!(config.channel_keys["#B"], "secret");
-        assert!(!config.channel_keys.contains_key("#a"));
+        assert!(config.channel_keys.is_empty());
     });
 }
 
@@ -429,7 +422,7 @@ fn a_join_reads_the_store_only_for_a_noted_channel() {
     reads.store(0, Ordering::SeqCst);
     let profile = settings.selected_profile().unwrap();
     let id = &profile.id;
-    let connected = cayenchat_runtime::connection::connection_config(profile, None).unwrap();
+    let connected = profile.destination();
     let join = |channels| crate::channel_keys::join_keys(&store, id, Some(&connected), channels);
     let found = join(vec![("#b".into(), false)]);
     assert!(found[0].1.is_none());

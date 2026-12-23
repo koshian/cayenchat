@@ -17,8 +17,9 @@ use cayenchat_storage::{
 #[derive(Default)]
 pub struct StoredKeys {
     pub keys: BTreeMap<String, String>,
-    /// False when any key read failed, so missing keys cannot be treated as absent.
-    pub complete: bool,
+    /// Channels whose key could not be read, which is not the same as having
+    /// none, or one that may not be sent.
+    pub unread: Vec<String>,
 }
 
 /// Secrets a saved connection still needs from its host.
@@ -157,7 +158,7 @@ fn read_secrets(
     let sasl = password(sasl);
     let mut keys = StoredKeys {
         keys: BTreeMap::new(),
-        complete: true,
+        unread: Vec::new(),
     };
     for (channel, read) in channels.into_iter().zip(values) {
         note(&SecretKey::channel_key(id, &channel), &read);
@@ -166,7 +167,7 @@ fn read_secrets(
                 keys.keys.insert(channel, key.expose().to_owned());
             }
             Ok(_) => {}
-            Err(_) => keys.complete = false,
+            Err(_) => keys.unread.push(channel),
         }
     }
     ReconnectSecrets {
@@ -359,25 +360,6 @@ pub fn rebuild_config(
         }
     }
     Ok(config)
-}
-
-/// Gives a running connection's keys the `stored` ones, unless the result
-/// does not validate: then the keys it had stay. A complete read replaces
-/// the keys; an incomplete one only adds what it found, so a store that
-/// could not be read does not take the keys away. A running connection's
-/// copy has no SASL password, so it is validated as if it had one.
-pub fn update_keys_if_valid(config: &mut ConnectionConfig, stored: StoredKeys) {
-    let new = if stored.complete {
-        stored.keys
-    } else {
-        let mut merged = config.channel_keys.clone();
-        merged.extend(stored.keys);
-        merged
-    };
-    let before = std::mem::replace(&mut config.channel_keys, new);
-    if while_missing_sasl(config, |config| config.validate()).is_err() {
-        config.channel_keys = before;
-    }
 }
 
 pub fn sasl_mechanism(mechanism: SaslMechanism) -> cayenchat_irc_core::SaslMechanism {
@@ -663,11 +645,26 @@ impl ReconnectRead {
         {
             return Err(ReadError::SettingsChanged);
         }
-        let mut read = result.ok_or(ReadError::Stopped)?;
-        // Reconnect can recover a key missing from the last read. Only a
-        // complete refresh may remove a key from the running configuration.
-        read.keys.complete = false;
-        update_keys_if_valid(&mut self.config, read.keys);
+        let read = result.ok_or(ReadError::Stopped)?;
+        // Only what this read allows is sent. The configuration came with the
+        // keys of the last connection; one of those stands in for a key that
+        // could not be read now only if that connection shows it may be sent
+        // to this one (D090).
+        let previous = std::mem::take(&mut self.config.channel_keys);
+        let mut keys = read.keys.keys;
+        let destination = destination(&self.config);
+        if session
+            .connected_to
+            .as_ref()
+            .is_some_and(|connected| connected.allows(&destination))
+        {
+            for channel in read.keys.unread {
+                if let Some(key) = previous.get(&channel) {
+                    keys.insert(channel, key.clone());
+                }
+            }
+        }
+        use_saved_channel_keys(&mut self.config, keys);
         let server_refused = matches!(self.refused, Some(Refusal::Server { .. }));
         let mut errors = Vec::new();
         let mut unpack = |read: Option<Result<Stored, _>>| match read {
@@ -1282,7 +1279,7 @@ mod tests {
 
         let startup = saved_profile_credentials(&profile, &store);
         assert_eq!(startup.keys.keys.get("#MiXeD").unwrap(), "key");
-        assert!(!startup.keys.complete);
+        assert_eq!(startup.keys.unread, ["#broken"]);
         assert!(startup.secrets.unwrap().server_held);
         assert_eq!(startup.unbound.len(), 1);
 
@@ -1296,6 +1293,116 @@ mod tests {
         assert_eq!(ready.config.channel_keys.get("#MiXeD").unwrap(), "key");
         assert_eq!(ready.unbound.len(), 1);
         assert!(ready.errors.is_empty());
+    }
+
+    /// A store whose channel key reads can be made to fail.
+    struct Unreadable(cayenchat_storage::credentials::MemoryBackend, bool);
+
+    impl CredentialBackend for Unreadable {
+        fn kind(&self) -> CredentialBackendKind {
+            self.0.kind()
+        }
+        fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+            if self.1 && key.name().starts_with("bound/") {
+                return Err(CredentialError::Access("locked".into()));
+            }
+            self.0.get(key)
+        }
+        fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
+            self.0.set(key, value)
+        }
+        fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
+            self.0.delete(key)
+        }
+    }
+
+    /// The `JOIN` a server receives from `config` once it registered it.
+    fn auto_join(session: &mut Session, config: ConnectionConfig) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = config;
+        config.port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let wait = std::time::Duration::from_secs(10);
+            stream.set_read_timeout(Some(wait)).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line.starts_with("USER ") {
+                    stream
+                        .write_all(b":s 001 me :hi\r\n:s 422 me :no MOTD\r\n")
+                        .unwrap();
+                } else if line.starts_with("JOIN ") {
+                    return line.trim_end().to_owned();
+                }
+            }
+        });
+        let pump = connect(session, config, |_| {}).unwrap();
+        let line = server.join().unwrap();
+        drop(pump);
+        line
+    }
+
+    /// #1870: a reconnect sends only a key that its own read allows. The
+    /// configuration it starts from still holds the last connection's.
+    #[test]
+    fn a_reconnect_sends_no_key_left_over_from_the_last_connection() {
+        let mut profile = ServerProfile {
+            id: "test".into(),
+            host: "127.0.0.1".into(),
+            nickname: "me".into(),
+            username: "me".into(),
+            use_tls: false,
+            channels: "#a".into(),
+            ..Default::default()
+        };
+        profile.note_channel_key("#a", true);
+        let here = profile.destination();
+        let elsewhere = Destination::new("moved.example", false, false);
+        let protected = Destination::new("127.0.0.1", true, true);
+        let keyed = "JOIN #a old";
+        let bare = "JOIN #a";
+        // Saved for, readable, where the last connection was made, sent.
+        for (saved_for, readable, connected, expected) in [
+            (&here, true, Some(&here), keyed),
+            (&elsewhere, true, Some(&here), bare),
+            (&protected, true, Some(&protected), bare),
+            // The store cannot be read: the key of the last connection
+            // stands in only if that one shows it may be sent here.
+            (&here, false, Some(&here), keyed),
+            (&here, false, Some(&elsewhere), bare),
+            (&here, false, None, bare),
+        ] {
+            let memory =
+                cayenchat_storage::credentials::MemoryBackend::new(CredentialBackendKind::System);
+            let key = SecretKey::channel_key("test", "#a");
+            let value = Secret::new("old");
+            let writing = std::sync::Arc::new(Unreadable(memory, false));
+            CredentialStore::with_backend(writing.clone())
+                .set_for(&key, &value, saved_for)
+                .unwrap();
+            let Ok(Unreadable(memory, _)) = std::sync::Arc::try_unwrap(writing) else {
+                panic!("the store is shared");
+            };
+            let store =
+                CredentialStore::with_backend(std::sync::Arc::new(Unreadable(memory, !readable)));
+            let mut session = Session::new(profile.id.clone());
+            session.connected_to = connected.cloned();
+            let mut config = connection_config(&profile, None).unwrap();
+            config.channel_keys.insert("#a".into(), "old".into());
+            let request = ReconnectRead::begin(&mut session, Some(&profile), config, None).unwrap();
+            let read = request.job()(&store);
+            let ready = request
+                .finish(&mut session, Some(&profile), Some(read))
+                .unwrap();
+            assert_eq!(
+                auto_join(&mut session, ready.config),
+                expected,
+                "{saved_for:?} {readable} {connected:?}"
+            );
+        }
     }
 
     #[test]

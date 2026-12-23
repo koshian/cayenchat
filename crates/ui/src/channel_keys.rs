@@ -10,15 +10,13 @@
 //! file, a log, the diagnostics or the input history.
 
 use crate::localization::Key;
-use std::collections::BTreeMap;
 use std::future::Future;
 
 use cayenchat_irc_core::{ConnectionConfig, valid_channel_key};
 use cayenchat_model::{NetworkId, names::NameRule};
 pub(crate) use cayenchat_runtime::KeyJoin;
 pub(crate) use cayenchat_runtime::connection::StoredKeys;
-use cayenchat_runtime::connection::destination;
-use cayenchat_storage::{CredentialStore, Secret, SecretKey, ServerProfile, Stored};
+use cayenchat_storage::{CredentialStore, Destination, Secret, SecretKey, ServerProfile, Stored};
 use gpui::{prelude::*, *};
 
 use crate::{ChatWindow, button_order, dialog, input::TextInput, secrets, settings_theme, theme};
@@ -80,19 +78,14 @@ pub fn read_stored_keys(
     async move {
         match reading {
             Some(reading) => reading.await.unwrap_or_default(),
-            None => StoredKeys {
-                keys: BTreeMap::new(),
-                complete: true,
-            },
+            None => StoredKeys::default(),
         }
     }
 }
 
-pub(crate) use cayenchat_runtime::connection::update_keys_if_valid;
-
 /// Gives the keys `config` holds the spelling the auto-join list now has, so
-/// that renaming `#a` to `#A` keeps the key without reading the store: the
-/// connection looks keys up by exact name.
+/// that renaming `#a` to `#A` keeps the key for a reconnect that cannot read
+/// the store: keys are looked up by exact name.
 pub fn follow_channel_spelling(config: &mut ConnectionConfig) {
     let renamed: Vec<(String, String)> = config
         .channel_keys
@@ -113,30 +106,21 @@ pub fn follow_channel_spelling(config: &mut ConnectionConfig) {
     }
 }
 
-/// Whether `profile`'s auto-join list gained a channel the store is read for,
-/// compared with the list `before`. Only then do keys need reading again.
-pub fn keyed_channel_added(before: &[String], profile: &ServerProfile) -> bool {
-    profile
-        .channels_to_read_keys_for()
-        .iter()
-        .any(|channel| !before.iter().any(|name| name.eq_ignore_ascii_case(channel)))
-}
-
 /// The saved key of each channel flagged as noted, for a connection that is
-/// already open; the store is not read for the others. A key saved for
-/// another server than the one `connected` goes to is not sent (D090).
+/// already open; the store is not read for the others. `connected` is where
+/// that connection was made ([`cayenchat_runtime::Session::connected_to`]):
+/// a key saved for another server, or with more protection, is not sent, and
+/// none is when that is not known (D090).
 pub(crate) fn join_keys(
     store: &CredentialStore,
     profile: &str,
-    connected: Option<&ConnectionConfig>,
+    connected: Option<&Destination>,
     channels: Vec<(String, bool)>,
 ) -> Vec<(String, Option<Secret>)> {
-    let destination = connected.map(destination);
     channels
         .into_iter()
         .map(|(channel, noted)| {
-            let saved = destination
-                .as_ref()
+            let saved = connected
                 .filter(|_| noted)
                 .and_then(|destination| {
                     store
@@ -209,7 +193,7 @@ impl ChatWindow {
         let connected = self
             .sessions
             .get(&network)
-            .and_then(|session| session.active_config.clone());
+            .and_then(|session| session.connected_to.clone());
         let reading = secrets::run(cx, {
             let profile = request.profile.clone();
             let channels = request.channels.clone();
@@ -405,7 +389,9 @@ impl ChatWindow {
         };
         // The server that was joined, which the write is checked against.
         // Copied only when there is a write; a tracked JOIN has a connection.
-        let Some(joined) = session.active_config.clone() else {
+        let (Some(joined), Some(connected)) =
+            (session.active_config.clone(), session.connected_to.clone())
+        else {
             return;
         };
         let generation = session.lifecycle.generation();
@@ -423,7 +409,14 @@ impl ChatWindow {
         let (id, name) = (profile.clone(), channel.clone());
         let writing = secrets::run(cx, move |store| {
             change
-                .apply(store, &id, &name, &joined, crate::settings_file::load)
+                .apply(
+                    store,
+                    &id,
+                    &name,
+                    &joined,
+                    &connected,
+                    crate::settings_file::load,
+                )
                 .map_err(|error| (failure, error))
         });
         cx.spawn(async move |this, cx| {
@@ -548,69 +541,6 @@ impl ChatWindow {
         };
         for pending in requests {
             self.send_joins(network, pending.request, pending.keyed, cx);
-        }
-    }
-
-    /// Gives the running connection's configuration the saved keys of its
-    /// profile's auto-join channels, read off the UI thread, so reconnects
-    /// use them.
-    pub(crate) fn refresh_stored_keys(
-        &mut self,
-        network: NetworkId,
-        profile: &ServerProfile,
-        cx: &mut Context<Self>,
-    ) {
-        let read = profile.channels_to_read_keys_for();
-        if read.is_empty() {
-            return;
-        }
-        let profile = profile.clone();
-        let Some((generation, revision)) = self.sessions.get(&network).and_then(|session| {
-            if session.profile_id != profile.id {
-                return None;
-            }
-            Some((session.lifecycle.generation(), session.channel_key_revision))
-        }) else {
-            return;
-        };
-        let reading = read_stored_keys(cx, &profile);
-        cx.spawn(async move |this, cx| {
-            let keys = reading.await;
-            let _ = this.update(cx, |this, cx| {
-                this.finish_key_refresh(network, &profile, &read, generation, revision, keys, cx);
-            });
-        })
-        .detach();
-    }
-
-    /// Applies a completed refresh only while its connection and key state
-    /// are still the ones it read.
-    #[allow(clippy::too_many_arguments)] // The state the refresh read, as the join read has.
-    pub(super) fn finish_key_refresh(
-        &mut self,
-        network: NetworkId,
-        profile: &ServerProfile,
-        read: &[String],
-        generation: u64,
-        revision: u64,
-        stored: StoredKeys,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(session) = self.sessions.get_mut(&network) else {
-            return;
-        };
-        if !session.key_refresh_current(&profile.id, generation, revision) {
-            return;
-        }
-        let scan = self
-            .saved
-            .profile(&profile.id)
-            .and_then(|current| KeyScan::new(session, current, read, &stored.keys));
-        if let Some(config) = session.active_config.as_mut() {
-            update_keys_if_valid(config, stored);
-        }
-        if let Some(scan) = scan {
-            self.finish_first_key_scan(network, scan, cx);
         }
     }
 
@@ -966,186 +896,4 @@ impl KeyPrompt {
 
 fn same_channel(casemapping: NameRule, a: &str, b: &str) -> bool {
     casemapping.fold(a) == casemapping.fold(b)
-}
-
-#[cfg(test)]
-mod refresh_tests {
-    use super::{
-        BTreeMap, ConnectionConfig, StoredKeys, stored_channel_keys, update_keys_if_valid,
-    };
-    use cayenchat_storage::{
-        CredentialBackendKind, CredentialError, CredentialStore, Secret, SecretKey, ServerProfile,
-        credentials::{CredentialBackend, MemoryBackend},
-    };
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-
-    /// A memory store whose reads of `#bad` fail while `broken` is set.
-    struct Flaky {
-        inner: MemoryBackend,
-        broken: Arc<AtomicBool>,
-    }
-
-    impl CredentialBackend for Flaky {
-        fn kind(&self) -> CredentialBackendKind {
-            self.inner.kind()
-        }
-        fn is_memory(&self) -> bool {
-            true
-        }
-        fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
-            if self.broken.load(Ordering::SeqCst) && key.name().ends_with("/#bad") {
-                return Err(CredentialError::Access("locked".into()));
-            }
-            self.inner.get(key)
-        }
-        fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
-            self.inner.set(key, value)
-        }
-        fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
-            self.inner.delete(key)
-        }
-    }
-
-    fn flaky_store() -> (CredentialStore, Arc<AtomicBool>, ServerProfile) {
-        let broken = Arc::new(AtomicBool::new(true));
-        let store = CredentialStore::with_backend(Arc::new(Flaky {
-            inner: MemoryBackend::new(CredentialBackendKind::System),
-            broken: broken.clone(),
-        }));
-        let profile = ServerProfile {
-            id: "p".into(),
-            channels: "#good,#bad".into(),
-            keyed_channels: Some(vec!["#good".into(), "#bad".into()]),
-            ..Default::default()
-        };
-        for channel in ["#good", "#bad"] {
-            let key = SecretKey::channel_key("p", channel);
-            store
-                .set_for(&key, &Secret::new("k"), &profile.destination())
-                .unwrap();
-        }
-        (store, broken, profile)
-    }
-
-    #[test]
-    fn an_unreadable_channel_makes_the_read_incomplete_but_keeps_the_others() {
-        let (store, _, profile) = flaky_store();
-        let stored = stored_channel_keys(&profile, &store);
-        assert!(!stored.complete);
-        assert_eq!(stored.keys.keys().collect::<Vec<_>>(), ["#good"]);
-    }
-
-    #[test]
-    fn a_read_of_every_channel_is_complete() {
-        let (store, broken, profile) = flaky_store();
-        broken.store(false, Ordering::SeqCst);
-        let stored = stored_channel_keys(&profile, &store);
-        assert!(stored.complete);
-        assert_eq!(stored.keys.len(), 2);
-    }
-
-    #[test]
-    fn a_reconnect_after_the_store_recovers_gives_the_connection_its_keys() {
-        let (store, broken, profile) = flaky_store();
-        // The read at connect time failed: only `#good` was found.
-        let mut config = ConnectionConfig::tls(
-            "irc.example".into(),
-            "nick".into(),
-            vec!["#good".into(), "#bad".into()],
-        );
-        update_keys_if_valid(&mut config, stored_channel_keys(&profile, &store));
-        assert!(!config.channel_keys.contains_key("#bad"));
-        // The store recovers; a reconnect reads again and only adds (as
-        // `connect_auth` does, with `complete` cleared).
-        broken.store(false, Ordering::SeqCst);
-        let mut stored = stored_channel_keys(&profile, &store);
-        stored.complete = false;
-        update_keys_if_valid(&mut config, stored);
-        assert_eq!(config.channel_keys["#good"], "k");
-        assert_eq!(config.channel_keys["#bad"], "k");
-    }
-
-    fn update_with_complete_read(config: &mut ConnectionConfig, keys: BTreeMap<String, String>) {
-        update_keys_if_valid(
-            config,
-            StoredKeys {
-                keys,
-                complete: true,
-            },
-        );
-    }
-
-    #[test]
-    fn an_incomplete_read_keeps_the_keys_it_did_not_find() {
-        let mut config = config_with("old");
-        update_keys_if_valid(
-            &mut config,
-            StoredKeys {
-                keys: BTreeMap::new(),
-                complete: false,
-            },
-        );
-        assert_eq!(config.channel_keys["#a"], "old");
-    }
-
-    #[test]
-    fn an_incomplete_read_adds_what_it_found() {
-        let mut config = config_with("old");
-        update_keys_if_valid(
-            &mut config,
-            StoredKeys {
-                keys: BTreeMap::from([("#b".to_owned(), "kb".to_owned())]),
-                complete: false,
-            },
-        );
-        assert_eq!(config.channel_keys["#a"], "old");
-        assert_eq!(config.channel_keys["#b"], "kb");
-    }
-
-    fn config_with(key: &str) -> ConnectionConfig {
-        let mut config =
-            ConnectionConfig::tls("irc.example".into(), "nick".into(), vec!["#a".into()]);
-        config.channel_keys = BTreeMap::from([("#a".to_owned(), key.to_owned())]);
-        config
-    }
-
-    #[test]
-    fn a_valid_new_set_replaces_the_keys() {
-        let mut config = config_with("old");
-        update_with_complete_read(
-            &mut config,
-            BTreeMap::from([("#a".to_owned(), "new".to_owned())]),
-        );
-        assert_eq!(config.channel_keys["#a"], "new");
-    }
-
-    #[test]
-    fn a_sasl_configuration_without_its_password_takes_the_new_keys() {
-        let mut config = config_with("old");
-        config.sasl = Some(cayenchat_irc_core::SaslCredentials {
-            mechanism: Default::default(),
-            username: "acct".into(),
-            password: String::new(),
-        });
-        update_with_complete_read(
-            &mut config,
-            BTreeMap::from([("#a".to_owned(), "new".to_owned())]),
-        );
-        assert_eq!(config.channel_keys["#a"], "new");
-        assert!(config.sasl.unwrap().password.is_empty());
-    }
-
-    #[test]
-    fn an_invalid_new_set_keeps_the_keys_it_had() {
-        let mut config = config_with("old");
-        assert!(config.validate().is_ok());
-        update_with_complete_read(
-            &mut config,
-            BTreeMap::from([("#a".to_owned(), "k".repeat(1000))]),
-        );
-        assert_eq!(config.channel_keys["#a"], "old");
-    }
 }

@@ -342,7 +342,8 @@ which returns what to log and the retry to run. A reconnect first adds
   does not keep them there, since it reconnects from its own configuration.
 - `Reconnect` replaces the connection and starts a new generation, leaving the
   logs and the kept configuration, which may have changed since the
-  configuration in use was made.
+  configuration in use was made. Only its channel keys, where it keeps any,
+  become those of the connection being made (D090).
 
 An interactive reconnect uses `runtime::connection::ReconnectRead::begin`
 with the last configuration and an optional refusal. Run its `job()` on
@@ -3722,10 +3723,8 @@ The store is touched only when the settings file notes that a secret is saved,
 or when the user acts on it, because reading any entry can ask for the login
 password on macOS (#643). Saving settings, or connecting a server that has no
 noted channel key, therefore never reads it. For channel keys the note is
-`ServerProfile::keyed_channels`: connecting and the refresh after an auto-join
-change read only the noted channels, the refresh runs only when a noted channel
-was added to the list, and a read that finds no key leaves the note (D052,
-#1905). A key saved while the first scan is pending is noted in
+`ServerProfile::keyed_channels`: connecting reads only the noted channels, and
+a read that finds no key leaves the note (D052, #1905). A key saved while the first scan is pending is noted in
 `early_keyed_channels`; finishing the scan moves those notes into
 `keyed_channels` (#1864).
 

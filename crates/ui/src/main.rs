@@ -2134,7 +2134,6 @@ impl ChatWindow {
             });
         let mut networks = Vec::new();
         let mut realname_errors = Vec::new();
-        let mut key_refreshes = Vec::new();
         for profile in settings.ordered_servers() {
             let id = match self.network_of_profile(&profile.id) {
                 Some(id) => id,
@@ -2182,12 +2181,7 @@ impl ChatWindow {
                     if config.quit_reason_fits(&profile.sleep_quit_message) {
                         config.sleep_quit_message = profile.sleep_quit_message.clone();
                     }
-                    // The store is read again only when the list gained a
-                    // channel with a saved key; other changes leave it alone.
                     channel_keys::follow_channel_spelling(config);
-                    if channel_keys::keyed_channel_added(&before, profile) {
-                        key_refreshes.push((id, profile.clone()));
-                    }
                     // Channel settings count for the live connection too: the
                     // next message already follows them.
                     let old_encodings = std::mem::replace(
@@ -2222,9 +2216,6 @@ impl ChatWindow {
                 channels: profile.channels(),
                 name_rule: CaseMapping::default().rule(),
             });
-        }
-        for (id, profile) in key_refreshes {
-            self.refresh_stored_keys(id, &profile, cx);
         }
         for (id, error) in realname_errors {
             self.state.as_mut(cx).append_server_message(id, error);
@@ -2830,7 +2821,15 @@ impl ChatWindow {
         };
         self.state.update(cx, |state, cx| {
             cx.notify();
-            start::begin(session, state, network, &mut config, Start::Reconnect);
+            start::begin(
+                session,
+                state,
+                network,
+                &mut config,
+                Start::Reconnect {
+                    keep_channel_keys: true,
+                },
+            );
             state.append_server_message(network, self.i18n.text(Key::EventReconnecting))
         });
         // A dialog from an earlier attempt would act on this connection.

@@ -2614,17 +2614,13 @@ menus and prompts) and, at connection start, by the auto-join list; `/join
   after registration (`001` then `005`) still matches. It is cleared on
   registration and disconnect, so a late answer of an old connection opens no
   dialog. Auto-join channels are added when the connection registers.
-- **Off the UI thread.** Reading saved keys for a manual `/join`, saving or
-  deleting a key after our JOIN, and refreshing the running connection's keys
-  after the auto-join list changes run in background tasks. A manual JOIN or
-  refresh read records its profile, connection generation, host, port and TLS
-  setting; its result is discarded if any differ when it completes. Both also
-  record the session's channel-key revision, so a key save, deletion or
-  auto-join list change while the read is in flight cannot send an older key or
-  restore an older snapshot to the running configuration or key notes. A
-  refresh is discarded while a key write is in flight. Completing a successful
-  key write also advances the shared read revision, so a refresh that began
-  during that write cannot apply a snapshot from before the change. A completed
+- **Off the UI thread.** Reading saved keys for a manual `/join`, and saving or
+  deleting a key after our JOIN, run in background tasks. A manual JOIN read
+  records its profile and connection generation; its result is discarded if
+  either differs when it completes. It also records the session's channel-key
+  revision, so a key save, deletion or auto-join list change while the read is
+  in flight cannot send an older key; completing a successful key write
+  advances that revision. A completed
   save or deletion updates the running configuration only while its originating
   connection and that channel's latest write revision are still current; writes
   to different channels each update their own result. A successful write updates
@@ -2656,15 +2652,13 @@ menus and prompts) and, at connection start, by the auto-join list; `/join
   `ServerProfile::keyed_channels` in the settings file lists the channels whose
   key is saved (added without a version
   change). It is set when a key is saved after our JOIN and
-  removed when a refused saved key is deleted. Connecting, and refreshing the
-  running connection's keys, read only the enabled auto-join channels on the
-  list; with none, the store is not touched. A read that fails for some channel
-  is incomplete: a refresh then only adds the keys it found and never removes
-  one the running connection holds, and every reconnect reads the noted keys
-  again and adds them, so a store that was unreadable at connect time does not
-  leave the connection without keys (#995). A settings save refreshes only when
-  the auto-join list gained a noted channel, so editing a display name, a quit
-  message or the IRCv3 choices never reads. The note is a hint: a missing one
+  removed when a refused saved key is deleted. Connecting reads only the
+  enabled auto-join channels on the list; with none, the store is not touched.
+  Every reconnect reads the noted keys again, so a store that was unreadable at
+  connect time does not leave the connection without keys (#995), and a channel
+  added to the list gets its key then. What a reconnect sends when the read
+  refuses or fails is in D090. A settings save reads nothing. The note is a
+  hint: a missing one
   is recovered by the 475 dialog. A read never drops a note (#1905): the chat
   window writes its corrections later, so a dropped note could undo the same
   one saved again by another client sharing the file and the store in between.
@@ -4708,7 +4702,8 @@ value.
   backend cache. The vault reads once more to move approved entries, and the
   connection that follows is answered from what it wrote. Each entry has its
   own result: an unreadable one hides no other, and a store that refuses or
-  cannot be used is not asked again for the rest.
+  cannot be used is not asked again for the rest, in the refresh as in the
+  first pass. A mismatch stays one when its refresh fails.
 - **Limitations.** Versions from before this change do not see bound entries
   and report the password as not saved. Entries of removed profiles are deleted
   as before.
@@ -4774,11 +4769,20 @@ value.
   while the file's profile still matches the connection that was joined
   (`channel_keys::still_names`), under the same lock and, for a save, checked
   again afterwards. The connection is compared, not the window's copy of the
-  profile: the session keeps its old server after the profile moved.
+  profile: the session keeps its old server after the profile moved. A saved
+  key is bound to where that connection was made (`Session::connected_to`).
 - **Manual JOIN on an open connection (#1873).** Another client can move the
-  profile and save the new server's channel keys under the same names. They are
-  bound to that server, so `get_for` with the open connection's destination
-  sends none; the JOIN goes without a key.
+  profile and save the new server's channel keys under the same names, and the
+  settings window changes the certificate check of the configuration reconnects
+  start from while a connection stays. The keys are therefore checked against
+  `Session::connected_to`; when it is not known, the JOIN goes without a key.
+- **Channel keys on a reconnect (#1870).** A reconnect sends only the keys its
+  own read allows: those of the previous connection are dropped, so a refused
+  one cannot come back. For a channel whose key could not be read (not a
+  mismatch), the previous one stands in only if `connected_to` allows the new
+  destination. `start::begin` makes the kept configuration hold the keys of the
+  connection being made, for a host that keeps keys there. Saving settings does
+  not read keys into an open connection: the next connection reads them.
 
 ## D091 — Background blur is one window-wide switch (#1018)
 

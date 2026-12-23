@@ -33,8 +33,9 @@ pub enum Start<'a> {
         /// does not keep a second copy.
         keep_channel_keys: bool,
     },
-    /// The last configuration again. The logs and the kept configuration stay.
-    Reconnect,
+    /// The last configuration again. The logs and the kept configuration stay,
+    /// except that its channel keys become those of this connection.
+    Reconnect { keep_channel_keys: bool },
 }
 
 /// The conversations a fresh start changed, for the host's views of them.
@@ -89,7 +90,12 @@ pub fn begin(
             session.pending_parts.clear();
             Some(ids)
         }
-        Start::Reconnect => {
+        Start::Reconnect { keep_channel_keys } => {
+            // The keys read for where this connection goes (D090), so that a
+            // key the read refused does not stay for the next one.
+            if keep_channel_keys && let Some(kept) = &mut session.active_config {
+                kept.channel_keys.clone_from(&config.channel_keys);
+            }
             if let Some(connection) = session.irc.take() {
                 let _ = connection.disconnect();
             }
@@ -98,6 +104,8 @@ pub fn begin(
             None
         }
     };
+    // Set again once the new connection is made (`connection::connect`).
+    session.connected_to = None;
     session.server_password_used = config.server_password.is_some();
     session.sent_secrets = sent_passwords(config);
     session.connection_starting(config);
@@ -222,7 +230,9 @@ mod tests {
                 ids: &mut configured.conversation_ids,
                 keep_channel_keys,
             },
-            None => Start::Reconnect,
+            None => Start::Reconnect {
+                keep_channel_keys: true,
+            },
         };
         begin(
             configured.sessions.get_mut(&NET).unwrap(),
@@ -271,7 +281,9 @@ mod tests {
         let before = configured.sessions[&NET].lifecycle.generation();
         configured.state.append_server_message(NET, "kept".into());
         config.server_password = None;
+        // The read for this connection did not allow the key any more.
         config.channel_keys.clear();
+        config.realname = "not kept".into();
 
         let reset = start(&mut configured, &mut config, None);
 
@@ -280,10 +292,9 @@ mod tests {
         let session = &configured.sessions[&NET];
         assert!(!session.lifecycle.is_current(before));
         assert!(!session.server_password_used);
-        assert_eq!(
-            session.active_config.as_ref().unwrap().channel_keys["#a"],
-            "key"
-        );
+        let kept = session.active_config.as_ref().unwrap();
+        assert!(kept.channel_keys.is_empty());
+        assert_ne!(kept.realname, "not kept");
     }
 
     #[test]

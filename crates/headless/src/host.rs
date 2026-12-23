@@ -251,16 +251,12 @@ impl Host {
                 keep_channel_keys: self.interactive.is_some(),
             }
         } else {
-            Start::Reconnect
+            Start::Reconnect {
+                keep_channel_keys: self.interactive.is_some(),
+            }
         };
         // Both views read conversation membership from the resulting state.
         start::begin(session, &mut self.state, network, &mut config, kind);
-        if self.interactive.is_some()
-            && !first
-            && let Some(active) = &mut session.active_config
-        {
-            active.channel_keys.clone_from(&config.channel_keys);
-        }
         self.state
             .append_server_message(network, "Connecting…".into());
         self.report_server(network, "connecting");

@@ -617,6 +617,7 @@ fn a_removal_refused_for_a_moved_server_holds_the_quit(cx: &mut TestAppContext) 
                 &profile.id,
                 "#a",
                 &joined,
+                &cayenchat_runtime::connection::destination(&joined),
                 load,
             )
         }
