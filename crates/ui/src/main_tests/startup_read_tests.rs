@@ -494,6 +494,17 @@ type Written = std::pin::Pin<
     Box<dyn std::future::Future<Output = Option<Result<(), cayenchat_storage::CredentialError>>>>,
 >;
 
+/// Leaves a note about the first server waiting to be written, which the
+/// file (when the test holds one) does not say yet.
+fn leave_a_note(chat: &mut ChatWindow) {
+    let mut file = chat.saved.clone();
+    let server = &mut file.servers[0];
+    server.sasl_key_saved = !server.sasl_key_saved;
+    chat.pending_notes
+        .insert(server.id.clone(), server.host.clone());
+    let _ = crate::settings_file::save(&file);
+}
+
 /// Starts a quit held back by a store `set` that waits for the test, and
 /// returns what the tests below need.
 fn quit_during_a_write(
@@ -526,10 +537,7 @@ fn quit_during_a_write(
         })) as std::pin::Pin<Box<_>>
     });
     // The note of the save is waiting to be written.
-    chat.update(cx, |c, _| {
-        let server = settings(false).servers.remove(0);
-        c.pending_notes.insert(server.id, server.host)
-    });
+    chat.update(cx, |c, _| leave_a_note(c));
     crate::settings_file::fail_saves(note_fails);
     app.update(crate::quit_app);
     cx.run_until_parked();
@@ -663,7 +671,7 @@ fn a_refused_write_holds_the_quit<R, J>(
 /// quit is held for the user instead of ending silently.
 #[gpui::test]
 fn a_note_that_cannot_be_written_holds_the_quit(cx: &mut TestAppContext) {
-    let _file = crate::settings_file::TestFile::with(&settings(false));
+    let _file = crate::settings_file::TestFile::gone();
     let (release, _, chat, cx, result) = quit_during_a_write(cx, true, false);
     release.send(()).unwrap();
     cx.update(|_, cx| cx.spawn(async move |_| drop(result.await)).detach());
@@ -704,11 +712,8 @@ fn an_unwritten_note_holds_a_later_quit_until_the_user_answers(cx: &mut TestAppC
     cx.update(set_theme);
     let (chat, cx) = cx
         .add_window_view(|window, cx| ChatWindow::with_settings(settings(false), None, window, cx));
-    chat.update(cx, |c, _| {
-        let server = settings(false).servers.remove(0);
-        c.pending_notes.insert(server.id, server.host)
-    });
-    let _file = crate::settings_file::TestFile::with(&settings(false));
+    let _file = crate::settings_file::TestFile::gone();
+    chat.update(cx, |c, _| leave_a_note(c));
     crate::settings_file::fail_saves(true);
     app.update(crate::quit_app);
     assert!(shown(cx, "quit-wait-force"), "no job, still held");

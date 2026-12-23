@@ -3727,9 +3727,21 @@ of the whole form, so another client's save lands before that read or after
 that write, never between them. It is waited for at most two seconds, since
 the window saves on the UI thread; a save that cannot take it fails like any
 other write. It is held only across small file operations, never across a
-store copy, a prompt or an await. Not covered: the other read-then-save paths
-(chat window, dialogs, notes) lock only their write, and a hand edit or an
-older version takes no lock.
+store copy, a prompt or an await. Not covered: a hand edit or an older version
+takes no lock.
+
+Everything else that changes a part of the settings (the chat window, dialogs,
+notes) goes through `settings_file::update`: it reads the file, applies the
+edit and writes the result under one lock, and writes nothing when the edit
+changed nothing. An edit states only what the user changed and never starts
+from a window's own copy, so nothing another client saved is undone. A file
+that cannot be read is an error and is never written over. A missing file is
+one with default settings: an old copy does not bring back servers the user
+moved away (#1922), and an edit of a server the file does not hold is refused
+or dropped. Only an import (`settings_file::replace`) replaces an unreadable
+file, after keeping a backup. The window's `saved` copy takes over only the
+edit itself or goes through `apply_settings_change`; replacing it with the
+file's contents would mark another client's change as applied when it is not.
 
 **Concurrent writers of the credential notes (CRED-3, CRED-4).** The backend
 choice is changed only by `settings_file::set_credential_backend`, a short

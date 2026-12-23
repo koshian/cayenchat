@@ -1291,18 +1291,19 @@ fn note_in_file(
     deleted: Option<(&ServerProfile, SecretKey)>,
     note: impl FnOnce(&mut ServerProfile),
 ) -> bool {
-    let Ok(Some(mut file)) = settings_file::load() else {
-        return true;
-    };
-    let Some(server) = file.profile_mut(id) else {
-        return true;
-    };
-    if deleted.is_some_and(|(shown, key)| !same_secret_destination(server, shown, &key)) {
-        return false;
-    }
-    note(server);
-    let _ = settings_file::save(&file);
-    true
+    let mut moved = false;
+    // A note that could not be written stays in the form for its next save.
+    let _ = settings_file::update(|file| {
+        if let Some(server) = file.profile_mut(id) {
+            moved =
+                deleted.is_some_and(|(shown, key)| !same_secret_destination(server, shown, &key));
+            if !moved {
+                note(server);
+            }
+        }
+        Ok(())
+    });
+    !moved
 }
 
 /// Whether the profile is noted as having saved server and SASL passwords.
