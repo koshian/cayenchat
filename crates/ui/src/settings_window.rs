@@ -1841,7 +1841,7 @@ impl SettingsWindow {
     /// The notes of saved passwords are taken over too: a connection that
     /// saved one (D068) wrote the file, and a save from this window must not
     /// write the older note back.
-    fn follow_saved_server_order(&mut self, apply_external_names: bool, cx: &mut Context<Self>) {
+    fn follow_saved_server_order(&mut self, cx: &mut Context<Self>) {
         let Ok(Some(mut file)) = settings_file::load() else {
             return;
         };
@@ -1849,17 +1849,6 @@ impl SettingsWindow {
         let _ = self
             .owner
             .update(cx, |owner, _, _| owner.overlay_pending_notes(&mut file));
-        // Kept to tell the chat window of names another client saved.
-        let renamed_from = file
-            .servers
-            .iter()
-            .any(|theirs| {
-                self.saved.profile(&theirs.id).is_some_and(|ours| {
-                    (&ours.display_name, &ours.nickname, &ours.realname)
-                        != (&theirs.display_name, &theirs.nickname, &theirs.realname)
-                })
-            })
-            .then(|| self.saved.clone());
         follow_password_notes(&mut self.saved.servers, &file.servers);
         follow_password_notes(&mut self.settings.values.servers, &file.servers);
         // A SASL account corrected in the connection dialog (D068) is taken
@@ -1927,14 +1916,6 @@ impl SettingsWindow {
         );
         if follow_server_order(&mut self.saved.servers, &file.servers) {
             follow_server_order(&mut self.settings.values.servers, &file.servers);
-        }
-        // Told here, with everything above taken over: the reload finds no
-        // difference once `saved` holds what the file does, and a save only
-        // tells of changes made since.
-        if apply_external_names && let Some(previous) = renamed_from {
-            let saved = self.saved.clone();
-            self.apply_to_chat_window(&previous, saved, true, cx);
-            cx.notify();
         }
     }
 
@@ -2042,8 +2023,13 @@ impl SettingsWindow {
     }
 
     fn reload_changed_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.follow_saved_server_order(true, cx);
+        let before_follow = self.saved.clone();
+        self.follow_saved_server_order(cx);
+        // Handed over here: the reload below may be skipped, and finds no
+        // difference in what was taken over.
+        self.apply_to_chat_window(&before_follow, self.saved.clone(), cx);
         if self.autosave.is_some() || self.autosave_error.is_some() || self.servers_unsaved(cx) {
+            cx.notify();
             return;
         }
         let Ok(Some(mut loaded)) = settings_file::load() else {
@@ -2065,12 +2051,10 @@ impl SettingsWindow {
         }
         self.settings = SettingsForm::new(loaded.clone(), &self.i18n, cx);
         self._field_subscriptions = Self::observe_fields(&self.settings, window, cx);
-        let servers_changed = previous.servers != loaded.servers
-            || previous.selected_server != loaded.selected_server;
         self.saved = loaded.clone();
         // The chat window follows too, so that a later save, which compares
         // with `saved`, does not find nothing to apply (#147).
-        self.apply_to_chat_window(&previous, loaded, servers_changed, cx);
+        self.apply_to_chat_window(&previous, loaded, cx);
         self.color_picker = None;
         self.auto_join = None;
         self.shortcut_recording = None;
@@ -2537,7 +2521,7 @@ impl SettingsWindow {
         // form, no other program writes the file (#1907).
         let writing = settings_file::writing()?;
         let before_follow = self.saved.clone();
-        self.follow_saved_server_order(false, cx);
+        self.follow_saved_server_order(cx);
         let explicit = mode == SaveMode::Explicit;
         let mut settings = self.settings.snapshot_with(cx, explicit)?;
         if explicit {
@@ -2582,11 +2566,7 @@ impl SettingsWindow {
         if settings == self.saved && !(explicit && self.servers_unsaved(cx)) {
             // Nothing to write: registering the same URL again still asks
             // for its image to be fetched again.
-            if before_follow != self.saved {
-                let servers_changed = before_follow.servers != self.saved.servers
-                    || before_follow.selected_server != self.saved.selected_server;
-                self.apply_to_chat_window(&before_follow, self.saved.clone(), servers_changed, cx);
-            }
+            self.apply_to_chat_window(&before_follow, self.saved.clone(), cx);
             self.refresh_registered_avatars(cx);
             return Ok(());
         }
@@ -2596,16 +2576,7 @@ impl SettingsWindow {
             Err(error) => {
                 // Try again on the next edit.
                 self.saved = previous;
-                let servers_changed = before_follow.servers != self.saved.servers
-                    || before_follow.selected_server != self.saved.selected_server;
-                if before_follow != self.saved {
-                    self.apply_to_chat_window(
-                        &before_follow,
-                        self.saved.clone(),
-                        servers_changed,
-                        cx,
-                    );
-                }
+                self.apply_to_chat_window(&before_follow, self.saved.clone(), cx);
                 return Err(error);
             }
         };
@@ -2614,9 +2585,7 @@ impl SettingsWindow {
         if explicit {
             self.saved = saved.clone();
         }
-        let servers_changed = before_follow.servers != self.saved.servers
-            || before_follow.selected_server != self.saved.selected_server;
-        self.apply_to_chat_window(&before_follow, saved, servers_changed, cx);
+        self.apply_to_chat_window(&before_follow, saved, cx);
         self.refresh_registered_avatars(cx);
         Ok(())
     }
@@ -2636,20 +2605,40 @@ impl SettingsWindow {
         }
     }
 
-    /// Applies what differs between `previous` and `saved` to the chat window:
-    /// shortcuts, appearance, language, layout and servers. Used for this
-    /// window's own saves and for settings another process wrote.
+    /// Applies `saved` to the chat window: shortcuts, appearance, language
+    /// and layout where they differ from `previous`, and the servers where
+    /// they differ from what the chat window holds, so that a change taken
+    /// over before a save that stopped is not lost. A real name this form
+    /// still edits is held back, as applying it sends it to the server.
     fn apply_to_chat_window(
         &self,
         previous: &Settings,
-        saved: Settings,
-        servers_changed: bool,
+        mut saved: Settings,
         cx: &mut Context<Self>,
     ) {
         let device_changed =
             previous.experimental.translation_device != saved.experimental.translation_device;
         let _ = self.owner.update(cx, |owner, window, cx| {
-            owner.apply_settings_change(previous, saved, servers_changed, window, cx)
+            for profile in &mut saved.servers {
+                let edited = if self.settings.values.selected_server == profile.id {
+                    Some(self.settings.realname.read(cx).text().trim())
+                } else {
+                    self.settings
+                        .values
+                        .profile(&profile.id)
+                        .map(|ours| ours.realname.as_str())
+                };
+                if edited.is_some_and(|edited| edited != profile.realname)
+                    && let Some(held) = owner.saved.profile(&profile.id)
+                {
+                    profile.realname.clone_from(&held.realname);
+                }
+            }
+            let servers_changed = owner.saved.servers != saved.servers
+                || owner.saved.selected_server != saved.selected_server;
+            if servers_changed || *previous != saved {
+                owner.apply_settings_change(previous, saved, servers_changed, window, cx)
+            }
         });
         // The row of the device in use (D122) was last drawn before the
         // translator was given this choice, and the worker says nothing of it.
@@ -6195,11 +6184,29 @@ mod escape_tests {
         cx.update(|_, cx| username.update(cx, |field, cx| field.set_text("changed", cx)));
         commit(cx);
 
+        let save_elsewhere = |name: &str| {
+            let mut theirs = crate::settings_file::load().unwrap().unwrap();
+            theirs.profile_mut(&id).unwrap().realname = name.into();
+            crate::settings_file::save(&theirs).unwrap();
+        };
         let realname = form.read_with(cx, |form, _| form.settings.realname.clone());
         cx.update(|_, cx| realname.update(cx, |field, cx| field.set_text("Mine", cx)));
-        let mut theirs = crate::settings_file::load().unwrap().unwrap();
-        theirs.profile_mut(&id).unwrap().realname = "Other".into();
-        crate::settings_file::save(&theirs).unwrap();
+        save_elsewhere("Other");
+        // The autosave runs while the name is still being typed.
+        form.update(cx, |form, cx| form.autosave_pause_elapsed(cx));
+        cx.run_until_parked();
+        commit(cx);
+
+        // A name taken over by a save that stopped on an invalid value is
+        // sent once the value is corrected.
+        let color = form.read_with(cx, |form, _| form.settings.notice_color.clone());
+        let valid = color.read_with(cx, |field, _| field.text().to_owned());
+        cx.update(|_, cx| color.update(cx, |field, cx| field.set_text("bad", cx)));
+        save_elsewhere("External");
+        form.update(cx, |form, cx| {
+            assert!(!form.autosave_committed(cx));
+        });
+        cx.update(|_, cx| color.update(cx, |field, cx| field.set_text(&valid, cx)));
         commit(cx);
 
         owner
@@ -6219,7 +6226,10 @@ mod escape_tests {
             .filter(|line| line.starts_with("SETNAME "))
             .cloned()
             .collect();
-        assert_eq!(setnames, ["SETNAME Theirs", "SETNAME Mine"]);
+        assert_eq!(
+            setnames,
+            ["SETNAME Theirs", "SETNAME Mine", "SETNAME External"]
+        );
     }
 
     /// #1915: a display name and an auto-join list another client changed
