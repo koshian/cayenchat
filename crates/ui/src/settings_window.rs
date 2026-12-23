@@ -1843,8 +1843,10 @@ impl SettingsWindow {
         let _ = self
             .owner
             .update(cx, |owner, _, _| owner.overlay_pending_notes(&mut file));
+        let previous = self.saved.clone();
         follow_password_notes(&mut self.saved.servers, &file.servers);
         follow_password_notes(&mut self.settings.values.servers, &file.servers);
+        let renamed = self.follow_display_names(&file.servers, cx);
         self.follow_channel_values(&file.servers, cx);
         // The channel dialog writes the channels' log looks (#928); this
         // window never edits them, but its save writes the whole file back.
@@ -1891,7 +1893,43 @@ impl SettingsWindow {
             follow_server_order(&mut self.settings.values.servers, &file.servers);
         }
         // After the notes, which say what is saved for the new destination.
-        self.follow_saved_destinations(&file.servers, cx);
+        let moved = self.follow_saved_destinations(&file.servers, cx);
+        if renamed || moved {
+            // This window now matches the file there, so no later save or
+            // reload would tell the chat window.
+            self.apply_to_chat_window(&previous, self.saved.clone(), true, cx);
+            cx.notify();
+        }
+    }
+
+    /// Takes over the display names another client saved (#1915), keeping one
+    /// this window edited, committed or still typed. Returns whether a saved
+    /// name changed.
+    fn follow_display_names(&mut self, file: &[ServerProfile], cx: &mut Context<Self>) -> bool {
+        let mut renamed = false;
+        for theirs in file {
+            let Some(saved) = self.saved.profile_mut(&theirs.id) else {
+                continue;
+            };
+            if saved.display_name == theirs.display_name {
+                continue;
+            }
+            renamed = true;
+            let old = std::mem::replace(&mut saved.display_name, theirs.display_name.clone());
+            if let Some(ours) = self.settings.values.profile_mut(&theirs.id)
+                && ours.display_name == old
+            {
+                ours.display_name.clone_from(&theirs.display_name);
+            }
+            if self.settings.values.selected_server == theirs.id
+                && self.settings.display_name.read(cx).text().trim() == old
+            {
+                self.settings
+                    .display_name
+                    .update(cx, |field, cx| field.set_text(&theirs.display_name, cx));
+            }
+        }
+        renamed
     }
 
     /// Takes over the per-channel encodings and the auto-join list the file
@@ -1970,10 +2008,13 @@ impl SettingsWindow {
     /// destination next to the old one (#1901). Edits of this window are kept,
     /// and a host it changed is asked about against the file's. Passwords
     /// still typed for a moved server were meant for the old destination and
-    /// are dropped.
-    fn follow_saved_destinations(&mut self, file: &[ServerProfile], cx: &mut Context<Self>) {
+    /// are dropped. Returns whether a saved destination changed.
+    fn follow_saved_destinations(
+        &mut self,
+        file: &[ServerProfile],
+        cx: &mut Context<Self>,
+    ) -> bool {
         let shown = self.settings.values.selected_server.clone();
-        let previous = self.saved.clone();
         let mut moved = false;
         let mut dropped = false;
         for theirs in file {
@@ -2051,12 +2092,7 @@ impl SettingsWindow {
         if dropped {
             self.feedback = Some(self.i18n.text(Key::CredentialInputDropped));
         }
-        if moved {
-            // This window now matches the file there, so no later save or
-            // reload would tell the chat window.
-            self.apply_to_chat_window(&previous, self.saved.clone(), true, cx);
-            cx.notify();
-        }
+        moved
     }
 
     fn reload_changed_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5975,6 +6011,110 @@ mod escape_tests {
             let refused = form.i18n.text(Key::CredentialDestinationChanged);
             assert_eq!(form.feedback.as_ref(), Some(&refused));
         });
+    }
+
+    /// #1915: a save from a form holding an older display name keeps the one
+    /// another client saved, unless this form edited the name itself.
+    #[gpui::test]
+    fn a_save_keeps_the_display_name_another_client_saved(cx: &mut TestAppContext) {
+        let settings = crate::settings_with_channels("#a");
+        let id = settings.selected_server.clone();
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = open(cx, settings.clone());
+        let save_name_elsewhere = |name: &str| {
+            let mut theirs = crate::settings_file::load().unwrap().unwrap();
+            theirs.profile_mut(&id).unwrap().display_name = name.into();
+            crate::settings_file::save(&theirs).unwrap();
+        };
+        let commit = |cx: &mut gpui::VisualTestContext| {
+            form.update(cx, |form, cx| {
+                form.settings.commit_server_text(true, cx).unwrap();
+                form.save_settings(super::SaveMode::Committed, cx).unwrap();
+            });
+            cx.run_until_parked();
+        };
+        let names = |cx: &mut gpui::VisualTestContext| {
+            let file = crate::settings_file::load().unwrap().unwrap();
+            let owner = form.read_with(cx, |form, _| form.owner);
+            let chat = owner
+                .update(cx, |owner, _, _| {
+                    owner.saved.profile(&id).unwrap().display_name.clone()
+                })
+                .unwrap();
+            let shown = form.read_with(cx, |form, cx| {
+                form.settings.display_name.read(cx).text().to_owned()
+            });
+            [file.profile(&id).unwrap().display_name.clone(), chat, shown]
+        };
+
+        save_name_elsewhere("Rename");
+        let realname = form.read_with(cx, |form, _| form.settings.realname.clone());
+        cx.update(|_, cx| realname.update(cx, |field, cx| field.set_text("Mine", cx)));
+        commit(cx);
+        assert_eq!(names(cx), ["Rename", "Rename", "Rename"]);
+
+        // A name typed here and not yet committed wins over a later one.
+        let display_name = form.read_with(cx, |form, _| form.settings.display_name.clone());
+        cx.update(|_, cx| display_name.update(cx, |field, cx| field.set_text("Typed", cx)));
+        save_name_elsewhere("Theirs");
+        commit(cx);
+        assert_eq!(names(cx), ["Typed", "Typed", "Typed"]);
+    }
+
+    /// #1915: a display name and an auto-join list another client changed
+    /// reach the chat window together, and a name being typed here stays.
+    #[gpui::test]
+    fn a_reload_hands_the_chat_window_a_name_and_the_channels_together(cx: &mut TestAppContext) {
+        let settings = crate::settings_with_channels("#a");
+        let id = settings.selected_server.clone();
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = open(cx, settings.clone());
+        let save_elsewhere = |name: &str, channels: &str| {
+            let mut theirs = crate::settings_file::load().unwrap().unwrap();
+            let profile = theirs.profile_mut(&id).unwrap();
+            profile.display_name = name.into();
+            profile.channels = channels.into();
+            crate::settings_file::save(&theirs).unwrap();
+        };
+        let reload = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                form.update(cx, |form, cx| form.reload_changed_settings(window, cx))
+            });
+            cx.run_until_parked();
+        };
+
+        save_elsewhere("Rename", "#a,#extra");
+        reload(cx);
+        let file = crate::settings_file::load().unwrap().unwrap();
+        let owner = form.read_with(cx, |form, _| form.owner);
+        let (chat, conversations) = owner
+            .update(cx, |chat, _, cx| {
+                let names: Vec<_> = chat
+                    .state
+                    .read(cx)
+                    .conversations()
+                    .iter()
+                    .map(|conversation| conversation.name.clone())
+                    .collect();
+                (chat.saved.clone(), names)
+            })
+            .unwrap();
+        form.read_with(cx, |form, cx| {
+            assert_eq!(form.saved.servers, file.servers);
+            assert_eq!(chat.servers, file.servers);
+            assert_eq!(form.settings.display_name.read(cx).text(), "Rename");
+            assert_eq!(form.settings.channels.read(cx).text(), "#a,#extra");
+        });
+        assert_eq!(conversations, ["#a", "#extra"]);
+
+        let display_name = form.read_with(cx, |form, _| form.settings.display_name.clone());
+        cx.update(|_, cx| display_name.update(cx, |field, cx| field.set_text("Typed", cx)));
+        save_elsewhere("Theirs", "#a,#extra");
+        reload(cx);
+        assert_eq!(
+            display_name.read_with(cx, |field, _| field.text().to_owned()),
+            "Typed"
+        );
     }
 
     #[test]
