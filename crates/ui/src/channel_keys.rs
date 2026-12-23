@@ -632,50 +632,59 @@ impl ChatWindow {
     fn finish_key_scan(&mut self, network: NetworkId, scan: KeyScan) {
         if let Some(session) = self.sessions.get_mut(&network)
             && let Some(profile) = self.saved.profile_mut(&session.profile_id)
-            && scan.finish(session, profile)
         {
-            self.pending_notes
-                .insert(profile.id.clone(), profile.host.clone());
+            let before = profile.clone();
+            if scan.finish(session, profile) {
+                self.pending_notes
+                    .entry(before.id.clone())
+                    .or_default()
+                    .record(&before, profile);
+            }
         }
     }
 
     /// Applies `change` to the profile in the copy this window keeps. The
-    /// settings file is not written: the profile is remembered as pending
+    /// settings file is not written: what changed is remembered as pending
     /// and the settings window's next save writes it (`overlay_pending_notes`).
     pub(crate) fn update_profile_note(
         &mut self,
         profile_id: &str,
         change: impl FnOnce(&mut ServerProfile) -> bool,
     ) {
-        if let Some(profile) = self.saved.profile_mut(profile_id)
-            && change(profile)
-        {
-            self.pending_notes
-                .insert(profile_id.to_owned(), profile.host.clone());
+        if let Some(profile) = self.saved.profile_mut(profile_id) {
+            let before = profile.clone();
+            if change(profile) {
+                self.pending_notes
+                    .entry(before.id.clone())
+                    .or_default()
+                    .record(&before, profile);
+            }
         }
     }
 
-    /// Puts the corrected notes into `settings`, about to be written by a
-    /// save that started from the file or the settings form. Nothing is
-    /// pending afterwards (`notes_written`).
-    ///
-    /// Notes made for another host (D090) are left out: another client may
-    /// have moved the profile since, and what the file says then is about the
-    /// new server's secrets (#1886).
+    /// Takes over a note the settings window has already written, so that an
+    /// older one still pending here does not undo it.
+    pub(crate) fn follow_profile_note(
+        &mut self,
+        profile_id: &str,
+        change: impl FnOnce(&mut ServerProfile),
+    ) {
+        if let Some(profile) = self.saved.profile_mut(profile_id) {
+            let before = profile.clone();
+            change(profile);
+            if let Some(pending) = self.pending_notes.get_mut(profile_id) {
+                pending.record(&before, profile);
+            }
+        }
+    }
+
+    /// Makes the pending changes of the notes to `settings`, about to be
+    /// written by a save that started from the file or the settings form.
+    /// Nothing is pending afterwards (`notes_written`).
     pub(crate) fn overlay_pending_notes(&self, settings: &mut cayenchat_storage::Settings) {
-        for (id, host) in &self.pending_notes {
-            if let (Some(ours), Some(theirs)) = (self.saved.profile(id), settings.profile_mut(id))
-                && !ours.host_differs(host)
-                && !theirs.host_differs(host)
-            {
-                theirs.server_saved = ours.server_saved;
-                theirs.sasl_saved = ours.sasl_saved;
-                theirs.sasl_key_saved = ours.sasl_key_saved;
-                theirs.remember_passwords = ours.remember_passwords;
-                theirs.keyed_channels.clone_from(&ours.keyed_channels);
-                theirs
-                    .early_keyed_channels
-                    .clone_from(&ours.early_keyed_channels);
+        for (id, pending) in &self.pending_notes {
+            if let Some(profile) = settings.profile_mut(id) {
+                pending.apply(profile);
             }
         }
     }
