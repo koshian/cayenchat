@@ -282,6 +282,7 @@ fn a_key_outside_the_auto_join_list_is_still_sent_after_the_first_scan(cx: &mut 
             .insert("#other".into(), "saved-key".into());
         session.active_config = Some(config);
         session.irc = Some(connection);
+        file_names_the_connection(chat);
         event(chat, registered(), cx);
     });
     cx.run_until_parked();
@@ -318,6 +319,7 @@ fn delayed_join_key_read_sends_the_key_when_its_connection_is_still_current(
         config.channels.clear();
         session.active_config = Some(config);
         session.irc = Some(connection);
+        file_names_the_connection(chat);
         event(chat, registered(), cx);
         chat.join_channels(NET, &["#Secret".into()], cx).unwrap();
     });
@@ -644,6 +646,7 @@ fn a_join_rereads_its_key_when_that_channel_changes_during_the_read(cx: &mut Tes
         session.active_config = Some(config);
         session.irc = Some(connection);
         session.channel_key_revision = revision.wrapping_add(1);
+        file_names_the_connection(chat);
         event(chat, registered(), cx);
         chat.send_joins(
             NET,
@@ -814,10 +817,10 @@ fn a_saved_key_that_works_is_left_alone(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn an_unreadable_store_keeps_the_note_and_a_readable_empty_one_clears_it(cx: &mut TestAppContext) {
+fn an_unreadable_store_leaves_the_first_scan_pending_until_it_can_be_read(cx: &mut TestAppContext) {
     let (chat, _store, cx) = open_chat(None, cx);
     chat.update(cx, |chat, _| {
-        chat.saved.servers[0].keyed_channels = Some(vec!["#Secret".into()]);
+        chat.saved.servers[0].keyed_channels = None;
     });
     cx.update(|_, cx| {
         let broken = CredentialStore::with_backend(std::sync::Arc::new(
@@ -830,25 +833,25 @@ fn an_unreadable_store_keeps_the_note_and_a_readable_empty_one_clears_it(cx: &mu
     chat.update(cx, |chat, cx| event(chat, registered(), cx));
     cx.run_until_parked();
     chat.update(cx, |chat, _| {
-        assert!(chat.saved.servers[0].channel_key_noted("#Secret"));
+        assert!(chat.saved.servers[0].channel_key_scan_pending());
         assert!(chat.sessions[&NET].key_read_failed.contains("#secret"));
     });
     // The store works again, but the failed read is not repeated in this
-    // session: the note stays.
+    // session: the scan stays pending.
     cx.update(|_, cx| {
         crate::secrets::install_memory(cx);
     });
     chat.update(cx, |chat, cx| chat.start_key_tracking(NET, cx));
     cx.run_until_parked();
     chat.update(cx, |chat, _| {
-        assert!(chat.saved.servers[0].channel_key_noted("#Secret"));
-        // A new session reads again and finds no key: the note goes.
+        assert!(chat.saved.servers[0].channel_key_scan_pending());
+        // A new session reads again and finds no key: the scan is done.
         chat.sessions.get_mut(&NET).unwrap().key_read_failed.clear();
     });
     chat.update(cx, |chat, cx| chat.start_key_tracking(NET, cx));
     cx.run_until_parked();
     chat.update(cx, |chat, _| {
-        assert!(!chat.saved.servers[0].channel_key_noted("#Secret"));
+        assert_eq!(chat.saved.servers[0].keyed_channels, Some(Vec::new()));
     });
 }
 
@@ -1412,6 +1415,7 @@ fn a_stopped_store_reports_the_join_failure_and_cancels_its_selection(cx: &mut T
         config.channels.clear();
         session.active_config = Some(config);
         session.irc = Some(connection);
+        file_names_the_connection(chat);
         event(chat, registered(), cx);
     });
     cx.update(|_, cx| crate::secrets::install_stopped_worker(cx));
@@ -1632,4 +1636,44 @@ fn a_move_asked_for_during_a_key_save_takes_the_key_along(cx: &mut TestAppContex
     );
     assert!(moved_to.get(&key).unwrap().is_some(), "in the new store");
     drop(file);
+}
+
+/// Another client may move the profile and save the new server's key under
+/// the same name while this one stays connected to the old server (#1873).
+#[gpui::test]
+fn a_manual_join_sends_no_saved_key_once_the_file_names_another_server(cx: &mut TestAppContext) {
+    for (moved, expected) in [(false, "JOIN #Secret saved"), (true, "JOIN #Secret")] {
+        let (chat, store, cx) = open_chat(None, cx);
+        let (connection, config, join_rx) = local_connection();
+        let profile = chat.read_with(cx, |chat, _| chat.sessions[&NET].profile_id.clone());
+        store
+            .set(
+                &SecretKey::channel_key(&profile, "#Secret"),
+                &Secret::new("saved"),
+            )
+            .unwrap();
+        let _file = chat.update(cx, |chat, cx| {
+            chat.saved.servers[0].keyed_channels = Some(vec!["#Secret".into()]);
+            let session = chat.sessions.get_mut(&NET).unwrap();
+            session.active_config = Some(config);
+            session.irc = Some(connection);
+            file_names_the_connection(chat);
+            let file = moved.then(|| {
+                let mut theirs = chat.saved.clone();
+                theirs.servers[0].host = "moved.example".into();
+                crate::settings_file::TestFile::with(&theirs)
+            });
+            event(chat, registered(), cx);
+            chat.join_channels(NET, &["#Secret".into()], cx).unwrap();
+            file
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            join_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            Some(expected.into()),
+            "moved: {moved}"
+        );
+    }
 }

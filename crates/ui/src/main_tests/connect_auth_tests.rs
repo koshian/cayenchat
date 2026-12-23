@@ -297,6 +297,87 @@ fn a_dialog_keeps_the_account_saved_while_it_was_open(cx: &mut TestAppContext) {
     });
 }
 
+// #1880: another client writes the file; this window's copy stays as it was.
+#[gpui::test]
+fn a_corrected_account_keeps_what_another_client_saved(cx: &mut TestAppContext) {
+    type Change = fn(&mut cayenchat_storage::ServerProfile);
+    let cases: [(Change, &str); 3] = [
+        (|profile| profile.channels = "#theirs".into(), "other"),
+        (|profile| profile.host = "b.example".into(), "acct"),
+        (|profile| profile.sasl_username = "theirs".into(), "theirs"),
+    ];
+    let (chat, _store, cx) = open_chat(cx);
+    let opened = chat.read_with(cx, |chat, _| chat.saved.clone());
+    for (change, account) in cases {
+        let mut theirs = opened.clone();
+        change(&mut theirs.servers[0]);
+        let _file = crate::settings_file::TestFile::with(&theirs);
+        chat.update_in(cx, |chat, window, cx| {
+            chat.saved = opened.clone();
+            let missing = crate::connect_auth::Missing {
+                sasl: true,
+                ..Default::default()
+            };
+            chat.connect_fresh(NET, config(true), missing, window, cx)
+                .unwrap();
+        });
+        cx.run_until_parked();
+        chat.update_in(cx, |chat, window, cx| {
+            type_account(chat, "other", cx);
+            type_password(chat, true, "typed", cx);
+            chat.submit_credential_prompt(NET, window, cx);
+        });
+        cx.run_until_parked();
+        theirs.servers[0].sasl_username = account.into();
+        assert_eq!(crate::settings_file::load().unwrap().unwrap(), theirs);
+        chat.update(cx, |chat, _| stop(chat));
+    }
+}
+
+// #1894: the file was moved away while the dialog was open.
+#[gpui::test]
+fn a_corrected_account_does_not_recreate_a_settings_file_that_is_gone(cx: &mut TestAppContext) {
+    // With the password box checked too: its refused save writes no file.
+    for remember in [false, true] {
+        let (chat, store, cx) = open_chat(cx);
+        let key = chat.read_with(cx, |chat, _| chat.saved.servers[0].sasl_password_key());
+        chat.update(cx, |chat, cx| chat.start_reconnect(NET, false, cx));
+        cx.run_until_parked();
+        // Accepts writes, but holds no file.
+        let file = crate::settings_file::TestFile::gone();
+        chat.update_in(cx, |chat, window, cx| {
+            chat.credential_prompts[0].sasl.as_mut().unwrap().remember = remember;
+            type_account(chat, "other", cx);
+            type_password(chat, true, "typed", cx);
+            chat.submit_credential_prompt(NET, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(crate::settings_file::load().unwrap(), None);
+        assert!(!store.contains(&key).unwrap());
+        chat.update(cx, |chat, cx| {
+            assert!(chat.credential_prompts.is_empty());
+            let session = &chat.sessions[&NET];
+            assert!(session.irc.is_some(), "the attempt went ahead");
+            let used = session.active_config.as_ref().unwrap();
+            assert_eq!(used.sasl.as_ref().unwrap().username, "other");
+            let told = chat.i18n.text(Key::SaslAccountNotSaved);
+            let log = chat.state.read(cx).server_messages(NET);
+            assert!(log.iter().any(|line| line.text == told), "told");
+            assert!(format!("{:?}", chat.notices.all()).contains(&told));
+            stop(chat);
+            // A later reconnect of this run still goes on.
+            chat.start_reconnect(NET, false, cx);
+        });
+        cx.run_until_parked();
+        chat.update(cx, |chat, _| {
+            let error = chat.i18n.text(Key::ReconnectSettingsChanged);
+            assert!(!format!("{:?}", chat.notices.all()).contains(&error));
+            stop(chat);
+        });
+        drop(file);
+    }
+}
+
 #[gpui::test]
 fn a_dialog_uses_the_nickname_saved_while_it_was_open(cx: &mut TestAppContext) {
     let (chat, _store, cx) = open_chat(cx);

@@ -1983,7 +1983,14 @@ D021 that stored typed passwords with Save of the server.
   configuration's validation). The account is no secret: the corrected name
   is written to the profile's `sasl_username` and to the session's
   configuration at once when the dialog is answered, and an open settings
-  window takes it over unless it edited the field itself.
+  window takes it over unless it edited the field itself. Only the account is
+  changed, in the file as read at that moment, so another client's saves are
+  kept (#1880). The file is left alone if the account there, or where the
+  connection being made sends it, differs from this window's copy.
+  A file that is gone (moved away while the dialog was open) is not made
+  again from this window's copy (#1894): the corrected account is used by
+  this run's connections, and the user is told it was not saved. The notes
+  of saved secrets do not make the file again either.
 
 ## D070 — Showing settings never reads the credential store; the upload token has a note (#642)
 
@@ -2646,7 +2653,7 @@ menus and prompts) and, at connection start, by the auto-join list; `/join
   opens the one macOS Keychain item, which can ask for the login password
   after an update, so the store is not read to find out whether a key exists.
   `ServerProfile::keyed_channels` in the settings file lists the channels whose
-  key is saved (at most 256; added without a version
+  key is saved (added without a version
   change). It is set when a key is saved after our JOIN and
   removed when a refused saved key is deleted. Connecting, and refreshing the
   running connection's keys, read only the enabled auto-join channels on the
@@ -2656,13 +2663,20 @@ menus and prompts) and, at connection start, by the auto-join list; `/join
   again and adds them, so a store that was unreadable at connect time does not
   leave the connection without keys (#995). A settings save refreshes only when
   the auto-join list gained a noted channel, so editing a display name, a quit
-  message or the IRCv3 choices never reads. The note is a hint: what the
-  connection was configured with is written back as the note for the channels
-  that were read, so a key that vanished from the store is dropped from the
-  list, and a missing note is recovered by the 475 dialog. A note is dropped
-  only after a read of that key succeeded and found none (#977): a store that
-  cannot be read keeps the note, and leaves a first scan unfinished for the
-  next connection. A file from before
+  message or the IRCv3 choices never reads. The note is a hint: a missing one
+  is recovered by the 475 dialog. A read never drops a note (#1905): the chat
+  window writes its corrections later, so a dropped note could undo the same
+  one saved again by another client sharing the file and the store in between.
+  Re-checking the store at write time would touch it again (at quit) only to
+  tidy a hint. So a note whose key vanished from the store stays. It costs a
+  read when connecting, and it still counts as a saved secret
+  (`has_host_bound_secrets`): changing the server's host asks about deleting
+  saved secrets although the entry is gone, and deleting it does nothing.
+  For the same reason the list has no limit (it had 256): stale notes would
+  fill it, and a key saved after that would never be read, moved or deleted.
+  Only a key the user typed and chose to remember adds a note.
+  A store that cannot be read leaves a first scan unfinished for the next
+  connection (#977). A file from before
   the note (`keyed_channels` absent) is read in full by its first connection
   (every enabled auto-join channel, as before) and the keys found become the
   note, so no saved key is lost. A note made before that scan would hide the
@@ -4615,7 +4629,10 @@ the start of the session.
   written at once, so a setting saved by another window during the copy is
   kept. Only the gap between that read and write remains, like every other
   read-modify-write of the file; the file is not serialized with the store
-  queue.
+  queue. Since #1906 the writes of the saved notes after a store result, like
+  the record of a new store, hold the settings write lock from their read to
+  their write (`spec/architecture.md`, "Settings write lock", which lists the
+  paths that do not).
 - **Not done.** Settings file reads and writes stay on the UI thread (the
   move to another backend is the one place that does it on the store thread).
 
@@ -4680,13 +4697,33 @@ otherwise be sent the old host's passwords.
   over): while the shown server connects somewhere other than what is saved,
   the window stores no password or SASL key for it and asks for the save again
   (`runtime::connection::same_secret_destination`, the same comparison).
-  Not covered: deletions made in the settings window.
+- **Deletes by a stale client (#1879).** The settings window's Delete buttons
+  (passwords, manual FILEHOST credentials, SASL key) go through
+  `connection::delete_secret_for`: the same destination check against the
+  window's saved copy, under the same lock (`CredentialStore::delete_if`). A
+  refusal keeps the entry and the saved note. A destination only shown, not yet
+  saved, does not refuse a delete: the entry belongs to the saved one.
+- **Saved notes after a delete (#1889).** When the settings window hears that
+  a password or SASL key was deleted and the file's profile no longer sends it
+  where it did when Delete was asked for
+  (`runtime::connection::same_secret_destination`), no saved note is changed: it may
+  stand for the new destination's secret, saved since. The profile compared is
+  the one the note is written to, from a single read of the file. A server or
+  SASL note left for an entry that is gone is corrected by the next
+  connection's read; a manual FILEHOST note is not.
 - **Channel keys after a JOIN (#1878).** Saving a typed key, or forgetting a
   stale one, after our JOIN (`channel_keys::StoreChange::apply`) is done only
   while the file's profile still matches the connection that was joined
-  (`connection::matches_profile`), under the same lock and, for a save, checked
+  (`channel_keys::still_names`), under the same lock and, for a save, checked
   again afterwards. The connection is compared, not the window's copy of the
   profile: the session keeps its old server after the profile moved.
+- **Manual JOIN on an open connection (#1873).** Another client can move the
+  profile and save the new server's channel keys under the same names. The
+  desktop asks `channel_keys::still_names` before and after reading the keys,
+  and sends none unless both answers are yes; a file that is missing or
+  unreadable counts as changed. The JOIN itself is sent without a key. A change
+  made and undone within one read is not noticed, nor is a value the credential
+  backend cached earlier.
 - **Accepted limitation.** If some of the entries were deleted before another
   one failed, the notes are not changed; the entries that are gone are
   reported missing at the next connection, as after any outside change.

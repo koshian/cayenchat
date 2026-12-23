@@ -142,6 +142,7 @@ use cayenchat_runtime::connection::{
 };
 use cayenchat_runtime::host::startup_profiles;
 use cayenchat_runtime::mentions::notification_rules;
+use cayenchat_runtime::pending_notes::PendingNotes;
 use cayenchat_runtime::send;
 use cayenchat_runtime::session::{AfterEnd, BatchEnd, Delivery, TimerWait};
 use cayenchat_runtime::start::{self, Start};
@@ -623,12 +624,10 @@ struct ChatWindow {
     next_network_id: u32,
     /// Saved settings; their server profiles define the networks.
     saved: Settings,
-    /// Profiles whose notes of stored credentials were corrected in `saved`
-    /// but are not in the settings file yet (K-03). The next save by the
-    /// settings window writes them, or a first scan after a restart
-    /// corrects them again. Each profile ID maps to the host it had when
-    /// noted: the notes are not written onto another one.
-    pending_notes: std::collections::BTreeMap<String, String>,
+    /// Changes made to `saved`'s notes of stored credentials that the
+    /// settings file did not take yet (K-03), by profile ID. The next save
+    /// writes them, or a first scan after a restart corrects them again.
+    pending_notes: std::collections::BTreeMap<String, PendingNotes>,
     /// Store writes may finish after their connection has gone away.
     key_note_orders: cayenchat_runtime::channel_keys::KeyNoteOrders,
     /// JOIN key reads waiting for the credential worker's current writes.
@@ -1201,7 +1200,7 @@ impl ChatWindow {
             conversation_ids,
             webui,
             channel_log: cx.insert_entity(log, |cx| {
-                ChannelLog::new(
+                Self::new_channel_log(
                     &chat,
                     state.clone(),
                     log_focus.clone(),

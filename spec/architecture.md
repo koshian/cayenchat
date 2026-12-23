@@ -200,12 +200,14 @@ forget a channel key. Hosts perform the store operation with
 longer names the joined server (D090), and call `Session::finish_key_write`
 to check whether the connection may still use that result. Across reconnects, `channel_keys::KeyNoteOrders` tracks
 the newest successful write per profile and channel in store queue order.
-`KeyScan` reconciles saved marks using channel names and presence alone.
+`KeyScan` writes down the saved marks of a file without them, using channel
+names and presence alone.
 On the credential worker, `connection::PasswordSave::job` writes the selected
 passwords. Record each success on its original profile as a password even
 if the SASL mechanism now uses a key. Passwords and SASL keys typed for a
 registered server are written only through `connection::set_secret_for`,
-which checks that the saved settings still name the same destination (D090).
+which checks that the saved settings still name the same destination (D090);
+the settings window deletes them through `connection::delete_secret_for`.
 A host
 passes every resulting `app::Effect` to `logs::ConversationLogs::persist`, which
 alone decides what is written, held for the server's confirmation or dropped,
@@ -1484,9 +1486,12 @@ when synchronizing the list and when resolving a visible row. It synchronizes
 before drawing, search jumps, revealing a message and scrolling to the end.
 The list keys need no rescan while the selection, revision, status row and
 Reiwa grouping rule match the previous sync and the list still exists.
-The log also observes the window for host settings and menu changes.
-At the start of a draw, `ChannelDraw` takes the display settings, status label, localizer,
-search highlights and avatar preferences from the window. The search bar
+The channel log compares `ChannelData` on state notifications. The desktop
+binding compares only `ChannelOptions` on window notifications (auto phrase,
+open menu and wallpaper). Its callback supplies `ChannelDraw` once per draw,
+including the display settings, status label, localizer, search highlights
+and avatar preferences. Neither the log nor its rows require a window
+controller. The search bar
 shares its compiled query and reveal target. Each virtual row computes only
 its own matches. The channel log owns the bounded `ReceivedTranslations`
 and reads results by conversation and sequence. The window coordinates
@@ -1545,10 +1550,11 @@ unread and highlight marks taken from its own `ViewId`, including on folded
 headings. Shared `panes::tree` still owns row order, keys, list synchronization
 and drawing the common rows. Selection, folding, moving and
 group changes go through the chat window's existing command or saved-layout
-paths. The channel log (`ChannelData`): the selection, the selected
+paths. The channel log tracks the selection, the selected
 conversation's revision (or the newest line of the selected server's log), the
-own nickname, connection status and name rule of its network,
-automatic phrase breaks, the open log menu and the wallpaper picture. The
+own nickname, connection status and name rule of its network in `ChannelData`.
+`ChannelOptions` tracks automatic phrase breaks, the open log menu and
+the wallpaper picture. The
 combined log compares `CombinedSource` for its own `ViewId`. It excludes the
 selected conversation, counts remaining nonempty conversations, and checks
 their maximum revision and the length and latest sequence of the system log.
@@ -3708,10 +3714,10 @@ password on macOS (#643). Saving settings, or connecting a server that has no
 noted channel key, therefore never reads it. For channel keys the note is
 `ServerProfile::keyed_channels`: connecting and the refresh after an auto-join
 change read only the noted channels, the refresh runs only when a noted channel
-was added to the list, and the note is corrected from what the store returned
-(D052). A key saved while the first scan is pending is noted in
-`early_keyed_channels`; finishing the scan moves every such note it did not
-look up into `keyed_channels` (#1864).
+was added to the list, and a read that finds no key leaves the note (D052,
+#1905). A key saved while the first scan is pending is noted in
+`early_keyed_channels`; finishing the scan moves those notes into
+`keyed_channels` (#1864).
 
 **Settings write lock (#1907).** Every write of the settings file holds
 `settings.lock` beside it (`storage::lock_writes`, through
@@ -3721,8 +3727,14 @@ of the whole form, so another client's save lands before that read or after
 that write, never between them. It is waited for at most two seconds, since
 the window saves on the UI thread; a save that cannot take it fails like any
 other write. It is held only across small file operations, never across a
-store copy, a prompt or an await. Not covered: the other read-then-save paths
-(chat window, dialogs, notes) lock only their write, and a hand edit or an
+store copy, a prompt or an await.
+The saved notes are written the same way (#1906): the note of a result in the
+settings window (`note_in_file`) and the chat window's pending notes
+(`write_pending_notes`) hold the lock from the read to the write, and write
+nothing without it. A settings window note left unwritten stays in the window
+only, as after a failed save; the chat window's stay pending for the next
+save. Not covered: the other read-then-save paths (chat window, dialogs,
+the SASL account correction) lock only their write, and a hand edit or an
 older version takes no lock.
 
 **Concurrent writers of the credential notes (CRED-3, CRED-4).** The backend
@@ -3744,9 +3756,16 @@ and confirmed is noted in `keyed_channels` even when its connection has gone
 Results of one channel are ordered by the order the writes were queued, not by
 the order the callbacks arrive, so an older success cannot undo a newer one; a
 failed write changes no note. A note the file refuses stays pending
-(`pending_notes`) for the next save. A pending note is written only onto a
-profile that still names the host it was made for (`host_differs`, D090), so
-one that another client moved keeps its own notes (#1886).
+(`pending_notes`) for the next save. What is pending is only what this client
+changed (`PendingNotes`: the channels marked or unmarked, the password notes
+flipped, a finished first scan), made to the file as it is then, so it does not
+drop a note another client wrote meanwhile (#1898); only deleting the old
+host's passwords clears every note. Pending changes are written only onto a
+profile that still names the host they were made for (`host_differs`, D090), so
+one that another client moved keeps its own notes (#1886). A password note
+corrected by a read is still pending until the next write, so clearing a stale
+one can undo the same one saved again by another client in between; a read
+never drops a channel note (#1905).
 
 A job that lists keys from the notes (the move of the secrets, #1001) is queued
 only when no credential job is outstanding (`secrets::idle`), so a channel key
