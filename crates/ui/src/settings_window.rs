@@ -1849,18 +1849,9 @@ impl SettingsWindow {
         let _ = self
             .owner
             .update(cx, |owner, _, _| owner.overlay_pending_notes(&mut file));
+        let previous = self.saved.clone();
         follow_password_notes(&mut self.saved.servers, &file.servers);
         follow_password_notes(&mut self.settings.values.servers, &file.servers);
-        // A SASL account corrected in the connection dialog (D068) is taken
-        // over unless this window edited it too, and so are a display name,
-        // nickname and real name another client saved.
-        let sasl_username = self.settings.sasl_username.clone();
-        self.follow_server_text(
-            &mut file.servers,
-            |p| &mut p.sasl_username,
-            &sasl_username,
-            cx,
-        );
         let display_name = self.settings.display_name.clone();
         self.follow_server_text(
             &mut file.servers,
@@ -1917,11 +1908,19 @@ impl SettingsWindow {
         if follow_server_order(&mut self.saved.servers, &file.servers) {
             follow_server_order(&mut self.settings.values.servers, &file.servers);
         }
+        // After the notes, which say what is saved for the new destination.
+        self.follow_saved_destinations(&file.servers, cx);
+        // Handed over here: a reload or a save that stops after this finds no
+        // difference in what was taken over.
+        self.apply_to_chat_window(&previous, self.saved.clone(), cx);
+        if self.saved != previous {
+            cx.notify();
+        }
     }
 
-    /// Takes over one text value of the servers from the file, keeping one
-    /// this window edited: in `values`, or typed into `field` for the shown
-    /// server.
+    /// Takes over one text value of the servers from the file (#1915, #1918),
+    /// keeping one this window edited: in `values`, or typed into `field` for
+    /// the shown server.
     fn follow_server_text(
         &mut self,
         file: &mut [ServerProfile],
@@ -2022,14 +2021,94 @@ impl SettingsWindow {
         }
     }
 
+    /// Takes over the connection destinations another client saved, so that a
+    /// save of the whole form cannot leave the passwords it stored for the new
+    /// destination next to the old one (#1901). Edits of this window are kept,
+    /// and a host it changed is asked about against the file's. Passwords
+    /// still typed for a moved server were meant for the old destination and
+    /// are dropped.
+    fn follow_saved_destinations(&mut self, file: &[ServerProfile], cx: &mut Context<Self>) {
+        let shown = self.settings.values.selected_server.clone();
+        let mut dropped = false;
+        for theirs in file {
+            let Some(saved) = self.saved.profile_mut(&theirs.id) else {
+                continue;
+            };
+            let base = saved.clone();
+            if !saved.follow_destination(&base, theirs) {
+                continue;
+            }
+            dropped |= self.settings.drafts.remove(&theirs.id).is_some();
+            if let Some(profile) = self.settings.values.profile_mut(&theirs.id) {
+                profile.follow_destination(&base, theirs);
+            }
+            if shown != theirs.id {
+                continue;
+            }
+            for which in [
+                Credential::Server,
+                Credential::Sasl,
+                Credential::FileHostBasic,
+                Credential::FileHostBearer,
+            ] {
+                dropped |= !self
+                    .settings
+                    .credential_field(which)
+                    .read(cx)
+                    .text()
+                    .is_empty();
+                let saved = self.saved.profile(&theirs.id).is_some_and(|profile| {
+                    let (server, sasl) = saved_passwords(profile);
+                    match which {
+                        Credential::Server => server,
+                        Credential::Sasl => sasl,
+                        Credential::FileHostBasic => profile.filehost.basic_saved,
+                        Credential::FileHostBearer => profile.filehost.bearer_saved,
+                    }
+                });
+                self.settings.set_saved(which, saved, &self.i18n, cx);
+            }
+            // The save reads these from the inputs; one typed in is kept.
+            for (field, old, new) in [
+                (
+                    &self.settings.custom_host,
+                    base.host.clone(),
+                    theirs.host.clone(),
+                ),
+                (
+                    &self.settings.port,
+                    base.port.to_string(),
+                    theirs.port.to_string(),
+                ),
+                (
+                    &self.settings.sasl_username,
+                    base.sasl_username.clone(),
+                    theirs.sasl_username.clone(),
+                ),
+                (
+                    &self.settings.filehost_url,
+                    base.filehost.url.clone(),
+                    theirs.filehost.url.clone(),
+                ),
+                (
+                    &self.settings.filehost_username,
+                    base.filehost.username.clone(),
+                    theirs.filehost.username.clone(),
+                ),
+            ] {
+                if old != new && field.read(cx).text().trim() == old {
+                    field.update(cx, |field, cx| field.set_text(&new, cx));
+                }
+            }
+        }
+        if dropped {
+            self.feedback = Some(self.i18n.text(Key::CredentialInputDropped));
+        }
+    }
+
     fn reload_changed_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let before_follow = self.saved.clone();
         self.follow_saved_server_order(cx);
-        // Handed over here: the reload below may be skipped, and finds no
-        // difference in what was taken over.
-        self.apply_to_chat_window(&before_follow, self.saved.clone(), cx);
         if self.autosave.is_some() || self.autosave_error.is_some() || self.servers_unsaved(cx) {
-            cx.notify();
             return;
         }
         let Ok(Some(mut loaded)) = settings_file::load() else {
@@ -2265,15 +2344,20 @@ impl SettingsWindow {
             }
             return;
         }
-        // The old host stays, in the form too.
+        // The saved host stays, in the form too. It is not always the one
+        // asked about: another client may have moved the server meanwhile.
         for change in changes {
+            let kept = self
+                .saved
+                .profile(&change.id)
+                .map_or_else(|| change.old.clone(), |saved| saved.host.clone());
             if let Some(profile) = self.settings.values.profile_mut(&change.id) {
-                profile.host.clone_from(&change.old);
+                profile.host.clone_from(&kept);
             }
             if self.settings.values.selected_server == change.id {
                 self.settings
                     .custom_host
-                    .update(cx, |field, cx| field.set_text(&change.old, cx));
+                    .update(cx, |field, cx| field.set_text(&kept, cx));
             }
         }
         self.autosave_error = None;
@@ -2520,7 +2604,6 @@ impl SettingsWindow {
         // From what is taken over from the file to the write of the whole
         // form, no other program writes the file (#1907).
         let writing = settings_file::writing()?;
-        let before_follow = self.saved.clone();
         self.follow_saved_server_order(cx);
         let explicit = mode == SaveMode::Explicit;
         let mut settings = self.settings.snapshot_with(cx, explicit)?;
@@ -2566,7 +2649,6 @@ impl SettingsWindow {
         if settings == self.saved && !(explicit && self.servers_unsaved(cx)) {
             // Nothing to write: registering the same URL again still asks
             // for its image to be fetched again.
-            self.apply_to_chat_window(&before_follow, self.saved.clone(), cx);
             self.refresh_registered_avatars(cx);
             return Ok(());
         }
@@ -2576,7 +2658,6 @@ impl SettingsWindow {
             Err(error) => {
                 // Try again on the next edit.
                 self.saved = previous;
-                self.apply_to_chat_window(&before_follow, self.saved.clone(), cx);
                 return Err(error);
             }
         };
@@ -2585,7 +2666,7 @@ impl SettingsWindow {
         if explicit {
             self.saved = saved.clone();
         }
-        self.apply_to_chat_window(&before_follow, saved, cx);
+        self.apply_to_chat_window(&previous, saved, cx);
         self.refresh_registered_avatars(cx);
         Ok(())
     }
@@ -6924,6 +7005,156 @@ mod host_change_tests {
                     .has_host_bound_secrets()
             );
         });
+    }
+
+    /// Another client saving the shared settings file.
+    fn move_server_elsewhere(id: &str) {
+        let mut file = crate::settings_file::load().unwrap().unwrap();
+        let profile = file.profile_mut(id).unwrap();
+        profile.host = "irc.other.example".into();
+        profile.port = 7000;
+        crate::settings_file::save(&file).unwrap();
+    }
+
+    fn rename_server(
+        form: &gpui::Entity<SettingsWindow>,
+        cx: &mut gpui::VisualTestContext,
+        name: &str,
+    ) {
+        form.update(cx, |form, cx| {
+            form.settings
+                .display_name
+                .update(cx, |field, cx| field.set_text(name, cx));
+            form.autosave_now(None, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_stale_window_keeps_the_host_another_client_saved(cx: &mut TestAppContext) {
+        let (settings, id) = saved_secrets(cx);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings);
+
+        edit_host(&form, cx, "irc.new.example");
+        move_server_elsewhere(&id);
+        let cancel = form.read_with(cx, |form, _| form.i18n.text(Key::Cancel));
+        cx.simulate_prompt_answer(&cancel);
+        cx.run_until_parked();
+        rename_server(&form, cx, "Renamed");
+
+        assert!(!cx.has_pending_prompt());
+        let file = crate::settings_file::load().unwrap().unwrap();
+        let profile = file.profile(&id).unwrap();
+        assert_eq!(profile.display_name, "Renamed");
+        assert_eq!(
+            (profile.host.as_str(), profile.port),
+            ("irc.other.example", 7000)
+        );
+        form.read_with(cx, |form, cx| {
+            assert_eq!(
+                form.settings.custom_host.read(cx).text(),
+                "irc.other.example"
+            );
+            assert_eq!(form.settings.port.read(cx).text(), "7000");
+        });
+    }
+
+    #[gpui::test]
+    fn a_password_typed_for_a_moved_server_is_not_stored_for_the_new_one(cx: &mut TestAppContext) {
+        let (settings, id) = saved_secrets(cx);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings);
+        let store = cx.update(|_, cx| crate::secrets::store(cx));
+        let key = SecretKey::server_password(&id);
+        let change_and_type = |cx: &mut gpui::VisualTestContext, text: &str| {
+            cx.update(|window, cx| {
+                form.update(cx, |form, cx| {
+                    form.change_credential(super::Credential::Server, window, cx);
+                    form.settings
+                        .server_password
+                        .update(cx, |field, cx| field.set_text(text, cx));
+                });
+            });
+        };
+        // An autosave without another client keeps what is being typed.
+        change_and_type(cx, "for-old");
+        rename_server(&form, cx, "Renamed");
+        form.read_with(cx, |form, cx| {
+            assert_eq!(form.settings.server_password.read(cx).text(), "for-old");
+        });
+
+        move_server_elsewhere(&id);
+        store.set(&key, &Secret::new("for-new")).unwrap();
+        rename_server(&form, cx, "Renamed again");
+        cx.update(|window, cx| {
+            form.update(cx, |form, cx| {
+                form.save_credential(super::Credential::Server, window, cx)
+            });
+        });
+        cx.run_until_parked();
+
+        form.read_with(cx, |form, cx| {
+            assert_eq!(form.settings.server_password.read(cx).text(), "");
+        });
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "for-new");
+    }
+
+    #[gpui::test]
+    fn a_hidden_server_password_is_dropped_only_when_its_server_moves(cx: &mut TestAppContext) {
+        let (mut settings, id) = saved_secrets(cx);
+        let other = settings.add_server("irc.third.example").id.clone();
+        settings.selected_server.clone_from(&other);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings);
+        form.update(cx, |form, _| {
+            for server in [&id, &other] {
+                let draft = super::Draft {
+                    server: "typed".into(),
+                    ..Default::default()
+                };
+                form.settings.drafts.insert(server.clone(), draft);
+            }
+        });
+
+        move_server_elsewhere(&id);
+        form.update(cx, |form, cx| form.autosave_now(None, cx));
+        cx.run_until_parked();
+
+        form.read_with(cx, |form, _| {
+            assert!(!form.settings.drafts.contains_key(&id));
+            assert!(form.settings.drafts.contains_key(&other));
+            assert_eq!(
+                form.feedback,
+                Some(form.i18n.text(Key::CredentialInputDropped))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_host_edited_over_a_moved_one_asks_about_the_saved_one(cx: &mut TestAppContext) {
+        let (settings, id) = saved_secrets(cx);
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = super::escape_tests::open(cx, settings);
+        move_server_elsewhere(&id);
+
+        edit_host(&form, cx, "irc.new.example");
+        assert!(cx.has_pending_prompt());
+        let cancel = form.read_with(cx, |form, _| form.i18n.text(Key::Cancel));
+        cx.simulate_prompt_answer(&cancel);
+        cx.run_until_parked();
+
+        // Cancelling keeps the other client's host, not the one opened with.
+        assert_eq!(saved_host(&form, cx), "irc.other.example");
+        form.read_with(cx, |form, cx| {
+            assert_eq!(
+                form.settings.custom_host.read(cx).text(),
+                "irc.other.example"
+            );
+        });
+        let file = crate::settings_file::load().unwrap().unwrap();
+        assert_eq!(file.profile(&id).unwrap().host, "irc.other.example");
     }
 
     #[gpui::test]
