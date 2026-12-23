@@ -84,7 +84,9 @@ impl PendingNotes {
                 profile.note_channel_key(&channel, true);
             }
         }
-        for (name, saved) in self.channels.values() {
+        // Removals first: they make room under the limit for the new marks.
+        let removed = self.channels.values().filter(|(_, saved)| !saved);
+        for (name, saved) in removed.chain(self.channels.values().filter(|(_, saved)| *saved)) {
             profile.note_channel_key(name, *saved);
         }
         for (note, value) in [
@@ -114,6 +116,7 @@ fn marked(profile: &ServerProfile) -> BTreeMap<String, &String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cayenchat_storage::MAX_KEYED_CHANNELS;
 
     fn profile(noted: Option<&[&str]>) -> ServerProfile {
         ServerProfile {
@@ -141,6 +144,20 @@ mod tests {
             profile(Some(&["#kept", "#theirs", "#new"])).keyed_channels
         );
         assert!(theirs.server_saved && theirs.sasl_saved);
+    }
+
+    #[test]
+    fn a_new_mark_takes_the_place_of_a_removed_one_at_the_limit() {
+        let names: Vec<String> = (0..MAX_KEYED_CHANNELS).map(|i| format!("#z{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let before = profile(Some(&names));
+        let mut after = before.clone();
+        assert!(after.note_channel_key("#z0", false));
+        assert!(after.note_channel_key("#demo", true));
+        let mut theirs = before.clone();
+        // "#demo" sorts before "#z0".
+        recorded(&before, &after).apply(&mut theirs);
+        assert_eq!(theirs.keyed_channels, after.keyed_channels);
     }
 
     #[test]
