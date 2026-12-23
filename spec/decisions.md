@@ -4688,9 +4688,16 @@ otherwise be sent the old host's passwords.
 - **Channel keys after a JOIN (#1878).** Saving a typed key, or forgetting a
   stale one, after our JOIN (`channel_keys::StoreChange::apply`) is done only
   while the file's profile still matches the connection that was joined
-  (`connection::matches_profile`), under the same lock and, for a save, checked
+  (`channel_keys::still_names`), under the same lock and, for a save, checked
   again afterwards. The connection is compared, not the window's copy of the
   profile: the session keeps its old server after the profile moved.
+- **Manual JOIN on an open connection (#1873).** Another client can move the
+  profile and save the new server's channel keys under the same names. The
+  desktop asks `channel_keys::still_names` before and after reading the keys,
+  and sends none unless both answers are yes; a file that is missing or
+  unreadable counts as changed. The JOIN itself is sent without a key. A change
+  made and undone within one read is not noticed, nor is a value the credential
+  backend cached earlier.
 - **Accepted limitation.** If some of the entries were deleted before another
   one failed, the notes are not changed; the entries that are gone are
   reported missing at the next connection, as after any outside change.
