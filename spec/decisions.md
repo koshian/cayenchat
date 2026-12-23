@@ -4663,8 +4663,9 @@ value.
   No list of approved hosts is kept (`kept_hosts` only stops the same window
   asking again for the save that follows the answer). An answer is not applied
   if the form's destination changed (asked again), an entry changed, or the
-  file no longer has the old host (nothing is saved). An unreadable store also
-  keeps the old host. Another client's change to the file never carries an
+  file no longer has the old host (nothing is moved or saved; a write that
+  fails puts back the entries already moved, `rebind_all`). An unreadable store
+  also keeps the old host. Another client's change to the file never carries an
   entry over: the check at use still applies.
 - **Entries from earlier versions** have no destination, and none is guessed
   from the current settings. Connecting by hand (or a startup connection) shows

@@ -1099,6 +1099,118 @@ mod tests {
         assert_eq!(ours.get(&key).unwrap().unwrap().expose(), "for-b");
     }
 
+    /// Another program that, just before this one reads `on`, has moved the
+    /// server and saved the secret of the new one.
+    struct OtherClient {
+        inner: std::sync::Arc<cayenchat_storage::credentials::MemoryBackend>,
+        on: SecretKey,
+    }
+
+    impl CredentialBackend for OtherClient {
+        fn kind(&self) -> CredentialBackendKind {
+            self.inner.kind()
+        }
+
+        fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+            if *key == self.on.bound() {
+                CredentialStore::with_backend(self.inner.clone()).set_for(
+                    &self.on,
+                    &Secret::new("for-b"),
+                    &Destination::new("b.example", true, true),
+                )?;
+            }
+            self.inner.get(key)
+        }
+
+        fn set(&self, key: &SecretKey, secret: &Secret) -> Result<(), CredentialError> {
+            self.inner.set(key, secret)
+        }
+
+        fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
+            self.inner.delete(key)
+        }
+    }
+
+    /// #1870: the settings were read before the other program's change, so
+    /// only what is stored with the secret can tell.
+    #[test]
+    fn a_secret_saved_for_a_new_server_during_a_read_is_not_sent_to_the_old_one() {
+        let plain = ServerProfile {
+            id: "test".into(),
+            host: "a.example".into(),
+            nickname: "me".into(),
+            username: "me".into(),
+            use_tls: true,
+            channels: "#a".into(),
+            ..Default::default()
+        };
+        let mut server = plain.clone();
+        server.server_saved = true;
+        let mut sasl = plain.clone();
+        sasl.sasl_enabled = true;
+        sasl.sasl_username = "account".into();
+        sasl.sasl_saved = true;
+        let mut channel = plain.clone();
+        channel.note_channel_key("#a", true);
+        let cases = [
+            (server.server_password_key(), server),
+            (sasl.sasl_password_key(), sasl),
+            (SecretKey::channel_key("test", "#a"), channel),
+        ];
+        for (key, profile) in cases {
+            let open = || {
+                let inner =
+                    std::sync::Arc::new(cayenchat_storage::credentials::MemoryBackend::new(
+                        CredentialBackendKind::System,
+                    ));
+                CredentialStore::with_backend(inner.clone())
+                    .set_for(&key, &Secret::new("for-a"), &profile.destination())
+                    .unwrap();
+                CredentialStore::with_backend(std::sync::Arc::new(OtherClient {
+                    inner,
+                    on: key.clone(),
+                }))
+            };
+            let store = open();
+            let (startup, ..) = prepare_saved_config(
+                &profile,
+                None,
+                saved_connection_secrets(&profile, &store),
+                stored_channel_keys(&profile, &store),
+                false,
+            )
+            .unwrap();
+            assert_eq!(startup.server_password, None, "{key:?}");
+            assert!(startup.channel_keys.is_empty(), "{key:?}");
+            assert!(
+                startup
+                    .sasl
+                    .as_ref()
+                    .is_none_or(|sasl| sasl.password.is_empty()),
+                "{key:?}"
+            );
+
+            let store = open();
+            let mut session = Session::new(profile.id.clone());
+            let config = connection_config(&profile, None).unwrap();
+            let request = ReconnectRead::begin(&mut session, Some(&profile), config, None).unwrap();
+            let read = request.job()(&store);
+            let ready = request
+                .finish(&mut session, Some(&profile), Some(read))
+                .unwrap();
+            assert_eq!(ready.config.server_password, None, "{key:?}");
+            assert!(ready.config.channel_keys.is_empty(), "{key:?}");
+            assert!(
+                ready
+                    .config
+                    .sasl
+                    .as_ref()
+                    .is_none_or(|sasl| sasl.password.is_empty()),
+                "{key:?}"
+            );
+        }
+    }
+
     #[test]
     fn reconnect_ignores_a_replaced_attempt_and_a_changed_destination() {
         let mut profile = ServerProfile {

@@ -200,21 +200,36 @@ impl CredentialStore {
         self.write_bound(key, shown, destination, &wanted)
     }
 
-    /// Moves a bound secret to `destination`, which the user has approved.
-    /// Nothing happens unless the entry is still `shown` and `wanted` holds.
-    pub fn rebind(
+    /// Moves bound secrets to the destinations the user has approved for
+    /// them. Nothing moves unless every entry is still as shown and `wanted`
+    /// holds; a write that fails puts the ones already moved back.
+    pub fn rebind_all(
         &self,
-        key: &SecretKey,
-        shown: &Bound,
-        destination: &Destination,
+        moves: &[(SecretKey, Bound, Destination)],
         wanted: impl Fn() -> bool,
     ) -> Result<(), CredentialError> {
         let _writes = self.lock_writes()?;
-        if self.binding(key)?.as_ref() != Some(shown) || !wanted() {
+        for (key, shown, _) in moves {
+            if self.binding(key)?.as_ref() != Some(shown) {
+                return self.refused();
+            }
+        }
+        if !wanted() {
             return self.refused();
         }
-        let entry = Bound::encode(&shown.value, destination)?;
-        self.counted(self.backend.set(&key.bound(), &entry))
+        let put = |key: &SecretKey, value: &Secret, destination: &Destination| {
+            let entry = Bound::encode(value, destination)?;
+            self.counted(self.backend.set(&key.bound(), &entry))
+        };
+        for (at, (key, shown, destination)) in moves.iter().enumerate() {
+            if let Err(error) = put(key, &shown.value, destination) {
+                for (key, shown, _) in &moves[..at] {
+                    let _ = put(key, &shown.value, &shown.destination);
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// The caller holds the write lock. The old entry, which nothing reads
@@ -383,24 +398,28 @@ mod tests {
         store
             .set_for(&key, &Secret::new("value"), &at("a.example"))
             .unwrap();
-        let shown = store.binding(&key).unwrap().unwrap();
+        let channel = SecretKey::channel_key("p", "#a");
+        store
+            .set_for(&channel, &Secret::new("join"), &at("a.example"))
+            .unwrap();
+        let moves = || {
+            [&channel, &key].map(|key| {
+                let shown = store.binding(key).unwrap().unwrap();
+                (key.clone(), shown, at("b.example"))
+            })
+        };
+        let stale = moves();
         other
             .set_for(&key, &Secret::new("newer"), &at("a.example"))
             .unwrap();
-        assert!(
-            store
-                .rebind(&key, &shown, &at("b.example"), || true)
-                .is_err()
-        );
-        let shown = store.binding(&key).unwrap().unwrap();
-        assert!(
-            store
-                .rebind(&key, &shown, &at("b.example"), || false)
-                .is_err()
-        );
-        store
-            .rebind(&key, &shown, &at("b.example"), || true)
-            .unwrap();
+        // One changed entry moves none, not even those before it.
+        assert!(store.rebind_all(&stale, || true).is_err());
+        assert!(store.rebind_all(&moves(), || false).is_err());
+        for key in [&channel, &key] {
+            let bound = store.binding(key).unwrap().unwrap();
+            assert_eq!(bound.destination, at("a.example"));
+        }
+        store.rebind_all(&moves(), || true).unwrap();
         assert_eq!(
             store.get_for(&key, &at("b.example")).unwrap(),
             Stored::Found(Secret::new("newer"))

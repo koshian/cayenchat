@@ -2243,25 +2243,23 @@ impl SettingsWindow {
         }
         let moves: Vec<_> = found
             .into_iter()
-            .map(|(at, key, bound)| {
-                let change = &changes[at];
-                let (id, old) = (change.id.clone(), change.old.clone());
-                (key, bound, change.destination.clone(), id, old)
-            })
+            .map(|(at, key, bound)| (key, bound, changes[at].destination.clone()))
+            .collect();
+        let olds: Vec<_> = changes
+            .iter()
+            .map(|change| (change.id.clone(), change.old.clone()))
             .collect();
         let moving = secrets::run(cx, move |store| {
-            moves
-                .into_iter()
-                .try_for_each(|(key, bound, destination, id, old)| {
-                    store.rebind(&key, &bound, &destination, || {
-                        // Another program may have moved the server.
-                        settings_file::load().ok().flatten().is_some_and(|saved| {
-                            saved
-                                .profile(&id)
-                                .is_some_and(|server| !server.host_differs(&old))
-                        })
+            store.rebind_all(&moves, || {
+                // Another program may have moved a server.
+                settings_file::load().ok().flatten().is_some_and(|saved| {
+                    olds.iter().all(|(id, old)| {
+                        saved
+                            .profile(id)
+                            .is_some_and(|server| !server.host_differs(old))
                     })
                 })
+            })
         });
         cx.spawn(async move |this, cx| {
             let moved = moving.await.unwrap_or_else(|| Err(secrets::stopped()));
