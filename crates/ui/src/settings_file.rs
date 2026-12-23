@@ -1490,6 +1490,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_delete_result_keeps_the_file_locked_from_its_read_to_its_write(cx: &mut TestAppContext) {
+        let mut settings = connectable("#a");
+        let profile = settings.selected_profile_mut().unwrap();
+        profile.set_server_password_saved(true);
+        profile.sasl_key_saved = true;
+        let shown = profile.clone();
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let delete_results = |cx: &mut gpui::VisualTestContext| {
+            super::take_events();
+            form.update(cx, |form, cx| {
+                form.credential_done(Credential::Server, &shown.id, Ok(()), Some(&shown), cx);
+                form.key_done(&shown.id, Ok(()), Some(&shown), cx);
+            });
+            super::take_events()
+        };
+
+        // While another program writes, the copy read is not written back.
+        super::lock_elsewhere(true);
+        assert_eq!(delete_results(cx), ["load", "load"]);
+        assert_eq!(super::load().unwrap().unwrap(), settings);
+        super::lock_elsewhere(false);
+
+        let locked = ["lock", "load", "save", "unlock"];
+        assert_eq!(delete_results(cx), [locked, locked].concat());
+        let written = super::load().unwrap().unwrap();
+        let profile = written.profile(&shown.id).unwrap();
+        assert!(!profile.server_password_saved() && !profile.sasl_key_saved);
+        drop(file);
+    }
+
+    #[gpui::test]
     fn a_password_typed_for_an_unsaved_host_is_not_stored_for_the_old_one(cx: &mut TestAppContext) {
         let settings = connectable("#a");
         let profile = settings.selected_profile().unwrap();

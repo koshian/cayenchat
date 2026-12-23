@@ -3727,8 +3727,14 @@ of the whole form, so another client's save lands before that read or after
 that write, never between them. It is waited for at most two seconds, since
 the window saves on the UI thread; a save that cannot take it fails like any
 other write. It is held only across small file operations, never across a
-store copy, a prompt or an await. Not covered: the other read-then-save paths
-(chat window, dialogs, notes) lock only their write, and a hand edit or an
+store copy, a prompt or an await.
+The saved notes are written the same way (#1906): the note of a result in the
+settings window (`note_in_file`) and the chat window's pending notes
+(`write_pending_notes`) hold the lock from the read to the write, and write
+nothing without it. A settings window note left unwritten stays in the window
+only, as after a failed save; the chat window's stay pending for the next
+save. Not covered: the other read-then-save paths (chat window, dialogs,
+the SASL account correction) lock only their write, and a hand edit or an
 older version takes no lock.
 
 **Concurrent writers of the credential notes (CRED-3, CRED-4).** The backend
@@ -3750,9 +3756,16 @@ and confirmed is noted in `keyed_channels` even when its connection has gone
 Results of one channel are ordered by the order the writes were queued, not by
 the order the callbacks arrive, so an older success cannot undo a newer one; a
 failed write changes no note. A note the file refuses stays pending
-(`pending_notes`) for the next save. A pending note is written only onto a
-profile that still names the host it was made for (`host_differs`, D090), so
-one that another client moved keeps its own notes (#1886).
+(`pending_notes`) for the next save. What is pending is only what this client
+changed (`PendingNotes`: the channels marked or unmarked, the password notes
+flipped, a finished first scan), made to the file as it is then, so it does not
+drop a note another client wrote meanwhile (#1898); only deleting the old
+host's passwords clears every note. Pending changes are written only onto a
+profile that still names the host they were made for (`host_differs`, D090), so
+one that another client moved keeps its own notes (#1886). A password note
+corrected by a read is still pending until the next write, so clearing a stale
+one can undo the same one saved again by another client in between; a read
+never drops a channel note (#1905).
 
 A job that lists keys from the notes (the move of the secrets, #1001) is queued
 only when no credential job is outstanding (`secrets::idle`), so a channel key
