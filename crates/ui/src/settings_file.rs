@@ -510,6 +510,31 @@ mod tests {
         assert_eq!(super::load().unwrap().unwrap(), expected);
     }
 
+    /// The same for the chat window's server order (#1922).
+    #[gpui::test]
+    fn moving_a_server_does_not_bring_back_the_servers_of_a_file_that_is_gone(
+        cx: &mut TestAppContext,
+    ) {
+        crate::support::install_test_globals(cx);
+        let mut settings = settings_with_channels("#a");
+        let mut second = settings.servers[0].clone();
+        second.id = "second".into();
+        settings.servers.push(second);
+        let _file = TestFile::gone();
+        let (chat, cx) = cx.add_window_view(|window, cx| {
+            crate::ChatWindow::with_settings(settings.clone(), None, window, cx)
+        });
+        chat.update(cx, |chat, cx| {
+            let network = chat.network_of_profile("second").unwrap();
+            chat.server_menu = Some(crate::ServerMenu {
+                position: gpui::point(gpui::px(0.), gpui::px(0.)),
+                network,
+            });
+            chat.move_server(true, cx);
+        });
+        assert_eq!(super::load().unwrap(), None);
+    }
+
     #[gpui::test]
     fn the_auto_join_dialog_edits_toggles_reorders_and_deletes(cx: &mut TestAppContext) {
         let settings = settings_with_channels("#a,-#b,#c");
