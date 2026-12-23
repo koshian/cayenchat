@@ -908,6 +908,15 @@ mod tests {
         }
         delete_secret_for(&store, &shown_for, &key, || Ok(Some(unmoved.clone()))).unwrap();
         assert!(store.get(&key).unwrap().is_none());
+
+        // A moved manual FILEHOST endpoint keeps its own credentials.
+        let mut endpoint = unmoved.clone();
+        endpoint.servers[0].filehost.url = "https://b.example/upload".into();
+        let key = shown_for.filehost_bearer_key();
+        store.set(&key, &Secret::new("for-b")).unwrap();
+        let delete = delete_secret_for(&store, &shown_for, &key, || Ok(Some(endpoint.clone())));
+        assert_eq!(delete, Err(CredentialError::DestinationChanged));
+        assert!(store.get(&key).unwrap().is_some());
     }
 
     #[test]

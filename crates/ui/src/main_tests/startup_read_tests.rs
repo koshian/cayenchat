@@ -577,10 +577,53 @@ fn a_failed_save_holds_the_quit_for_the_user(cx: &mut TestAppContext) {
     assert!(!chat.read_with(cx, |c, _| c.quit_dialog.is_waiting()));
 }
 
+/// The saved settings, as a store job reads them.
+type LoadSaved = Box<dyn Fn() -> Result<Option<Settings>, String> + Send>;
+
 /// The connect dialog's save, refused because the server moved while it
 /// waited for the store (D090), holds the quit like any failed save.
 #[gpui::test]
 fn a_save_refused_for_a_moved_server_holds_the_quit(cx: &mut TestAppContext) {
+    a_refused_write_holds_the_quit(cx, |profile, load| {
+        cayenchat_runtime::connection::PasswordSave::job(
+            &profile,
+            None,
+            Some(Secret::new("typed")),
+            load,
+        )
+    });
+}
+
+/// So does forgetting a stale channel key after a JOIN (#1878).
+#[gpui::test]
+fn a_removal_refused_for_a_moved_server_holds_the_quit(cx: &mut TestAppContext) {
+    a_refused_write_holds_the_quit(cx, |profile, load| {
+        let joined = cayenchat_irc_core::ConnectionConfig::tls(
+            profile.host.clone(),
+            profile.nickname.clone(),
+            Vec::new(),
+        );
+        move |store: &cayenchat_storage::CredentialStore| {
+            cayenchat_runtime::channel_keys::StoreChange::Forget.apply(
+                store,
+                &profile.id,
+                "#a",
+                &joined,
+                load,
+            )
+        }
+    });
+}
+
+/// Quits while the job `write` makes is out, then lets it find the server
+/// moved.
+fn a_refused_write_holds_the_quit<R, J>(
+    cx: &mut TestAppContext,
+    write: impl FnOnce(cayenchat_storage::ServerProfile, LoadSaved) -> J,
+) where
+    R: Send + 'static,
+    J: FnOnce(&cayenchat_storage::CredentialStore) -> R + Send + 'static,
+{
     let app = cx.clone();
     cx.update(|cx| {
         set_theme(cx);
@@ -594,18 +637,14 @@ fn a_save_refused_for_a_moved_server_holds_the_quit(cx: &mut TestAppContext) {
     moved.servers[0].host = "moved.example".into();
     let (release, gate) = std::sync::mpsc::channel::<()>();
     let gate = std::sync::Mutex::new(gate);
-    let job = cayenchat_runtime::connection::PasswordSave::job(
-        &profile,
-        None,
-        Some(Secret::new("typed")),
-        move || {
-            gate.lock()
-                .unwrap()
-                .recv_timeout(std::time::Duration::from_secs(20))
-                .expect("the test lets the save go");
-            Ok(Some(moved.clone()))
-        },
-    );
+    let load: LoadSaved = Box::new(move || {
+        gate.lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the test lets the write go");
+        Ok(Some(moved.clone()))
+    });
+    let job = write(profile, load);
     let result = cx.update(|_, cx| Box::pin(crate::secrets::run(cx, job)));
     app.update(crate::quit_app);
     cx.run_until_parked();

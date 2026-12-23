@@ -34,7 +34,6 @@ pub enum Failure {
     Join,
     Send,
     Command,
-    View,
 }
 
 impl Failure {
@@ -55,7 +54,6 @@ impl Failure {
             Self::Join => "Could not join the channel.",
             Self::Send => "Could not send the line.",
             Self::Command => "The server reported a command error.",
-            Self::View => "Could not synchronize the chat view.",
         }
     }
 }
@@ -158,7 +156,7 @@ impl Client {
         }
         session.lifecycle.reconnect_requested();
         self.host.authenticate(network, None);
-        self.refresh().map_err(|_| Failure::View)
+        Ok(())
     }
 
     /// Cancel a credential request, scheduled retry or live worker.
@@ -224,7 +222,7 @@ impl Client {
         prompts.remove(&network);
         self.host
             .start(network, config, !self.host.sessions[&network].used());
-        self.refresh().map_err(|_| Failure::View)
+        Ok(())
     }
 
     pub fn nickname_request(&self, network: NetworkId) -> Option<Arc<NicknameRequest>> {

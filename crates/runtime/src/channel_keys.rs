@@ -2,10 +2,12 @@
 //! A channel key is eligible for storage only after the matching JOIN.
 //! The host owns the credential store and its asynchronous I/O.
 
-use crate::{KeyJoin, Session};
-use cayenchat_irc_core::valid_channel_key;
+use crate::{KeyJoin, Session, connection::matches_profile};
+use cayenchat_irc_core::{ConnectionConfig, valid_channel_key};
 use cayenchat_model::names::NameRule;
-use cayenchat_storage::{CredentialStore, Secret, SecretKey, ServerProfile};
+use cayenchat_storage::{
+    CredentialError, CredentialStore, Secret, SecretKey, ServerProfile, Settings,
+};
 use std::collections::BTreeMap;
 
 /// JOINs tracked per server, so a long auto-join list does not grow it
@@ -16,6 +18,39 @@ pub const MAX_TRACKED: usize = 256;
 pub enum StoreChange {
     Save(Secret),
     Forget,
+}
+
+impl StoreChange {
+    /// Carries the change out only while the saved settings (`load`) still
+    /// send this profile's secrets to where `joined` connected: another
+    /// client may have moved the profile since, and the entry is then the new
+    /// server's (#1878). Checked under the store's write lock, as
+    /// [`set_secret_for`](crate::connection::set_secret_for) does.
+    pub fn apply<L>(
+        self,
+        store: &CredentialStore,
+        profile: &str,
+        channel: &str,
+        joined: &ConnectionConfig,
+        load: L,
+    ) -> Result<(), CredentialError>
+    where
+        L: Fn() -> Result<Option<Settings>, String>,
+    {
+        let key = SecretKey::channel_key(profile, channel);
+        let unchanged = || {
+            let Ok(Some(saved)) = load() else {
+                return false;
+            };
+            saved
+                .profile(profile)
+                .is_some_and(|now| matches_profile(now, joined))
+        };
+        match self {
+            Self::Save(typed) => store.set_if(&key, &typed, unchanged),
+            Self::Forget => store.delete_if(&key, unchanged),
+        }
+    }
 }
 
 /// The store executes writes in queue order, but the host may receive their
