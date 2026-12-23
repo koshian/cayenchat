@@ -125,12 +125,10 @@ use cayenchat_app::{
 #[cfg(test)]
 use cayenchat_app::{Kind, MessageMeta, timeline::TimelineLine};
 use cayenchat_irc_core::{
-    CaseMapping, Connection, ConnectionConfig, Event, MemberCommand, MessageReference,
-    OpRegainStatus, RealNameFailure, WhoisInfo, WireDirection, valid_channel,
+    CaseMapping, Connection, ConnectionConfig, Event, MemberCommand, OpRegainStatus,
+    RealNameFailure, WhoisInfo, WireDirection, valid_channel,
 };
-use cayenchat_model::{
-    ConversationId, Member, Network, NetworkId, TimeOfDay, Timestamp, display, names,
-};
+use cayenchat_model::{ConversationId, Member, Network, NetworkId, TimeOfDay, display, names};
 use cayenchat_panes::compact_urls;
 use cayenchat_panes::input::{InputPane, Upload};
 use cayenchat_panes::log::{
@@ -4535,34 +4533,15 @@ impl ChatWindow {
     /// Asks the conversation's connection for one older page, if one may
     /// be asked for now.
     fn load_older_history(&mut self, id: ConversationId, cx: &mut App) {
-        let Some(conversation) = self.state.read(cx).conversation(id) else {
-            return;
-        };
-        let network = conversation.network;
-        let Some(channel) = self
-            .conversation_ids
-            .resume_name(network, id)
-            .map(str::to_owned)
-        else {
-            return;
-        };
-        let Some(connection) = self.sessions.get(&network).and_then(|s| s.irc.as_ref()) else {
-            return;
-        };
-        let Some(page) = self
-            .state
-            .update(cx, |state, _| state.request_older_history(id))
-        else {
-            return;
-        };
-        let reference = MessageReference {
-            msgid: page.native_id.map(|id| id.as_str().to_owned()),
-            time: page.timestamp.map(Timestamp::to_system_time),
-        };
-        if let Err(error) =
-            connection.request_older_history(&channel, page.request, reference, page.limit)
-        {
-            self.state.as_mut(cx).older_history_failed(id, page.request);
+        let result = self.state.update(cx, |state, _| {
+            cayenchat_runtime::host::older_history(
+                state,
+                &self.conversation_ids,
+                &self.sessions,
+                id,
+            )
+        });
+        if let Err((network, channel, error)) = result {
             self.push_diagnostic(network, format!("Older history for {channel}: {error}"), cx);
         }
     }

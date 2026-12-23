@@ -675,7 +675,7 @@ impl ChatWindow {
             self.pending_notes
                 .entry(profile_id.to_owned())
                 .or_default()
-                .forget_host_bound();
+                .forget_host_bound(profile);
         }
     }
 

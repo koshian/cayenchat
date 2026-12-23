@@ -4,13 +4,16 @@
 //!
 //! Only what this client changed is kept, never a copy of its notes: another
 //! client sharing the file may have written newer ones, which must survive
-//! (#1898).
+//! (#1898). The changes belong to the host they were made for: they are not
+//! made to a profile that another client moved (D090, #1886).
 
 use cayenchat_storage::ServerProfile;
 use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub struct PendingNotes {
+    /// The profile's host when the changes below were made.
+    host: String,
     /// The passwords of the old host were deleted: every note of them goes.
     forgot_host_bound: bool,
     /// The first channel key scan was finished.
@@ -27,6 +30,7 @@ impl PendingNotes {
     /// Adds what differs between `before` and `after`; a later change of the
     /// same note replaces the earlier one.
     pub fn record(&mut self, before: &ServerProfile, after: &ServerProfile) {
+        self.keep_for_host(after);
         let changed = |from: bool, to: bool| (from != to).then_some(to);
         for (note, from, to) in [
             (
@@ -63,16 +67,32 @@ impl PendingNotes {
     }
 
     /// Replaces everything recorded before: see
-    /// [`ServerProfile::forget_host_bound_secrets`].
-    pub fn forget_host_bound(&mut self) {
+    /// [`ServerProfile::forget_host_bound_secrets`]. `profile` still names
+    /// the old host.
+    pub fn forget_host_bound(&mut self, profile: &ServerProfile) {
         *self = Self {
+            host: profile.host.clone(),
             forgot_host_bound: true,
             ..Self::default()
         };
     }
 
+    /// Drops the changes made for another host than `profile` names.
+    fn keep_for_host(&mut self, profile: &ServerProfile) {
+        if profile.host_differs(&self.host) {
+            *self = Self {
+                host: profile.host.clone(),
+                ..Self::default()
+            };
+        }
+    }
+
     /// Makes the recorded changes to `profile`, leaving its other notes.
+    /// Does nothing when it names another host.
     pub fn apply(&self, profile: &mut ServerProfile) {
+        if profile.host_differs(&self.host) {
+            return;
+        }
         if self.forgot_host_bound {
             profile.forget_host_bound_secrets();
         }
@@ -182,11 +202,27 @@ mod tests {
     #[test]
     fn forgetting_the_old_host_clears_marks_it_did_not_see() {
         let mut notes = recorded(&profile(Some(&[])), &profile(Some(&["#a"])));
-        notes.forget_host_bound();
+        notes.forget_host_bound(&profile(None));
         let mut theirs = profile(Some(&["#theirs"]));
         theirs.server_saved = true;
         notes.apply(&mut theirs);
         assert_eq!(theirs.keyed_channels, Some(Vec::new()));
         assert!(!theirs.server_saved);
+    }
+
+    #[test]
+    fn changes_stay_with_the_host_they_were_made_for() {
+        let mut notes = recorded(&profile(Some(&[])), &profile(Some(&["#old"])));
+        let mut moved = profile(Some(&["#theirs"]));
+        moved.host = "b.example.org".into();
+        let unchanged = moved.clone();
+        notes.apply(&mut moved);
+        assert_eq!(moved, unchanged);
+
+        let mut after = moved.clone();
+        assert!(after.note_channel_key("#new", true));
+        notes.record(&moved, &after);
+        notes.apply(&mut moved);
+        assert_eq!(moved.keyed_channels, after.keyed_channels);
     }
 }
