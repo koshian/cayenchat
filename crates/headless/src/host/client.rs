@@ -105,6 +105,15 @@ impl Client {
         self.host.state.selected_channel().map(|row| row.id)
     }
 
+    /// Request a page before the earliest known message in a joined channel.
+    /// Returns false if paging is unavailable, already pending or exhausted.
+    /// Continue polling or draining for the result. Read the updated log by ID.
+    pub fn request_older_history(&mut self, id: ConversationId) -> Result<bool, super::Failure> {
+        let host = &mut self.host;
+        cayenchat_runtime::host::older_history(&mut host.state, &host.ids, &host.sessions, id)
+            .map_err(|_| super::Failure::Send)
+    }
+
     pub fn unread(&self, id: ConversationId) -> bool {
         self.host.state.is_unread(id)
     }
