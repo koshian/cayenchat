@@ -2544,13 +2544,23 @@ impl ChatWindow {
         }
     }
 
-    /// Reconnects with the last configuration, or connects a server that has
-    /// not been connected in this run from its saved settings.
+    /// Connects `network` again, or from its saved settings when it has not
+    /// been connected in this run or they now lead to another destination.
     fn reconnect(&mut self, network: NetworkId, window: &mut Window, cx: &mut Context<Self>) {
         self.server_menu = None;
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
+        if session.irc.is_none()
+            && let Some(last) = &session.active_config
+            && let Some(profile) = self.saved.profile(&session.profile_id)
+            && !connect_auth::matches_profile(profile, last)
+        {
+            // What the last connection used (its channel keys too) belongs
+            // to the old destination; a read or retry for it is stale.
+            session.lifecycle.reconnect_requested();
+            session.active_config = None;
+        }
         if session.active_config.is_none() {
             // A start whose passwords are being read is not started again.
             if !std::mem::replace(&mut session.reading_saved, true) {
@@ -2815,13 +2825,30 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// The configuration of `network`'s last connection, for connecting
-    /// again with the same server and settings. Channels the last connection
-    /// was cut off in recover what they missed, if the server offers
-    /// history.
-    fn reconnect_config(&self, network: NetworkId, cx: &App) -> Option<ConnectionConfig> {
-        let session = self.sessions.get(&network)?;
-        let mut config = session.active_config.clone()?;
+    /// The configuration for connecting `network` again where its last
+    /// connection went, with the other settings as they are saved now. The
+    /// last configuration stays when the saved profile connects elsewhere
+    /// (`ReconnectRead` refuses that) or does not make a valid one: saving
+    /// does not validate, and a bad value must not stop the reconnects.
+    /// Channels the last connection was cut off in recover what they missed,
+    /// if the server offers history.
+    fn reconnect_config(&mut self, network: NetworkId, cx: &App) -> Option<ConnectionConfig> {
+        let session = self.sessions.get_mut(&network)?;
+        let last = session.active_config.as_mut()?;
+        if let Some(profile) = self.saved.profile(&session.profile_id)
+            && connect_auth::matches_profile(profile, last)
+            && let Ok(mut now) = connect_auth::rebuild_config(profile, last, self.saved.language)
+        {
+            now.channel_keys.clone_from(&last.channel_keys);
+            if cayenchat_runtime::connection::while_missing_sasl(&mut now, |config| {
+                config.validate()
+            })
+            .is_ok()
+            {
+                *last = now;
+            }
+        }
+        let mut config = last.clone();
         cayenchat_runtime::host::resume_history(
             &mut config,
             session,

@@ -2019,8 +2019,12 @@ with chathistory recovers what joined channels missed (see Channel
 history). A reconnect keeps the server, port, TLS and SASL account and
 mechanism of the last connection, so it only reads the profile's stored
 secrets while the profile still says the same; if the settings changed since
-(for example SASL moved to ECDSA), nothing is read or sent and the user
-connects again with the new settings (#679). A credential dialog is also closed
+(for example SASL moved to ECDSA), an automatic reconnect reads and sends
+nothing (#679), and the user's Reconnect starts a fresh connection from the
+saved settings. The other settings (nickname, username, encoding, PART message
+...) are taken from the saved profile at every reconnect
+(`ChatWindow::reconnect_config`), unless they do not make a valid
+configuration: then the last one is used. A credential dialog is also closed
 when another attempt starts or the connection registers (#722), so it never
 acts on a newer connection. A credential dialog builds its connection again
 from the profile as saved when it is answered (#723, #848): any setting changed

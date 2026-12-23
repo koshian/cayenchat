@@ -175,6 +175,66 @@ fn a_reconnect_after_the_settings_changed_does_not_use_the_new_secrets(cx: &mut 
     });
 }
 
+/// The user's Reconnect after the server was moved goes to the new host. The
+/// automatic one does not (above).
+#[gpui::test]
+fn the_users_reconnect_goes_to_an_edited_host(cx: &mut TestAppContext) {
+    let (chat, _store, cx) = open_chat(cx);
+    chat.update_in(cx, |chat, window, cx| {
+        let last = chat.sessions.get_mut(&NET).unwrap();
+        last.active_config
+            .as_mut()
+            .unwrap()
+            .channel_keys
+            .insert("#a".into(), "old-key".into());
+        let profile = &mut chat.saved.servers[0];
+        profile.host = "localhost".into();
+        profile.sasl_enabled = false;
+        chat.reconnect(NET, window, cx);
+    });
+    cx.run_until_parked();
+    chat.update(cx, |chat, cx| {
+        let error = chat.i18n.text(Key::ReconnectSettingsChanged);
+        let messages = chat.state.read(cx).server_messages(NET);
+        assert!(messages.iter().all(|line| line.text != error));
+        let session = &chat.sessions[&NET];
+        assert!(session.irc.is_some());
+        let config = session.active_config.as_ref().unwrap();
+        assert_eq!(config.host, "localhost");
+        assert!(config.channel_keys.is_empty(), "a key of the old host");
+    });
+}
+
+#[gpui::test]
+fn a_reconnect_uses_the_settings_saved_since(cx: &mut TestAppContext) {
+    let (chat, _store, cx) = open_chat(cx);
+    chat.update(cx, |chat, cx| {
+        let last = chat.sessions.get_mut(&NET).unwrap();
+        last.active_config
+            .as_mut()
+            .unwrap()
+            .channel_keys
+            .insert("#a".into(), "key".into());
+        let profile = &mut chat.saved.servers[0];
+        profile.nickname = "newnick".into();
+        profile.username = "newuser".into();
+        profile.part_message = "new part".into();
+        profile.encoding = cayenchat_storage::TextEncoding::Iso2022Jp;
+        let config = chat.reconnect_config(NET, cx).unwrap();
+        assert_eq!(config.nickname, "newnick");
+        assert_eq!(config.username, "newuser");
+        assert_eq!(config.part_message, "new part");
+        assert_eq!(config.encoding, "ISO-2022-JP");
+        assert_eq!(config.channel_keys["#a"], "key");
+
+        // Saved, but it cannot be sent: the last usable settings stay.
+        chat.saved.servers[0].part_message = "two\nlines".into();
+        let config = chat.reconnect_config(NET, cx).unwrap();
+        assert_eq!(config.part_message, "new part");
+        assert_eq!(config.nickname, "newnick");
+    });
+}
+
 /// The other direction (#976): a session made with ECDSA, a profile changed
 /// to PLAIN with a saved password. The stored password is not put into the
 /// ECDSA configuration, and the reconnect does not start.
