@@ -143,39 +143,6 @@ fn stored_channel_keys_for(
     stored
 }
 
-/// The secrets of `profile` saved by an earlier version, with no destination.
-/// They are not sent until the user approves them for this server
-/// ([`approve_unbound`]). A store that cannot be read reports none; the read
-/// for the connection reports the error.
-pub fn unbound_secrets(
-    profile: &ServerProfile,
-    store: &CredentialStore,
-) -> Vec<(SecretKey, Secret)> {
-    let (server, sasl) = credential_keys(profile, None);
-    let destination = profile.destination();
-    let keys: Vec<_> = server
-        .into_iter()
-        .chain(sasl)
-        .chain(profile.channel_key_secret_keys())
-        .filter(SecretKey::is_host_bound)
-        .collect();
-    let entries: Vec<_> = keys
-        .iter()
-        .cloned()
-        .map(|key| (key, destination.clone()))
-        .collect();
-    store
-        .get_many_for(&entries)
-        .unwrap_or_default()
-        .into_iter()
-        .zip(keys)
-        .filter_map(|(stored, key)| match stored {
-            Stored::Unbound(value) => Some((key, value)),
-            _ => None,
-        })
-        .collect()
-}
-
 /// Binds the `unbound` secrets the user was shown to the server of
 /// `typed_for`, while the saved settings (`load`) still send them there.
 pub fn approve_unbound<L>(
