@@ -225,22 +225,20 @@ impl ChatWindow {
             return;
         }
         self.setup_wizard.step = Step::Saving;
-        let stand_in = self.saved.clone();
         #[cfg(test)]
         let redirect = self.setup_wizard.redirect.clone();
         let saving = cx.background_spawn(async move {
-            // The file is the truth when there is one. One that cannot be
-            // read is kept as it is: saving would replace it.
-            let mut settings = settings_file::load()?.unwrap_or(stand_in);
-            let id = add_easy_server(&mut settings, &nickname);
-            // A test connects to a server of its own, not to IRCnet.
-            #[cfg(test)]
-            if let Some((host, port)) = redirect {
-                let profile = settings.servers.last_mut().expect("just added");
-                profile.host = host;
-                profile.port = port;
-            }
-            settings_file::save(&settings).map(|()| (settings, id))
+            settings_file::update(|settings| {
+                let id = add_easy_server(settings, &nickname);
+                // A test connects to a server of its own, not to IRCnet.
+                #[cfg(test)]
+                if let Some((host, port)) = redirect {
+                    let profile = settings.servers.last_mut().expect("just added");
+                    profile.host = host;
+                    profile.port = port;
+                }
+                Ok(id)
+            })
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = saving.await;

@@ -254,7 +254,7 @@ impl ChatWindow {
             highlights: self.log_highlights(),
             translation_ready: self.translation.ready(),
             options: self.channel_options(),
-            avatars: avatars::AvatarDraw::selected(self, state),
+            avatars: self.avatar_draw(state),
         }
     }
 }
@@ -657,6 +657,8 @@ impl ChannelLog {
         let element = match line {
             LogRow::Status => div()
                 .w_full()
+                // Never an alternate row, so it takes the plain one's color.
+                .map(|d| style.channel_plain_row(d, 0, style.slice.as_ref()))
                 .when(state.selected_channel().is_some(), |d| {
                     d.text_color(style.theme.warning)
                 })

@@ -240,17 +240,26 @@ headless dependency to omit the daemon, WebUI server and HTTP listener.
 The default `daemon` feature keeps the usual `cayenchatd` build.
 
 For a GUI, keep the Tokio runtime running independently of the GUI loop and
-enter it for client calls. Call `Client::drain` on the GUI thread once at
-startup and whenever its `Waker` posts a window event. The inbox registers
-the waker when empty. At the 16-message limit the client schedules another
+enter it for client calls. For example, enable Tokio's `rt-multi-thread`
+feature in the GUI crate, build a runtime with
+`Builder::new_multi_thread().enable_all().build()` and keep the guard from
+`runtime.enter()` on the GUI thread. Entering a current-thread runtime
+alone does not drive its tasks while the GUI loop runs.
+
+Call `Client::drain` on the GUI thread once at startup and whenever its
+`Waker` posts a window event. The waker can run on any thread. Schedule
+a later drain (e.g. with GLib's `g_idle_add`). Never call the client
+directly from the waker. The inbox registers the waker when empty.
+At the 16-message limit the client schedules another
 turn so a burst cannot strand work or starve input. A terminal can instead
 use `poll` to wait for a bounded batch. `Client::chat()` borrows the host's
 `ChatState` until the next mutable call. It exposes retained details for
 all conversations without a local subscription. The C example exposes
 only the latest 100 lines of the selection, including during live updates.
 Its string buffer is valid until the next call on that handle or close.
-Unread and attention
-flags come from the view. The desktop and interactive host provide the
+Unread and attention flags come from the view. A successful `Client::select`
+updates the selection and clears both flags for that conversation before
+returning. The desktop and interactive host provide the
 same notification rules to `runtime::events::MessageContext`. The daemon
 opts out. The C ABI is a Cargo example, so the daemon needs no Ruby.
 
@@ -269,13 +278,15 @@ still be mismatched, as in the daemon's startup; closing that needs
 credentials bound to their destination.
 
 After `open`, `connect` and each batch, check `password_request(network)`
-for each network. Pass the original request to `answer_passwords` with
-only the missing fields, or disconnect to cancel. Requests stay pending
+for each network. Pass the original request to `answer_passwords`, supplying
+only the passwords indicated by `request.missing.server` and
+`request.missing.sasl`, or disconnect to cancel. Requests stay pending
 independently of the latest status error (`take_problem`, or
 `take_failure` for the terminal). An answer goes to one connection attempt
-and is never saved. A SASL private key cannot be asked for, so only a
-startup profile can use one. The daemon goes the same way but has nobody
-to ask, so what is missing is reported and not retried. See the
+and is never saved. A retry can therefore prompt again. A SASL private
+key cannot be asked for, so only a startup profile can use one. The
+daemon goes the same way on its startup configuration, but has nobody to
+ask, so what is missing is reported and not retried. See the
 [event-driven example test](../crates/headless/tests/interactive.rs).
 
 For a rejected registration nickname, get `nickname_request(network)`
@@ -352,7 +363,8 @@ and profile. A replaced attempt, a disconnect or a changed destination
 must not supply credentials or update the saved marks. The refused secret
 is skipped. The other password the refused connection sent is kept for the
 retry and not read from the store. Only a
-successful store lookup can correct a saved mark. Report read errors and
+successful store lookup can correct a saved mark, and a connection's
+correction stays in memory (D068). Report read errors and
 ask for the missing passwords. A missing SASL signing key requires settings
 instead of a password prompt.
 
@@ -800,8 +812,9 @@ credentials) goes through `private_file::write`: a fresh `0600` temporary
 file of the call's own, then renamed over the old one, so an interrupted or
 concurrent save leaves a whole file. Missing parent directories are created with mode `0700`.
 Settings that cannot be loaded at startup are copied to
-`settings-unreadable-<seconds>.json` before the defaults are used, since the
-next save replaces the file. The credential and layout files are flushed to
+`settings-unreadable-<seconds>.json` before the defaults are used. Saves do not
+write over a file they cannot read; an import replaces it (Settings write
+lock). The credential and layout files are flushed to
 disk before the rename, which waits for the disk, so the chat window writes
 the layout on the background executor, one write after another, and quitting
 waits for the writes under way. Settings and channel order are saved from the
@@ -1797,10 +1810,10 @@ re-judges our role for operator regain, so a promotion ends a pending rejoin.
 
 The worker keeps who is in each joined channel itself (#1463): a
 `MemberTable` (`irc-core/src/members.rs`) holds each channel's members with their
-roles (`Ranks`, one bit per mode letter, so a NICK carries it over). Every line that changes a list is reported as a delta event
-(`MemberJoined`, `MemberLeft` for PART, KICK and QUIT, `MemberRenamed`,
-`MemberRole`); the whole list is published only at the end of a NAMES reply
-(`Event::Names`, from `MemberTable::names_end`); the reply contains the members
+roles (`Ranks`, one bit per mode letter, so a NICK carries it over). Every line that changes a list reports the changes as `MemberChange`s
+(`Joined`, `Left` for PART, KICK and QUIT, `Renamed`, `Role`) with its
+`RosterEvent::ChannelActivity`; the whole list is published only at the end of a NAMES reply
+(`RosterEvent::Names`, from `MemberTable::names_end`); the reply contains the members
 that the application receives, not merely the table's completion flag. Our own
 JOIN starts an empty table and our own PART or KICK
 drops it with everything the stay had left in the presence index, so a rejoin
@@ -1812,7 +1825,7 @@ back). A member past a limit is left out of the list, without ending the
 connection; the channel's list is then marked truncated until its
 next NAMES list, the regain logic does not take it for "alone" (a count of
 one from a cut list must not trigger a PART and JOIN), and a NICK whose new
-name no longer fits ends as a `MemberLeft` after the `MemberRenamed`. A MODE changes a role only
+name no longer fits ends as a `MemberChange::Left` after the `Renamed`. A MODE changes a role only
 when `CHANMODES` and `PREFIX` pair every argument (a line with a surplus
 argument changes nothing); only the letters in `PREFIX` carry roles (at most
 16). A member is reported as `model::Member`: the nickname, the symbol of the
@@ -2008,8 +2021,19 @@ with chathistory recovers what joined channels missed (see Channel
 history). A reconnect keeps the server, port, TLS and SASL account and
 mechanism of the last connection, so it only reads the profile's stored
 secrets while the profile still says the same; if the settings changed since
-(for example SASL moved to ECDSA), nothing is read or sent and the user
-connects again with the new settings (#679). A credential dialog is also closed
+(for example SASL moved to ECDSA), an automatic reconnect reads and sends
+nothing (#679). The user's Reconnect of a server with no connection builds
+the configuration again from the saved profile, without the channel keys and
+passwords of the old one, and then reconnects as usual; a profile that does
+not make a valid configuration opens its settings with the error. If the host,
+port or TLS changed, the network's logs are emptied first
+(`AppState::clear_network_logs`): their message IDs and times would otherwise
+be asked of another server (see Channel history). Channels, private
+conversations and drafts stay; nothing typed is sent by itself. The other
+settings (nickname, username, encoding, PART message ...) are taken from the
+saved profile at every reconnect
+(`ChatWindow::reconnect_config`), unless they do not make a valid
+configuration: then the last one is used. A credential dialog is also closed
 when another attempt starts or the connection registers (#722), so it never
 acts on a newer connection. A credential dialog builds its connection again
 from the profile as saved when it is answered (#723, #848): any setting changed
@@ -2050,7 +2074,7 @@ as `MODE <channel> +ooo a b c` lines of at most the server's announced
 `-MODES`, never more than 12) and
 a bounded length, validating everything and checking that the queue has room
 for every line before queuing anything. NAMES entries without a nickname
-(servers padding with spaces) are dropped from rosters in `names_snapshot`.
+(servers padding with spaces) are dropped from rosters (`Prefixes::parse_entry`).
 The channel tree context menu sends `/join` or `/part` for the clicked channel;
 only the action matching its current joined state is enabled while registered.
 A channel row's menu also offers Remove (issue #1375; not on server rows or
@@ -2134,7 +2158,7 @@ macOS.
 The WHOIS icon slot shows the user's avatar image (for ourselves
 `own_avatar_for`: the saved icon of the server's settings), nothing
 while it loads, and otherwise the nickname's default icon (the log's
-`default_for`). The chat window pushes both into the window; unmarked users and
+`AvatarRows::default_sized`). The chat window pushes both into the window; unmarked users and
 ourselves are never queried for it.
 A member's roles stay with the member across nick changes, because the core's
 member table keeps them per member.
@@ -2156,7 +2180,7 @@ characters), letters and digits give the UAX #29 word, white space gives its
 run, and any other symbol gives the run of such symbols next to it; a line
 break ends every unit. A drag that follows a double or triple click widens
 the selection by whole units from the clicked one (the input keeps the unit in
-`drag_unit`, the log in `ChatWindow::log_unit`, reset by every new
+`drag_unit`, the log in `ChannelLog::unit`, reset by every new
 selection). In the log the unit is found in the drawn text and mapped back to
 original bytes like a click. A double click on a link there still opens the
 URL and selects nothing; the nickname prefix and the combined log keep their
@@ -2347,7 +2371,7 @@ has no Save button: its choices are saved with the autosave pause and its
 text fields when they lose focus (`SettingsForm::commit_server_text`, valid
 values only), and the autosave (`SaveMode::Committed`) never writes a draft
 or text still being typed. They store no password: only the Save or Connect that
-registers a draft writes its checked "save password" boxes (`store_marked_passwords`, D068). Save (`SaveMode::Explicit`)
+registers a draft writes its checked "save password" boxes (`write_marked_passwords`, D068). Save (`SaveMode::Explicit`)
 or Connect deletes the secrets of removed servers. Saving adds,
 renames or removes networks: a removed server is
 disconnected and its conversations, drafts and scroll state are dropped.
@@ -2429,7 +2453,7 @@ A bouncer that answers for the server counts, since the link to it works.
 A server that answers is left alone, with no log
 line in the chat. A silent one ends with `Event::Disconnected("No response
 from the server after waking from sleep.")`, which takes the usual path:
-`record_disconnect`, the activity line in every channel, and the retry
+`runtime::events::apply_session_end`, the activity line in every channel, and the retry
 schedule. A check cannot start before registration or while another runs (the
 deadline is not extended), and the timer exists only during a check. While a
 check runs, messages and commands are held in the worker (at most the command
@@ -2504,7 +2528,7 @@ joining again gets it back (`crates/irc-core/src/regain.rs`, D055, D056).
   nickname prompt running, our JOIN synced (end of NAMES seen), the roster
   holds only us and shows no rank above voice for us, and the channel modes are known
   (324 received; there is no time limit, the check goes on until they are).
-  Every roster change (the member delta events and `Event::Names`: JOIN,
+  Every roster change (the member changes and `RosterEvent::Names`: JOIN,
   PART, KICK, QUIT, NICK, MODE, end of NAMES) re-evaluates; the state must hold for 5 s (`STABLE`). Only
   `#` and `&` channels qualify; `+` (no operators) and `!` (safe channels)
   never do. Names are used as the server gave them, so IRCnet server-mask
@@ -3440,9 +3464,10 @@ earliest cut is what needs recovering, also when an attempt rejoined and
 asked but dropped before the answer); a session that joined the channel
 without history drops it, and so do PART/KICK, closing or replacing the
 conversation (connecting from settings, a removed or edited server).
-Automatic and menu reconnects reuse the same server profile
-(`active_config`), so a point never moves to another server; at most one
-exists per conversation.
+Automatic reconnects go where the last connection went, and the user's
+Reconnect to an edited host, port or TLS setting empties the network's logs,
+points and disconnect time first, so a point never moves to another server;
+at most one exists per conversation.
 
 The next connection receives the points in
 `ConnectionConfig::resume_history` (built per attempt by
@@ -3639,7 +3664,7 @@ bytes, are dropped. The settings file records only the backend choice
 store (`server_saved`, `sasl_saved`, and `sasl_key_saved` for the SASL key;
 the old `remember_passwords` counts as both passwords). Settings shows the saved state from the note, so opening it, picking or
 adding a server never reads the store (D068); a connection reads the store and
-corrects the note. The manual FILEHOST Basic password and Bearer token have
+corrects the note in memory only (#1912). The manual FILEHOST Basic password and Bearer token have
 the same kind of notes (`filehost.basic_saved`, `filehost.bearer_saved`) and
 the same Save, Change and Delete buttons on the Connection tab, without the
 "save password" box: they are not used to connect, so only a registered
@@ -3728,15 +3753,25 @@ of the whole form, so another client's save lands before that read or after
 that write, never between them. It is waited for at most two seconds, since
 the window saves on the UI thread; a save that cannot take it fails like any
 other write. It is held only across small file operations, never across a
-store copy, a prompt or an await.
-The saved notes are written the same way (#1906): the note of a result in the
-settings window (`note_in_file`) and the chat window's pending notes
-(`write_pending_notes`) hold the lock from the read to the write, and write
-nothing without it. A settings window note left unwritten stays in the window
-only, as after a failed save; the chat window's stay pending for the next
-save. Not covered: the other read-then-save paths (chat window, dialogs,
-the SASL account correction) lock only their write, and a hand edit or an
-older version takes no lock.
+store copy, a prompt or an await. Not covered: a hand edit or an older version
+takes no lock.
+
+Everything else that changes a part of the settings (the chat window, dialogs,
+notes) goes through `settings_file::update`: it reads the file, applies the
+edit and writes the result under one lock, and writes nothing when the edit
+changed nothing. An edit states only what the user changed and never starts
+from a window's own copy, so nothing another client saved is undone. A file
+that cannot be read is an error and is never written over. A missing file is
+one with default settings: an old copy does not bring back servers the user
+moved away (#1922), and an edit of a server the file does not hold is refused
+or dropped. Only an import (`settings_file::replace`) replaces an unreadable
+file, after keeping a backup. The window's `saved` copy takes over only the
+edit itself or goes through `apply_settings_change`; replacing it with the
+file's contents would mark another client's change as applied when it is not.
+So the saved notes are never written over another client's change (#1906):
+a settings window note left unwritten (`note_in_file`) stays in the window
+only, as after a failed save; the chat window's (`write_pending_notes`) stay
+pending for the next save.
 
 **Concurrent writers of the credential notes (CRED-3, CRED-4).** The backend
 choice is changed only by `settings_file::set_credential_backend`, a short
@@ -4540,7 +4575,7 @@ if no further server line arrives.
 
 `irc-core::accounts::Accounts` sees each incoming line before translation
 (JOIN, ACCOUNT, PART, KICK, QUIT, NICK, its WHOX reply), the member lists
-published at the end of NAMES (`Event::Names`) and our own JOINs, and emits `Event::UserAccount` /
+published at the end of NAMES (`RosterEvent::Names`) and our own JOINs, and emits `Event::UserAccount` /
 `UserAccountForgotten`. `AppState::apply` keeps them in the network's
 `events::NetworkSession::user_accounts`; the desktop's `complete_whois` uses
 it. Active only with the "User accounts" preference.
@@ -4548,7 +4583,7 @@ it. Active only with the "User accounts" preference.
 ## account-tag (D033)
 
 `tags::account` reads the `account` tag; `irc-core` events carry it,
-`irc_message_meta` in the UI turns it into `model::ServicesAccount`, and
+`runtime::events::message_meta` turns it into `model::ServicesAccount`, and
 `new_message` retains it in `Message::account`. There is no per-user account
 table in this step.
 

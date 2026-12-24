@@ -108,6 +108,7 @@ mod wake;
 mod wallpaper_crop;
 mod webui;
 mod whois;
+mod window_backdrop;
 mod window_layout;
 
 use cayenchat_app::combined::{
@@ -138,7 +139,7 @@ use cayenchat_panes::log::{
 use cayenchat_panes::screen::{ChatScreen, Layout};
 use cayenchat_runtime::connection::{
     channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options, nick_collision,
-    saved_connection_secrets,
+    same_server, saved_connection_secrets,
 };
 use cayenchat_runtime::host::startup_profiles;
 use cayenchat_runtime::mentions::notification_rules;
@@ -703,19 +704,9 @@ struct ChatWindow {
     window_display: Option<String>,
     /// The native window title last set from `render`.
     shown_title: String,
-    /// The background appearance last set on the native window from `render`:
-    /// transparent while a pane background is see-through, blurred when the
-    /// background blur is on as well (#1018).
-    window_background: WindowBackgroundAppearance,
-    /// The blur radius last given to the native window, where the platform
-    /// lets the app choose it (macOS, #1018); 0 before the first render.
-    window_blur_radius: u8,
-    /// Whether a pane was see-through when the window last asked the platform
-    /// whether it composites; asked again when this changes (#930).
-    translucent_seen: bool,
-    /// Whether a transparent window shows what is behind it. Without it the
-    /// window keeps its opaque base and the panes show over that.
-    window_compositing: bool,
+    /// Transparency and blur of the native window, brought up to date by
+    /// `render`.
+    backdrop: window_backdrop::WindowBackdrop,
     /// Keep every CayenChat window above ordinary windows (Windows only).
     /// Applied to the windows opened later; the native state is set by
     /// `apply_always_on_top`, never while building a window.
@@ -1290,10 +1281,7 @@ impl ChatWindow {
             window_bounds: None,
             window_display: None,
             shown_title: String::new(),
-            window_background: WindowBackgroundAppearance::Opaque,
-            window_blur_radius: 0,
-            translucent_seen: false,
-            window_compositing: true,
+            backdrop: Default::default(),
             whois_windows: HashMap::new(),
             avatar_lookups: cx.new(|_| avatar_diagnostics::UserLog::default()),
             whois_replies: Vec::new(),
@@ -1817,6 +1805,23 @@ impl ChatWindow {
         Some(url.map(Into::into))
     }
 
+    /// What the log and member rows of the selected channel need to draw
+    /// avatars, or `None` without a channel or with its avatars off.
+    fn avatar_draw(&self, state: &AppState) -> Option<avatars::AvatarDraw> {
+        let network = state.selected_channel()?.network;
+        if !self.avatars_shown(network) {
+            return None;
+        }
+        let own = state
+            .own_nickname(network)
+            .and_then(|nickname| self.own_avatar_for(network, nickname, state))
+            .flatten();
+        Some(avatars::AvatarDraw {
+            lookups: self.avatar_lookups.clone(),
+            own,
+        })
+    }
+
     /// Shows a desktop notification of an incoming message the application
     /// found worth one, unless too many came at once.
     fn notify_message(&mut self, trigger: Trigger, received: &cayenchat_app::events::Received) {
@@ -2022,8 +2027,9 @@ impl ChatWindow {
     }
 
     /// Moves a server one place up or down the tree by reordering the saved
-    /// profiles.
-    fn move_server(&mut self, up: bool, cx: &mut Context<Self>) {
+    /// profiles. What another program wrote to the file meanwhile is applied
+    /// with the new order (#1943).
+    fn move_server(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.server_menu.take() else {
             return;
         };
@@ -2034,26 +2040,21 @@ impl ChatWindow {
         else {
             return;
         };
-        // Start from the file, which a settings window may have updated.
-        let mut settings = match settings_file::load() {
-            Ok(Some(settings)) => settings,
-            Ok(None) => self.saved.clone(),
-            Err(error) => {
-                self.report(Some(error), cx);
-                cx.notify();
-                return;
-            }
-        };
-        let Some(at) = settings.servers.iter().position(|p| p.id == profile_id) else {
-            return;
-        };
-        let to = if up { at.checked_sub(1) } else { Some(at + 1) };
-        let Some(to) = to.filter(|to| *to < settings.servers.len()) else {
-            return;
-        };
-        settings.servers.swap(at, to);
-        match settings_file::save(&settings) {
-            Ok(()) => self.apply_servers(settings, cx),
+        let moved = settings_file::update(|settings| {
+            let servers = &mut settings.servers;
+            let Some(at) = servers.iter().position(|p| p.id == profile_id) else {
+                return Ok(false);
+            };
+            let to = if up { at.checked_sub(1) } else { Some(at + 1) };
+            let Some(to) = to.filter(|to| *to < servers.len()) else {
+                return Ok(false);
+            };
+            servers.swap(at, to);
+            Ok(true)
+        });
+        match moved {
+            Ok((settings, true)) => self.follow_written_settings(settings, window, cx),
+            Ok((_, false)) => {}
             Err(error) => {
                 self.report(Some(error), cx);
                 cx.notify();
@@ -2077,16 +2078,21 @@ impl ChatWindow {
     }
 
     fn forget_conversation_views(&mut self, removed: &[ConversationId], cx: &mut Context<Self>) {
-        self.member_list.update(cx, |list, cx| {
-            if list.forget_if(|id| removed.contains(&id)) {
-                cx.notify();
-            }
-        });
         for id in removed {
             self.draft_input.update(cx, |draft, _| {
                 draft.forget(Selection::Channel(*id));
             });
         }
+        self.forget_log_views(removed, cx);
+    }
+
+    /// Drops what shows the logs and members of `removed`, not their drafts.
+    fn forget_log_views(&mut self, removed: &[ConversationId], cx: &mut Context<Self>) {
+        self.member_list.update(cx, |list, cx| {
+            if list.forget_if(|id| removed.contains(&id)) {
+                cx.notify();
+            }
+        });
         self.channel_log.update(cx, |log, _| {
             for id in removed {
                 log.forget(Selection::Channel(*id));
@@ -2557,10 +2563,57 @@ impl ChatWindow {
         }
     }
 
-    /// Reconnects with the last configuration, or connects a server that has
-    /// not been connected in this run from its saved settings.
+    /// Drops what was learned from the server `network` led to before: the
+    /// logs (and so their history references), the time it was cut off and
+    /// whether it took a password. Conversations and drafts stay.
+    fn leave_old_server(&mut self, network: NetworkId, cx: &mut Context<Self>) {
+        if let Some(session) = self.sessions.get_mut(&network) {
+            session.server_password_used = false;
+            session.disconnected_at = None;
+        }
+        self.avatar_lookups
+            .update(cx, |lookups, _| lookups.clear(network));
+        let cleared = self.state.update(cx, |state, cx| {
+            cx.notify();
+            state.clear_network_logs(network)
+        });
+        self.channel_log.update(cx, |log, _| {
+            log.lists.remove(&Selection::Server(network));
+        });
+        self.forget_log_views(&cleared, cx);
+    }
+
+    /// Connects `network` again, or from its saved settings when it has not
+    /// been connected in this run. Settings saved since that lead elsewhere
+    /// are used too. For another server the logs start again, as what they
+    /// hold must not be asked of it; the drafts stay.
     fn reconnect(&mut self, network: NetworkId, window: &mut Window, cx: &mut Context<Self>) {
         self.server_menu = None;
+        let Some(session) = self.sessions.get_mut(&network) else {
+            return;
+        };
+        let mut moved = false;
+        if session.irc.is_none()
+            && let Some(last) = &session.active_config
+            && let Some(profile) = self.saved.profile(&session.profile_id)
+            && !connect_auth::matches_profile(profile, last)
+        {
+            match connect_auth::config_as_saved(profile, last, self.saved.language) {
+                Ok(config) => {
+                    moved = !same_server(last, &config);
+                    session.active_config = Some(config);
+                }
+                Err(error) => {
+                    let profile_id = session.profile_id.clone();
+                    self.raise_error(Some(network), error, notices::Origin::User, cx);
+                    self.open_settings_for(Some(profile_id), window, cx);
+                    return;
+                }
+            }
+        }
+        if moved {
+            self.leave_old_server(network, cx);
+        }
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
@@ -2828,13 +2881,23 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// The configuration of `network`'s last connection, for connecting
-    /// again with the same server and settings. Channels the last connection
-    /// was cut off in recover what they missed, if the server offers
-    /// history.
-    fn reconnect_config(&self, network: NetworkId, cx: &App) -> Option<ConnectionConfig> {
-        let session = self.sessions.get(&network)?;
-        let mut config = session.active_config.clone()?;
+    /// The configuration for an automatic or started reconnect: where the
+    /// last connection went, with the other settings as they are saved now. The
+    /// last configuration stays when the saved profile connects elsewhere
+    /// (`ReconnectRead` refuses that) or does not make a valid one: saving
+    /// does not validate, and a bad value must not stop the reconnects.
+    /// Channels the last connection was cut off in recover what they missed,
+    /// if the server offers history.
+    fn reconnect_config(&mut self, network: NetworkId, cx: &App) -> Option<ConnectionConfig> {
+        let session = self.sessions.get_mut(&network)?;
+        let last = session.active_config.as_mut()?;
+        if let Some(profile) = self.saved.profile(&session.profile_id)
+            && connect_auth::matches_profile(profile, last)
+            && let Ok(now) = connect_auth::config_as_saved(profile, last, self.saved.language)
+        {
+            *last = now;
+        }
+        let mut config = last.clone();
         cayenchat_runtime::host::resume_history(
             &mut config,
             session,
@@ -3725,36 +3788,20 @@ impl ChatWindow {
                         );
                     }
                 };
-                // Start from the file, which a settings window may have
-                // updated (or from what this window knows, when the file
-                // does not have the server).
-                let mut settings = match settings_file::load() {
-                    Ok(Some(settings)) if settings.profile(&profile_id).is_some() => settings,
-                    Ok(_) => self.saved.clone(),
+                let saved = settings_file::update(|settings| {
+                    let profile = settings
+                        .profile_mut(&profile_id)
+                        .ok_or_else(|| self.i18n.text(Key::ServerNotInFile))?;
+                    profile.set_channel_charset(&name, decode, encode, char_refs, same)?;
+                    Ok(profile.channel_charsets.clone())
+                });
+                let channel_charsets = match saved {
+                    Ok((_, charsets)) => charsets,
                     Err(error) => {
                         revert(self);
                         return Err(error);
                     }
                 };
-                let saved = settings
-                    .servers
-                    .iter_mut()
-                    .find(|profile| profile.id == profile_id)
-                    .ok_or_else(|| {
-                        revert(self);
-                        not_channel()
-                    })?;
-                if let Err(error) =
-                    saved.set_channel_charset(&name, decode, encode, char_refs, same)
-                {
-                    revert(self);
-                    return Err(error);
-                }
-                let channel_charsets = saved.channel_charsets.clone();
-                if let Err(error) = settings_file::save(&settings) {
-                    revert(self);
-                    return Err(error);
-                }
                 if let Some(profile) = self
                     .saved
                     .servers
@@ -4457,26 +4504,16 @@ impl ChatWindow {
         self.set_menu_bar_auto_hide(auto_hide, cx);
     }
 
-    /// Saves a View menu choice, starting from the settings file, which a
-    /// settings window may have updated.
-    fn save_view_setting(&mut self, apply: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
-        let mut settings = match settings_file::load() {
-            Ok(Some(settings)) => settings,
-            Ok(None) => self.saved.clone(),
-            Err(error) => {
-                self.report(Some(error), cx);
-                return;
-            }
-        };
-        apply(&mut settings);
-        if let Err(error) = settings_file::save(&settings) {
+    /// Saves one choice made in this window, in the file and in its copy.
+    fn save_view_setting(&mut self, apply: impl Fn(&mut Settings), cx: &mut Context<Self>) {
+        apply(&mut self.saved);
+        let written = settings_file::update(|settings| {
+            apply(settings);
+            Ok(())
+        });
+        if let Err(error) = written {
             self.report(Some(error), cx);
         }
-        self.saved.show_toolbar = settings.show_toolbar;
-        self.saved.connection_diagnostics = settings.connection_diagnostics;
-        self.saved.menu_bar_auto_hide = settings.menu_bar_auto_hide;
-        self.saved.confirm_server_dblclick_disconnect = settings.confirm_server_dblclick_disconnect;
-        self.saved.confirm_channel_dblclick_part = settings.confirm_channel_dblclick_part;
     }
 
     fn set_toolbar_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
@@ -5323,22 +5360,11 @@ impl ChatWindow {
     }
 
     /// Switches the preference the way the settings window's checkbox does:
-    /// it is saved (starting from the file, which that window may have
-    /// updated) and applied to the open windows. An open settings window
+    /// it is saved and applied to the open windows. An open settings window
     /// shows the new value.
     fn toolbar_always_on_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let enabled = !self.always_on_top;
-        match settings_file::load() {
-            Ok(file) => {
-                let mut settings = file.unwrap_or_else(|| self.saved.clone());
-                settings.always_on_top = enabled;
-                if let Err(error) = settings_file::save(&settings) {
-                    self.report(Some(error), cx);
-                }
-            }
-            Err(error) => self.report(Some(error), cx),
-        }
-        self.saved.always_on_top = enabled;
+        self.save_view_setting(|settings| settings.always_on_top = enabled, cx);
         self.apply_always_on_top(enabled, window, cx);
         if let Some(handle) = self.settings_window {
             cx.defer(move |cx| {
@@ -5519,38 +5545,7 @@ impl Render for ChatWindow {
             window.os_set_title(&title);
             self.shown_title = title.clone();
         }
-        // A see-through pane needs a window without an opaque base. Where the
-        // platform cannot show the desktop through (X11 without a
-        // compositor, which would compose it over black), the window keeps
-        // its base and the pane shows over it.
-        let translucent = self.appearance.has_translucent_pane();
-        if translucent != self.translucent_seen {
-            self.translucent_seen = translucent;
-            self.window_compositing = !translucent || window.is_compositing();
-        }
-        let transparent = translucent && self.window_compositing;
-        // The platform blurs the whole window, not the panes, so the blur
-        // asks for a see-through pane and a platform that can (#1018).
-        let background = if !transparent {
-            WindowBackgroundAppearance::Opaque
-        } else if self.appearance.background_blur && window.supports_background_blur() {
-            WindowBackgroundAppearance::Blurred
-        } else {
-            WindowBackgroundAppearance::Transparent
-        };
-        // The radius goes first so a blur that starts uses it at once.
-        let radius = self.appearance.background_blur_radius.clamp(
-            cayenchat_storage::MIN_BACKGROUND_BLUR_RADIUS,
-            cayenchat_storage::MAX_BACKGROUND_BLUR_RADIUS,
-        );
-        if radius != self.window_blur_radius {
-            window.set_background_blur_radius(u32::from(radius));
-            self.window_blur_radius = radius;
-        }
-        if background != self.window_background {
-            window.set_background_appearance(background);
-            self.window_background = background;
-        }
+        self.backdrop.apply(&self.appearance, window);
         self.check_double_enter(window, cx);
         let content = self.render_chat(window, cx);
         // The dialogs' backdrops start below the menu bar and the toolbar,
@@ -5745,7 +5740,7 @@ impl ChatWindow {
         let (members_shown, tree_shown) = (members_wallpaper.is_some(), tree_wallpaper.is_some());
         let appearance = &self.appearance;
         let fonts = appearance.fonts(theme.dark);
-        let translucent = appearance.has_translucent_pane() && self.window_compositing;
+        let translucent = self.backdrop.see_through();
         let draft_row_height = self.draft_row_height(theme.dark);
         let input_size = pane_text_size(fonts.input_font_size, None);
         // The input draws its own text size, so the pane's size goes to it.
@@ -5970,7 +5965,7 @@ impl ChatWindow {
             RIGHT_PANE_MIN_HEIGHT,
         );
         self.member_list.update(cx, |list, cx| {
-            list.avatar_draw = avatars::AvatarDraw::selected(self, self.state.read(cx));
+            list.avatar_draw = self.avatar_draw(self.state.read(cx));
         });
         let screen = ChatScreen {
             header: None, // The native window title already shows the conversation.
@@ -6118,8 +6113,8 @@ impl ChatWindow {
                                 .when(enabled, |d| {
                                     d.cursor_pointer()
                                         .hover(|d| d.bg(theme.hover_strong))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.move_server(up, cx)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.move_server(up, window, cx)
                                         }))
                                 })
                                 .when(!enabled, |d| d.text_color(theme.text_muted))
@@ -7424,7 +7419,7 @@ fn load_settings_at_startup() -> (Settings, Option<String>, bool) {
     let saved = match loaded {
         Ok(saved) => saved.unwrap_or_default(),
         Err(error) => {
-            // The next save replaces the file, so keep what could not be read.
+            // An import may replace the file, so keep what could not be read.
             let error = match cayenchat_storage::keep_unreadable_copy() {
                 Ok(copy) => format!("{error}\nA copy was kept at {}.", copy.display()),
                 Err(_) => error,
