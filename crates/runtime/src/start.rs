@@ -25,14 +25,7 @@ use crate::{
 pub enum Start<'a> {
     /// One the user or startup asks for with a newly prepared configuration,
     /// replacing what the session had. The network's logs start again.
-    Fresh {
-        ids: &'a mut ConversationIds,
-        /// Whether the configuration reconnects start from keeps the channel
-        /// keys. A host that reconnects from it, or looks in it for which
-        /// JOINs sent a key, needs them; one holding its own configuration
-        /// does not keep a second copy.
-        keep_channel_keys: bool,
-    },
+    Fresh { ids: &'a mut ConversationIds },
     /// The last configuration again. The logs and the kept configuration stay.
     Reconnect,
 }
@@ -61,10 +54,7 @@ pub fn begin(
     start: Start<'_>,
 ) -> Reset {
     let fresh = match start {
-        Start::Fresh {
-            ids,
-            keep_channel_keys,
-        } => {
+        Start::Fresh { ids } => {
             session.close();
             session.lifecycle.connect_anew();
             if let Some(previous) = &session.active_config {
@@ -79,11 +69,10 @@ pub fn begin(
             // The copy reconnects start from never holds a password: the
             // saved ones are read from the store again, and an unsaved one is
             // asked for again (#635). `sent_secrets` covers refusals only.
+            // The channel keys stay: reconnects join with them, and key
+            // tracking looks in them for which JOINs sent one.
             let mut kept = config.clone();
             kept.forget_secrets();
-            if !keep_channel_keys {
-                kept.channel_keys.clear();
-            }
             session.active_config = Some(kept);
             session.pending_whois.clear();
             session.pending_parts.clear();
@@ -212,17 +201,13 @@ mod tests {
         (configured_networks(&settings), config)
     }
 
-    fn start(
-        configured: &mut Configured,
-        config: &mut ConnectionConfig,
-        keep_channel_keys: Option<bool>,
-    ) -> Reset {
-        let start = match keep_channel_keys {
-            Some(keep_channel_keys) => Start::Fresh {
+    fn start(configured: &mut Configured, config: &mut ConnectionConfig, fresh: bool) -> Reset {
+        let start = if fresh {
+            Start::Fresh {
                 ids: &mut configured.conversation_ids,
-                keep_channel_keys,
-            },
-            None => Start::Reconnect,
+            }
+        } else {
+            Start::Reconnect
         };
         begin(
             configured.sessions.get_mut(&NET).unwrap(),
@@ -239,7 +224,7 @@ mod tests {
         let conversation = configured.state.conversations()[0].id;
         configured.state.append_server_message(NET, "old".into());
 
-        let reset = start(&mut configured, &mut config, Some(true));
+        let reset = start(&mut configured, &mut config, true);
 
         assert_eq!(reset.kept, [conversation]);
         assert!(reset.removed.is_empty() && reset.ambiguous.is_empty());
@@ -258,22 +243,18 @@ mod tests {
         assert!(session.server_password_used);
         assert!(session.sent_secrets.0.is_some() && session.sent_secrets.1.is_some());
         assert!(session.connection_started.is_some());
-
-        start(&mut configured, &mut config, Some(false));
-        let kept = configured.sessions[&NET].active_config.as_ref().unwrap();
-        assert!(kept.channel_keys.is_empty());
     }
 
     #[test]
     fn a_reconnect_keeps_logs_and_configuration_and_starts_a_new_generation() {
         let (mut configured, mut config) = setup();
-        start(&mut configured, &mut config, Some(true));
+        start(&mut configured, &mut config, true);
         let before = configured.sessions[&NET].lifecycle.generation();
         configured.state.append_server_message(NET, "kept".into());
         config.server_password = None;
         config.channel_keys.clear();
 
-        let reset = start(&mut configured, &mut config, None);
+        let reset = start(&mut configured, &mut config, false);
 
         assert!(reset.kept.is_empty() && reset.removed.is_empty());
         assert_eq!(configured.state.server_messages(NET).len(), 1);
@@ -295,8 +276,8 @@ mod tests {
             window_active: false,
         };
         let mut delays = Vec::new();
-        for kind in [Some(true), None] {
-            start(&mut configured, &mut config, kind);
+        for fresh in [true, false] {
+            start(&mut configured, &mut config, fresh);
             let session = configured.sessions.get_mut(&NET).unwrap();
             let outcome = failed(
                 session,
