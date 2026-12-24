@@ -254,7 +254,7 @@ impl ChatWindow {
             highlights: self.log_highlights(),
             translation_ready: self.translation.ready(),
             options: self.channel_options(),
-            avatars: avatars::AvatarDraw::selected(self, state),
+            avatars: self.avatar_draw(state),
         }
     }
 }

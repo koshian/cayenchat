@@ -1805,6 +1805,23 @@ impl ChatWindow {
         Some(url.map(Into::into))
     }
 
+    /// What the log and member rows of the selected channel need to draw
+    /// avatars, or `None` without a channel or with its avatars off.
+    fn avatar_draw(&self, state: &AppState) -> Option<avatars::AvatarDraw> {
+        let network = state.selected_channel()?.network;
+        if !self.avatars_shown(network) {
+            return None;
+        }
+        let own = state
+            .own_nickname(network)
+            .and_then(|nickname| self.own_avatar_for(network, nickname, state))
+            .flatten();
+        Some(avatars::AvatarDraw {
+            lookups: self.avatar_lookups.clone(),
+            own,
+        })
+    }
+
     /// Shows a desktop notification of an incoming message the application
     /// found worth one, unless too many came at once.
     fn notify_message(&mut self, trigger: Trigger, received: &cayenchat_app::events::Received) {
@@ -5951,7 +5968,7 @@ impl ChatWindow {
             RIGHT_PANE_MIN_HEIGHT,
         );
         self.member_list.update(cx, |list, cx| {
-            list.avatar_draw = avatars::AvatarDraw::selected(self, self.state.read(cx));
+            list.avatar_draw = self.avatar_draw(self.state.read(cx));
         });
         let screen = ChatScreen {
             header: None, // The native window title already shows the conversation.
