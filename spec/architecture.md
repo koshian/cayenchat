@@ -242,8 +242,11 @@ the profile must still be there with the same destination and authentication
 (`ServerProfile::same_destination`), or the server is not connected. A missing
 or unreadable file confirms nothing. Profiles with nothing marked as saved are
 not checked, and neither is the embedded client, whose settings need not be a
-file. The desktop then takes over the file's destination, so that the user,
-told to check the server's settings, can connect to it.
+file. The desktop then takes over the file's destination together with its
+notes of what is saved, so that the user, told to check the server's settings,
+can connect to it and only what the file notes is read for it. A refused
+Connect or Reconnect by hand is told every time; an automatic retry's notice
+follows the usual suppression of repeats.
 
 This is one comparison, not a transaction: a destination changed and changed
 back during the read, or changed after the check, is not seen. Binding stored
