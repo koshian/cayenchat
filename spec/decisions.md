@@ -1015,9 +1015,12 @@ writes all of it, so a second process (an installed build beside a Test Build
 without `isolated`, or a hand edit) could be overwritten with the copy's older
 values. Only the window in front takes edits, so: when the window loses
 activation it saves what is pending, and when it is activated again it reads
-the file and, if that differs from what this window last saved, rebuilds the
-form from it (the shown tab and server stay; nothing is read while a save is
-pending or failing, so unsaved edits are not dropped). Passwords are deleted
+the file and, if that differs from what this window last saved, merges it into
+the form, as every save does first (`spec/architecture.md`, "Settings window
+saves"): only what was edited here is written over the file, and unsaved edits
+and typed passwords stay (#1901, #1910, #1915, #1918). The merge covers all
+settings at once (#1951). Taking over single fields one by one left every field not
+listed open to the same loss. Passwords are deleted
 only for servers this window itself removed, i.e. missing from what it last
 saved, never for servers that only the file has. What was read back is also
 applied to the chat window (theme, language, shortcuts, servers, image host,
@@ -1026,7 +1029,9 @@ read-back copy and would otherwise find nothing to apply. File watching and
 single-instance locks were not added. Every save, from this window or any
 other place, does hold a write lock from its read of the file to its write
 (`spec/architecture.md`, "Settings write lock", #1907), so another client
-cannot write in between.
+cannot write in between. The chat window compares the result with its own
+copy, including when a second writer changes a setting back. A disabled
+peer avatar or a changed icon clears the shared URL after the merge (D025).
 
 **Server settings wait for Save (#209).** The exception to the above: the
 server list and everything stored in a server profile (hostname, port,
@@ -1094,12 +1099,11 @@ IRCv3 options, the selected server and a confirmed removal:
   that has stored passwords asks first, since the registered server saves the
   change, and deleting them, at once. Passwords get their own save / change /
   delete controls in a later issue.
-- Another process's changes and the #147 protection are unchanged: the file is
-  read back on activation unless something here is pending or failing, and a
-  window never writes servers it did not itself save or load.
-  Before a save, and while edits keep the file from being read back, the
-  window takes over a server's display name the file holds unless that name
-  was edited here (#1915), and hands it to its chat window.
+- The window merges the file on activation and before each save (#147).
+  A real name still being edited does not trigger `SETNAME` (#1918).
+  Once the edit is settled the live connection follows the saved name for
+  its host only. Until then it keeps its own name, including for retries,
+  even if the saved profile moved to another host and back.
 
 ## D022 — Opt-in IRCv3 features and shared CAP negotiation
 
@@ -3954,7 +3958,7 @@ there is no network, bouncer or connection behind it.
   never sends JOIN or PART. An open settings window has no special call: like
   the other values the chat window writes, it takes the file's channel
   encodings and auto-join list over when it opens the dialog, saves or
-  reloads (`follow_channel_values`), whole and per profile. It keeps a
+  reloads (`storage::merge`), whole and per profile. It keeps a
   change of its own that is not saved yet; then that value wins as a whole,
   so a channel menu save made meanwhile to the same list or encodings is
   overwritten (accepted limitation). The settings window's own dialog saves
@@ -4121,7 +4125,7 @@ the start of the session.
   change) holds the switch, set by View → "Write Connection Diagnostics to
   Server Log" through `save_view_setting` and read at start. It is not
   `Experimental::debug_logging`, which writes the toolkit's stderr to a file.
-  The settings window follows the file's value (`follow_file_flag`) so that
+  The settings window follows the file's value (`storage::merge`) so that
   its save does not undo the menu's choice.
 - **Accepted.** Stage notes are always kept, also with the switch off, so the
   cause of a lost connection stays in the log. Only the per-line wire lines
@@ -4719,18 +4723,15 @@ otherwise be sent the old host's passwords.
   the change was found against: a server moved while the dialog was open keeps
   its entries, and the window goes back to its saved host, as on a cancel.
 - **Saves from a stale settings window (#1901).** The window writes the whole
-  file, so before a save or a reload it takes over, per server, the destination settings
-  the file holds (`ServerProfile::follow_destination`: those of
-  `same_destination`, and the manual FILEHOST mode, URL, authentication and
-  user name). One this window edited keeps its edit, so a changed host is
-  asked about against the file's; a cancelled change goes back to the saved
-  host, not the one the window opened with. A secret typed and not yet stored
-  (shown or in `drafts`) whose destination moved
-  (`runtime::connection::same_secret_destination`; `drafts`:
-  `ServerProfile::same_destination`) is dropped with a notice: the write checks
-  the saved destination (`set_secret_for`), which is now the new one. All other
-  input stays, so a moved FILEHOST URL drops only the FILEHOST credentials
-  (#1910).
+  file, so before a save or a reload it merges the file into what it holds
+  (`storage::merge`, see `spec/architecture.md`, "Settings write lock").
+  Where a server connects to is taken from one side as a whole when the host
+  changed. A host this window changed is asked about against the file's; a
+  cancelled change goes back to the saved destination, not the one the window
+  opened with. Secrets typed for a moved server and not yet stored (shown or
+  in `drafts`) are dropped with a notice: the write checks the saved
+  destination (`set_secret_for`), which is now the new one. When only the
+  FILEHOST URL moves, only its credentials are dropped (#1910).
 - **Saved notes after a delete (#1889).** When the settings window hears that
   a password or SASL key was deleted and the file's profile no longer sends it
   where it did when Delete was asked for

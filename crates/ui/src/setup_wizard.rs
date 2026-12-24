@@ -268,8 +268,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let previous = self.saved.clone();
-        self.apply_settings_change(&previous, settings.clone(), true, window, cx);
+        self.apply_settings_change(settings.clone(), window, cx);
         let connected = settings
             .profile(&id)
             .ok_or_else(|| self.i18n.text(Key::NotConnected))

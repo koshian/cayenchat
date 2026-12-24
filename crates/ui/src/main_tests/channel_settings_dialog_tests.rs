@@ -585,11 +585,10 @@ fn opening_and_editing_a_channel_keeps_the_standard_wallpapers_saved_meanwhile(
     // The settings window saved a standard wallpaper after this window
     // started: only the appearance changed.
     chat.update_in(cx, |chat, window, cx| {
-        let previous = chat.saved.clone();
-        let mut saved = previous.clone();
+        let mut saved = chat.saved.clone();
         saved.appearance.wallpapers.channel_log.path = Some("/standard.png".into());
         saved.appearance.dark.wallpapers.channel_tree.path = Some("/tree.png".into());
-        chat.apply_settings_change(&previous, saved, false, window, cx);
+        chat.apply_settings_change(saved, window, cx);
     });
     let (view, wcx) = open_channel_window(&chat, &app, "#a", cx);
     let wallpapers = |chat: &Entity<ChatWindow>, cx: &mut VisualTestContext| {

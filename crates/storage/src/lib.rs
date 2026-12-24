@@ -15,6 +15,7 @@ pub mod chatlog;
 pub mod credentials;
 pub mod filehost;
 pub mod layout;
+pub mod merge;
 pub mod order;
 mod private_file;
 pub mod theme_file;
@@ -1725,34 +1726,49 @@ impl ServerProfile {
             && self.sasl_username == other.sasl_username
     }
 
-    /// Takes over from `theirs` each setting that decides where secrets are
-    /// sent (those of [`Self::same_destination`], and the manual FILEHOST
-    /// ones) that still has the value of `base`, the copy the edits started
-    /// from. A copy without edits thus gets the newer destination, and one
-    /// with edits keeps them. Returns whether anything changed.
-    pub fn follow_destination(&mut self, base: &Self, theirs: &Self) -> bool {
-        let mut changed = false;
-        macro_rules! follow {
-            ($($field:ident).+) => {
-                if self.$($field).+ == base.$($field).+ && self.$($field).+ != theirs.$($field).+ {
-                    self.$($field).+.clone_from(&theirs.$($field).+);
-                    changed = true;
-                }
-            };
+    /// Stops sharing the peer avatar unless peer avatars are on and `avatar`,
+    /// this server's own one, is still the URL shared: only choosing "Share
+    /// with Peers" again shares a new one (D025). Returns whether it stopped.
+    pub fn stop_sharing_unless(&mut self, avatar: &str) -> bool {
+        let stop = !self.peer_avatar_url.is_empty()
+            && (!self.ircv3.peer_avatars || self.peer_avatar_url != avatar.trim());
+        if stop {
+            self.peer_avatar_url.clear();
         }
-        follow!(host);
-        follow!(port);
-        follow!(use_tls);
-        follow!(verify_tls_certificates);
-        follow!(allow_plaintext_pass);
-        follow!(sasl_enabled);
-        follow!(sasl_mechanism);
-        follow!(sasl_username);
-        follow!(filehost.mode);
-        follow!(filehost.url);
-        follow!(filehost.auth);
-        follow!(filehost.username);
-        changed
+        stop
+    }
+
+    /// Takes over everything that decides where secrets are sent and with
+    /// which account: the settings of [`Self::same_destination`] and the
+    /// manual FILEHOST ones.
+    pub fn take_destination(&mut self, from: &Self) {
+        self.host.clone_from(&from.host);
+        self.port = from.port;
+        self.use_tls = from.use_tls;
+        self.verify_tls_certificates = from.verify_tls_certificates;
+        self.allow_plaintext_pass = from.allow_plaintext_pass;
+        self.sasl_enabled = from.sasl_enabled;
+        self.sasl_mechanism = from.sasl_mechanism;
+        self.sasl_username.clone_from(&from.sasl_username);
+        self.filehost.mode = from.filehost.mode;
+        self.filehost.url.clone_from(&from.filehost.url);
+        self.filehost.auth = from.filehost.auth;
+        self.filehost.username.clone_from(&from.filehost.username);
+    }
+
+    /// Takes over the notes of what the credential store holds, and the
+    /// FILEHOST approval, which is given at upload time.
+    pub fn take_secret_notes(&mut self, from: &Self) {
+        self.remember_passwords = from.remember_passwords;
+        self.server_saved = from.server_saved;
+        self.sasl_saved = from.sasl_saved;
+        self.sasl_key_saved = from.sasl_key_saved;
+        self.keyed_channels.clone_from(&from.keyed_channels);
+        self.early_keyed_channels
+            .clone_from(&from.early_keyed_channels);
+        self.filehost.basic_saved = from.filehost.basic_saved;
+        self.filehost.bearer_saved = from.filehost.bearer_saved;
+        self.filehost.approval.clone_from(&from.filehost.approval);
     }
 
     /// The channels joined after registration, in order: the enabled
@@ -3354,9 +3370,9 @@ fn write_settings(
         .map_err(|error| format!("Could not write settings: {error}"))
 }
 
-/// Copies a settings file that could not be loaded next to it, so replacing it
-/// does not lose it (for example settings from a newer version, or a file
-/// edited by hand). Returns the copy's path.
+/// Copies a settings file that could not be loaded next to it, so the next
+/// save, which replaces it, does not lose it (for example settings from a
+/// newer version, or a file edited by hand). Returns the copy's path.
 pub fn keep_unreadable_copy() -> Result<PathBuf, String> {
     keep_unreadable_copy_of(&settings_path()?)
 }

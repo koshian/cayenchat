@@ -322,8 +322,7 @@ impl ChatWindow {
             let result = replacing.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok((settings, backup)) => {
-                    let previous = this.saved.clone();
-                    this.apply_settings_change(&previous, settings, true, window, cx);
+                    this.apply_settings_change(settings, window, cx);
                     let mut lines = vec![this.i18n.text(Key::TransferImportDone)];
                     lines.push(match backup {
                         Some(backup) => this

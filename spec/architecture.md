@@ -3803,6 +3803,33 @@ a settings window note left unwritten (`note_in_file`) stays in the window
 only, as after a failed save; the chat window's (`write_pending_notes`) stay
 pending for the next save.
 
+**Settings window saves.** The window holds a whole form, so before each save,
+and when it is activated, it merges the file into the form
+(`SettingsWindow::follow_file`, `storage::merge`). The merge compares three
+copies: `saved` (what the file held when this window last read or wrote it),
+the form and the file. What was changed in the form wins and everything else is
+the file's, for every setting, so a new setting needs no code here. Rules that
+are not value by value:
+
+- A server is matched by ID and is gone when either side removed it. The order
+  is the file's unless a server was moved in the form.
+- A destination (`ServerProfile::take_destination`) is not mixed from two
+  hosts: the side that changed the host gives all of it, the form when both
+  did (D090).
+- Notes of stored secrets and the FILEHOST approval are always the file's.
+
+Another client's selection does not switch the server the window shows. The
+window then keeps the file's selection when it saves
+(`SettingsForm::selected_elsewhere`), until the user picks or adds a server.
+
+Fields still showing the old value show the merged one; text being typed stays.
+The form discards drafts for removed servers. It clears typed secrets whose
+destination changed and shows a notice. Moving only the manual FILEHOST
+endpoint leaves IRC passwords intact. A port or an account typed for the old
+host is replaced when the host changes. `saved` then
+is the file, and the chat window is given the difference. A file that cannot be
+read fails the save and is not replaced.
+
 **Concurrent writers of the credential notes (CRED-3, CRED-4).** The backend
 choice is changed only by `settings_file::set_credential_backend`, a short
 read-modify-write that sets that one field and, on the store thread, flushes

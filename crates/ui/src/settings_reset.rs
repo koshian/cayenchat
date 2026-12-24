@@ -97,18 +97,13 @@ impl SettingsWindow {
 
     /// Puts everything `tab` shows back to its default. Like any other
     /// change, it is saved and applied by the autosave.
-    pub(crate) fn reset_tab(
-        &mut self,
-        tab: SettingsTab,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn reset_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         let defaults = Settings::default();
         self.feedback = None;
         match tab {
             SettingsTab::Connection | SettingsTab::Credentials => {}
             SettingsTab::Application => {
-                self.select_language(defaults.language, window, cx);
+                self.select_language(defaults.language, cx);
                 let values = &mut self.settings.values;
                 values.restore_window_layout = defaults.restore_window_layout;
                 if cfg!(target_os = "windows") {
@@ -203,89 +198,9 @@ impl SettingsWindow {
 
     /// Fills the appearance text fields from `appearance`.
     pub(crate) fn show_appearance(&self, appearance: &Appearance, cx: &mut Context<Self>) {
-        let form = &self.settings;
-        let dark = &appearance.dark;
-        for (field, value) in [
-            (
-                &form.member_list_background,
-                &appearance.member_list_background,
-            ),
-            (
-                &form.channel_tree_background,
-                &appearance.channel_tree_background,
-            ),
-            (
-                &form.channel_log_background,
-                &appearance.channel_log_background,
-            ),
-            (
-                &form.channel_log_alternate,
-                &appearance.channel_log_alternate,
-            ),
-            (&form.channel_event_color, &appearance.channel_event_color),
-            (&form.notice_color, &appearance.notice_color),
-            (&form.highlight_color, &appearance.highlight_color),
-            (
-                &form.combined_log_background,
-                &appearance.combined_log_background,
-            ),
-            (
-                &form.combined_log_alternate,
-                &appearance.combined_log_alternate,
-            ),
-            (
-                &form.dark_member_list_background,
-                &dark.member_list_background,
-            ),
-            (
-                &form.dark_channel_tree_background,
-                &dark.channel_tree_background,
-            ),
-            (
-                &form.dark_channel_log_background,
-                &dark.channel_log_background,
-            ),
-            (
-                &form.dark_channel_log_alternate,
-                &dark.channel_log_alternate,
-            ),
-            (&form.dark_channel_event_color, &dark.channel_event_color),
-            (&form.dark_notice_color, &dark.notice_color),
-            (&form.dark_highlight_color, &dark.highlight_color),
-            (
-                &form.dark_combined_log_background,
-                &dark.combined_log_background,
-            ),
-            (
-                &form.dark_combined_log_alternate,
-                &dark.combined_log_alternate,
-            ),
-            (&form.url_tooltip_color, &appearance.url_tooltip_color),
-            (&form.dark_url_tooltip_color, &dark.url_tooltip_color),
-            (&form.link_color, &appearance.link_color),
-            (&form.dark_link_color, &dark.link_color),
-            (&form.link_background, &appearance.link_background),
-            (&form.dark_link_background, &dark.link_background),
-            (
-                &form.url_tooltip_link_color,
-                &appearance.url_tooltip_link_color,
-            ),
-            (
-                &form.dark_url_tooltip_link_color,
-                &dark.url_tooltip_link_color,
-            ),
-            (
-                &form.url_tooltip_text_color,
-                &appearance.url_tooltip_text_color,
-            ),
-            (
-                &form.dark_url_tooltip_text_color,
-                &dark.url_tooltip_text_color,
-            ),
-        ] {
-            field.update(cx, |field, cx| field.set_text(value, cx));
+        for (field, value) in self.settings.appearance_texts(appearance) {
+            field.update(cx, |field, cx| field.set_text(&value, cx));
         }
-        form.show_fonts(appearance.fonts(form.font_side_dark), cx);
     }
 
     /// Asks, then resets: a reset can discard many choices at once, and the
@@ -308,7 +223,7 @@ impl SettingsWindow {
         );
         cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(0) {
-                let _ = this.update_in(cx, |this, window, cx| this.reset_tab(tab, window, cx));
+                let _ = this.update(cx, |this, cx| this.reset_tab(tab, cx));
             }
         })
         .detach();
@@ -390,9 +305,9 @@ mod tests {
         form.read_with(cx, |form, cx| {
             assert!(form.tab_is_default(SettingsTab::Experimental, cx));
         });
-        form.update_in(cx, |form, window, cx| {
+        form.update(cx, |form, cx| {
             form.settings.values.experimental.translation = true;
-            form.reset_tab(SettingsTab::Experimental, window, cx);
+            form.reset_tab(SettingsTab::Experimental, cx);
             assert!(!form.settings.values.experimental.translation);
             assert!(form.settings.values.experimental.translation_set_up);
         });
@@ -422,9 +337,7 @@ mod tests {
         assert!(!is_default(&form, SettingsTab::Appearance, cx));
         assert!(!is_default(&form, SettingsTab::Notifications, cx));
 
-        form.update_in(cx, |form, window, cx| {
-            form.reset_tab(SettingsTab::Appearance, window, cx)
-        });
+        form.update(cx, |form, cx| form.reset_tab(SettingsTab::Appearance, cx));
         form.read_with(cx, |form, cx| {
             let defaults = Appearance::default();
             assert_eq!(
@@ -442,13 +355,13 @@ mod tests {
         });
         assert!(is_default(&form, SettingsTab::Appearance, cx));
 
-        form.update_in(cx, |form, window, cx| {
+        form.update(cx, |form, cx| {
             form.settings
                 .item_field("keywords")
                 .unwrap()
                 .update(cx, |field, cx| field.set_text("cat", cx));
             form.settings.values.notifications.keyword_alerts = false;
-            form.reset_tab(SettingsTab::Notifications, window, cx);
+            form.reset_tab(SettingsTab::Notifications, cx);
         });
         form.read_with(cx, |form, cx| {
             assert!(form.settings.values.notifications.keyword_alerts);
@@ -539,7 +452,7 @@ mod tests {
                 assert!(!is_default(&form, tab, cx), "dirty before reset");
             }
 
-            form.update_in(cx, |form, window, cx| form.reset_tab(reset, window, cx));
+            form.update(cx, |form, cx| form.reset_tab(reset, cx));
             for (tab, _) in dirty {
                 assert_eq!(
                     is_default(&form, tab, cx),
@@ -549,9 +462,9 @@ mod tests {
             }
 
             // Back to defaults for the next round.
-            form.update_in(cx, |form, window, cx| {
+            form.update(cx, |form, cx| {
                 for (tab, _) in dirty {
-                    form.reset_tab(tab, window, cx);
+                    form.reset_tab(tab, cx);
                 }
             });
         }
@@ -559,8 +472,8 @@ mod tests {
         // Login startup is the system's state: the reset neither starts a
         // change of it nor re-reads it.
         let startup = form.read_with(cx, |form, _| form.autostart.clone());
-        form.update_in(cx, |form, window, cx| {
-            form.reset_tab(SettingsTab::Application, window, cx);
+        form.update(cx, |form, cx| {
+            form.reset_tab(SettingsTab::Application, cx);
             assert!(!form.autostart_busy);
         });
         assert_eq!(
@@ -575,13 +488,13 @@ mod tests {
         use cayenchat_storage::{LinuxDisplay, Settings, TextKeyTheme};
 
         let (form, cx) = form(SettingsTab::Application, cx);
-        form.update_in(cx, |form, window, cx| {
+        form.update(cx, |form, cx| {
             let values = &mut form.settings.values;
             values.menu_bar_auto_hide = !values.menu_bar_auto_hide;
             values.linux_display = LinuxDisplay::X11;
             values.text_key_theme = TextKeyTheme::Emacs;
-            form.reset_tab(SettingsTab::Application, window, cx);
-            form.reset_tab(SettingsTab::Keyboard, window, cx);
+            form.reset_tab(SettingsTab::Application, cx);
+            form.reset_tab(SettingsTab::Keyboard, cx);
             let (values, defaults) = (&form.settings.values, Settings::default());
             assert_eq!(
                 values.menu_bar_auto_hide == defaults.menu_bar_auto_hide,

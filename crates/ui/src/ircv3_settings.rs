@@ -135,7 +135,7 @@ impl SettingsWindow {
         if self.tab == SettingsTab::Ircv3 {
             let draft = self.settings.avatar_url.read(cx).text().trim().to_owned();
             if let Some(profile) = self.settings.values.selected_profile_mut() {
-                stop_sharing_if_avatar_differs(profile, &draft);
+                profile.stop_sharing_unless(&draft);
             }
         }
         let profile = self.settings.values.selected_profile().cloned();
@@ -1047,19 +1047,8 @@ pub(crate) fn place_uploaded_avatar(
         .find(|profile| profile.id == profile_id)
         .ok_or(Key::Ircv3AvatarUploadServerGone)?;
     profile.avatar_url = url.to_owned();
-    stop_sharing_if_avatar_differs(profile, url);
+    profile.stop_sharing_unless(url);
     Ok(shown)
-}
-
-/// A server's own avatar that is not the URL shared with peers ends the
-/// sharing (the old picture would otherwise stay with them); only choosing
-/// "Share with Peers" again shares the new one. Returns whether it stopped.
-pub(crate) fn stop_sharing_if_avatar_differs(profile: &mut ServerProfile, avatar: &str) -> bool {
-    let differs = !profile.peer_avatar_url.is_empty() && profile.peer_avatar_url != avatar.trim();
-    if differs {
-        profile.peer_avatar_url.clear();
-    }
-    differs
 }
 
 /// What the IRCv3 tab shows about our own avatar on one server.
@@ -1295,8 +1284,7 @@ mod tests {
 
     use super::{
         IRCV3_FEATURES, OwnAvatarStatus, avatar_url_problem, peer_avatar_url_problem,
-        peer_reconnect_needed, place_uploaded_avatar, share_draft_with_peers,
-        stop_sharing_if_avatar_differs, toggle_feature,
+        peer_reconnect_needed, place_uploaded_avatar, share_draft_with_peers, toggle_feature,
     };
     use crate::session::PeerAvatarConnection;
     use cayenchat_storage::{Ircv3Preferences, Language, ServerProfile, Settings};
@@ -1387,16 +1375,10 @@ mod tests {
         );
         // The same icon keeps sharing; a different one stops it, and
         // sharing the new one is up to the user.
-        assert!(!stop_sharing_if_avatar_differs(
-            profile,
-            "https://example.com/me.png"
-        ));
-        assert!(stop_sharing_if_avatar_differs(
-            profile,
-            "https://example.com/other.png"
-        ));
+        assert!(!profile.stop_sharing_unless("https://example.com/me.png"));
+        assert!(profile.stop_sharing_unless("https://example.com/other.png"));
         assert_eq!(crate::shared_peer_avatar(profile), None);
-        assert!(!stop_sharing_if_avatar_differs(profile, "anything"));
+        assert!(!profile.stop_sharing_unless("anything"));
         share_draft_with_peers(profile, "https://example.com/me.png").unwrap();
         // An uploaded image is a different icon too.
         settings.selected_server = id.clone();

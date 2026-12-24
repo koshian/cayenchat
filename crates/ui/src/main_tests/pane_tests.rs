@@ -3745,32 +3745,6 @@ fn the_insertion_line_compares_positions_within_the_server() {
     assert_eq!(drop_line_on_top(&rows, ConversationId(99), 0), None);
 }
 
-#[test]
-fn a_window_with_older_settings_follows_the_servers_order_in_the_file() {
-    let profile = |id: &str| cayenchat_storage::ServerProfile {
-        id: id.to_owned(),
-        ..Default::default()
-    };
-    let ids = |servers: &[cayenchat_storage::ServerProfile]| -> Vec<String> {
-        servers.iter().map(|p| p.id.clone()).collect()
-    };
-    let file = [profile("two"), profile("one")];
-    let mut held = vec![profile("one"), profile("two"), profile("new")];
-    assert!(crate::settings_window::follow_server_order(
-        &mut held, &file
-    ));
-    assert_eq!(ids(&held), ["two", "one", "new"]);
-    // Nothing to follow once they agree, or when the file lacks servers.
-    assert!(!crate::settings_window::follow_server_order(
-        &mut held, &file
-    ));
-    assert!(!crate::settings_window::follow_server_order(
-        &mut held,
-        &[profile("one")]
-    ));
-    assert_eq!(ids(&held), ["two", "one", "new"]);
-}
-
 #[gpui::test]
 fn moving_channels_is_saved_per_server_and_restored(cx: &mut TestAppContext) {
     crate::support::install_test_globals(cx);

@@ -2053,7 +2053,7 @@ impl ChatWindow {
             Ok(true)
         });
         match moved {
-            Ok((settings, true)) => self.follow_written_settings(settings, window, cx),
+            Ok((settings, true)) => self.apply_settings_change(settings, window, cx),
             Ok((_, false)) => {}
             Err(error) => {
                 self.report(Some(error), cx);
@@ -2131,7 +2131,6 @@ impl ChatWindow {
                 }
             });
         let mut networks = Vec::new();
-        let mut realname_errors = Vec::new();
         let mut key_refreshes = Vec::new();
         for profile in settings.ordered_servers() {
             let id = match self.network_of_profile(&profile.id) {
@@ -2195,16 +2194,6 @@ impl ChatWindow {
                     if let Some(connection) = &session.irc {
                         follow_channel_settings(connection, &old_encodings, profile);
                     }
-                    // A new realname is sent at once with SETNAME when the
-                    // connection has it; the server's answer says otherwise.
-                    if config.realname != profile.realname {
-                        config.realname = profile.realname.clone();
-                        if let Some(connection) = &session.irc
-                            && let Err(error) = connection.set_real_name(&profile.realname)
-                        {
-                            realname_errors.push((id, error));
-                        }
-                    }
                 }
                 if session.peer_avatars.enabled
                     && session.peer_avatars.answering != shared
@@ -2223,9 +2212,6 @@ impl ChatWindow {
         }
         for (id, profile) in key_refreshes {
             self.refresh_stored_keys(id, &profile, cx);
-        }
-        for (id, error) in realname_errors {
-            self.state.as_mut(cx).append_server_message(id, error);
         }
         let stale: Vec<NetworkId> = self
             .sessions
@@ -5405,7 +5391,7 @@ impl ChatWindow {
         self.apply_always_on_top(enabled, window, cx);
         if let Some(handle) = self.settings_window {
             cx.defer(move |cx| {
-                let _ = handle.update(cx, |settings, _, cx| settings.follow_saved_file(cx));
+                let _ = handle.update(cx, |settings, _, cx| settings.reload_changed_settings(cx));
             });
         }
     }
