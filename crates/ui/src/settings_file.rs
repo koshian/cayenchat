@@ -442,8 +442,13 @@ mod tests {
         let owner = cx.add_window(|window, cx| {
             crate::ChatWindow::with_settings(settings.clone(), None, window, cx)
         });
-        let (form, cx) = cx
-            .add_window_view(|window, cx| SettingsWindow::new(owner, settings.clone(), window, cx));
+        // As `open_settings_tab` does, from the read the values come from.
+        let file_seen = matches!(super::load(), Ok(Some(_)));
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            let mut form = SettingsWindow::new(owner, settings.clone(), window, cx);
+            form.file_seen = file_seen;
+            form
+        });
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         (form, cx)
@@ -1893,6 +1898,68 @@ mod tests {
             assert!(!form.save_before_leaving(cx));
         });
         assert_eq!(super::load().unwrap(), None);
+    }
+
+    /// The window the chat window opens takes "there is a file" from the
+    /// read that filled it.
+    #[gpui::test]
+    fn a_file_read_to_open_the_window_is_not_made_again(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let file = TestFile::with(&settings);
+        let (_, cx) = open(&settings, cx);
+        let chat = cx.update(|_, cx| {
+            cx.windows()
+                .iter()
+                .find_map(|window| window.downcast::<crate::ChatWindow>())
+                .unwrap()
+        });
+        let opened = chat
+            .update(cx, |chat, window, cx| {
+                chat.open_settings_for(None, window, cx);
+                chat.settings_window.unwrap()
+            })
+            .unwrap();
+        let _file = move_away(file);
+        opened
+            .update(cx, |form, _, cx| {
+                form.settings.values.show_toolbar = false;
+                assert!(!form.save_before_leaving(cx));
+            })
+            .unwrap();
+        assert_eq!(super::load().unwrap(), None);
+    }
+
+    /// A new server that cannot be registered leaves no password behind.
+    #[gpui::test]
+    fn a_missing_file_stops_a_new_server_before_its_password_is_stored(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let key = form.update(cx, |form, cx| {
+            form.add_server("irc.example.net", cx);
+            form.settings
+                .server_password
+                .update(cx, |field, cx| field.set_text("secret", cx));
+            form.settings.set_remember(Credential::Server, true);
+            form.new_server().unwrap().server_password_key()
+        });
+        let store = cx.update(|_, cx| secrets::store(cx));
+        let _file = move_away(file);
+        form.update(cx, |form, cx| {
+            form.save_servers(cx);
+            assert!(!form.store_busy());
+            let missing = form.i18n.text(Key::SettingsFileMissing);
+            assert_eq!(form.status_message(), Some(missing));
+            assert_eq!(form.settings.server_password.read(cx).text(), "secret");
+        });
+        cx.run_until_parked();
+        assert!(!store.contains(&key).unwrap());
+
+        super::save(&settings).unwrap();
+        form.update(cx, |form, cx| form.save_servers(cx));
+        wait_for_store(&form, cx);
+        assert!(store.contains(&key).unwrap());
+        assert_eq!(super::load().unwrap().unwrap().servers.len(), 2);
     }
 
     #[gpui::test]

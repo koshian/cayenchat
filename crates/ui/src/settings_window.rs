@@ -1887,7 +1887,7 @@ impl SettingsWindow {
             host_change_open: false,
             store_waits: 0,
             leave_prompt_open: false,
-            file_seen: !matches!(settings_file::load(), Ok(None)),
+            file_seen: false,
             field_error: None,
             chooser_failed: false,
             avatar_feedback: None,
@@ -1959,6 +1959,16 @@ impl SettingsWindow {
         subscriptions
     }
 
+    /// The settings file, or `None` while there has been none. A file that
+    /// cannot be read or is gone is an error: nothing may be saved for it.
+    fn load_file(&self) -> Result<Option<Settings>, String> {
+        let file = settings_file::load()?;
+        if file.is_none() && self.file_seen {
+            return Err(self.i18n.text(Key::SettingsFileMissing));
+        }
+        Ok(file)
+    }
+
     /// Takes over what others (another client, the chat window) saved since
     /// this window last read or wrote the file, so that saving the form
     /// changes only what was edited here. `saved` is then what the file holds;
@@ -1968,12 +1978,8 @@ impl SettingsWindow {
     /// An error means that the file cannot be read, or that it was there and
     /// is gone, and must not be written.
     fn follow_file(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let Some(mut file) = settings_file::load()? else {
-            return if self.file_seen {
-                Err(self.i18n.text(Key::SettingsFileMissing))
-            } else {
-                Ok(())
-            };
+        let Some(mut file) = self.load_file()? else {
+            return Ok(());
         };
         self.file_seen = true;
         // Notes the chat window corrected and has not written are newer.
@@ -2623,6 +2629,13 @@ impl SettingsWindow {
     pub(crate) fn save_servers(&mut self, cx: &mut Context<Self>) {
         // A second click waits for the first.
         if self.store_busy() {
+            return;
+        }
+        // Before any password is stored: one for a server that cannot be
+        // registered would be left behind (#1938).
+        if let Err(error) = self.load_file() {
+            self.feedback = Some(error);
+            cx.notify();
             return;
         }
         self.autosave = None;

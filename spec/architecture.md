@@ -3833,10 +3833,14 @@ read fails the save and is not replaced.
 
 **A file that goes missing (#1938).** Once the settings window has read or
 written the file (`SettingsWindow::file_seen`), a missing file fails the save:
-the form holds what was in it, and writing the form would bring that back. A
-change of the credential backend is refused the same way, since it too would
-write the form. The edits stay in the window, and once the file is back the next
-save merges it as above. A file that was never there is made by the first save.
+the form holds what was in it, and writing the form would bring that back. The
+read that fills the form when the window opens counts, so it is not read a second
+time to decide. A new server's Save checks before it stores the marked passwords,
+so that none is left for a server that was never registered. A change of the
+credential backend is refused the same way, since it too would write the form,
+and before anything is copied when the file is already gone. The edits stay in
+the window, and once the file is back the next save merges it as above. A file
+that was never there is made by the first save.
 
 **Leaving after a failed save.** Closing the window or quitting after a save
 failed for any reason goes on when there is nothing to lose. With unsaved edits

@@ -4427,7 +4427,11 @@ impl ChatWindow {
         {
             return;
         }
-        let mut settings = match settings_file::load() {
+        // Whether there is a file comes from this read, which fills the
+        // form: a later one would miss a file moved away in between (#1938).
+        let loaded = settings_file::load();
+        let file_seen = matches!(loaded, Ok(Some(_)));
+        let mut settings = match loaded {
             Ok(value) => value.unwrap_or_default(),
             Err(error) => {
                 // The startup notice is this error plus where a copy was kept.
@@ -4469,6 +4473,7 @@ impl ChatWindow {
                 cx.new(|cx| {
                     let mut view = SettingsWindow::new(owner, settings, window, cx);
                     view.tab = tab;
+                    view.file_seen = file_seen;
                     view
                 })
             },

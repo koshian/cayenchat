@@ -77,6 +77,12 @@ pub(crate) fn move_secrets(
         });
     }
     let saved = settings_file::load().map_err(MoveError::Settings)?;
+    // Known to be gone already: stop before anything is copied.
+    if saved.is_none()
+        && let Some(error) = &missing
+    {
+        return Err(MoveError::Settings(error.clone()));
+    }
     keys.extend(all_secret_keys(saved.as_ref().unwrap_or(form)));
     keys.sort();
     keys.dedup();
