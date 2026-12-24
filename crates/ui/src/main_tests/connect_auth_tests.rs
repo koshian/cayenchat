@@ -1955,6 +1955,54 @@ fn a_moved_server_is_not_sent_a_password_the_file_does_not_note(cx: &mut TestApp
     }
 }
 
+/// #1961: nothing noted for the old destination follows to the moved one, in
+/// particular not a key saved before the first scan or a note still pending.
+#[gpui::test]
+fn a_moved_server_is_not_sent_the_old_channel_key(cx: &mut TestAppContext) {
+    let (chat, store, cx) = open_chat(cx);
+    let mut opened = chat.read_with(cx, |chat, _| chat.saved.clone());
+    opened.servers[0].channels = "#demo".into();
+    opened.servers[0].keyed_channels = None;
+    opened.servers[0].early_keyed_channels = vec!["#demo".into()];
+    let id = opened.servers[0].id.clone();
+    store
+        .set(
+            &cayenchat_storage::SecretKey::channel_key(&id, "#demo"),
+            &Secret::new("old"),
+        )
+        .unwrap();
+    let mut theirs = opened.clone();
+    theirs.servers[0].port = other_silent_port();
+    theirs.servers[0].keyed_channels = Some(Vec::new());
+    theirs.servers[0].early_keyed_channels.clear();
+    let _file = crate::settings_file::TestFile::with(&theirs);
+    cx.update(|window, cx| {
+        chat.update(cx, |chat, cx| {
+            // A scan of the old destination found a key and is not written.
+            chat.saved = opened.clone();
+            chat.saved.servers[0].early_keyed_channels.clear();
+            chat.update_profile_note(&id, |profile| {
+                profile.finish_channel_key_scan(["#demo".to_owned()]);
+                true
+            });
+            chat.saved = opened.clone();
+            chat.reconnect(NET, window, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| chat.update(cx, |chat, cx| chat.reconnect(NET, window, cx)));
+    cx.run_until_parked();
+    chat.update(cx, |chat, _| {
+        let used = chat.sessions[&NET].active_config.as_ref().unwrap();
+        assert_eq!(used.port, other_silent_port());
+        assert!(used.channel_keys.is_empty());
+        let mut written = theirs.clone();
+        chat.overlay_pending_notes(&mut written);
+        assert!(written.servers[0].channels_to_read_keys_for().is_empty());
+        stop(chat);
+    });
+}
+
 /// A Reconnect the user asked for says why it did not start even right after
 /// the same notice was closed; an automatic retry does not repeat it.
 #[gpui::test]

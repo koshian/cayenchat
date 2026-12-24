@@ -1126,9 +1126,8 @@ pub(crate) fn follow_server_order(servers: &mut [ServerProfile], file: &[ServerP
 
 /// Takes over the notes of saved passwords the file holds for the servers
 /// both have. Only an explicit save or a connection changes them; the file
-/// is the newer one. The settings window lays the chat window's unwritten
-/// corrections over it first.
-pub(crate) fn follow_password_notes(servers: &mut [ServerProfile], file: &[ServerProfile]) {
+/// is the newer one, with the chat window's unwritten corrections laid over it.
+fn follow_password_notes(servers: &mut [ServerProfile], file: &[ServerProfile]) {
     for server in servers {
         if let Some(theirs) = file.iter().find(|p| p.id == server.id) {
             server.server_saved = theirs.server_saved;
