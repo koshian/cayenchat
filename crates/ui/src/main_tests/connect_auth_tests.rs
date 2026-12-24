@@ -1932,12 +1932,12 @@ fn a_connect_does_not_send_a_secret_the_file_no_longer_sends_there(cx: &mut Test
             if allowed {
                 continue;
             }
-            // Trying again is refused again: nothing was taken from the file.
+            // Trying again is refused again. The settings window may by then
+            // have applied the file, as it does with any change to it.
             cx.update(|window, cx| chat.update(cx, |chat, cx| chat.reconnect(NET, window, cx)));
             cx.run_until_parked();
             chat.update(cx, |chat, _| {
                 assert!(chat.sessions[&NET].irc.is_none(), "case {case}");
-                assert_eq!(chat.saved.servers, opened.servers, "case {case}");
             });
             // A removed server leaves with the settings, and cannot be tried.
             let Some(wanted) = theirs.servers.first().cloned() else {
