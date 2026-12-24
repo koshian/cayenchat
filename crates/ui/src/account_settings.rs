@@ -63,6 +63,9 @@ pub(crate) fn move_secrets(
     kind: CredentialBackendKind,
     form: &Settings,
     mut keys: Vec<SecretKey>,
+    // Why a missing file must not be made anew from `form`; `None` while
+    // there has been none.
+    missing: Option<String>,
 ) -> Result<Moved, MoveError> {
     // Moving to the store already in use changes nothing; copying onto
     // itself and deleting the originals would erase the secrets.
@@ -74,6 +77,12 @@ pub(crate) fn move_secrets(
         });
     }
     let saved = settings_file::load().map_err(MoveError::Settings)?;
+    // Known to be gone already: stop before anything is copied.
+    if saved.is_none()
+        && let Some(error) = &missing
+    {
+        return Err(MoveError::Settings(error.clone()));
+    }
     keys.extend(all_secret_keys(saved.as_ref().unwrap_or(form)));
     keys.sort();
     keys.dedup();
@@ -107,7 +116,11 @@ pub(crate) fn move_secrets(
     // backend: a setting another window saved during the copy is kept, and
     // from here on no whole-file save of an older snapshot can put the old
     // backend back (`settings_file::save` keeps the file's choice).
-    if let Err(error) = settings_file::set_credential_backend(kind, form) {
+    let fallback = match &missing {
+        Some(error) => Err(error.as_str()),
+        None => Ok(form),
+    };
+    if let Err(error) = settings_file::set_credential_backend(kind, fallback) {
         // The error can come after the file was replaced (a failed flush of
         // the directory). Delete the copies only when the file still names
         // the old store; if it names the new one, or cannot be read, the
@@ -243,6 +256,9 @@ impl SettingsWindow {
         let to = secrets::open(kind, cx);
         let form = self.settings.values.clone();
         let keys_of = all_secret_keys(&form);
+        let missing = self
+            .file_seen
+            .then(|| self.i18n.text(Key::SettingsFileMissing));
         // The whole move is one job of the store thread, so a password saved
         // or removed while it runs is queued before it (and copied) or after
         // it (and goes to the new store), never in between. Copy first,
@@ -263,7 +279,7 @@ impl SettingsWindow {
                 let to = to.clone();
                 secrets::run_switching(cx, move |from| {
                     let same = from.kind() == kind;
-                    let moved = move_secrets(from, &to, kind, &form, keys_of);
+                    let moved = move_secrets(from, &to, kind, &form, keys_of, missing);
                     let switched = (moved.is_ok() && !same).then_some(to);
                     (moved, switched)
                 })
@@ -307,6 +323,8 @@ impl SettingsWindow {
             }
         };
         self.settings.values.credential_backend = kind;
+        // The move wrote the file.
+        self.file_seen = true;
         // The store thread made `to` current when the job ended; without a
         // worker (tests) the global is the only owner.
         if !cx.has_global::<secrets::Worker>() {
@@ -989,6 +1007,7 @@ mod move_tests {
             CredentialBackendKind::LocalFile,
             &settings,
             vec![key.clone()],
+            None,
         );
         assert!(result.is_err());
         assert_eq!(
@@ -1019,6 +1038,7 @@ mod move_tests {
             CredentialBackendKind::System,
             &settings,
             vec![key.clone()],
+            None,
         )
         .ok()
         .expect("the switch succeeds");
@@ -1053,6 +1073,7 @@ mod move_tests {
             CredentialBackendKind::System,
             &settings,
             vec![key.clone()],
+            None,
         )
         .ok()
         .unwrap();
@@ -1078,6 +1099,7 @@ mod move_tests {
             CredentialBackendKind::LocalFile,
             &settings,
             vec![key.clone()],
+            None,
         );
         assert!(result.is_err());
         assert!(!to.contains(&key).unwrap());

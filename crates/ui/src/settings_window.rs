@@ -1565,9 +1565,14 @@ pub(crate) struct SettingsWindow {
     /// any is pending the window neither closes nor shows another server:
     /// what finishes them is bound to this window and the server shown (D087).
     store_waits: usize,
-    /// The question whether to discard a new server's draft on closing is
-    /// open; closing again meanwhile does not ask a second time.
+    /// A question whether to discard what is not saved (a new server's
+    /// draft, or edits a save failed for) is open; closing again meanwhile
+    /// does not ask a second time.
     pub(crate) leave_prompt_open: bool,
+    /// This window has read or written the settings file. If the file is
+    /// missing after that, it was moved away, and saving the form would bring
+    /// back what it held (#1938).
+    pub(crate) file_seen: bool,
     /// Why the shown server's typed text was not taken over (a bad port, no
     /// hostname). The text stays in its fields and the saved server is left
     /// as it was, until the text is valid.
@@ -1826,7 +1831,7 @@ impl SettingsWindow {
         let view = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             view.update(cx, |this, cx| {
-                this.draft_allows_leaving(window, cx) && this.save_before_leaving(cx)
+                this.draft_allows_leaving(window, cx) && this.save_or_discard(false, window, cx)
             })
             .unwrap_or(true)
         });
@@ -1882,6 +1887,7 @@ impl SettingsWindow {
             host_change_open: false,
             store_waits: 0,
             leave_prompt_open: false,
+            file_seen: false,
             field_error: None,
             chooser_failed: false,
             avatar_feedback: None,
@@ -1953,17 +1959,29 @@ impl SettingsWindow {
         subscriptions
     }
 
+    /// The settings file, or `None` while there has been none. A file that
+    /// cannot be read or is gone is an error: nothing may be saved for it.
+    fn load_file(&self) -> Result<Option<Settings>, String> {
+        let file = settings_file::load()?;
+        if file.is_none() && self.file_seen {
+            return Err(self.i18n.text(Key::SettingsFileMissing));
+        }
+        Ok(file)
+    }
+
     /// Takes over what others (another client, the chat window) saved since
     /// this window last read or wrote the file, so that saving the form
     /// changes only what was edited here. `saved` is then what the file holds;
     /// the caller hands the chat window the difference
     /// ([`Self::apply_to_chat_window`]). Text being typed stays.
     ///
-    /// An error means that the file cannot be read, and must not be replaced.
+    /// An error means that the file cannot be read, or that it was there and
+    /// is gone, and must not be written.
     fn follow_file(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let Some(mut file) = settings_file::load()? else {
+        let Some(mut file) = self.load_file()? else {
             return Ok(());
         };
+        self.file_seen = true;
         // Notes the chat window corrected and has not written are newer.
         let _ = self
             .owner
@@ -2113,6 +2131,7 @@ impl SettingsWindow {
             let _ = diagnostics::configure(&previous_logging);
             return Err(error);
         }
+        self.file_seen = true;
         let _ = self.owner.update(cx, |owner, _, _| owner.notes_written());
         // After the save: a failed save must not cost the secrets of profiles
         // the file still holds (#760). The deletion is done by the store
@@ -2438,8 +2457,8 @@ impl SettingsWindow {
     }
 
     /// Saves before the window closes or the app quits. Returns whether
-    /// that may go on: when saving fails, the form and the error stay so the
-    /// edits can be retried; nothing is discarded without a successful save.
+    /// everything is saved: when saving fails, the form and the error stay so
+    /// the edits can be retried ([`Self::save_or_discard`]).
     ///
     /// Every way out passes here (the title bar, Escape, a quit): a
     /// Save or a credential change that waits for the store thread ends in
@@ -2453,6 +2472,101 @@ impl SettingsWindow {
         self.autosave = None;
         let _ = self.commit_shown_server(cx);
         self.autosave_committed(cx)
+    }
+
+    /// Whether the window may be left: everything is saved, or a save failed
+    /// with nothing to lose. With unsaved edits it asks whether to discard
+    /// them or keep editing and returns `false`; discarding closes the window
+    /// and, when `quitting`, goes on with the quit.
+    pub(crate) fn save_or_discard(
+        &mut self,
+        quitting: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.save_before_leaving(cx) {
+            return true;
+        }
+        // The store thread's result, or the host change it waits on, still
+        // finishes the save.
+        if self.store_busy() {
+            return false;
+        }
+        if !self.has_unsaved_edits(cx) {
+            return true;
+        }
+        self.ask_discard(
+            Key::DiscardChangesTitle,
+            window,
+            cx,
+            move |_, window, cx| {
+                window.remove_window();
+                if quitting {
+                    cx.defer(crate::quit_app);
+                }
+            },
+        );
+        false
+    }
+
+    /// Whether closing now would lose something that was entered. A secret
+    /// typed but not saved counts: a failed save may be what kept it from
+    /// being stored.
+    fn has_unsaved_edits(&self, cx: &App) -> bool {
+        let form = &self.settings;
+        let typed = [
+            &form.server_password,
+            &form.sasl_password,
+            &self.upload_token,
+            &self.translation_key,
+        ]
+        .iter()
+        .any(|field| !field.read(cx).text().is_empty())
+            || form
+                .drafts
+                .values()
+                .any(|draft| !draft.server.is_empty() || !draft.sasl.is_empty());
+        let Ok(mut settings) = form.snapshot(cx) else {
+            return true;
+        };
+        self.keep_selection_elsewhere(&mut settings);
+        typed || settings != self.saved
+    }
+
+    /// Asks whether to discard what is not saved and close, or keep editing;
+    /// `discard` runs on the former unless the store thread got busy.
+    fn ask_discard(
+        &mut self,
+        title: Key,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        discard: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if std::mem::replace(&mut self.leave_prompt_open, true) {
+            return;
+        }
+        let answer = window.os_prompt(
+            PromptLevel::Warning,
+            &self.i18n.text(title),
+            Some(&self.i18n.text(Key::DiscardServerDetail)),
+            &[
+                PromptButton::ok(self.i18n.text(Key::DiscardServerConfirm)),
+                PromptButton::cancel(self.i18n.text(Key::DiscardServerKeep)),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let confirmed = answer.await == Ok(0);
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.leave_prompt_open = false;
+                // The store may have started a save while the question was
+                // open; then nothing is dropped.
+                if confirmed && !this.store_busy() {
+                    discard(this, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Whether the store thread still owes this window a result.
@@ -2515,6 +2629,13 @@ impl SettingsWindow {
     pub(crate) fn save_servers(&mut self, cx: &mut Context<Self>) {
         // A second click waits for the first.
         if self.store_busy() {
+            return;
+        }
+        // Before any password is stored: one for a server that cannot be
+        // registered would be left behind (#1938).
+        if let Err(error) = self.load_file() {
+            self.feedback = Some(error);
+            cx.notify();
             return;
         }
         self.autosave = None;
@@ -2829,7 +2950,8 @@ impl ChatWindow {
 impl SettingsWindow {
     /// Closes the window once everything is saved; returns whether it did.
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let saved = self.draft_allows_leaving(window, cx) && self.save_before_leaving(cx);
+        let saved =
+            self.draft_allows_leaving(window, cx) && self.save_or_discard(false, window, cx);
         if saved {
             window.remove_window();
         }
@@ -2924,32 +3046,12 @@ impl SettingsWindow {
             self.cancel_new_server(cx);
             return true;
         }
-        if !self.leave_prompt_open {
-            self.leave_prompt_open = true;
-            let answer = window.os_prompt(
-                PromptLevel::Warning,
-                &self.i18n.text(Key::DiscardServerTitle),
-                Some(&self.i18n.text(Key::DiscardServerDetail)),
-                &[
-                    PromptButton::ok(self.i18n.text(Key::DiscardServerConfirm)),
-                    PromptButton::cancel(self.i18n.text(Key::DiscardServerKeep)),
-                ],
-                cx,
-            );
-            cx.spawn_in(window, async move |this, cx| {
-                let discard = answer.await == Ok(0);
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.leave_prompt_open = false;
-                    // The store may have started a save while the prompt was
-                    // open; then the draft stays.
-                    if discard && this.new_server().is_some() && !this.store_busy() {
-                        this.cancel_new_server(cx);
-                        this.close_settings(window, cx);
-                    }
-                });
-            })
-            .detach();
-        }
+        self.ask_discard(Key::DiscardServerTitle, window, cx, |this, window, cx| {
+            if this.new_server().is_some() {
+                this.cancel_new_server(cx);
+                this.close_settings(window, cx);
+            }
+        });
         false
     }
 
