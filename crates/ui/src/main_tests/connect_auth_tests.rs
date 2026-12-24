@@ -205,37 +205,101 @@ fn the_users_reconnect_goes_to_an_edited_host(cx: &mut TestAppContext) {
     });
 }
 
-/// Nothing typed or shown is lost by going to the edited host, whether the
-/// connection starts, the password dialog is cancelled or the saved settings
-/// cannot be used.
+/// Going to the edited host keeps what was typed, whether the connection
+/// starts, fails, its password dialog is cancelled or the saved settings
+/// cannot be used. What the old server sent goes with it, so that nothing is
+/// asked of the new one by the old one's references.
 #[gpui::test]
-fn a_reconnect_to_an_edited_host_keeps_the_drafts_and_logs(cx: &mut TestAppContext) {
+fn a_reconnect_to_an_edited_host_keeps_drafts_and_leaves_the_old_history(cx: &mut TestAppContext) {
+    use cayenchat_irc_core::{ChannelEvent, ConnectionEvent, HistoryEvent, MessageEvent};
+
     let (chat, _store, cx) = open_chat(cx);
-    let channel = chat.update(cx, |chat, cx| {
+    let drafts = chat.update(cx, |chat, cx| {
+        let said = |text: &str| {
+            Event::Message(MessageEvent::PrivateMessage {
+                sender: "charlie".into(),
+                text: text.into(),
+                notice: false,
+                server_time: Some(std::time::UNIX_EPOCH),
+                msgid: Some("p1".into()),
+                account: None,
+                replayed: false,
+            })
+        };
+        chat.handle_events(
+            NET,
+            vec![
+                Event::Connection(ConnectionEvent::Registered {
+                    nickname: "me".into(),
+                }),
+                Event::History(HistoryEvent::HistoryAvailable(true)),
+                Event::Channel(ChannelEvent::Joined {
+                    channel: "#a".into(),
+                }),
+                Event::Message(MessageEvent::ChannelMessage {
+                    channel: "#a".into(),
+                    sender: "bob".into(),
+                    text: "before".into(),
+                    notice: false,
+                    server_time: Some(std::time::UNIX_EPOCH),
+                    msgid: Some("m1".into()),
+                    account: None,
+                    replayed: false,
+                }),
+                said("hello"),
+                Event::Connection(ConnectionEvent::Disconnected("gone".into())),
+            ],
+            Worker::Running,
+            cx,
+        );
+        assert_eq!(chat.state.read(cx).history_resume(NET).len(), 1);
         chat.ensure_inputs(cx);
-        let id = chat.state.read(cx).conversations()[0].id;
-        let selection = cayenchat_app::Selection::Channel(id);
-        chat.draft_for(selection, cx)
-            .update(cx, |input, cx| input.set_text("unsent", cx));
+        let drafts: Vec<_> = chat
+            .state
+            .read(cx)
+            .conversations()
+            .iter()
+            .map(|conversation| cayenchat_app::Selection::Channel(conversation.id))
+            .collect();
+        assert_eq!(drafts.len(), 2);
+        for &draft in &drafts {
+            chat.draft_for(draft, cx)
+                .update(cx, |input, cx| input.set_text("unsent", cx));
+        }
+        drafts
+    });
+    let selected = chat.update(cx, |chat, cx| {
+        let cayenchat_app::Selection::Channel(id) = drafts[0] else {
+            unreachable!()
+        };
         chat.state
             .as_mut(cx)
-            .append_server_message(NET, "before".into());
-        selection
+            .dispatch(cayenchat_app::Command::SelectChannel(id));
+        drafts[0]
     });
-    let kept = |chat: &mut ChatWindow, cx: &mut gpui::Context<ChatWindow>| {
-        assert_eq!(chat.draft_for(channel, cx).read(cx).text(), "unsent");
-        let messages = chat.state.read(cx).server_messages(NET);
-        assert!(messages.iter().any(|line| line.text == "before"));
+    let typed = |chat: &mut ChatWindow, cx: &mut gpui::Context<ChatWindow>| {
+        assert_eq!(chat.state.read(cx).selection(), selected, "still shown");
+        for &draft in &drafts {
+            assert_eq!(chat.draft_for(draft, cx).read(cx).text(), "unsent");
+        }
+    };
+    let old_history_gone = |chat: &mut ChatWindow, cx: &mut gpui::Context<ChatWindow>| {
+        let config = chat.reconnect_config(NET, cx).unwrap();
+        assert!(config.resume_history.is_empty());
+        assert_eq!(config.history_targets_since, None);
+        let conversations = chat.state.read(cx).conversations();
+        assert!(conversations.iter().all(|c| c.messages.is_empty()));
     };
 
-    // Saved, but not usable: nothing starts.
+    // Saved, but not usable: nothing starts, nothing is dropped.
     chat.update_in(cx, |chat, window, cx| {
         let profile = &mut chat.saved.servers[0];
         profile.host = "localhost".into();
         profile.part_message = "two\nlines".into();
         chat.reconnect(NET, window, cx);
         assert!(chat.sessions[&NET].irc.is_none());
-        kept(chat, cx);
+        assert_eq!(chat.state.read(cx).history_resume(NET).len(), 1);
+        typed(chat, cx);
         chat.saved.servers[0].part_message.clear();
         chat.reconnect(NET, window, cx);
     });
@@ -244,14 +308,27 @@ fn a_reconnect_to_an_edited_host_keeps_the_drafts_and_logs(cx: &mut TestAppConte
     chat.update_in(cx, |chat, window, cx| {
         assert_eq!(chat.credential_prompts.len(), 1);
         chat.cancel_credential_prompt(NET, window, cx);
-        kept(chat, cx);
+        typed(chat, cx);
+        old_history_gone(chat, cx);
         chat.saved.servers[0].sasl_enabled = false;
         chat.reconnect(NET, window, cx);
     });
     cx.run_until_parked();
-    chat.update(cx, |chat, cx| {
+    chat.update_in(cx, |chat, window, cx| {
         assert!(chat.sessions[&NET].irc.is_some());
-        kept(chat, cx);
+        typed(chat, cx);
+        old_history_gone(chat, cx);
+        // The connection fails, and is tried again.
+        chat.handle_events(
+            NET,
+            vec![Event::Connection(ConnectionEvent::Disconnected(
+                "refused".into(),
+            ))],
+            Worker::Closed,
+            cx,
+        );
+        chat.reconnect(NET, window, cx);
+        assert!(chat.state.read(cx).history_resume(NET).is_empty());
     });
 }
 

@@ -2022,10 +2022,14 @@ secrets while the profile still says the same; if the settings changed since
 (for example SASL moved to ECDSA), an automatic reconnect reads and sends
 nothing (#679). The user's Reconnect of a server with no connection builds
 the configuration again from the saved profile, without the channel keys and
-passwords of the old one, and then reconnects as usual, so logs, drafts and
-private conversations stay; a profile that does not make a valid
-configuration opens its settings with the error. The other settings (nickname, username, encoding, PART message
-...) are taken from the saved profile at every reconnect
+passwords of the old one, and then reconnects as usual; a profile that does
+not make a valid configuration opens its settings with the error. If the host,
+port or TLS changed, the network's logs are emptied first
+(`AppState::clear_network_logs`): their message IDs and times would otherwise
+be asked of another server (see Channel history). Channels, private
+conversations and drafts stay; nothing typed is sent by itself. The other
+settings (nickname, username, encoding, PART message ...) are taken from the
+saved profile at every reconnect
 (`ChatWindow::reconnect_config`), unless they do not make a valid
 configuration: then the last one is used. A credential dialog is also closed
 when another attempt starts or the connection registers (#722), so it never
@@ -3458,9 +3462,10 @@ earliest cut is what needs recovering, also when an attempt rejoined and
 asked but dropped before the answer); a session that joined the channel
 without history drops it, and so do PART/KICK, closing or replacing the
 conversation (connecting from settings, a removed or edited server).
-Automatic and menu reconnects reuse the same server profile
-(`active_config`), so a point never moves to another server; at most one
-exists per conversation.
+Automatic reconnects go where the last connection went, and the user's
+Reconnect to an edited host, port or TLS setting empties the network's logs,
+points and disconnect time first, so a point never moves to another server;
+at most one exists per conversation.
 
 The next connection receives the points in
 `ConnectionConfig::resume_history` (built per attempt by
