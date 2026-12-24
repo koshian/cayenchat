@@ -2687,19 +2687,22 @@ impl ChatWindow {
     /// Whether what the store held for `read_for` may be used: the settings
     /// file, which another program may have written, still sends it to the
     /// same place (#1961). If not, this window takes over the file's
-    /// destination, so that the user's next Connect, after being told, goes
-    /// there; opening the settings window alone would not bring it here.
+    /// destination and its notes of what is saved for it, so that the user's
+    /// next Connect, after being told, goes there and reads only what the
+    /// file notes; opening the settings window alone would not bring it here.
     pub(crate) fn confirm_stored_read(&mut self, read_for: &ServerProfile) -> bool {
-        let file = settings_file::load();
-        if cayenchat_runtime::connection::stored_read_confirmed(read_for, || file.clone()) {
+        if cayenchat_runtime::connection::stored_read_confirmed(read_for, settings_file::load) {
             return true;
         }
-        if let Ok(Some(file)) = file
+        if let Ok(Some(file)) = settings_file::load()
             && let Some(theirs) = file.profile(&read_for.id)
             && let Some(mine) = self.saved.profile_mut(&read_for.id)
         {
             let base = mine.clone();
             mine.follow_destination(&base, theirs);
+            // The old destination's notes would send the new one whatever
+            // the store still holds for this profile.
+            settings_window::follow_password_notes(std::slice::from_mut(mine), &file.servers);
         }
         false
     }

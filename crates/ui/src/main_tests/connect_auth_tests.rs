@@ -20,6 +20,13 @@ fn silent_port() -> u16 {
     LISTENER.local_addr().unwrap().port()
 }
 
+/// A second such port, for a server that moved.
+fn other_silent_port() -> u16 {
+    static LISTENER: std::sync::LazyLock<std::net::TcpListener> =
+        std::sync::LazyLock::new(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    LISTENER.local_addr().unwrap().port()
+}
+
 fn open_chat(
     cx: &mut TestAppContext,
 ) -> (
@@ -1823,7 +1830,7 @@ fn a_connect_does_not_send_a_secret_the_file_no_longer_sends_there(cx: &mut Test
             true
         },
         |file| {
-            file.servers[0].port += 1;
+            file.servers[0].port = other_silent_port();
             false
         },
         |file| {
@@ -1897,6 +1904,88 @@ fn a_connect_does_not_send_a_secret_the_file_no_longer_sends_there(cx: &mut Test
                 }
                 stop(chat);
             });
+        }
+    }
+}
+
+/// #1961: the store may still hold a password the file does not note for the
+/// moved server (another program moved it by hand). The Connect after the
+/// refusal asks for one and sends the held one nowhere.
+#[gpui::test]
+fn a_moved_server_is_not_sent_a_password_the_file_does_not_note(cx: &mut TestAppContext) {
+    let (chat, store, cx) = open_chat(cx);
+    let mut opened = chat.read_with(cx, |chat, _| chat.saved.clone());
+    opened.servers[0].set_server_password_saved(true);
+    opened.servers[0].set_sasl_password_saved(true);
+    for key in [
+        opened.servers[0].server_password_key(),
+        opened.servers[0].sasl_password_key(),
+    ] {
+        store.set(&key, &Secret::new("old")).unwrap();
+    }
+    for connected_before in [false, true] {
+        let mut theirs = opened.clone();
+        theirs.servers[0].port = other_silent_port();
+        theirs.servers[0].set_server_password_saved(false);
+        theirs.servers[0].set_sasl_password_saved(false);
+        let _file = crate::settings_file::TestFile::with(&theirs);
+        cx.update(|window, cx| {
+            chat.update(cx, |chat, cx| {
+                chat.saved = opened.clone();
+                chat.sessions.get_mut(&NET).unwrap().active_config =
+                    connected_before.then(|| config(true));
+                chat.reconnect(NET, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.reconnect(NET, window, cx)));
+        cx.run_until_parked();
+        chat.update(cx, |chat, _| {
+            let session = &chat.sessions[&NET];
+            assert!(session.irc.is_none(), "{connected_before}");
+            assert!(session.sent_secrets.0.is_none() && session.sent_secrets.1.is_none());
+            let prompt = &chat.credential_prompts[0];
+            assert!(prompt.sasl.is_some(), "{connected_before}");
+            assert_eq!(chat.saved.servers[0].port, other_silent_port());
+            assert!(!chat.saved.servers[0].server_password_saved());
+            assert!(!chat.saved.servers[0].sasl_password_saved());
+            chat.credential_prompts.clear();
+            stop(chat);
+        });
+    }
+}
+
+/// A Reconnect the user asked for says why it did not start even right after
+/// the same notice was closed; an automatic retry does not repeat it.
+#[gpui::test]
+fn a_refused_reconnect_by_hand_is_told_again(cx: &mut TestAppContext) {
+    let (chat, store, cx) = open_chat(cx);
+    chat.update(cx, |chat, _| {
+        chat.saved.servers[0].set_sasl_password_saved(true);
+        let key = chat.saved.servers[0].sasl_password_key();
+        store.set(&key, &Secret::new("old")).unwrap();
+    });
+    let _file = crate::settings_file::TestFile::gone();
+    let close = chat.read_with(cx, |chat, _| chat.i18n.text(Key::UploadFailedClose));
+    for (by_hand, notices) in [(true, 1), (true, 1), (false, 0)] {
+        cx.update(|window, cx| {
+            chat.update(cx, |chat, cx| {
+                if by_hand {
+                    chat.reconnect(NET, window, cx);
+                } else {
+                    chat.start_reconnect(NET, false, cx);
+                }
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            chat.read_with(cx, |chat, _| chat.notices.all().len()),
+            notices
+        );
+        if notices > 0 {
+            cx.simulate_prompt_answer(&close);
+            cx.run_until_parked();
+            assert_eq!(chat.read_with(cx, |chat, _| chat.notices.all().len()), 0);
         }
     }
 }
