@@ -534,14 +534,47 @@ impl AppState {
         for id in removed.iter().copied() {
             self.drop_conversation(id);
         }
-        let retained: Vec<_> = self
+        self.chat
+            .statuses
+            .insert(network, ConnectionStatus::Connecting);
+        self.clear_network_logs(network);
+        let mut first = None;
+        for (channel, id) in channels {
+            let id = self.ensure_channel_with_id(
+                network,
+                previous_names.get(&id).map_or(&channel, String::as_str),
+                id,
+            );
+            first = first.or(id);
+        }
+        for view in selected_here {
+            if let Some(state) = self.views.get_mut(&view) {
+                state.selected = first.map_or(Selection::Server(network), Selection::Channel);
+            }
+        }
+        self.repair_selection();
+        removed
+    }
+
+    /// Empties the logs of `network` and everything taken from them (history
+    /// references too, so that none reaches a later server). The
+    /// conversations stay; returns their IDs.
+    pub fn clear_network_logs(&mut self, network: NetworkId) -> Vec<ConversationId> {
+        let cleared: Vec<_> = self
             .chat
             .conversations
             .iter()
             .filter(|conversation| conversation.network == network)
             .map(|conversation| conversation.id)
             .collect();
-        for id in retained {
+        // Dropping the marks of a log moves its views off the conversation,
+        // which stays here.
+        let selected: Vec<_> = self
+            .views
+            .iter()
+            .map(|(view, state)| (*view, state.selected))
+            .collect();
+        for &id in &cleared {
             self.duplicates.remove(&id);
             self.pending_history.remove(&id);
             self.history_blocks.remove(&id);
@@ -562,31 +595,18 @@ impl AppState {
             self.publish_members(id);
             self.publish_empty_lines(id);
         }
+        for (view, selection) in selected {
+            if let Some(state) = self.views.get_mut(&view) {
+                state.selected = selection;
+            }
+        }
         self.server_messages.remove(&network);
         self.system_messages.retain(|(owner, _)| *owner != network);
         self.active_servers.remove(&network);
         // The logs that could show old avatars are gone.
         self.avatars.remove_network(network);
-        self.chat
-            .statuses
-            .insert(network, ConnectionStatus::Connecting);
         self.publish_network(network);
-        let mut first = None;
-        for (channel, id) in channels {
-            let id = self.ensure_channel_with_id(
-                network,
-                previous_names.get(&id).map_or(&channel, String::as_str),
-                id,
-            );
-            first = first.or(id);
-        }
-        for view in selected_here {
-            if let Some(state) = self.views.get_mut(&view) {
-                state.selected = first.map_or(Selection::Server(network), Selection::Channel);
-            }
-        }
-        self.repair_selection();
-        removed
+        cleared
     }
 
     fn remove_conversations(&mut self, network: NetworkId) -> Vec<ConversationId> {
