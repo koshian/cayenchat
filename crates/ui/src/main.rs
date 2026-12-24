@@ -139,7 +139,7 @@ use cayenchat_panes::log::{
 use cayenchat_panes::screen::{ChatScreen, Layout};
 use cayenchat_runtime::connection::{
     channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options, nick_collision,
-    saved_connection_secrets,
+    same_server, saved_connection_secrets,
 };
 use cayenchat_runtime::host::startup_profiles;
 use cayenchat_runtime::mentions::notification_rules;
@@ -2545,7 +2545,8 @@ impl ChatWindow {
     }
 
     /// Connects `network` again, or from its saved settings when it has not
-    /// been connected in this run or they now lead to another destination.
+    /// been connected in this run. Settings saved since that lead elsewhere
+    /// are used too; the logs and drafts stay as in any reconnect.
     fn reconnect(&mut self, network: NetworkId, window: &mut Window, cx: &mut Context<Self>) {
         self.server_menu = None;
         let Some(session) = self.sessions.get_mut(&network) else {
@@ -2556,10 +2557,21 @@ impl ChatWindow {
             && let Some(profile) = self.saved.profile(&session.profile_id)
             && !connect_auth::matches_profile(profile, last)
         {
-            // What the last connection used (its channel keys too) belongs
-            // to the old destination; a read or retry for it is stale.
-            session.lifecycle.reconnect_requested();
-            session.active_config = None;
+            match connect_auth::config_as_saved(profile, last, self.saved.language) {
+                Ok(config) => {
+                    // The old server's password says nothing about another.
+                    if !same_server(last, &config) {
+                        session.server_password_used = false;
+                    }
+                    session.active_config = Some(config);
+                }
+                Err(error) => {
+                    let profile_id = session.profile_id.clone();
+                    self.raise_error(Some(network), error, notices::Origin::User, cx);
+                    self.open_settings_for(Some(profile_id), window, cx);
+                    return;
+                }
+            }
         }
         if session.active_config.is_none() {
             // A start whose passwords are being read is not started again.
@@ -2825,8 +2837,8 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// The configuration for connecting `network` again where its last
-    /// connection went, with the other settings as they are saved now. The
+    /// The configuration for an automatic or started reconnect: where the
+    /// last connection went, with the other settings as they are saved now. The
     /// last configuration stays when the saved profile connects elsewhere
     /// (`ReconnectRead` refuses that) or does not make a valid one: saving
     /// does not validate, and a bad value must not stop the reconnects.
@@ -2837,16 +2849,9 @@ impl ChatWindow {
         let last = session.active_config.as_mut()?;
         if let Some(profile) = self.saved.profile(&session.profile_id)
             && connect_auth::matches_profile(profile, last)
-            && let Ok(mut now) = connect_auth::rebuild_config(profile, last, self.saved.language)
+            && let Ok(now) = connect_auth::config_as_saved(profile, last, self.saved.language)
         {
-            now.channel_keys.clone_from(&last.channel_keys);
-            if cayenchat_runtime::connection::while_missing_sasl(&mut now, |config| {
-                config.validate()
-            })
-            .is_ok()
-            {
-                *last = now;
-            }
+            *last = now;
         }
         let mut config = last.clone();
         cayenchat_runtime::host::resume_history(

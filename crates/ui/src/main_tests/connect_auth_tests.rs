@@ -205,6 +205,56 @@ fn the_users_reconnect_goes_to_an_edited_host(cx: &mut TestAppContext) {
     });
 }
 
+/// Nothing typed or shown is lost by going to the edited host, whether the
+/// connection starts, the password dialog is cancelled or the saved settings
+/// cannot be used.
+#[gpui::test]
+fn a_reconnect_to_an_edited_host_keeps_the_drafts_and_logs(cx: &mut TestAppContext) {
+    let (chat, _store, cx) = open_chat(cx);
+    let channel = chat.update(cx, |chat, cx| {
+        chat.ensure_inputs(cx);
+        let id = chat.state.read(cx).conversations()[0].id;
+        let selection = cayenchat_app::Selection::Channel(id);
+        chat.draft_for(selection, cx)
+            .update(cx, |input, cx| input.set_text("unsent", cx));
+        chat.state
+            .as_mut(cx)
+            .append_server_message(NET, "before".into());
+        selection
+    });
+    let kept = |chat: &mut ChatWindow, cx: &mut gpui::Context<ChatWindow>| {
+        assert_eq!(chat.draft_for(channel, cx).read(cx).text(), "unsent");
+        let messages = chat.state.read(cx).server_messages(NET);
+        assert!(messages.iter().any(|line| line.text == "before"));
+    };
+
+    // Saved, but not usable: nothing starts.
+    chat.update_in(cx, |chat, window, cx| {
+        let profile = &mut chat.saved.servers[0];
+        profile.host = "localhost".into();
+        profile.part_message = "two\nlines".into();
+        chat.reconnect(NET, window, cx);
+        assert!(chat.sessions[&NET].irc.is_none());
+        kept(chat, cx);
+        chat.saved.servers[0].part_message.clear();
+        chat.reconnect(NET, window, cx);
+    });
+    cx.run_until_parked();
+    // The new host's password is not saved: asked for, and cancelled.
+    chat.update_in(cx, |chat, window, cx| {
+        assert_eq!(chat.credential_prompts.len(), 1);
+        chat.cancel_credential_prompt(NET, window, cx);
+        kept(chat, cx);
+        chat.saved.servers[0].sasl_enabled = false;
+        chat.reconnect(NET, window, cx);
+    });
+    cx.run_until_parked();
+    chat.update(cx, |chat, cx| {
+        assert!(chat.sessions[&NET].irc.is_some());
+        kept(chat, cx);
+    });
+}
+
 #[gpui::test]
 fn a_reconnect_uses_the_settings_saved_since(cx: &mut TestAppContext) {
     let (chat, _store, cx) = open_chat(cx);

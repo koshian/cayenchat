@@ -65,6 +65,22 @@ pub(crate) fn rebuild_config(
     .map_err(|error| crate::configuration_error(error, language))
 }
 
+/// The configuration for connecting again as `profile` says now, after
+/// `last`. The channel keys of `last` stay only for the same destination.
+/// `Err`: the profile does not make a valid one (saving does not validate).
+pub(crate) fn config_as_saved(
+    profile: &ServerProfile,
+    last: &ConnectionConfig,
+    language: cayenchat_storage::Language,
+) -> Result<ConnectionConfig, String> {
+    let mut config = rebuild_config(profile, last, language)?;
+    if matches_profile(profile, last) {
+        config.channel_keys.clone_from(&last.channel_keys);
+    }
+    while_missing_sasl(&mut config, |config| config.validate())?;
+    Ok(config)
+}
+
 pub(crate) use cayenchat_runtime::session::Refusal;
 
 /// How the connection continues once the dialog is answered.

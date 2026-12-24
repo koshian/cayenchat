@@ -2020,8 +2020,11 @@ history). A reconnect keeps the server, port, TLS and SASL account and
 mechanism of the last connection, so it only reads the profile's stored
 secrets while the profile still says the same; if the settings changed since
 (for example SASL moved to ECDSA), an automatic reconnect reads and sends
-nothing (#679), and the user's Reconnect starts a fresh connection from the
-saved settings. The other settings (nickname, username, encoding, PART message
+nothing (#679). The user's Reconnect of a server with no connection builds
+the configuration again from the saved profile, without the channel keys and
+passwords of the old one, and then reconnects as usual, so logs, drafts and
+private conversations stay; a profile that does not make a valid
+configuration opens its settings with the error. The other settings (nickname, username, encoding, PART message
 ...) are taken from the saved profile at every reconnect
 (`ChatWindow::reconnect_config`), unless they do not make a valid
 configuration: then the last one is used. A credential dialog is also closed
