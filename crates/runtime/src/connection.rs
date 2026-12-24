@@ -494,6 +494,9 @@ pub struct ReconnectCredentials {
     pub server_found: Option<bool>,
     pub sasl_found: Option<bool>,
     pub errors: Vec<CredentialError>,
+    /// The profile the store was read for, which may differ from the one
+    /// given to `finish`: ask `stored_read_confirmed` about this one.
+    pub read_for: Option<ServerProfile>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -615,6 +618,7 @@ impl ReconnectRead {
             server_found,
             sasl_found,
             errors,
+            read_for: self.profile,
         })
     }
 }

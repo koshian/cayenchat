@@ -2075,6 +2075,51 @@ fn a_moved_server_is_not_sent_the_old_channel_key(cx: &mut TestAppContext) {
     });
 }
 
+/// #1961: the file is asked about the profile the store was read for, not the
+/// one in use when the read ends: the last channel with a saved key can leave
+/// the list meanwhile, and the read may hold the moved server's key.
+#[gpui::test]
+fn a_reconnect_whose_channels_changed_during_the_read_does_not_join_with_a_moved_key(
+    cx: &mut TestAppContext,
+) {
+    let (chat, store, cx) = open_chat(cx);
+    let mut opened = chat.read_with(cx, |chat, _| chat.saved.clone());
+    opened.servers[0].channels = "#demo".into();
+    opened.servers[0].keyed_channels = Some(vec!["#demo".into()]);
+    opened.servers[0].sasl_enabled = false;
+    let id = opened.servers[0].id.clone();
+    store
+        .set(
+            &cayenchat_storage::SecretKey::channel_key(&id, "#demo"),
+            &Secret::new("theirs"),
+        )
+        .unwrap();
+    let mut theirs = opened.clone();
+    theirs.servers[0].port = other_silent_port();
+    let _file = crate::settings_file::TestFile::with(&theirs);
+    let mut dropped = opened.clone();
+    dropped.servers[0].channels = String::new();
+    cx.update(|window, cx| {
+        chat.update(cx, |chat, cx| {
+            chat.saved = opened;
+            chat.sessions.get_mut(&NET).unwrap().active_config = Some(config(false));
+            chat.reconnect(NET, window, cx);
+            // Applied while the store is being read.
+            chat.follow_written_settings(dropped, window, cx);
+        })
+    });
+    cx.run_until_parked();
+    chat.update(cx, |chat, cx| {
+        let started = chat.sessions[&NET].irc.is_some();
+        stop(chat);
+        assert!(!started);
+        let error = chat.i18n.text(Key::StoredSecretsUnconfirmed);
+        let lines = chat.state.read(cx).server_messages(NET);
+        assert!(lines.iter().any(|line| line.text == error));
+        assert_eq!(chat.notices.all().len(), 1);
+    });
+}
+
 /// A Reconnect the user asked for says why it did not start even right after
 /// the same notice was closed; an automatic retry does not repeat it.
 #[gpui::test]

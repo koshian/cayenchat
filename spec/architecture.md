@@ -237,7 +237,9 @@ The store names secrets by profile ID alone, and a host's copy of the settings
 can be older than the file, so what a connection read may belong to a
 destination another program has just saved. After the read, the desktop's
 startup, Connect and Reconnect (by hand or automatic) and the daemon's startup
-therefore ask the settings file, through `connection::stored_read_confirmed`:
+therefore ask the settings file, through `connection::stored_read_confirmed`,
+about the profile the store was read for (not one changed since, whose channels
+may no longer name a key that was read):
 the profile must still be there with the same destination and authentication
 (`ServerProfile::same_destination`), or the server is not connected. A missing
 or unreadable file confirms nothing. Profiles with nothing marked as saved are

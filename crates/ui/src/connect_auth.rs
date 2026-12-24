@@ -298,7 +298,11 @@ impl ChatWindow {
         };
         // Asked of the file: another program may have moved the server, and
         // what was read would then be the new server's (#1961).
-        if profile.is_some_and(|profile| !stored_read_confirmed(profile, settings_file::load)) {
+        if ready
+            .read_for
+            .as_ref()
+            .is_some_and(|read_for| !stored_read_confirmed(read_for, settings_file::load))
+        {
             let text = self.i18n.text(Key::StoredSecretsUnconfirmed);
             return self.report_reconnect_not_started(network, text, announce, cx);
         }
