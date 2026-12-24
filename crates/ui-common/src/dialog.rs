@@ -54,8 +54,10 @@ pub fn dialog_box(theme: &UiTheme) -> Div {
     dialog_frame(theme).p_3()
 }
 
-/// The box of the nickname and channel key prompts, centered near the top of
-/// the window. `origin` is the offset of the element it is positioned in.
+/// The box of the nickname, channel key and password prompts, centered near the
+/// top of the window. The mouse does not reach what it covers: a click on a
+/// field must not move the focus to the log or the message input behind it
+/// (#1944). `origin` is the offset of the element it is positioned in.
 pub fn prompt_list(
     id: &'static str,
     origin: Point<Pixels>,
@@ -66,6 +68,7 @@ pub fn prompt_list(
     let width = px(360.);
     dialog_frame(theme)
         .id(id)
+        .occlude()
         .absolute()
         .left(((viewport.width - width) / 2.).max(px(0.)) - origin.x)
         .top(px(60.).min(viewport.height / 4.) - origin.y)

@@ -1578,3 +1578,44 @@ fn a_reconnect_whose_credential_read_fails_tells_only_its_own_current_attempt(
     });
     assert_eq!(lines(&chat, other, cx), other_before);
 }
+
+/// The dialog is drawn over the log: a click on one of its fields must not
+/// reach the line behind, which would take the focus and leave the password
+/// to be typed unmasked elsewhere (#1944).
+#[gpui::test]
+fn clicking_a_password_field_does_not_reach_the_log_behind(cx: &mut TestAppContext) {
+    let (chat, _store, cx) = open_chat(cx);
+    let source = cayenchat_app::Selection::Server(NET);
+    chat.update(cx, |chat, cx| {
+        chat.state.update(cx, |state, _| {
+            for _ in 0..100 {
+                state.append_server_message(NET, "a long line ".repeat(30));
+            }
+            state.dispatch(cayenchat_app::Command::SelectServer(NET));
+        });
+        chat.handle_events(
+            NET,
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Refused(ConnectionRefusal::ServerPassword),
+            )],
+            Worker::Running,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    // The SASL field is just above its save box.
+    let save = cx
+        .debug_bounds("credential-prompt-save-0-1")
+        .expect("SASL save row is drawn");
+    let field = gpui::point(save.center().x, save.top() - gpui::px(12.));
+    cx.simulate_click(field, gpui::Modifiers::none());
+    cx.simulate_keystrokes("d u m m y");
+
+    chat.update(cx, |chat, cx| {
+        let sasl = chat.credential_prompts[0].sasl.as_ref().unwrap();
+        assert_eq!(sasl.input.read(cx).text(), "dummy");
+        assert_eq!(chat.draft_for(source, cx).read(cx).text(), "");
+        stop(chat);
+    });
+}
