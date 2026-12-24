@@ -1932,12 +1932,12 @@ fn a_connect_does_not_send_a_secret_the_file_no_longer_sends_there(cx: &mut Test
             if allowed {
                 continue;
             }
-            // Trying again is refused again: nothing was taken from the file.
+            // Trying again is refused again. The settings window may by then
+            // have applied the file, as it does with any change to it.
             cx.update(|window, cx| chat.update(cx, |chat, cx| chat.reconnect(NET, window, cx)));
             cx.run_until_parked();
             chat.update(cx, |chat, _| {
                 assert!(chat.sessions[&NET].irc.is_none(), "case {case}");
-                assert_eq!(chat.saved.servers, opened.servers, "case {case}");
             });
             // A removed server leaves with the settings, and cannot be tried.
             let Some(wanted) = theirs.servers.first().cloned() else {
@@ -1945,7 +1945,7 @@ fn a_connect_does_not_send_a_secret_the_file_no_longer_sends_there(cx: &mut Test
             };
             cx.update(|window, cx| {
                 chat.update(cx, |chat, cx| {
-                    chat.follow_written_settings(theirs.clone(), window, cx);
+                    chat.apply_settings_change(theirs.clone(), window, cx);
                     chat.reconnect(NET, window, cx);
                 })
             });
@@ -1987,7 +1987,7 @@ fn a_moved_server_is_not_sent_a_password_the_file_does_not_note(cx: &mut TestApp
         let _file = crate::settings_file::TestFile::with(&theirs);
         cx.update(|window, cx| {
             chat.update(cx, |chat, cx| {
-                chat.follow_written_settings(opened.clone(), window, cx);
+                chat.apply_settings_change(opened.clone(), window, cx);
                 chat.sessions.get_mut(&NET).unwrap().active_config =
                     connected_before.then(|| config(true));
                 chat.reconnect(NET, window, cx);
@@ -2001,7 +2001,7 @@ fn a_moved_server_is_not_sent_a_password_the_file_does_not_note(cx: &mut TestApp
         });
         cx.update(|window, cx| {
             chat.update(cx, |chat, cx| {
-                chat.follow_written_settings(theirs.clone(), window, cx);
+                chat.apply_settings_change(theirs.clone(), window, cx);
                 chat.reconnect(NET, window, cx);
             })
         });
@@ -2059,7 +2059,7 @@ fn a_moved_server_is_not_sent_the_old_channel_key(cx: &mut TestAppContext) {
     chat.update(cx, |chat, _| assert!(chat.sessions[&NET].irc.is_none()));
     cx.update(|window, cx| {
         chat.update(cx, |chat, cx| {
-            chat.follow_written_settings(theirs.clone(), window, cx);
+            chat.apply_settings_change(theirs.clone(), window, cx);
             chat.reconnect(NET, window, cx);
         })
     });
@@ -2105,7 +2105,7 @@ fn a_reconnect_whose_channels_changed_during_the_read_does_not_join_with_a_moved
             chat.sessions.get_mut(&NET).unwrap().active_config = Some(config(false));
             chat.reconnect(NET, window, cx);
             // Applied while the store is being read.
-            chat.follow_written_settings(dropped, window, cx);
+            chat.apply_settings_change(dropped, window, cx);
         })
     });
     cx.run_until_parked();

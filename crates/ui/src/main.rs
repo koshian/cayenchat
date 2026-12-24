@@ -4427,7 +4427,11 @@ impl ChatWindow {
         {
             return;
         }
-        let mut settings = match settings_file::load() {
+        // Whether there is a file comes from this read, which fills the
+        // form: a later one would miss a file moved away in between (#1938).
+        let loaded = settings_file::load();
+        let file_seen = matches!(loaded, Ok(Some(_)));
+        let mut settings = match loaded {
             Ok(value) => value.unwrap_or_default(),
             Err(error) => {
                 // The startup notice is this error plus where a copy was kept.
@@ -4469,6 +4473,7 @@ impl ChatWindow {
                 cx.new(|cx| {
                     let mut view = SettingsWindow::new(owner, settings, window, cx);
                     view.tab = tab;
+                    view.file_seen = file_seen;
                     view
                 })
             },
@@ -6880,9 +6885,10 @@ fn request_quit_anywhere(cx: &mut App) {
 }
 
 /// Writes confirmed settings edits before an ordinary quit. Returns whether
-/// the quit must not go on: the save failed, or the settings window could not
-/// be asked (never treated as saved). On failure the settings window is
-/// brought to the front with the form and the error intact.
+/// the quit must not go on: a save failed with edits to lose, or the settings
+/// window could not be asked (never treated as saved). On failure the
+/// settings window is brought to the front with the form and the error
+/// intact, and asks whether to discard them or keep editing.
 fn settings_block_quit(cx: &mut App) -> bool {
     let Some(settings) = cx
         .windows()
@@ -6893,7 +6899,7 @@ fn settings_block_quit(cx: &mut App) -> bool {
     };
     settings
         .update(cx, |settings, window, cx| {
-            let saved = settings.save_before_leaving(cx);
+            let saved = settings.save_or_discard(true, window, cx);
             if !saved {
                 window.activate_window();
             }

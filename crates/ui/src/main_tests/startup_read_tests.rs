@@ -300,9 +300,12 @@ fn a_slow_store_does_not_stop_the_window(cx: &mut TestAppContext) {
         set_theme(cx);
         GatedBackend::install(cx).0
     });
-    let _file = crate::settings_file::TestFile::with(&settings(false));
-    let (chat, cx) = cx
-        .add_window_view(|window, cx| ChatWindow::with_settings(settings(false), None, window, cx));
+    // One value for both: the settings window opened below applies what the
+    // file holds, and another server id would replace the session.
+    let opened = settings(false);
+    let _file = crate::settings_file::TestFile::with(&opened);
+    let (chat, cx) =
+        cx.add_window_view(|window, cx| ChatWindow::with_settings(opened, None, window, cx));
     cx.executor().allow_parking();
 
     // Connect reads two passwords and a channel key, and the store waits
