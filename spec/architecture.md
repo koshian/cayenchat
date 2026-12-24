@@ -231,17 +231,19 @@ dialogs, wording, timers and presentation effects, and uses these runtime
 operations rather than implementing a second connection/configuration/logging
 path.
 
-#### Confirming a stored read (#1961)
+#### Confirming a stored read (#1959, #1961)
 
-The store names secrets by profile ID alone, and the desktop's copy of the
-settings can be older than the file, so what a connection read may belong to a
-destination another client has just saved. After the read, the desktop's
-Connect and Reconnect (by hand or automatic) therefore ask the settings file,
-through `connection::stored_read_confirmed`: the profile must still be there
-with the same destination and authentication
-(`ServerProfile::same_destination`), or nothing is connected and the user is
-told to check the server's settings. A missing or unreadable file confirms
-nothing. Profiles with nothing marked as saved are not checked.
+The store names secrets by profile ID alone, and a host's copy of the settings
+can be older than the file, so what a connection read may belong to a
+destination another program has just saved. After the read, the desktop's
+startup, Connect and Reconnect (by hand or automatic) and the daemon's startup
+therefore ask the settings file, through `connection::stored_read_confirmed`:
+the profile must still be there with the same destination and authentication
+(`ServerProfile::same_destination`), or the server is not connected. A missing
+or unreadable file confirms nothing. Profiles with nothing marked as saved are
+not checked, and neither is the embedded client, whose settings need not be a
+file. The desktop then takes over the file's destination, so that the user,
+told to check the server's settings, can connect to it.
 
 This is one comparison, not a transaction: a destination changed and changed
 back during the read, or changed after the check, is not seen. Binding stored
@@ -290,8 +292,9 @@ profile ID alone and shares no transaction with the settings file, so a
 later read could send what another program saved for a new destination
 to the old one. Other profiles therefore never use saved credentials.
 Changes to either need a new client. A change while `open` is reading can
-still be mismatched, as in the daemon's startup; closing that needs
-credentials bound to their destination.
+still be mismatched: the settings are the host's, not a file to ask again
+(see "Confirming a startup read"). Closing that needs credentials bound to
+their destination.
 
 After `open`, `connect` and each batch, check `password_request(network)`
 for each network. Pass the original request to `answer_passwords`, supplying
