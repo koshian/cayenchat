@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 # A running run is never cancelled, so it never replaces the beta half way;
-# a waiting run is replaced by a newer one. Each run picks the master HEAD
-# when it starts.
+# a waiting run is replaced by a newer one. Each run picks its commit when it
+# starts. beta-retry.yml runs it again when GitHub had no runner for a job.
 concurrency:
   group: beta-release
   cancel-in-progress: false
@@ -32,7 +32,15 @@ jobs:
       publish: ${{ steps.choose.outputs.publish }}
 
     steps:
-      # Only the latest master HEAD is ever published, never another ref. The
+      # The scripts and history of master, whatever commit started the run.
+      - name: Check out master
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Only a commit of master is ever published, never another ref. The
       # beta tag moves last in `publish`, so it names the last complete beta.
       - name: Choose commit to publish
         id: choose
@@ -44,27 +52,12 @@ jobs:
             echo "::error::Run this workflow on master, not ${REF}."
             exit 1
           fi
-          sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/master" --jq .object.sha)
+          gh run list --workflow ci.yml --branch master --event push --limit 300 \
+            --json headSha,status,conclusion > "$RUNNER_TEMP/runs.json"
+          sha=$(scripts/release/choose-beta.sh refs/tags/beta "$(git rev-parse HEAD)" < "$RUNNER_TEMP/runs.json")
+          echo "Commit to publish: ${sha:-none}"
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
-          echo "publish=false" >> "$GITHUB_OUTPUT"
-
-          beta=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/beta" --jq .object.sha 2>/dev/null || true)
-          if [ "$beta" = "$sha" ]; then
-            echo "::notice::beta already points at ${sha}; nothing to publish."
-            exit 0
-          fi
-
-          # CI of this very commit must have passed; an unrelated success
-          # of another commit does not count.
-          runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
-            --branch master --event push --commit "$sha" \
-            --json status,conclusion)
-          echo "CI runs for ${sha}: ${runs}"
-          if [ "$(jq 'any(.conclusion == "success")' <<<"$runs")" != true ]; then
-            echo "::warning::CI has not succeeded for ${sha} (missing, running, failed or cancelled); not publishing."
-            exit 0
-          fi
-          echo "publish=true" >> "$GITHUB_OUTPUT"
+          echo "publish=$([ -n "$sha" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
   package:
     name: Package

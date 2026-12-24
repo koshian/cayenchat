@@ -178,31 +178,6 @@ impl Language {
     }
 }
 
-#[cfg(test)]
-mod locale_tests {
-    use super::Language;
-
-    #[test]
-    fn locale_tags_name_a_language() {
-        assert_eq!(
-            Language::from_locale("ja_JP.UTF-8"),
-            Some(Language::Japanese)
-        );
-        assert_eq!(Language::from_locale("en-US"), Some(Language::English));
-        assert_eq!(
-            Language::from_locale("zh-TW"),
-            Some(Language::ChineseTraditional)
-        );
-        assert_eq!(
-            Language::from_locale("zh-Hans-CN"),
-            Some(Language::ChineseSimplified)
-        );
-        assert_eq!(Language::from_locale("ko-KR"), Some(Language::Korean));
-        assert_eq!(Language::from_locale("xx-YY"), None);
-        assert_eq!(Language::from_locale(""), None);
-    }
-}
-
 /// One translation request. A `source` of `None` lets the model detect the
 /// language. A `target` of `None` is the template's Japanese/English
 /// switching (Japanese into English and the reverse); that is meant for
@@ -346,4 +321,29 @@ fn engine_loader(
 #[cfg(not(feature = "llama"))]
 fn engine_loader(_: &std::path::Path, _: Device) -> Result<Box<dyn worker::Backend>, Error> {
     Err(Error::Unavailable)
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::Language;
+
+    #[test]
+    fn locale_tags_name_a_language() {
+        assert_eq!(
+            Language::from_locale("ja_JP.UTF-8"),
+            Some(Language::Japanese)
+        );
+        assert_eq!(Language::from_locale("en-US"), Some(Language::English));
+        assert_eq!(
+            Language::from_locale("zh-TW"),
+            Some(Language::ChineseTraditional)
+        );
+        assert_eq!(
+            Language::from_locale("zh-Hans-CN"),
+            Some(Language::ChineseSimplified)
+        );
+        assert_eq!(Language::from_locale("ko-KR"), Some(Language::Korean));
+        assert_eq!(Language::from_locale("xx-YY"), None);
+        assert_eq!(Language::from_locale(""), None);
+    }
 }

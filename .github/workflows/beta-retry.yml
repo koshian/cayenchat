@@ -1,0 +1,37 @@
+name: Beta Retry
+
+# GitHub sometimes has no macOS runner for a job and cancels it after about 15
+# minutes. This runs the missing jobs of such a Beta Release again; the
+# packages already built are kept. A build that ran and failed is not retried.
+
+on:
+  workflow_run:
+    workflows: [Beta Release]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    name: Retry jobs that got no runner
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+
+    steps:
+      # The script of master, not of the commit the failed run published.
+      - name: Check out master
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          persist-credentials: false
+
+      - name: Run the jobs again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: scripts/release/retry-beta.sh "$RUN" "$ATTEMPT"
