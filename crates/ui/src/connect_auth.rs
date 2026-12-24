@@ -20,8 +20,8 @@ use cayenchat_app::ConnectionStatus;
 use cayenchat_irc_core::ConnectionConfig;
 use cayenchat_model::NetworkId;
 use cayenchat_runtime::connection::{
-    PasswordSave, ReadError, ReconnectRead, ReconnectSecrets, note_found, use_saved_channel_keys,
-    uses_sasl_key, while_missing_sasl,
+    PasswordSave, ReadError, ReconnectRead, ReconnectSecrets, note_found, stored_read_confirmed,
+    use_saved_channel_keys, uses_sasl_key, while_missing_sasl,
 };
 use cayenchat_storage::{Secret, ServerProfile};
 use gpui::{prelude::*, *};
@@ -298,10 +298,7 @@ impl ChatWindow {
         };
         // Asked of the file: another program may have moved the server, and
         // what was read would then be the new server's (#1961).
-        let profile = profile.cloned();
-        if let Some(profile) = &profile
-            && !self.confirm_stored_read(profile)
-        {
+        if profile.is_some_and(|profile| !stored_read_confirmed(profile, settings_file::load)) {
             let text = self.i18n.text(Key::StoredSecretsUnconfirmed);
             return self.report_reconnect_not_started(network, text, announce, cx);
         }
@@ -559,10 +556,7 @@ impl ChatWindow {
                 // The store names keys by profile ID alone: what was read may
                 // be for where another program has moved the server (#1963).
                 // Join without them then.
-                let keys = if cayenchat_runtime::connection::stored_read_confirmed(
-                    &profile,
-                    settings_file::load,
-                ) {
+                let keys = if stored_read_confirmed(&profile, settings_file::load) {
                     keys
                 } else {
                     Default::default()

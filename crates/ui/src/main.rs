@@ -2665,7 +2665,12 @@ impl ChatWindow {
                     let confirmed = stored
                         .as_ref()
                         .and_then(|stored| stored.read_for.as_ref())
-                        .is_none_or(|read_for| this.confirm_stored_read(read_for));
+                        .is_none_or(|read_for| {
+                            cayenchat_runtime::connection::stored_read_confirmed(
+                                read_for,
+                                settings_file::load,
+                            )
+                        });
                     let started = match stored {
                         _ if !confirmed => Err(this.i18n.text(Key::StoredSecretsUnconfirmed)),
                         Some(stored) => this.connect_saved_with(network, stored, window, cx),
@@ -2679,27 +2684,6 @@ impl ChatWindow {
             });
         })
         .detach();
-    }
-
-    /// Whether what the store held for `read_for` may be used: the settings
-    /// file, which another program may have written, still sends it to the
-    /// same place (#1961). If not, this window takes over the file's profile,
-    /// so that the user's next Connect, after being told, goes there and reads
-    /// only what the file notes; opening the settings window alone would not
-    /// bring it here. The whole profile and no notes still pending for it:
-    /// anything kept from the old destination could send its secrets on.
-    pub(crate) fn confirm_stored_read(&mut self, read_for: &ServerProfile) -> bool {
-        if cayenchat_runtime::connection::stored_read_confirmed(read_for, settings_file::load) {
-            return true;
-        }
-        if let Ok(Some(file)) = settings_file::load()
-            && let Some(theirs) = file.profile(&read_for.id)
-            && let Some(mine) = self.saved.profile_mut(&read_for.id)
-        {
-            mine.clone_from(theirs);
-            self.pending_notes.remove(&read_for.id);
-        }
-        false
     }
 
     /// Whether `stored` was read for a profile that has changed since (its
@@ -2850,7 +2834,12 @@ impl ChatWindow {
             let confirmed = stored
                 .as_ref()
                 .and_then(|stored| stored.read_for.as_ref())
-                .is_none_or(|read_for| self.confirm_stored_read(read_for));
+                .is_none_or(|read_for| {
+                    cayenchat_runtime::connection::stored_read_confirmed(
+                        read_for,
+                        settings_file::load,
+                    )
+                });
             // Read again as a start, so that the result is confirmed too.
             if confirmed && self.read_is_stale(network, stored.as_ref()) {
                 again.push(network);

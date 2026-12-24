@@ -815,7 +815,7 @@
   "host_change_cancelled": "The host change was cancelled.",
   "sasl_key_required": "No SASL key is set for this server. Generate or import a key in the server's settings, and register its public key with the network.",
   "reconnect_settings_changed": "The settings of this server changed after it connected. Connect again to use the new settings.",
-  "stored_secrets_unconfirmed": "Not connected: the server's destination in the settings file has changed or could not be confirmed. Check the server's settings, then connect again.",
+  "stored_secrets_unconfirmed": "Not connected: the server's destination in the settings file has changed or could not be confirmed. Check the server's settings; restart the app to use a changed destination.",
   "sasl_account_not_saved": "This server is not in the settings file any more, so the corrected SASL account was not saved. It is still used to connect now.",
   "sasl_key_refused": "The server refused the SASL key. Check that the key is registered for this account.",
   "reason_lost": "The connection to the server was lost.",

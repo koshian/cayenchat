@@ -1851,9 +1851,17 @@ fn clicking_a_password_field_does_not_reach_the_log_behind(cx: &mut TestAppConte
     });
 }
 
+/// What a session shows its server as.
+fn server_name(chat: &ChatWindow, cx: &gpui::App) -> String {
+    let state = chat.state.read(cx);
+    let network = state.networks().iter().find(|network| network.id == NET);
+    network.unwrap().name.clone()
+}
+
 /// #1961: another client moved the server and saved the new one's password,
 /// while this window still holds the old destination. The user's Connect,
-/// for the first connection of the run or after one, sends it nowhere.
+/// for the first connection of the run or after one, sends it nowhere, however
+/// often it is tried, until the file's settings are applied here.
 #[gpui::test]
 fn a_connect_does_not_send_a_secret_the_file_no_longer_sends_there(cx: &mut TestAppContext) {
     type Change = fn(&mut cayenchat_storage::Settings) -> bool;
@@ -1924,18 +1932,31 @@ fn a_connect_does_not_send_a_secret_the_file_no_longer_sends_there(cx: &mut Test
             if allowed {
                 continue;
             }
-            // Told of it, the user connects again: to where the file has the
-            // server now, or nowhere when it is not there.
+            // Trying again is refused again: nothing was taken from the file.
             cx.update(|window, cx| chat.update(cx, |chat, cx| chat.reconnect(NET, window, cx)));
             cx.run_until_parked();
             chat.update(cx, |chat, _| {
+                assert!(chat.sessions[&NET].irc.is_none(), "case {case}");
+                assert_eq!(chat.saved.servers, opened.servers, "case {case}");
+            });
+            // A removed server leaves with the settings, and cannot be tried.
+            let Some(wanted) = theirs.servers.first().cloned() else {
+                continue;
+            };
+            cx.update(|window, cx| {
+                chat.update(cx, |chat, cx| {
+                    chat.follow_written_settings(theirs.clone(), window, cx);
+                    chat.reconnect(NET, window, cx);
+                })
+            });
+            cx.run_until_parked();
+            chat.update(cx, |chat, cx| {
                 let session = &chat.sessions[&NET];
-                let wanted = theirs.servers.first();
-                assert_eq!(session.irc.is_some(), wanted.is_some(), "case {case}");
-                if let (Some(wanted), Some(used)) = (wanted, &session.active_config) {
-                    assert_eq!(used.port, wanted.port);
-                    assert_eq!(used.sasl.as_ref().unwrap().username, wanted.sasl_username);
-                }
+                assert!(session.irc.is_some(), "case {case}");
+                let used = session.active_config.as_ref().unwrap();
+                assert_eq!((&used.host, used.port), (&wanted.host, wanted.port));
+                assert_eq!(used.sasl.as_ref().unwrap().username, wanted.sasl_username);
+                assert_eq!(server_name(chat, cx), wanted.host);
                 stop(chat);
             });
         }
@@ -1943,8 +1964,9 @@ fn a_connect_does_not_send_a_secret_the_file_no_longer_sends_there(cx: &mut Test
 }
 
 /// #1961: the store may still hold a password the file does not note for the
-/// moved server (another program moved it by hand). The Connect after the
-/// refusal asks for one and sends the held one nowhere.
+/// moved server (another program moved it by hand). Once the file's settings
+/// are applied, Connect asks for one under the new host's name and sends the
+/// held one nowhere.
 #[gpui::test]
 fn a_moved_server_is_not_sent_a_password_the_file_does_not_note(cx: &mut TestAppContext) {
     let (chat, store, cx) = open_chat(cx);
@@ -1959,30 +1981,38 @@ fn a_moved_server_is_not_sent_a_password_the_file_does_not_note(cx: &mut TestApp
     }
     for connected_before in [false, true] {
         let mut theirs = opened.clone();
-        theirs.servers[0].port = other_silent_port();
+        theirs.servers[0].host = "localhost".into();
         theirs.servers[0].set_server_password_saved(false);
         theirs.servers[0].set_sasl_password_saved(false);
         let _file = crate::settings_file::TestFile::with(&theirs);
         cx.update(|window, cx| {
             chat.update(cx, |chat, cx| {
-                chat.saved = opened.clone();
+                chat.follow_written_settings(opened.clone(), window, cx);
                 chat.sessions.get_mut(&NET).unwrap().active_config =
                     connected_before.then(|| config(true));
                 chat.reconnect(NET, window, cx);
             })
         });
         cx.run_until_parked();
-        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.reconnect(NET, window, cx)));
+        chat.update(cx, |chat, cx| {
+            assert!(chat.sessions[&NET].irc.is_none(), "{connected_before}");
+            assert!(chat.credential_prompts.is_empty());
+            assert_eq!(server_name(chat, cx), "127.0.0.1");
+        });
+        cx.update(|window, cx| {
+            chat.update(cx, |chat, cx| {
+                chat.follow_written_settings(theirs.clone(), window, cx);
+                chat.reconnect(NET, window, cx);
+            })
+        });
         cx.run_until_parked();
-        chat.update(cx, |chat, _| {
+        chat.update(cx, |chat, cx| {
             let session = &chat.sessions[&NET];
             assert!(session.irc.is_none(), "{connected_before}");
             assert!(session.sent_secrets.0.is_none() && session.sent_secrets.1.is_none());
             let prompt = &chat.credential_prompts[0];
             assert!(prompt.sasl.is_some(), "{connected_before}");
-            assert_eq!(chat.saved.servers[0].port, other_silent_port());
-            assert!(!chat.saved.servers[0].server_password_saved());
-            assert!(!chat.saved.servers[0].sasl_password_saved());
+            assert_eq!(server_name(chat, cx), "localhost");
             chat.credential_prompts.clear();
             stop(chat);
         });
@@ -1998,6 +2028,8 @@ fn a_moved_server_is_not_sent_the_old_channel_key(cx: &mut TestAppContext) {
     opened.servers[0].channels = "#demo".into();
     opened.servers[0].keyed_channels = None;
     opened.servers[0].early_keyed_channels = vec!["#demo".into()];
+    // No password to ask for: the connection starts with what is read.
+    opened.servers[0].sasl_enabled = false;
     let id = opened.servers[0].id.clone();
     store
         .set(
@@ -2006,7 +2038,7 @@ fn a_moved_server_is_not_sent_the_old_channel_key(cx: &mut TestAppContext) {
         )
         .unwrap();
     let mut theirs = opened.clone();
-    theirs.servers[0].port = other_silent_port();
+    theirs.servers[0].host = "localhost".into();
     theirs.servers[0].keyed_channels = Some(Vec::new());
     theirs.servers[0].early_keyed_channels.clear();
     let _file = crate::settings_file::TestFile::with(&theirs);
@@ -2024,11 +2056,17 @@ fn a_moved_server_is_not_sent_the_old_channel_key(cx: &mut TestAppContext) {
         })
     });
     cx.run_until_parked();
-    cx.update(|window, cx| chat.update(cx, |chat, cx| chat.reconnect(NET, window, cx)));
+    chat.update(cx, |chat, _| assert!(chat.sessions[&NET].irc.is_none()));
+    cx.update(|window, cx| {
+        chat.update(cx, |chat, cx| {
+            chat.follow_written_settings(theirs.clone(), window, cx);
+            chat.reconnect(NET, window, cx);
+        })
+    });
     cx.run_until_parked();
     chat.update(cx, |chat, _| {
         let used = chat.sessions[&NET].active_config.as_ref().unwrap();
-        assert_eq!(used.port, other_silent_port());
+        assert_eq!(used.host, "localhost");
         assert!(used.channel_keys.is_empty());
         let mut written = theirs.clone();
         chat.overlay_pending_notes(&mut written);
