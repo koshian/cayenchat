@@ -175,6 +175,193 @@ fn a_reconnect_after_the_settings_changed_does_not_use_the_new_secrets(cx: &mut 
     });
 }
 
+/// The user's Reconnect after the server was moved goes to the new host. The
+/// automatic one does not (above).
+#[gpui::test]
+fn the_users_reconnect_goes_to_an_edited_host(cx: &mut TestAppContext) {
+    let (chat, _store, cx) = open_chat(cx);
+    chat.update_in(cx, |chat, window, cx| {
+        let last = chat.sessions.get_mut(&NET).unwrap();
+        last.active_config
+            .as_mut()
+            .unwrap()
+            .channel_keys
+            .insert("#a".into(), "old-key".into());
+        let profile = &mut chat.saved.servers[0];
+        profile.host = "localhost".into();
+        profile.sasl_enabled = false;
+        chat.reconnect(NET, window, cx);
+    });
+    cx.run_until_parked();
+    chat.update(cx, |chat, cx| {
+        let error = chat.i18n.text(Key::ReconnectSettingsChanged);
+        let messages = chat.state.read(cx).server_messages(NET);
+        assert!(messages.iter().all(|line| line.text != error));
+        let session = &chat.sessions[&NET];
+        assert!(session.irc.is_some());
+        let config = session.active_config.as_ref().unwrap();
+        assert_eq!(config.host, "localhost");
+        assert!(config.channel_keys.is_empty(), "a key of the old host");
+    });
+}
+
+/// Going to the edited host keeps what was typed, whether the connection
+/// starts, fails, its password dialog is cancelled or the saved settings
+/// cannot be used. What the old server sent goes with it, so that nothing is
+/// asked of the new one by the old one's references.
+#[gpui::test]
+fn a_reconnect_to_an_edited_host_keeps_drafts_and_leaves_the_old_history(cx: &mut TestAppContext) {
+    use cayenchat_irc_core::{ChannelEvent, ConnectionEvent, HistoryEvent, MessageEvent};
+
+    let (chat, _store, cx) = open_chat(cx);
+    let drafts = chat.update(cx, |chat, cx| {
+        let said = |text: &str| {
+            Event::Message(MessageEvent::PrivateMessage {
+                sender: "charlie".into(),
+                text: text.into(),
+                notice: false,
+                server_time: Some(std::time::UNIX_EPOCH),
+                msgid: Some("p1".into()),
+                account: None,
+                replayed: false,
+            })
+        };
+        chat.handle_events(
+            NET,
+            vec![
+                Event::Connection(ConnectionEvent::Registered {
+                    nickname: "me".into(),
+                }),
+                Event::History(HistoryEvent::HistoryAvailable(true)),
+                Event::Channel(ChannelEvent::Joined {
+                    channel: "#a".into(),
+                }),
+                Event::Message(MessageEvent::ChannelMessage {
+                    channel: "#a".into(),
+                    sender: "bob".into(),
+                    text: "before".into(),
+                    notice: false,
+                    server_time: Some(std::time::UNIX_EPOCH),
+                    msgid: Some("m1".into()),
+                    account: None,
+                    replayed: false,
+                }),
+                said("hello"),
+                Event::Connection(ConnectionEvent::Disconnected("gone".into())),
+            ],
+            Worker::Running,
+            cx,
+        );
+        assert_eq!(chat.state.read(cx).history_resume(NET).len(), 1);
+        chat.ensure_inputs(cx);
+        let drafts: Vec<_> = chat
+            .state
+            .read(cx)
+            .conversations()
+            .iter()
+            .map(|conversation| cayenchat_app::Selection::Channel(conversation.id))
+            .collect();
+        assert_eq!(drafts.len(), 2);
+        for &draft in &drafts {
+            chat.draft_for(draft, cx)
+                .update(cx, |input, cx| input.set_text("unsent", cx));
+        }
+        drafts
+    });
+    let selected = chat.update(cx, |chat, cx| {
+        let cayenchat_app::Selection::Channel(id) = drafts[0] else {
+            unreachable!()
+        };
+        chat.state
+            .as_mut(cx)
+            .dispatch(cayenchat_app::Command::SelectChannel(id));
+        drafts[0]
+    });
+    let typed = |chat: &mut ChatWindow, cx: &mut gpui::Context<ChatWindow>| {
+        assert_eq!(chat.state.read(cx).selection(), selected, "still shown");
+        for &draft in &drafts {
+            assert_eq!(chat.draft_for(draft, cx).read(cx).text(), "unsent");
+        }
+    };
+    let old_history_gone = |chat: &mut ChatWindow, cx: &mut gpui::Context<ChatWindow>| {
+        let config = chat.reconnect_config(NET, cx).unwrap();
+        assert!(config.resume_history.is_empty());
+        assert_eq!(config.history_targets_since, None);
+        let conversations = chat.state.read(cx).conversations();
+        assert!(conversations.iter().all(|c| c.messages.is_empty()));
+    };
+
+    // Saved, but not usable: nothing starts, nothing is dropped.
+    chat.update_in(cx, |chat, window, cx| {
+        let profile = &mut chat.saved.servers[0];
+        profile.host = "localhost".into();
+        profile.part_message = "two\nlines".into();
+        chat.reconnect(NET, window, cx);
+        assert!(chat.sessions[&NET].irc.is_none());
+        assert_eq!(chat.state.read(cx).history_resume(NET).len(), 1);
+        typed(chat, cx);
+        chat.saved.servers[0].part_message.clear();
+        chat.reconnect(NET, window, cx);
+    });
+    cx.run_until_parked();
+    // The new host's password is not saved: asked for, and cancelled.
+    chat.update_in(cx, |chat, window, cx| {
+        assert_eq!(chat.credential_prompts.len(), 1);
+        chat.cancel_credential_prompt(NET, window, cx);
+        typed(chat, cx);
+        old_history_gone(chat, cx);
+        chat.saved.servers[0].sasl_enabled = false;
+        chat.reconnect(NET, window, cx);
+    });
+    cx.run_until_parked();
+    chat.update_in(cx, |chat, window, cx| {
+        assert!(chat.sessions[&NET].irc.is_some());
+        typed(chat, cx);
+        old_history_gone(chat, cx);
+        // The connection fails, and is tried again.
+        chat.handle_events(
+            NET,
+            vec![Event::Connection(ConnectionEvent::Disconnected(
+                "refused".into(),
+            ))],
+            Worker::Closed,
+            cx,
+        );
+        chat.reconnect(NET, window, cx);
+        assert!(chat.state.read(cx).history_resume(NET).is_empty());
+    });
+}
+
+#[gpui::test]
+fn a_reconnect_uses_the_settings_saved_since(cx: &mut TestAppContext) {
+    let (chat, _store, cx) = open_chat(cx);
+    chat.update(cx, |chat, cx| {
+        let last = chat.sessions.get_mut(&NET).unwrap();
+        last.active_config
+            .as_mut()
+            .unwrap()
+            .channel_keys
+            .insert("#a".into(), "key".into());
+        let profile = &mut chat.saved.servers[0];
+        profile.nickname = "newnick".into();
+        profile.username = "newuser".into();
+        profile.part_message = "new part".into();
+        profile.encoding = cayenchat_storage::TextEncoding::Iso2022Jp;
+        let config = chat.reconnect_config(NET, cx).unwrap();
+        assert_eq!(config.nickname, "newnick");
+        assert_eq!(config.username, "newuser");
+        assert_eq!(config.part_message, "new part");
+        assert_eq!(config.encoding, "ISO-2022-JP");
+        assert_eq!(config.channel_keys["#a"], "key");
+
+        // Saved, but it cannot be sent: the last usable settings stay.
+        chat.saved.servers[0].part_message = "two\nlines".into();
+        let config = chat.reconnect_config(NET, cx).unwrap();
+        assert_eq!(config.part_message, "new part");
+        assert_eq!(config.nickname, "newnick");
+    });
+}
+
 /// The other direction (#976): a session made with ECDSA, a profile changed
 /// to PLAIN with a saved password. The stored password is not put into the
 /// ECDSA configuration, and the reconnect does not start.

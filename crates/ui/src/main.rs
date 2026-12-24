@@ -139,7 +139,7 @@ use cayenchat_panes::log::{
 use cayenchat_panes::screen::{ChatScreen, Layout};
 use cayenchat_runtime::connection::{
     channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options, nick_collision,
-    saved_connection_secrets,
+    same_server, saved_connection_secrets,
 };
 use cayenchat_runtime::host::startup_profiles;
 use cayenchat_runtime::mentions::notification_rules;
@@ -2061,16 +2061,21 @@ impl ChatWindow {
     }
 
     fn forget_conversation_views(&mut self, removed: &[ConversationId], cx: &mut Context<Self>) {
-        self.member_list.update(cx, |list, cx| {
-            if list.forget_if(|id| removed.contains(&id)) {
-                cx.notify();
-            }
-        });
         for id in removed {
             self.draft_input.update(cx, |draft, _| {
                 draft.forget(Selection::Channel(*id));
             });
         }
+        self.forget_log_views(removed, cx);
+    }
+
+    /// Drops what shows the logs and members of `removed`, not their drafts.
+    fn forget_log_views(&mut self, removed: &[ConversationId], cx: &mut Context<Self>) {
+        self.member_list.update(cx, |list, cx| {
+            if list.forget_if(|id| removed.contains(&id)) {
+                cx.notify();
+            }
+        });
         self.channel_log.update(cx, |log, _| {
             for id in removed {
                 log.forget(Selection::Channel(*id));
@@ -2544,10 +2549,57 @@ impl ChatWindow {
         }
     }
 
-    /// Reconnects with the last configuration, or connects a server that has
-    /// not been connected in this run from its saved settings.
+    /// Drops what was learned from the server `network` led to before: the
+    /// logs (and so their history references), the time it was cut off and
+    /// whether it took a password. Conversations and drafts stay.
+    fn leave_old_server(&mut self, network: NetworkId, cx: &mut Context<Self>) {
+        if let Some(session) = self.sessions.get_mut(&network) {
+            session.server_password_used = false;
+            session.disconnected_at = None;
+        }
+        self.avatar_lookups
+            .update(cx, |lookups, _| lookups.clear(network));
+        let cleared = self.state.update(cx, |state, cx| {
+            cx.notify();
+            state.clear_network_logs(network)
+        });
+        self.channel_log.update(cx, |log, _| {
+            log.lists.remove(&Selection::Server(network));
+        });
+        self.forget_log_views(&cleared, cx);
+    }
+
+    /// Connects `network` again, or from its saved settings when it has not
+    /// been connected in this run. Settings saved since that lead elsewhere
+    /// are used too. For another server the logs start again, as what they
+    /// hold must not be asked of it; the drafts stay.
     fn reconnect(&mut self, network: NetworkId, window: &mut Window, cx: &mut Context<Self>) {
         self.server_menu = None;
+        let Some(session) = self.sessions.get_mut(&network) else {
+            return;
+        };
+        let mut moved = false;
+        if session.irc.is_none()
+            && let Some(last) = &session.active_config
+            && let Some(profile) = self.saved.profile(&session.profile_id)
+            && !connect_auth::matches_profile(profile, last)
+        {
+            match connect_auth::config_as_saved(profile, last, self.saved.language) {
+                Ok(config) => {
+                    moved = !same_server(last, &config);
+                    session.active_config = Some(config);
+                }
+                Err(error) => {
+                    let profile_id = session.profile_id.clone();
+                    self.raise_error(Some(network), error, notices::Origin::User, cx);
+                    self.open_settings_for(Some(profile_id), window, cx);
+                    return;
+                }
+            }
+        }
+        if moved {
+            self.leave_old_server(network, cx);
+        }
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
@@ -2815,13 +2867,23 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// The configuration of `network`'s last connection, for connecting
-    /// again with the same server and settings. Channels the last connection
-    /// was cut off in recover what they missed, if the server offers
-    /// history.
-    fn reconnect_config(&self, network: NetworkId, cx: &App) -> Option<ConnectionConfig> {
-        let session = self.sessions.get(&network)?;
-        let mut config = session.active_config.clone()?;
+    /// The configuration for an automatic or started reconnect: where the
+    /// last connection went, with the other settings as they are saved now. The
+    /// last configuration stays when the saved profile connects elsewhere
+    /// (`ReconnectRead` refuses that) or does not make a valid one: saving
+    /// does not validate, and a bad value must not stop the reconnects.
+    /// Channels the last connection was cut off in recover what they missed,
+    /// if the server offers history.
+    fn reconnect_config(&mut self, network: NetworkId, cx: &App) -> Option<ConnectionConfig> {
+        let session = self.sessions.get_mut(&network)?;
+        let last = session.active_config.as_mut()?;
+        if let Some(profile) = self.saved.profile(&session.profile_id)
+            && connect_auth::matches_profile(profile, last)
+            && let Ok(now) = connect_auth::config_as_saved(profile, last, self.saved.language)
+        {
+            *last = now;
+        }
+        let mut config = last.clone();
         cayenchat_runtime::host::resume_history(
             &mut config,
             session,
