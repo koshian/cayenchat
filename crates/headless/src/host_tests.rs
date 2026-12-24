@@ -135,6 +135,8 @@ fn connects_serves_logs_without_a_browser_and_quits() {
             .unwrap()
             .block_on(crate::host::run(
                 settings,
+                // Nothing is saved for the server, so the file is not asked.
+                || Ok(None),
                 &store,
                 Some(&assets_directory),
                 async {

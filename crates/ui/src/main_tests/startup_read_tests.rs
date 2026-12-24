@@ -4,6 +4,7 @@
 //! connects it (#648).
 use super::ChatWindow;
 use crate::localization::Key;
+use crate::settings_file::TestFile;
 use cayenchat_app::ConnectionStatus;
 use cayenchat_model::NetworkId;
 use cayenchat_storage::{Secret, Settings};
@@ -91,7 +92,9 @@ fn without_a_startup_server_the_store_is_not_read(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_startup_server_is_read_after_the_window_is_drawn(cx: &mut TestAppContext) {
-    let (chat, watch, cx) = open_chat(cx, settings(true));
+    let original = settings(true);
+    let _file = TestFile::with(&original);
+    let (chat, watch, cx) = open_chat(cx, original);
     cx.run_until_parked();
     chat.read_with(cx, |chat, _| {
         assert_eq!(chat.startup_connections, [NET], "waiting for the start");
@@ -154,7 +157,9 @@ fn a_server_connected_by_hand_before_the_start_is_left_alone(cx: &mut TestAppCon
 
 #[gpui::test]
 fn an_unreadable_store_asks_and_cancelling_ends_the_start(cx: &mut TestAppContext) {
-    let (chat, watch, cx) = open_chat(cx, settings(true));
+    let original = settings(true);
+    let _file = TestFile::with(&original);
+    let (chat, watch, cx) = open_chat(cx, original);
     watch.refuse_reads();
     chat.update_in(cx, |chat, window, cx| {
         chat.connect_at_startup(window, cx);
@@ -752,4 +757,96 @@ fn the_key_release_does_not_press_the_next_wait_button(cx: &mut TestAppContext) 
         chat.read_with(cx, |c, _| c.quit_dialog.is_waiting()),
         "waiting goes on"
     );
+}
+
+/// Another program writes the settings file while the passwords are read: the
+/// server is connected only if the file still sends them where they were read
+/// for (#1959).
+#[gpui::test]
+fn a_startup_read_is_confirmed_by_the_settings_file(cx: &mut TestAppContext) {
+    let original = settings(true);
+    let mut moved = original.clone();
+    moved.servers[0].host = "moved.example".into();
+    let mut removed = original.clone();
+    removed.servers.clear();
+    let mut unrelated = original.clone();
+    unrelated.servers[0].display_name = "Renamed".into();
+    let mut other = original.servers[0].clone();
+    other.id = "other".into();
+    other.connect_on_startup = false;
+    unrelated.servers.push(other);
+
+    // What the file is found to hold: settings, nothing, or an error.
+    for (file, connects) in [
+        (Ok(Some(&original)), true),
+        (Ok(Some(&unrelated)), true),
+        (Ok(Some(&moved)), false),
+        (Ok(Some(&removed)), false),
+        (Ok(None), false),
+        (Err(()), false),
+    ] {
+        let _file = TestFile::with(&original);
+        let (chat, watch, cx) = open_chat(cx, original.clone());
+        // The read is made at once; its result is taken in when parked.
+        chat.update_in(cx, |chat, window, cx| {
+            chat.connect_at_startup(window, cx);
+            chat.connect_startup_servers(window, cx);
+        });
+        let _gone = match file {
+            Ok(Some(settings)) => {
+                crate::settings_file::save(settings).unwrap();
+                None
+            }
+            Ok(None) => Some(TestFile::gone()),
+            Err(()) => {
+                crate::settings_file::fail_loads(true);
+                None
+            }
+        };
+        cx.run_until_parked();
+        assert_eq!(watch.touches(), 2, "not read again");
+        chat.update(cx, |chat, cx| {
+            assert!(!chat.sessions[&NET].starting);
+            assert_eq!(chat.sessions[&NET].irc.is_some(), connects);
+            assert_eq!(chat.sessions[&NET].active_config.is_some(), connects);
+            let reason = chat.i18n.text(Key::StartupSettingsUnconfirmed);
+            let status = chat.state.read(cx).status(NET);
+            assert_eq!(
+                status == Some(&ConnectionStatus::Disconnected(reason)),
+                !connects
+            );
+            stop(chat);
+        });
+    }
+}
+
+/// A profile changed in this app while its passwords were read is read again
+/// as a start: what that second read brings is confirmed as well.
+#[gpui::test]
+fn a_startup_read_made_again_is_confirmed_too(cx: &mut TestAppContext) {
+    let original = settings(true);
+    let _file = TestFile::with(&original);
+    let (chat, watch, cx) = open_chat(cx, original.clone());
+    chat.update_in(cx, |chat, window, cx| {
+        chat.connect_at_startup(window, cx);
+        chat.connect_startup_servers(window, cx);
+        let id = chat.sessions[&NET].profile_id.clone();
+        chat.saved.profile_mut(&id).unwrap().nickname = "other".into();
+        // As the store thread answers; the second read goes out, and then
+        // the server moves.
+        let stored =
+            super::StoredConnection::read(&original.servers[0], &crate::secrets::store(cx));
+        chat.connect_startup_read(vec![(NET, Some(stored))], window, cx);
+        assert!(chat.sessions[&NET].starting, "still starting");
+        assert!(chat.sessions[&NET].irc.is_none());
+    });
+    let mut moved = original.clone();
+    moved.servers[0].port = 2;
+    crate::settings_file::save(&moved).unwrap();
+    cx.run_until_parked();
+    assert!(watch.touches() > 2, "read again");
+    chat.update(cx, |chat, _| {
+        assert!(!chat.sessions[&NET].starting);
+        assert!(chat.sessions[&NET].irc.is_none());
+    });
 }

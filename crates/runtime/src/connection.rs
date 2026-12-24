@@ -692,6 +692,22 @@ where
         .is_some_and(|now| same_secret_destination(now, copy, key))
 }
 
+/// Whether a startup connection may use what the store held for `read_for`:
+/// the saved settings (`load`, asked after the store was read) must still send
+/// it to the same place (#1959). A profile with nothing to read needs no file.
+///
+/// One comparison, not a transaction: a destination changed and changed back
+/// while the store was read, or changed after this, is not seen.
+pub fn startup_read_confirmed<L>(read_for: &ServerProfile, load: L) -> bool
+where
+    L: Fn() -> Result<Option<Settings>, String>,
+{
+    let (server, sasl) = credential_keys(read_for, None);
+    let reads_nothing =
+        server.is_none() && sasl.is_none() && read_for.channels_to_read_keys_for().is_empty();
+    reads_nothing || still_sent_to(read_for, &read_for.server_password_key(), &load)
+}
+
 /// Whether the secret named `key` is sent to the same place by `now` as by
 /// `typed_for` (D090).
 pub fn same_secret_destination(
@@ -820,6 +836,30 @@ mod tests {
         assert!(!profile.sasl_secret_saved());
         assert!(store.get(&profile.sasl_password_key()).unwrap().is_some());
         assert!(store.get(&profile.sasl_key_key()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_startup_read_needs_the_saved_destination_only_when_it_reads_something() {
+        let mut read_for = ServerProfile {
+            host: "a.example".into(),
+            ..Default::default()
+        };
+        // Nothing marked as saved: the file is not asked.
+        assert!(startup_read_confirmed(&read_for, || Err("unused".into())));
+
+        read_for.note_channel_key("#a", true);
+        read_for.channels = "#a".into();
+        let mut saved = Settings::default();
+        saved.servers = vec![read_for.clone()];
+        assert!(startup_read_confirmed(&read_for, || Ok(Some(
+            saved.clone()
+        ))));
+        let mut moved = saved.clone();
+        moved.servers[0].port += 1;
+        assert!(!startup_read_confirmed(&read_for, || Ok(Some(
+            moved.clone()
+        ))));
+        assert!(!startup_read_confirmed(&read_for, || Ok(None)));
     }
 
     #[test]
