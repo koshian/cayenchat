@@ -206,5 +206,30 @@ sh "$WORK/postrm" remove
 back_ok() { [ "$(readlink "$BIN/cayenslate")" = cayenchat ]; }
 expect pass "remove gives CayenChat's link back" back_ok
 
+# --- the commit the rolling beta publishes
+BETA_REPO="$WORK/beta-repo"
+git init -q "$BETA_REPO"
+beta_commit() {
+  git -C "$BETA_REPO" -c user.name=test -c user.email=test@example.invalid \
+    commit -q --allow-empty -m "$1"
+  git -C "$BETA_REPO" rev-parse HEAD
+}
+C0=$(beta_commit 0) C1=$(beta_commit 1) C2=$(beta_commit 2) C3=$(beta_commit 3)
+run() { printf '{"headSha":"%s","status":"%s","conclusion":"%s"}' "$1" "$2" "$3"; }
+chooses() { # chooses WANT BETA RUN... ; WANT is a commit or empty
+  local want="$1" beta="$2" got
+  shift 2
+  got=$(cd "$BETA_REPO" && IFS=, && echo "[$*]" | "$ROOT/choose-beta.sh" "$beta" "$C3") &&
+    [ "$got" = "$want" ]
+}
+passed=$(run "$C2" completed success)
+expect pass "the newest commit when its CI passed" chooses "$C3" "$C0" "$(run "$C3" completed success)" "$passed"
+expect pass "an older commit while the newest runs" chooses "$C2" "$C0" "$(run "$C3" in_progress "")" "$passed"
+expect pass "an older commit when the newest failed" chooses "$C2" "$C0" "$(run "$C3" completed failure)" "$passed" "$(run "$C1" completed success)"
+expect pass "never a commit from before the beta" chooses "" "$C2" "$(run "$C3" queued "")" "$passed" "$(run "$C1" completed success)"
+expect pass "nothing after the beta" chooses "" "$C3" "$(run "$C3" completed success)"
+expect fail "every newer commit failed" chooses "" "$C2" "$(run "$C3" completed failure)" "$passed"
+expect fail "a newer commit without a CI run" chooses "" "$C2" "$passed"
+
 [ "$FAILED" = 0 ] && echo "release checks OK"
 exit "$FAILED"
