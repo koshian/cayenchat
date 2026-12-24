@@ -231,5 +231,50 @@ expect pass "nothing after the beta" chooses "" "$C3" "$(run "$C3" completed suc
 expect fail "every newer commit failed" chooses "" "$C2" "$(run "$C3" completed failure)" "$passed"
 expect fail "a newer commit without a CI run" chooses "" "$C2" "$passed"
 
+# --- which failed beta runs are run again. The stubbed `sleep` stands for the
+# ten minutes: only after it does `gh` answer with $AFTER_STATE and $AFTER_LATEST.
+mkdir "$WORK/retry-bin"
+cat > "$WORK/retry-bin/sleep" <<'EOF_SLEEP'
+#!/usr/bin/env bash
+touch "$WAITED"
+EOF_SLEEP
+cat > "$WORK/retry-bin/gh" <<'EOF_GH'
+#!/usr/bin/env bash
+filter='' prev=''
+for arg; do [ "$prev" = --jq ] && filter=$arg; prev=$arg; done
+state='1 completed failure' latest=7
+if [ -e "$WAITED" ]; then state=$AFTER_STATE latest=$AFTER_LATEST; fi
+read -r attempt status conclusion <<<"$state"
+case "$*" in
+  *'/runs/7/attempts/1/jobs '*) jq -r "$filter" <<<"$JOBS" ;;
+  *'/actions/runs/7 '*) jq -rn "{run_attempt: $attempt, status: \"$status\", conclusion: \"$conclusion\"} | $filter" ;;
+  'run list '*) echo "$latest" ;;
+  'run rerun 7 --failed') touch "$RERUN" ;;
+  *) exit 1 ;;
+esac
+EOF_GH
+chmod +x "$WORK/retry-bin/sleep" "$WORK/retry-bin/gh"
+job() { printf '{"conclusion":"%s","runner_id":%s}' "$1" "$2"; }
+retries() { # retries yes|no STATE_AFTER LATEST_AFTER JOB...
+  local want="$1" state="$2" latest="$3" got=no
+  shift 3
+  rm -f "$WORK/waited" "$WORK/rerun"
+  (IFS=, && JOBS="{\"jobs\":[$*]}" AFTER_STATE="$state" AFTER_LATEST="$latest" \
+    WAITED="$WORK/waited" RERUN="$WORK/rerun" GH_REPO=o/r \
+    PATH="$WORK/retry-bin:$PATH" "$ROOT/retry-beta.sh" 7 1) || return 1
+  [ ! -e "$WORK/rerun" ] || got=yes
+  [ "$got" = "$want" ]
+}
+none=$(job cancelled 0) broke=$(job failure 3)
+expect pass "a job without a runner is run again" \
+  retries yes '1 completed failure' 7 "$(job success 3)" "$none" "$(job skipped 0)"
+expect pass "a failed build is not" retries no '1 completed failure' 7 "$broke"
+expect pass "nor a missing runner beside a failed build" retries no '1 completed failure' 7 "$none" "$broke"
+expect pass "nor a job cancelled on its runner" retries no '1 completed failure' 7 "$(job cancelled 3)"
+expect pass "not while another attempt runs" retries no '2 in_progress null' 7 "$none"
+expect pass "not after another attempt failed" retries no '2 completed failure' 7 "$none"
+expect pass "not after another attempt was cancelled" retries no '2 completed cancelled' 7 "$none"
+expect pass "not when a newer beta run started" retries no '1 completed failure' 8 "$none"
+
 [ "$FAILED" = 0 ] && echo "release checks OK"
 exit "$FAILED"

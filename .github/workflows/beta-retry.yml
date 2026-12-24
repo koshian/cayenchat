@@ -18,29 +18,20 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: write
+      contents: read
 
     steps:
+      # The script of master, not of the commit the failed run published.
+      - name: Check out master
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          persist-credentials: false
+
       - name: Run the jobs again
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-        run: |
-          # No runner took the job: it was cancelled without one, and the run
-          # failed (one cancelled by hand is "cancelled"). Others stay as they are.
-          jobs=$(gh api --paginate "repos/${GH_REPO}/actions/runs/${RUN}/attempts/${ATTEMPT}/jobs" \
-            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")
-              | if .conclusion == "cancelled" and (.runner_id // 0) == 0 then "no-runner" else "failed" end')
-          if [ "$(sort -u <<<"$jobs")" != no-runner ]; then
-            echo "::notice::Not a missing runner; not retried."
-            exit 0
-          fi
-          sleep 600
-          # A newer run publishes a newer commit; do not replace it with this one.
-          latest=$(gh run list --workflow beta-release.yml --limit 1 --json databaseId --jq '.[0].databaseId')
-          if [ "$latest" != "$RUN" ]; then
-            echo "::notice::A newer Beta Release has started; not retried."
-            exit 0
-          fi
-          gh run rerun "$RUN" --failed
+        run: scripts/release/retry-beta.sh "$RUN" "$ATTEMPT"

@@ -567,14 +567,16 @@ The beta is not built on every merge. `beta-release.yml` runs at 05:00 and
 `workflow_dispatch`; scheduled and manual runs behave the same. The `prepare`
 job takes the newest commit of `master` (never another ref) after the `beta`
 tag whose `CI` push run succeeded (`scripts/release/choose-beta.sh`), so a merge
-whose CI is still running or failed does not hold back the ones before it. If
-there is none it publishes nothing: the run succeeds when the tag is already at
+whose CI is still running or failed does not hold back the ones before it. It
+looks at the newest 300 CI push runs on `master`; an older commit is not found.
+If there is none it publishes nothing: the run succeeds when the tag is already at
 `master` or CI is still running, and fails otherwise, so that a held-back beta
 shows. A manual run for an already published SHA is a no-op (re-publishing the
 same SHA is not supported). When GitHub has no runner for a job (macOS, mostly)
 and cancels it, `beta-retry.yml` runs the missing jobs again ten minutes later,
-up to three times, unless a newer Beta Release has started; real failures are
-not retried. A running run is never cancelled (`cancel-in-progress: false`); a
+up to three times (`scripts/release/retry-beta.sh`), unless the run was run
+again or a newer Beta Release started meanwhile; real failures are not
+retried. A running run is never cancelled (`cancel-in-progress: false`); a
 run still waiting is replaced by a newer one, which is fine because only the
 latest `master` matters. The SHA is fixed in `prepare` for the packages and the
 release. `publish` only updates the existing `beta` release and fails if it is
