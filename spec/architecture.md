@@ -3760,7 +3760,8 @@ go on and the dialog says so, offering "Quit anyway" or Cancel (which
 acknowledges a store failure). A later quit retries the note. The dialog's
 buttons act on the key press only, so the key release does not press the
 button that takes its place.
-A failed settings save still refuses the quit (`settings_block_quit`). The system's shutdown and signals cannot ask and only
+A failed settings save with edits to lose still refuses the quit
+(`settings_block_quit`; see "Settings window saves"). The system's shutdown and signals cannot ask and only
 wait up to two seconds for the queue (`secrets::flush`); a forced quit, a kill
 or a power loss may leave a save or delete undone.
 
@@ -3829,6 +3830,19 @@ endpoint leaves IRC passwords intact. A port or an account typed for the old
 host is replaced when the host changes. `saved` then
 is the file, and the chat window is given the difference. A file that cannot be
 read fails the save and is not replaced.
+
+**A file that goes missing (#1938).** Once the settings window has read or
+written the file (`SettingsWindow::file_seen`), a missing file fails the save:
+the form holds what was in it, and writing the form would bring that back. A
+change of the credential backend is refused the same way, since it too would
+write the form. The edits stay in the window, and once the file is back the next
+save merges it as above. A file that was never there is made by the first save.
+
+**Leaving after a failed save.** Closing the window or quitting after a save
+failed for any reason goes on when there is nothing to lose. With unsaved edits
+or typed secrets it asks whether to discard them and close (the quit then goes
+on) or keep editing (`save_or_discard`). While a store job or a host change is
+pending it is refused without asking.
 
 **Concurrent writers of the credential notes (CRED-3, CRED-4).** The backend
 choice is changed only by `settings_file::set_credential_backend`, a short

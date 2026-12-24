@@ -89,16 +89,20 @@ fn with_backend_of(file: Option<&Settings>, settings: &Settings) -> Settings {
 }
 
 /// Records `kind` as the credential backend in the file as it is now,
-/// changing nothing else; `fallback` is written when there is no file yet.
+/// changing nothing else. Without a file, `fallback` is written when there
+/// has been none yet, or its error is returned when the file is gone (#1938).
 /// It returns once the file is on disk: the caller deletes the old store's
 /// secrets next, and a power loss must not leave the old choice with them
 /// gone. Only the store thread calls it, so the wait does not stall the UI.
 pub(crate) fn set_credential_backend(
     kind: cayenchat_storage::CredentialBackendKind,
-    fallback: &Settings,
+    fallback: Result<&Settings, &str>,
 ) -> Result<(), String> {
     let _writing = writing()?;
-    let mut settings = load()?.unwrap_or_else(|| fallback.clone());
+    let mut settings = match load()? {
+        Some(settings) => settings,
+        None => fallback.map_err(str::to_owned)?.clone(),
+    };
     settings.credential_backend = kind;
     disk::write_durable(&settings)
 }
@@ -1817,6 +1821,149 @@ mod tests {
         drop(file);
     }
 
+    /// Moves the settings file of `file` away, as a user might.
+    fn move_away(file: TestFile) -> TestFile {
+        drop(file);
+        TestFile::gone()
+    }
+
+    /// Two servers, the settings window open, the file moved away (#1938).
+    #[gpui::test]
+    fn a_file_that_is_gone_is_not_written_again_from_the_form(cx: &mut TestAppContext) {
+        let mut settings = connectable("#a");
+        let a_id = settings.selected_server.clone();
+        settings.add_server("b.example");
+        settings.selected_server = a_id;
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let _file = move_away(file);
+        let missing = form.read_with(cx, |form, _| form.i18n.text(Key::SettingsFileMissing));
+
+        // Renaming and leaving the field with Tab saves; so does the pause.
+        let name = form.read_with(cx, |form, _| form.settings.nickname.clone());
+        cx.update(|window, cx| window.focus(&name.read(cx).focus_handle(cx), cx));
+        name.update(cx, |name, cx| name.set_text("renamed", cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.blur(cx));
+        cx.executor()
+            .advance_clock(crate::settings_window::AUTOSAVE_DELAY * 2);
+        cx.run_until_parked();
+        assert_eq!(super::load().unwrap(), None);
+        // The Save button, too.
+        form.update(cx, |form, cx| {
+            assert_eq!(form.status_message(), Some(missing.clone()));
+            form.save_servers(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(super::load().unwrap(), None);
+        form.read_with(cx, |form, cx| {
+            assert_eq!(form.status_message(), Some(missing.clone()));
+            assert_eq!(form.settings.nickname.read(cx).text(), "renamed");
+        });
+
+        // With the file back, the same edit is saved over what it holds now.
+        let mut restored = settings.clone();
+        restored.show_toolbar = false;
+        super::save(&restored).unwrap();
+        form.update(cx, |form, cx| {
+            assert!(form.save_before_leaving(cx));
+            assert_eq!(form.autosave_error, None);
+        });
+        let saved = super::load().unwrap().unwrap();
+        assert!(!saved.show_toolbar);
+        assert_eq!(saved.servers.len(), 2);
+        assert_eq!(saved.servers[0].nickname, "renamed");
+    }
+
+    /// A file that was never there is made by the first save, and counts as
+    /// one that can go missing from then on.
+    #[gpui::test]
+    fn the_first_save_makes_the_file_and_it_is_not_made_again(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let _file = TestFile::gone();
+        let (form, cx) = open(&settings, cx);
+        form.update(cx, |form, cx| {
+            form.settings.values.show_toolbar = false;
+            assert!(form.save_before_leaving(cx));
+        });
+        assert!(super::load().unwrap().is_some());
+        let _file = TestFile::gone();
+        form.update(cx, |form, cx| {
+            form.settings.values.show_toolbar = true;
+            assert!(!form.save_before_leaving(cx));
+        });
+        assert_eq!(super::load().unwrap(), None);
+    }
+
+    #[gpui::test]
+    fn without_edits_a_missing_file_does_not_hold_the_window(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let _file = move_away(file);
+        assert!(!TestAppContext::update(cx, crate::settings_block_quit));
+        form.update_in(cx, |form, window, cx| {
+            assert!(form.save_or_discard(false, window, cx));
+        });
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(super::load().unwrap(), None);
+    }
+
+    #[gpui::test]
+    fn leaving_with_edits_a_save_failed_for_asks(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let _file = move_away(file);
+        form.update(cx, |form, _| form.settings.values.show_toolbar = false);
+        let keep = form.read_with(cx, |form, _| form.i18n.text(Key::DiscardServerKeep));
+        let discard = form.read_with(cx, |form, _| form.i18n.text(Key::DiscardServerConfirm));
+
+        // Closing and quitting both ask; "Keep editing" keeps the window.
+        form.update_in(cx, |form, window, cx| {
+            assert!(!form.save_or_discard(false, window, cx));
+        });
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer(&keep);
+        cx.run_until_parked();
+        assert!(TestAppContext::update(cx, crate::settings_block_quit));
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer(&keep);
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
+            assert!(!form.settings.values.show_toolbar);
+            assert!(!form.leave_prompt_open);
+        });
+
+        // "Discard and close" closes without writing.
+        assert!(TestAppContext::update(cx, crate::settings_block_quit));
+        cx.simulate_prompt_answer(&discard);
+        cx.run_until_parked();
+        assert!(TestAppContext::update(cx, |cx| {
+            cx.windows()
+                .iter()
+                .all(|window| window.downcast::<SettingsWindow>().is_none())
+        }));
+        assert_eq!(super::load().unwrap(), None);
+    }
+
+    #[gpui::test]
+    fn a_switch_of_the_store_does_not_make_a_missing_file_again(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let _file = move_away(file);
+        form.update(cx, |form, cx| {
+            form.switch_credential_backend(CredentialBackendKind::LocalFile, cx)
+        });
+        wait_for_store(&form, cx);
+        assert_eq!(super::load().unwrap(), None);
+        form.read_with(cx, |form, _| {
+            let missing = form.i18n.text(Key::SettingsFileMissing);
+            assert_eq!(form.status_message(), Some(missing));
+        });
+    }
+
     #[gpui::test]
     fn closing_cannot_drop_a_draft_whose_save_waits_for_the_store(cx: &mut TestAppContext) {
         let settings = connectable("#a");
@@ -2490,6 +2637,7 @@ mod tests {
             CredentialBackendKind::System,
             &settings,
             vec![key.clone()],
+            None,
         )
         .ok()
         .expect("the switch succeeds");
@@ -2532,6 +2680,7 @@ mod tests {
             CredentialBackendKind::System,
             &settings,
             vec![key.clone()],
+            None,
         )
         .ok()
         .expect("the switch succeeds");
@@ -2605,6 +2754,7 @@ mod tests {
             CredentialBackendKind::System,
             &settings,
             vec![updated.clone(), removed.clone()],
+            None,
         )
         .ok()
         .expect("the switch succeeds");
@@ -2646,7 +2796,8 @@ mod tests {
         )));
         a.set(&key, &Secret::new("v")).unwrap();
         let go = |from: &CredentialStore, to: &CredentialStore, kind| {
-            crate::account_settings::move_secrets(from, to, kind, &settings, vec![key.clone()])
+            let keys = vec![key.clone()];
+            crate::account_settings::move_secrets(from, to, kind, &settings, keys, None)
                 .ok()
                 .expect("the switch succeeds")
         };
@@ -2689,6 +2840,7 @@ mod tests {
                 CredentialBackendKind::LocalFile,
                 &settings,
                 vec![key.clone()],
+                None,
             );
             assert!(moved.is_err());
             assert!(from.contains(&key).unwrap(), "the original stays in use");

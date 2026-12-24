@@ -6880,9 +6880,10 @@ fn request_quit_anywhere(cx: &mut App) {
 }
 
 /// Writes confirmed settings edits before an ordinary quit. Returns whether
-/// the quit must not go on: the save failed, or the settings window could not
-/// be asked (never treated as saved). On failure the settings window is
-/// brought to the front with the form and the error intact.
+/// the quit must not go on: a save failed with edits to lose, or the settings
+/// window could not be asked (never treated as saved). On failure the
+/// settings window is brought to the front with the form and the error
+/// intact, and asks whether to discard them or keep editing.
 fn settings_block_quit(cx: &mut App) -> bool {
     let Some(settings) = cx
         .windows()
@@ -6893,7 +6894,7 @@ fn settings_block_quit(cx: &mut App) -> bool {
     };
     settings
         .update(cx, |settings, window, cx| {
-            let saved = settings.save_before_leaving(cx);
+            let saved = settings.save_or_discard(true, window, cx);
             if !saved {
                 window.activate_window();
             }

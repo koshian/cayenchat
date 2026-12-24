@@ -70,6 +70,8 @@
   "discard_server_detail": "まだ保存されていません。このまま閉じると入力した内容は失われます。",
   "discard_server_confirm": "破棄して閉じる",
   "discard_server_keep": "編集を続ける",
+  "discard_changes_title": "保存していない変更を破棄しますか？",
+  "settings_file_missing": "設定ファイルが見つからないため、保存できませんでした。ファイルを元に戻してから、もう一度保存してください。",
   "port": "ポート",
   "encoding": "文字コード",
   "encoding_hint": "この接続先の既定の文字コードです。チャンネル名と本文に使います。チャンネルごとに本文だけ変えるには /charset を使います。",

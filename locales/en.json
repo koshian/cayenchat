@@ -70,6 +70,8 @@
   "discard_server_detail": "It has not been saved. Closing now discards what you entered.",
   "discard_server_confirm": "Discard and close",
   "discard_server_keep": "Keep editing",
+  "discard_changes_title": "Discard the unsaved changes?",
+  "settings_file_missing": "Could not save: the settings file is missing. Put the file back, then save again.",
   "port": "Port",
   "encoding": "Character encoding",
   "encoding_hint": "Default for this server: channel names and messages use it. A channel can use another one for its messages with /charset.",
