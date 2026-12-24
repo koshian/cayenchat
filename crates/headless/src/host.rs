@@ -222,6 +222,7 @@ impl Host {
         self.state
             .append_server_message(network, "Connecting…".into());
         self.report_server(network, "connecting");
+        let window_active = self.window_active();
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
@@ -261,7 +262,7 @@ impl Host {
                     disconnect_wording(error),
                     &EventContext {
                         notifications: &self.notifications,
-                        window_active: self.interactive.is_some(),
+                        window_active,
                     },
                 );
                 self.report_server(network, &failure);
@@ -327,13 +328,11 @@ impl Host {
         let Some(end) = summary.end() else {
             return;
         };
-        if let Some(client) = &mut self.interactive {
-            client.clear_inputs(network);
-        }
+        self.clear_inputs(network);
         let after = end.finish(&mut self.state, network, self.sessions.get_mut(&network));
         match after {
             Some(AfterEnd::Retry(retry)) => self.run_lifecycle(network, retry),
-            Some(AfterEnd::PasswordRefused(refusal)) if self.interactive.is_some() => {
+            Some(AfterEnd::PasswordRefused(refusal)) if self.has_client() => {
                 self.authenticate(network, Some(refusal));
             }
             Some(AfterEnd::Refused | AfterEnd::PasswordRefused(_)) => {
@@ -354,21 +353,7 @@ impl Host {
     fn handle_event(&mut self, network: NetworkId, event: Event) {
         let translated = match event {
             Event::Connection(event) => {
-                if let Some(client) = &mut self.interactive
-                    && let Some(session) = self.sessions.get_mut(&network)
-                    && !session.lifecycle.manual_disconnect()
-                {
-                    match &event {
-                        ConnectionEvent::Registered { .. } => {
-                            client.clear_inputs(network);
-                            session.track_auto_joins();
-                        }
-                        ConnectionEvent::NicknameRejected { nickname } => {
-                            client.ask_nickname(network, nickname);
-                        }
-                        _ => {}
-                    }
-                }
+                self.connection_input(network, &event);
                 if let ConnectionEvent::Registered { nickname } = &event {
                     self.report_server(network, &format!("connected as {nickname}"));
                 }
@@ -379,6 +364,7 @@ impl Host {
                 match end {
                     Some(end) => {
                         self.report_server(network, &format!("disconnected: {}", end.reason));
+                        let window_active = self.window_active();
                         let effects = events::apply_session_end(
                             &mut self.ids,
                             &mut self.state,
@@ -386,7 +372,7 @@ impl Host {
                             disconnect_wording(end.reason),
                             &EventContext {
                                 notifications: &self.notifications,
-                                window_active: self.interactive.is_some(),
+                                window_active,
                             },
                         );
                         self.persist(network, &effects);
@@ -396,13 +382,8 @@ impl Host {
                 }
             }
             Event::Channel(event) => {
-                if let cayenchat_irc_core::ChannelEvent::Joined { channel } = &event
-                    && let Some(client) = &mut self.interactive
-                    && let Some(session) = self.sessions.get_mut(&network)
-                {
-                    let rule = self.state.name_rule(network);
-                    session.take_key_join(rule, channel);
-                    client.clear_key(network, channel, rule);
+                if let cayenchat_irc_core::ChannelEvent::Joined { channel } = &event {
+                    self.joined_input(network, channel);
                 }
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.observe_channel_event(&event, self.state.name_rule(network));
@@ -413,16 +394,7 @@ impl Host {
                 Some(events::translate_roster_event(event, |channel, bad_key| {
                     self.report_server(network, &format!("could not join {channel}"));
                     self.failure(network, Failure::Join);
-                    if let Some(client) = &mut self.interactive
-                        && let Some(session) = self.sessions.get_mut(&network)
-                        && !session.lifecycle.manual_disconnect()
-                    {
-                        let rule = self.state.name_rule(network);
-                        if let Some(join) = session.refused_key_join(rule, channel, bad_key) {
-                            return client.ask_key(network, join.channel, rule);
-                        }
-                    }
-                    false
+                    self.ask_refused_key(network, channel, bad_key)
                 }))
             }
             Event::Message(event) => Some(events::translate_message_event(
@@ -464,6 +436,7 @@ impl Host {
     }
 
     fn apply(&mut self, network: NetworkId, event: app::Event) {
+        let window_active = self.window_active();
         let effects = events::apply_event(
             &mut self.ids,
             &mut self.state,
@@ -471,7 +444,7 @@ impl Host {
             event,
             &EventContext {
                 notifications: &self.notifications,
-                window_active: self.interactive.is_some(),
+                window_active,
             },
         );
         self.persist(network, &effects);
@@ -561,8 +534,7 @@ impl events::MessageContext for Words<'_> {
 
     fn attention(&self) -> Option<(&AppState, &NotificationRules)> {
         self.0
-            .interactive
-            .is_some()
+            .window_active()
             .then_some((&self.0.state, &self.0.notifications))
     }
 
