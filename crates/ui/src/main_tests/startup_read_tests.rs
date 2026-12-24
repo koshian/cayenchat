@@ -3,6 +3,7 @@
 //! and for a server that does not connect at startup, only when the user
 //! connects it (#648).
 use super::ChatWindow;
+use super::support::silent_port;
 use crate::localization::Key;
 use crate::settings_file::TestFile;
 use cayenchat_app::ConnectionStatus;
@@ -13,12 +14,12 @@ use gpui::TestAppContext;
 const NET: NetworkId = NetworkId(1);
 
 /// One server whose password and SASL password are saved and noted, aimed at
-/// a port nobody listens on.
+/// a port that never answers.
 fn settings(connect_on_startup: bool) -> Settings {
     let mut settings = crate::settings_with_channels("#a");
     let profile = &mut settings.servers[0];
     profile.host = "127.0.0.1".into();
-    profile.port = 1;
+    profile.port = silent_port();
     profile.use_tls = true;
     profile.nickname = "me".into();
     profile.username = "me".into();
