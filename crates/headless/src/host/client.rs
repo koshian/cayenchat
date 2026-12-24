@@ -32,7 +32,7 @@ impl Client {
         host.interactive = Some(Interactive::default());
         host.notifications = mentions::notification_rules(&host.settings.notifications);
         host.state.set_view_in_front(ViewId::PRIMARY, true);
-        host.connect_startup();
+        host.connect_startup(None);
         Ok(Self {
             host,
             inbox,

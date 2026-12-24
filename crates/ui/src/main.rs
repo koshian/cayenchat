@@ -2795,7 +2795,8 @@ impl ChatWindow {
     }
 
     /// Connects the startup servers with what the store thread read. A read
-    /// that fails is handled like any failure to connect.
+    /// that fails is handled like any failure to connect, and so is one the
+    /// settings file no longer vouches for.
     fn connect_startup_read(
         &mut self,
         stored: Vec<(NetworkId, Option<StoredConnection>)>,
@@ -2803,20 +2804,36 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         let mut settings_for = None;
+        let mut again = Vec::new();
         for (network, stored) in stored {
             let Some(session) = self.sessions.get_mut(&network) else {
                 continue;
             };
-            session.starting = false;
             // Connected or tried by hand in the meantime.
             if session.used() {
+                session.starting = false;
                 continue;
             }
-            if self.read_is_stale(network, stored.as_ref()) {
-                self.read_again(network, window, cx);
+            // Asked of the file: another program may have written it.
+            let confirmed = stored
+                .as_ref()
+                .and_then(|stored| stored.read_for.as_ref())
+                .is_none_or(|read_for| {
+                    cayenchat_runtime::connection::startup_read_confirmed(
+                        read_for,
+                        settings_file::load,
+                    )
+                });
+            // Read again as a start, so that the result is confirmed too.
+            if confirmed && self.read_is_stale(network, stored.as_ref()) {
+                again.push(network);
                 continue;
+            }
+            if let Some(session) = self.sessions.get_mut(&network) {
+                session.starting = false;
             }
             let started = match stored {
+                _ if !confirmed => Err(self.i18n.text(Key::StartupSettingsUnconfirmed)),
                 Some(stored) => self.connect_saved_with(network, stored, window, cx),
                 None => Err(self.i18n.text(Key::NotConnected)),
             };
@@ -2841,6 +2858,10 @@ impl ChatWindow {
             && self.settings_window.is_none()
         {
             self.open_settings_for(Some(profile), window, cx);
+        }
+        if !again.is_empty() {
+            self.startup_connections = again;
+            self.connect_startup_servers(window, cx);
         }
     }
 

@@ -37,6 +37,9 @@ mod daemon;
 #[cfg(feature = "daemon")]
 pub use daemon::run;
 
+/// Reads the saved settings.
+type LoadSettings<'a> = &'a dyn Fn() -> Result<Option<Settings>, String>;
+
 /// How long a stop waits for the logs still queued to be written.
 const LOG_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -168,7 +171,11 @@ impl Host {
         report(&format!("{}: {line}", self.name(network)));
     }
 
-    fn connect_startup(&mut self) {
+    /// `latest` reads the settings as they are saved, for a host whose settings
+    /// are that file; an embedding one passes `None`. It is asked after `new`
+    /// has read the credential store, so that what moved during the read is
+    /// seen.
+    fn connect_startup(&mut self, latest: Option<LoadSettings<'_>>) {
         let wanted = host::startup_profiles(&self.settings);
         if wanted.is_empty() {
             report("no server is marked to connect on startup");
@@ -180,6 +187,18 @@ impl Host {
                 .find(|(_, session)| session.profile_id == profile_id)
                 .map(|(id, _)| *id);
             let Some(network) = network else { continue };
+            let profile = self.settings.profile(&profile_id);
+            if latest.is_some_and(|load| {
+                profile.is_some_and(|read| !connection::startup_read_confirmed(read, load))
+            }) {
+                self.not_started(
+                    network,
+                    connect::Failure::Settings,
+                    "While the saved password or key was read, the server's destination in the \
+                     settings changed or could not be confirmed.",
+                );
+                continue;
+            }
             self.authenticate(network, None);
         }
     }
@@ -615,7 +634,7 @@ mod tests {
         });
         let (messages, _inbox) = mpsc::channel(64);
         let mut host = Host::new(settings, &no_secrets(), messages);
-        host.connect_startup();
+        host.connect_startup(None);
         let session = &host.sessions[&NetworkId(1)];
         assert!(session.irc.is_none() && !session.used());
         assert!(!session.lifecycle.retry_pending());
@@ -659,7 +678,7 @@ mod tests {
         store.delete(&profile.server_password_key()).unwrap();
         let network = NetworkId(1);
 
-        host.connect_startup();
+        host.connect_startup(None);
         let check = |host: &Host| {
             let session = &host.sessions[&network];
             assert_eq!(
@@ -675,6 +694,56 @@ mod tests {
         host.run_lifecycle(network, [lifecycle::Effect::Reconnect]);
         // A new connection, not what was left of the first.
         assert_ne!(check(&host), first);
+    }
+
+    #[tokio::test]
+    async fn a_saved_password_is_not_used_once_the_settings_moved_the_server() {
+        let mut profile = ServerProfile {
+            id: "test".into(),
+            host: "127.0.0.1".into(),
+            // Nothing answers here.
+            port: 9,
+            use_tls: true,
+            nickname: "me".into(),
+            username: "me".into(),
+            connect_on_startup: true,
+            ..ServerProfile::default()
+        };
+        profile.set_server_password_saved(true);
+        let store = no_secrets();
+        store
+            .set(&profile.server_password_key(), &Secret::new("dummy"))
+            .unwrap();
+        let mut settings = Settings::default();
+        settings.servers.push(profile);
+        let mut moved = settings.clone();
+        moved.servers[0].host = "moved.example".into();
+        let mut renamed = settings.clone();
+        renamed.servers[0].display_name = "Renamed".into();
+
+        for (latest, connects) in [
+            (Some(Ok(Some(settings.clone()))), true),
+            (Some(Ok(Some(renamed))), true),
+            // An embedding host's settings are no file.
+            (None, true),
+            (Some(Ok(Some(moved))), false),
+            (Some(Ok(Some(Settings::default()))), false),
+            (Some(Ok(None)), false),
+            (Some(Err("unreadable".to_owned())), false),
+        ] {
+            let (messages, _inbox) = mpsc::channel(64);
+            let mut host = Host::new(settings.clone(), &store, messages);
+            let load = latest.map(|latest| move || latest.clone());
+            host.connect_startup(load.as_ref().map(|load| load as LoadSettings));
+            let session = &host.sessions[&NetworkId(1)];
+            assert_eq!(
+                session.irc.is_some(),
+                connects,
+                "{:?}",
+                host.state.status(NetworkId(1))
+            );
+            assert!(!session.lifecycle.retry_pending());
+        }
     }
 
     #[tokio::test]

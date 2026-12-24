@@ -22,9 +22,12 @@ pub(super) enum Request {
 }
 
 /// Runs until `stop` resolves, then quits every server and writes the logs.
-/// `store` is read once, before the first connection.
+/// `store` is read once, before the first connection. `latest` reads the
+/// settings as saved now: a server whose destination they no longer confirm
+/// after that read is not connected.
 pub async fn run(
     settings: Settings,
+    latest: impl Fn() -> Result<Option<Settings>, String>,
     store: &CredentialStore,
     assets: Option<&Path>,
     stop: impl Future<Output = ()>,
@@ -35,7 +38,7 @@ pub async fn run(
     let server = start_webui(&settings, assets, &messages)?;
 
     let mut host = Host::new(settings, store, messages);
-    host.connect_startup();
+    host.connect_startup(Some(&latest));
 
     let mut stop = std::pin::pin!(stop);
     loop {

@@ -305,7 +305,7 @@ impl Host {
     }
 
     /// The reason is for the server log and the daemon's report.
-    fn not_started(&mut self, network: NetworkId, error: Failure, reason: &str) {
+    pub(super) fn not_started(&mut self, network: NetworkId, error: Failure, reason: &str) {
         self.failure(network, error);
         self.report_server(network, &format!("not connected: {reason}"));
         self.state.connection_not_started(network, reason.into());
