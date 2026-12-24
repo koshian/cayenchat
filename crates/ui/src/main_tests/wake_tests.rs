@@ -599,6 +599,9 @@ fn sleep_holds_back_a_retry_that_is_reading_passwords(cx: &mut TestAppContext) {
         profile.set_server_password_saved(true);
         profile.server_password_key()
     });
+    // What the retry reads is used only while the file vouches for it (#1961).
+    let _file =
+        crate::settings_file::TestFile::with(&chat.read_with(cx, |chat, _| chat.saved.clone()));
     backend
         .set(&key, &cayenchat_storage::Secret::new("pass"))
         .unwrap();

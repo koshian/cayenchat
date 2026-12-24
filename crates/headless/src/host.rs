@@ -189,7 +189,7 @@ impl Host {
             let Some(network) = network else { continue };
             let profile = self.settings.profile(&profile_id);
             if latest.is_some_and(|load| {
-                profile.is_some_and(|read| !connection::startup_read_confirmed(read, load))
+                profile.is_some_and(|read| !connection::stored_read_confirmed(read, load))
             }) {
                 self.not_started(
                     network,

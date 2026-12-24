@@ -494,6 +494,9 @@ pub struct ReconnectCredentials {
     pub server_found: Option<bool>,
     pub sasl_found: Option<bool>,
     pub errors: Vec<CredentialError>,
+    /// The profile the store was read for, which may differ from the one
+    /// given to `finish`: ask `stored_read_confirmed` about this one.
+    pub read_for: Option<ServerProfile>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -615,6 +618,7 @@ impl ReconnectRead {
             server_found,
             sasl_found,
             errors,
+            read_for: self.profile,
         })
     }
 }
@@ -692,13 +696,13 @@ where
         .is_some_and(|now| same_secret_destination(now, copy, key))
 }
 
-/// Whether a startup connection may use what the store held for `read_for`:
-/// the saved settings (`load`, asked after the store was read) must still send
-/// it to the same place (#1959). A profile with nothing to read needs no file.
+/// Whether a connection may use what the store held for `read_for`: the saved
+/// settings (`load`, asked after the store was read) must still send it to the
+/// same place (#1959, #1961). A profile with nothing to read needs no file.
 ///
 /// One comparison, not a transaction: a destination changed and changed back
 /// while the store was read, or changed after this, is not seen.
-pub fn startup_read_confirmed<L>(read_for: &ServerProfile, load: L) -> bool
+pub fn stored_read_confirmed<L>(read_for: &ServerProfile, load: L) -> bool
 where
     L: Fn() -> Result<Option<Settings>, String>,
 {
@@ -845,21 +849,19 @@ mod tests {
             ..Default::default()
         };
         // Nothing marked as saved: the file is not asked.
-        assert!(startup_read_confirmed(&read_for, || Err("unused".into())));
+        assert!(stored_read_confirmed(&read_for, || Err("unused".into())));
 
         read_for.note_channel_key("#a", true);
         read_for.channels = "#a".into();
         let mut saved = Settings::default();
         saved.servers = vec![read_for.clone()];
-        assert!(startup_read_confirmed(&read_for, || Ok(Some(
-            saved.clone()
-        ))));
+        assert!(stored_read_confirmed(&read_for, || Ok(Some(saved.clone()))));
         let mut moved = saved.clone();
         moved.servers[0].port += 1;
-        assert!(!startup_read_confirmed(&read_for, || Ok(Some(
+        assert!(!stored_read_confirmed(&read_for, || Ok(Some(
             moved.clone()
         ))));
-        assert!(!startup_read_confirmed(&read_for, || Ok(None)));
+        assert!(!stored_read_confirmed(&read_for, || Ok(None)));
     }
 
     #[test]

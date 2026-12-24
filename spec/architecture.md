@@ -231,17 +231,25 @@ dialogs, wording, timers and presentation effects, and uses these runtime
 operations rather than implementing a second connection/configuration/logging
 path.
 
-#### Confirming a startup read (#1959)
+#### Confirming a stored read (#1959, #1961)
 
-The store names secrets by profile ID alone, so what a startup connection read
-may belong to a destination another program has just saved. The desktop and
-the daemon therefore ask the settings file again after the read, through
-`connection::startup_read_confirmed`: the profile must still be there with the
-same destination and authentication (`ServerProfile::same_destination`), or
-the server is not connected. A missing or unreadable file confirms nothing.
-Profiles with nothing marked as saved are not checked, and neither is the
-embedded client, whose settings need not be a file. A read the desktop makes
-again, for a profile changed in the app, is confirmed the same way.
+The store names secrets by profile ID alone, and a host's copy of the settings
+can be older than the file, so what a connection read may belong to a
+destination another program has just saved. After the read, the desktop's
+startup, Connect and Reconnect (by hand or automatic) and the daemon's startup
+therefore ask the settings file, through `connection::stored_read_confirmed`,
+about the profile the store was read for (not one changed since, whose channels
+may no longer name a key that was read):
+the profile must still be there with the same destination and authentication
+(`ServerProfile::same_destination`), or the server is not connected. A missing
+or unreadable file confirms nothing. Profiles with nothing marked as saved are
+not checked, and neither is the embedded client, whose settings need not be a
+file. The check only decides: it changes neither the host's settings nor its
+chat state, and trying again is refused again. The file's destination is used
+once it arrives the usual way (a settings window's save or reload that applies
+the servers, or a restart), which renames the server with it. A refused Connect
+or Reconnect by hand is told every time; an automatic retry's notice follows
+the usual suppression of repeats.
 
 This is one comparison, not a transaction: a destination changed and changed
 back during the read, or changed after the check, is not seen. Binding stored

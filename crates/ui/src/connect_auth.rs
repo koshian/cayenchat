@@ -20,8 +20,8 @@ use cayenchat_app::ConnectionStatus;
 use cayenchat_irc_core::ConnectionConfig;
 use cayenchat_model::NetworkId;
 use cayenchat_runtime::connection::{
-    PasswordSave, ReadError, ReconnectRead, ReconnectSecrets, note_found, use_saved_channel_keys,
-    uses_sasl_key, while_missing_sasl,
+    PasswordSave, ReadError, ReconnectRead, ReconnectSecrets, note_found, stored_read_confirmed,
+    use_saved_channel_keys, uses_sasl_key, while_missing_sasl,
 };
 use cayenchat_storage::{Secret, ServerProfile};
 use gpui::{prelude::*, *};
@@ -196,7 +196,7 @@ impl ChatWindow {
         let profile = self.saved.profile(&session.profile_id);
         let request = match ReconnectRead::begin(session, profile, config, refused) {
             Ok(request) => request,
-            Err(error) => return self.reconnect_read_error(network, error, cx),
+            Err(error) => return self.reconnect_read_error(network, error, announce, cx),
         };
         let reading = secrets::run(cx, request.job());
         cx.spawn(async move |this, cx| {
@@ -242,6 +242,7 @@ impl ChatWindow {
         &mut self,
         network: NetworkId,
         error: ReadError,
+        announce: bool,
         cx: &mut Context<Self>,
     ) {
         let text = match error {
@@ -249,10 +250,27 @@ impl ChatWindow {
             ReadError::Stopped => secrets::error_text(&self.i18n, &secrets::stopped()),
             ReadError::SettingsChanged => self.i18n.text(Key::ReconnectSettingsChanged),
         };
+        self.report_reconnect_not_started(network, text, announce, cx);
+    }
+
+    /// `announce`: the user asked for this reconnect, so the notice is shown
+    /// even right after the same one was closed.
+    fn report_reconnect_not_started(
+        &mut self,
+        network: NetworkId,
+        text: String,
+        announce: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.state
             .as_mut(cx)
             .append_server_message(network, text.clone());
-        self.raise_error(Some(network), text, crate::notices::Origin::Background, cx);
+        let origin = if announce {
+            crate::notices::Origin::User
+        } else {
+            crate::notices::Origin::Background
+        };
+        self.raise_error(Some(network), text, origin, cx);
     }
 
     /// Like `follow_credential_note`, for the SASL key the settings window
@@ -276,8 +294,18 @@ impl ChatWindow {
         let profile = self.saved.profile(&session.profile_id);
         let ready = match request.finish(session, profile, result) {
             Ok(ready) => ready,
-            Err(error) => return self.reconnect_read_error(network, error, cx),
+            Err(error) => return self.reconnect_read_error(network, error, announce, cx),
         };
+        // Asked of the file: another program may have moved the server, and
+        // what was read would then be the new server's (#1961).
+        if ready
+            .read_for
+            .as_ref()
+            .is_some_and(|read_for| !stored_read_confirmed(read_for, settings_file::load))
+        {
+            let text = self.i18n.text(Key::StoredSecretsUnconfirmed);
+            return self.report_reconnect_not_started(network, text, announce, cx);
+        }
         if let Some(profile) = profile {
             let id = profile.id.clone();
             self.note_stored_passwords(&id, ready.server_found, ready.sasl_found);
@@ -290,11 +318,7 @@ impl ChatWindow {
         if missing.key {
             // No key to sign with: say so instead of connecting.
             let text = self.i18n.text(Key::SaslKeyRequired);
-            self.state
-                .as_mut(cx)
-                .append_server_message(network, text.clone());
-            self.raise_error(Some(network), text, crate::notices::Origin::Background, cx);
-            return;
+            return self.report_reconnect_not_started(network, text, announce, cx);
         }
         if missing.any() {
             let resume = Resume::Reconnect { announce };
@@ -536,10 +560,7 @@ impl ChatWindow {
                 // The store names keys by profile ID alone: what was read may
                 // be for where another program has moved the server (#1963).
                 // Join without them then.
-                let keys = if cayenchat_runtime::connection::startup_read_confirmed(
-                    &profile,
-                    settings_file::load,
-                ) {
+                let keys = if stored_read_confirmed(&profile, settings_file::load) {
                     keys
                 } else {
                     Default::default()

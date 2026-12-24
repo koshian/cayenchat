@@ -2643,28 +2643,44 @@ impl ChatWindow {
         let reading = read_stored_connections(cx, profiles);
         cx.spawn_in(window, async move |this, cx| {
             let stored = reading.await.pop();
-            let _ = this.update_in(cx, |this, window, cx| {
-                let Some(session) = this.sessions.get_mut(&network) else {
-                    return;
-                };
-                session.reading_saved = false;
-                let profile_id = session.profile_id.clone();
-                // Connected or tried by hand in the meantime.
-                if session.used() {
-                    return;
-                }
-                if this.read_is_stale(network, stored.as_ref()) {
-                    this.read_again(network, window, cx);
-                    return;
-                }
-                let started = match stored {
-                    Some(stored) => this.connect_saved_with(network, stored, window, cx),
-                    None => Err(this.i18n.text(Key::NotConnected)),
-                };
-                if let Err(error) = started {
-                    this.raise_error(Some(network), error, notices::Origin::User, cx);
-                    this.open_settings_for(Some(profile_id), window, cx);
-                }
+            // This window, not `update_in`'s: that is whichever rendered the
+            // entity last, which may be the settings window, and the error
+            // below cannot open or raise it from inside its own update.
+            let _ = cx.update(|window, cx| {
+                this.update(cx, |this, cx| {
+                    let Some(session) = this.sessions.get_mut(&network) else {
+                        return;
+                    };
+                    session.reading_saved = false;
+                    let profile_id = session.profile_id.clone();
+                    // Connected or tried by hand in the meantime.
+                    if session.used() {
+                        return;
+                    }
+                    if this.read_is_stale(network, stored.as_ref()) {
+                        this.read_again(network, window, cx);
+                        return;
+                    }
+                    // Asked of the file: another program may have written it.
+                    let confirmed = stored
+                        .as_ref()
+                        .and_then(|stored| stored.read_for.as_ref())
+                        .is_none_or(|read_for| {
+                            cayenchat_runtime::connection::stored_read_confirmed(
+                                read_for,
+                                settings_file::load,
+                            )
+                        });
+                    let started = match stored {
+                        _ if !confirmed => Err(this.i18n.text(Key::StoredSecretsUnconfirmed)),
+                        Some(stored) => this.connect_saved_with(network, stored, window, cx),
+                        None => Err(this.i18n.text(Key::NotConnected)),
+                    };
+                    if let Err(error) = started {
+                        this.raise_error(Some(network), error, notices::Origin::User, cx);
+                        this.open_settings_for(Some(profile_id), window, cx);
+                    }
+                })
             });
         })
         .detach();
@@ -2819,7 +2835,7 @@ impl ChatWindow {
                 .as_ref()
                 .and_then(|stored| stored.read_for.as_ref())
                 .is_none_or(|read_for| {
-                    cayenchat_runtime::connection::startup_read_confirmed(
+                    cayenchat_runtime::connection::stored_read_confirmed(
                         read_for,
                         settings_file::load,
                     )
@@ -2833,7 +2849,7 @@ impl ChatWindow {
                 session.starting = false;
             }
             let started = match stored {
-                _ if !confirmed => Err(self.i18n.text(Key::StartupSettingsUnconfirmed)),
+                _ if !confirmed => Err(self.i18n.text(Key::StoredSecretsUnconfirmed)),
                 Some(stored) => self.connect_saved_with(network, stored, window, cx),
                 None => Err(self.i18n.text(Key::NotConnected)),
             };
