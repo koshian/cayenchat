@@ -2388,9 +2388,6 @@ impl ChatWindow {
                 &mut config,
                 Start::Fresh {
                     ids: &mut self.conversation_ids,
-                    // Reconnects join with them, and `start_key_tracking`
-                    // looks in them for which JOINs sent a key.
-                    keep_channel_keys: true,
                 },
             )
         });
