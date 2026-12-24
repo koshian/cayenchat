@@ -1,0 +1,46 @@
+name: Beta Retry
+
+# GitHub sometimes has no macOS runner for a job and cancels it after about 15
+# minutes. This runs the missing jobs of such a Beta Release again; the
+# packages already built are kept. A build that ran and failed is not retried.
+
+on:
+  workflow_run:
+    workflows: [Beta Release]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    name: Retry jobs that got no runner
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+
+    steps:
+      - name: Run the jobs again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          # No runner took the job: it was cancelled without one, and the run
+          # failed (one cancelled by hand is "cancelled"). Others stay as they are.
+          jobs=$(gh api --paginate "repos/${GH_REPO}/actions/runs/${RUN}/attempts/${ATTEMPT}/jobs" \
+            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")
+              | if .conclusion == "cancelled" and (.runner_id // 0) == 0 then "no-runner" else "failed" end')
+          if [ "$(sort -u <<<"$jobs")" != no-runner ]; then
+            echo "::notice::Not a missing runner; not retried."
+            exit 0
+          fi
+          sleep 600
+          # A newer run publishes a newer commit; do not replace it with this one.
+          latest=$(gh run list --workflow beta-release.yml --limit 1 --json databaseId --jq '.[0].databaseId')
+          if [ "$latest" != "$RUN" ]; then
+            echo "::notice::A newer Beta Release has started; not retried."
+            exit 0
+          fi
+          gh run rerun "$RUN" --failed
