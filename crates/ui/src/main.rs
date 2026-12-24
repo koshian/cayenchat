@@ -2646,31 +2646,62 @@ impl ChatWindow {
         let reading = read_stored_connections(cx, profiles);
         cx.spawn_in(window, async move |this, cx| {
             let stored = reading.await.pop();
-            let _ = this.update_in(cx, |this, window, cx| {
-                let Some(session) = this.sessions.get_mut(&network) else {
-                    return;
-                };
-                session.reading_saved = false;
-                let profile_id = session.profile_id.clone();
-                // Connected or tried by hand in the meantime.
-                if session.used() {
-                    return;
-                }
-                if this.read_is_stale(network, stored.as_ref()) {
-                    this.read_again(network, window, cx);
-                    return;
-                }
-                let started = match stored {
-                    Some(stored) => this.connect_saved_with(network, stored, window, cx),
-                    None => Err(this.i18n.text(Key::NotConnected)),
-                };
-                if let Err(error) = started {
-                    this.raise_error(Some(network), error, notices::Origin::User, cx);
-                    this.open_settings_for(Some(profile_id), window, cx);
-                }
+            // This window, not `update_in`'s: that is whichever rendered the
+            // entity last, which may be the settings window, and the error
+            // below cannot open or raise it from inside its own update.
+            let _ = cx.update(|window, cx| {
+                this.update(cx, |this, cx| {
+                    let Some(session) = this.sessions.get_mut(&network) else {
+                        return;
+                    };
+                    session.reading_saved = false;
+                    let profile_id = session.profile_id.clone();
+                    // Connected or tried by hand in the meantime.
+                    if session.used() {
+                        return;
+                    }
+                    if this.read_is_stale(network, stored.as_ref()) {
+                        this.read_again(network, window, cx);
+                        return;
+                    }
+                    // Asked of the file: another program may have written it.
+                    let confirmed = stored
+                        .as_ref()
+                        .and_then(|stored| stored.read_for.as_ref())
+                        .is_none_or(|read_for| this.confirm_stored_read(read_for));
+                    let started = match stored {
+                        _ if !confirmed => Err(this.i18n.text(Key::StoredSecretsUnconfirmed)),
+                        Some(stored) => this.connect_saved_with(network, stored, window, cx),
+                        None => Err(this.i18n.text(Key::NotConnected)),
+                    };
+                    if let Err(error) = started {
+                        this.raise_error(Some(network), error, notices::Origin::User, cx);
+                        this.open_settings_for(Some(profile_id), window, cx);
+                    }
+                })
             });
         })
         .detach();
+    }
+
+    /// Whether what the store held for `read_for` may be used: the settings
+    /// file, which another program may have written, still sends it to the
+    /// same place (#1961). If not, this window takes over the file's
+    /// destination, so that the user's next Connect, after being told, goes
+    /// there; opening the settings window alone would not bring it here.
+    pub(crate) fn confirm_stored_read(&mut self, read_for: &ServerProfile) -> bool {
+        let file = settings_file::load();
+        if cayenchat_runtime::connection::stored_read_confirmed(read_for, || file.clone()) {
+            return true;
+        }
+        if let Ok(Some(file)) = file
+            && let Some(theirs) = file.profile(&read_for.id)
+            && let Some(mine) = self.saved.profile_mut(&read_for.id)
+        {
+            let base = mine.clone();
+            mine.follow_destination(&base, theirs);
+        }
+        false
     }
 
     /// Whether `stored` was read for a profile that has changed since (its

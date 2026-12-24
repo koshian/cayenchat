@@ -249,6 +249,15 @@ impl ChatWindow {
             ReadError::Stopped => secrets::error_text(&self.i18n, &secrets::stopped()),
             ReadError::SettingsChanged => self.i18n.text(Key::ReconnectSettingsChanged),
         };
+        self.report_reconnect_not_started(network, text, cx);
+    }
+
+    fn report_reconnect_not_started(
+        &mut self,
+        network: NetworkId,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
         self.state
             .as_mut(cx)
             .append_server_message(network, text.clone());
@@ -278,6 +287,15 @@ impl ChatWindow {
             Ok(ready) => ready,
             Err(error) => return self.reconnect_read_error(network, error, cx),
         };
+        // Asked of the file: another program may have moved the server, and
+        // what was read would then be the new server's (#1961).
+        let profile = profile.cloned();
+        if let Some(profile) = &profile
+            && !self.confirm_stored_read(profile)
+        {
+            let text = self.i18n.text(Key::StoredSecretsUnconfirmed);
+            return self.report_reconnect_not_started(network, text, cx);
+        }
         if let Some(profile) = profile {
             let id = profile.id.clone();
             self.note_stored_passwords(&id, ready.server_found, ready.sasl_found);

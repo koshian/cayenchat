@@ -231,6 +231,22 @@ dialogs, wording, timers and presentation effects, and uses these runtime
 operations rather than implementing a second connection/configuration/logging
 path.
 
+#### Confirming a stored read (#1961)
+
+The store names secrets by profile ID alone, and the desktop's copy of the
+settings can be older than the file, so what a connection read may belong to a
+destination another client has just saved. After the read, the desktop's
+Connect and Reconnect (by hand or automatic) therefore ask the settings file,
+through `connection::stored_read_confirmed`: the profile must still be there
+with the same destination and authentication
+(`ServerProfile::same_destination`), or nothing is connected and the user is
+told to check the server's settings. A missing or unreadable file confirms
+nothing. Profiles with nothing marked as saved are not checked.
+
+This is one comparison, not a transaction: a destination changed and changed
+back during the read, or changed after the check, is not seen. Binding stored
+secrets to their destination is planned for 2.0 (#1958).
+
 ### Embedded interactive host
 
 `cayenchat_headless::host::Client` drives the same IRC workers, lifecycle,

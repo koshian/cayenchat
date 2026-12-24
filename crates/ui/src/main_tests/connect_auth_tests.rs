@@ -44,6 +44,9 @@ fn open_chat(
     profile.use_tls = true;
     profile.sasl_enabled = true;
     profile.sasl_username = "acct".into();
+    // A read of the store is used only while the file vouches for where it
+    // goes (#1961). The file is the test thread's own.
+    std::mem::forget(crate::settings_file::TestFile::with(&settings));
     let (chat, cx) = cx.add_window_view(|window, cx| {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
@@ -1805,4 +1808,95 @@ fn clicking_a_password_field_does_not_reach_the_log_behind(cx: &mut TestAppConte
         assert_eq!(chat.draft_for(source, cx).read(cx).text(), "");
         stop(chat);
     });
+}
+
+/// #1961: another client moved the server and saved the new one's password,
+/// while this window still holds the old destination. The user's Connect,
+/// for the first connection of the run or after one, sends it nowhere.
+#[gpui::test]
+fn a_connect_does_not_send_a_secret_the_file_no_longer_sends_there(cx: &mut TestAppContext) {
+    type Change = fn(&mut cayenchat_storage::Settings) -> bool;
+    // Each returns whether the connection may start.
+    let changes: [Change; 4] = [
+        |file| {
+            file.servers[0].channels = "#theirs".into();
+            true
+        },
+        |file| {
+            file.servers[0].port += 1;
+            false
+        },
+        |file| {
+            file.servers[0].sasl_username = "theirs".into();
+            false
+        },
+        |file| {
+            file.servers.clear();
+            false
+        },
+    ];
+    let (chat, store, cx) = open_chat(cx);
+    let mut opened = chat.read_with(cx, |chat, _| chat.saved.clone());
+    opened.servers[0].set_sasl_password_saved(true);
+    store
+        .set(
+            &opened.servers[0].sasl_password_key(),
+            &Secret::new("theirs"),
+        )
+        .unwrap();
+    for (case, change) in changes.into_iter().enumerate() {
+        for connected_before in [false, true] {
+            let mut theirs = opened.clone();
+            let allowed = change(&mut theirs);
+            let _file = crate::settings_file::TestFile::with(&theirs);
+            // From the chat window, as its button is, although the settings
+            // window an earlier refusal opened is still there.
+            cx.update(|window, cx| {
+                chat.update(cx, |chat, cx| {
+                    chat.saved = opened.clone();
+                    chat.sessions.get_mut(&NET).unwrap().active_config =
+                        connected_before.then(|| config(true));
+                    chat.reconnect(NET, window, cx);
+                })
+            });
+            cx.run_until_parked();
+            chat.update(cx, |chat, cx| {
+                let error = chat.i18n.text(Key::StoredSecretsUnconfirmed);
+                let told = chat
+                    .state
+                    .read(cx)
+                    .server_messages(NET)
+                    .iter()
+                    .any(|line| line.text == error);
+                let started = chat.sessions[&NET].irc.is_some();
+                assert_eq!(started, allowed, "case {case}, {connected_before}");
+                assert!(chat.credential_prompts.is_empty());
+                // The first connect reports through the notice alone.
+                if connected_before {
+                    assert_eq!(told, !allowed, "case {case}");
+                }
+                stop(chat);
+                chat.state.update(cx, |state, _| {
+                    state.clear_network_logs(NET);
+                });
+            });
+            if allowed {
+                continue;
+            }
+            // Told of it, the user connects again: to where the file has the
+            // server now, or nowhere when it is not there.
+            cx.update(|window, cx| chat.update(cx, |chat, cx| chat.reconnect(NET, window, cx)));
+            cx.run_until_parked();
+            chat.update(cx, |chat, _| {
+                let session = &chat.sessions[&NET];
+                let wanted = theirs.servers.first();
+                assert_eq!(session.irc.is_some(), wanted.is_some(), "case {case}");
+                if let (Some(wanted), Some(used)) = (wanted, &session.active_config) {
+                    assert_eq!(used.port, wanted.port);
+                    assert_eq!(used.sasl.as_ref().unwrap().username, wanted.sasl_username);
+                }
+                stop(chat);
+            });
+        }
+    }
 }

@@ -54,6 +54,9 @@ fn open_chat(
             .unwrap();
         watch
     });
+    // A connect by hand uses what it read only while the file vouches for
+    // where it goes (#1961). The file is the test thread's own.
+    std::mem::forget(crate::settings_file::TestFile::with(&settings));
     let (chat, cx) =
         cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
     (chat, watch, cx)
@@ -291,6 +294,7 @@ fn a_slow_store_does_not_stop_the_window(cx: &mut TestAppContext) {
         set_theme(cx);
         GatedBackend::install(cx).0
     });
+    let _file = crate::settings_file::TestFile::with(&settings(false));
     let (chat, cx) = cx
         .add_window_view(|window, cx| ChatWindow::with_settings(settings(false), None, window, cx));
     cx.executor().allow_parking();
