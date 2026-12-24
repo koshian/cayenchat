@@ -253,6 +253,11 @@ This is one comparison, not a transaction: a destination changed and changed
 back during the read, or changed after the check, is not seen. Binding stored
 secrets to their destination is planned for 2.0 (#1958).
 
+The desktop's credential dialog reads the channel keys again when it is
+submitted, and asks the file the same way (#1963). The typed passwords still go
+where the dialog's connection goes, but unconfirmed keys are left out, as for a
+manual JOIN.
+
 ### Embedded interactive host
 
 `cayenchat_headless::host::Client` drives the same IRC workers, lifecycle,

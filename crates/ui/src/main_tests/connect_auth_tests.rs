@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Connections that need a password the store does not hold: the dialog, what
 //! is saved, and what a session keeps (#635).
+use super::support::silent_port;
 use super::{ChatWindow, Worker};
 use crate::localization::Key;
 use cayenchat_irc_core::{ConnectionConfig, ConnectionRefusal, Event, SaslCredentials};
@@ -10,17 +11,7 @@ use gpui::TestAppContext;
 
 const NET: NetworkId = NetworkId(1);
 
-/// A local port that takes connections and never answers. A connection to it
-/// stays in its TLS handshake, so no event of the real worker thread, which
-/// `run_until_parked` does not wait for, ends it in the middle of a test: an
-/// early `Disconnected` drops the passwords the tests look for (#1939).
-fn silent_port() -> u16 {
-    static LISTENER: std::sync::LazyLock<std::net::TcpListener> =
-        std::sync::LazyLock::new(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-    LISTENER.local_addr().unwrap().port()
-}
-
-/// A second such port, for a server that moved.
+/// A second [`silent_port`], for a server that moved.
 fn other_silent_port() -> u16 {
     static LISTENER: std::sync::LazyLock<std::net::TcpListener> =
         std::sync::LazyLock::new(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
@@ -632,6 +623,9 @@ fn a_connection_started_from_the_dialog_reads_the_noted_channel_keys(cx: &mut Te
             .unwrap();
     });
     cx.run_until_parked();
+    // The keys are used only while the file vouches for where they go.
+    let saved = chat.read_with(cx, |chat, _| chat.saved.clone());
+    let _file = crate::settings_file::TestFile::with(&saved);
     chat.update_in(cx, |chat, window, cx| {
         type_password(chat, true, "typed", cx);
         chat.submit_credential_prompt(NET, window, cx);
@@ -640,6 +634,44 @@ fn a_connection_started_from_the_dialog_reads_the_noted_channel_keys(cx: &mut Te
     chat.update(cx, |chat, _| {
         let used = chat.sessions[&NET].active_config.as_ref().unwrap();
         assert_eq!(used.channel_keys.get("#a").map(String::as_str), Some("key"));
+        stop(chat);
+    });
+}
+
+/// #1963: another client moved the server and saved the new one's channel key
+/// while the dialog was open. The connection to the old one does not get it.
+#[gpui::test]
+fn a_dialog_does_not_use_the_channel_key_of_a_server_moved_while_it_was_open(
+    cx: &mut TestAppContext,
+) {
+    let (chat, store, cx) = open_chat(cx);
+    let (saved, key) = chat.update_in(cx, |chat, window, cx| {
+        let profile = &mut chat.saved.servers[0];
+        profile.keyed_channels = Some(vec!["#a".into()]);
+        let key = cayenchat_storage::SecretKey::channel_key(&profile.id, "#a");
+        store.set(&key, &Secret::new("old")).unwrap();
+        let missing = crate::connect_auth::Missing {
+            sasl: true,
+            ..Default::default()
+        };
+        chat.connect_fresh(NET, config(true), missing, window, cx)
+            .unwrap();
+        (chat.saved.clone(), key)
+    });
+    cx.run_until_parked();
+    let mut theirs = saved;
+    theirs.servers[0].port = theirs.servers[0].port.wrapping_add(1);
+    let _file = crate::settings_file::TestFile::with(&theirs);
+    store.set(&key, &Secret::new("theirs")).unwrap();
+    chat.update_in(cx, |chat, window, cx| {
+        type_password(chat, true, "typed", cx);
+        chat.submit_credential_prompt(NET, window, cx);
+    });
+    cx.run_until_parked();
+    chat.update(cx, |chat, _| {
+        let used = chat.sessions[&NET].active_config.as_ref().unwrap();
+        assert_eq!(used.port, silent_port());
+        assert!(used.channel_keys.is_empty());
         stop(chat);
     });
 }
@@ -1467,6 +1499,8 @@ fn a_dialog_keeps_the_channel_key_when_the_spelling_changes_while_it_is_open(
         chat.connect_fresh(NET, old, missing, window, cx).unwrap();
     });
     cx.run_until_parked();
+    let saved = chat.read_with(cx, |chat, _| chat.saved.clone());
+    let _file = crate::settings_file::TestFile::with(&saved);
     chat.update_in(cx, |chat, window, cx| {
         assert_eq!(chat.credential_prompts.len(), 1);
         type_password(chat, true, "typed", cx);
