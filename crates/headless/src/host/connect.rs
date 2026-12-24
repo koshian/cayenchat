@@ -5,10 +5,10 @@
 //! somebody to ask, whose answers are for one attempt only.
 
 use super::{Client, Host};
-use cayenchat_irc_core::{ConnectionConfig, NickCollision, valid_channel_key};
+use cayenchat_irc_core::{ConnectionConfig, ConnectionEvent, NickCollision, valid_channel_key};
 use cayenchat_model::{NetworkId, names::NameRule};
 use cayenchat_runtime::{
-    KeyJoin,
+    KeyJoin, Session,
     channel_keys::MAX_TRACKED,
     connection::{self, MissingCredentials, ReconnectRead},
     session::Refusal,
@@ -298,6 +298,79 @@ impl Client {
 }
 
 impl Host {
+    /// Whether there is somebody to ask, at all.
+    pub(super) fn has_client(&self) -> bool {
+        self.interactive.is_some()
+    }
+
+    /// For notifications and unread marks: a client counts as a focused
+    /// window, whether or not this connection may still ask it for input.
+    pub(super) fn window_active(&self) -> bool {
+        self.has_client()
+    }
+
+    /// Who to ask on behalf of `network`, with its session. Nobody once the
+    /// user has disconnected it.
+    fn asking(&mut self, network: NetworkId) -> Option<(&mut Interactive, &mut Session)> {
+        let client = self.interactive.as_mut()?;
+        let session = self.sessions.get_mut(&network)?;
+        (!session.lifecycle.manual_disconnect()).then_some((client, session))
+    }
+
+    /// Registration settles what was asked for it, and a refused nickname
+    /// asks for another.
+    pub(super) fn connection_input(&mut self, network: NetworkId, event: &ConnectionEvent) {
+        let Some((client, session)) = self.asking(network) else {
+            return;
+        };
+        match event {
+            ConnectionEvent::Registered { .. } => {
+                client.clear_inputs(network);
+                session.track_auto_joins();
+            }
+            ConnectionEvent::NicknameRejected { nickname } => {
+                client.ask_nickname(network, nickname);
+            }
+            _ => {}
+        }
+    }
+
+    /// A joined channel needs no key any more, even after a disconnect.
+    pub(super) fn joined_input(&mut self, network: NetworkId, channel: &str) {
+        if let Some(client) = &mut self.interactive
+            && let Some(session) = self.sessions.get_mut(&network)
+        {
+            let rule = self.state.name_rule(network);
+            session.take_key_join(rule, channel);
+            client.clear_key(network, channel, rule);
+        }
+    }
+
+    /// Asks for the key of a refused join, if it was one a key can answer.
+    /// Returns whether it was asked.
+    pub(super) fn ask_refused_key(
+        &mut self,
+        network: NetworkId,
+        channel: &str,
+        bad_key: bool,
+    ) -> bool {
+        let rule = self.state.name_rule(network);
+        let Some((client, session)) = self.asking(network) else {
+            return false;
+        };
+        session
+            .refused_key_join(rule, channel, bad_key)
+            .is_some_and(|join| client.ask_key(network, join.channel, rule))
+    }
+
+    /// Drops the questions of a connection that ended. A password prompt
+    /// stays: it is for the next attempt.
+    pub(super) fn clear_inputs(&mut self, network: NetworkId) {
+        if let Some(client) = &mut self.interactive {
+            client.clear_inputs(network);
+        }
+    }
+
     pub(super) fn failure(&mut self, network: NetworkId, error: Failure) {
         if let Some(client) = &mut self.interactive {
             client.failure = Some((network, error));
