@@ -533,6 +533,17 @@ impl ChatWindow {
         cx.spawn_in(window, async move |this, cx| {
             let keys = reading.await.keys;
             let _ = this.update_in(cx, |this, window, cx| {
+                // The store names keys by profile ID alone: what was read may
+                // be for where another program has moved the server (#1963).
+                // Join without them then.
+                let keys = if cayenchat_runtime::connection::startup_read_confirmed(
+                    &profile,
+                    settings_file::load,
+                ) {
+                    keys
+                } else {
+                    Default::default()
+                };
                 let submission = Submission {
                     config,
                     keys,
