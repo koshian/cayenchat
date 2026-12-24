@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Connections that need a password the store does not hold: the dialog, what
 //! is saved, and what a session keeps (#635).
+use super::support::silent_port;
 use super::{ChatWindow, Worker};
 use crate::localization::Key;
 use cayenchat_irc_core::{ConnectionConfig, ConnectionRefusal, Event, SaslCredentials};
@@ -9,16 +10,6 @@ use cayenchat_storage::{CredentialStore, Secret};
 use gpui::TestAppContext;
 
 const NET: NetworkId = NetworkId(1);
-
-/// A local port that takes connections and never answers. A connection to it
-/// stays in its TLS handshake, so no event of the real worker thread, which
-/// `run_until_parked` does not wait for, ends it in the middle of a test: an
-/// early `Disconnected` drops the passwords the tests look for (#1939).
-fn silent_port() -> u16 {
-    static LISTENER: std::sync::LazyLock<std::net::TcpListener> =
-        std::sync::LazyLock::new(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-    LISTENER.local_addr().unwrap().port()
-}
 
 fn open_chat(
     cx: &mut TestAppContext,

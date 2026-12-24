@@ -22,6 +22,17 @@ pub(crate) fn tempdir() -> std::io::Result<tempfile::TempDir> {
     tempfile::tempdir()
 }
 
+/// A local port that takes connections and never answers. A connection to it
+/// stays in its TLS handshake, so no event of the real worker thread, which
+/// `run_until_parked` does not wait for, ends it in the middle of a test: an
+/// early `Disconnected` drops the connection and passwords the tests look for
+/// (#1939, #1965).
+pub(crate) fn silent_port() -> u16 {
+    static LISTENER: std::sync::LazyLock<std::net::TcpListener> =
+        std::sync::LazyLock::new(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    LISTENER.local_addr().unwrap().port()
+}
+
 /// A translation daemon served in this process with a fake translator, which
 /// the running test's translations reach.
 pub(crate) struct FakeDaemon {
