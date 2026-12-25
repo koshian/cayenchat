@@ -207,8 +207,13 @@ the held keys in the order of the X events: a press of a key not released is a
 repeat. It is told before XIM gets the key, and remembers the last 64 repeats
 by keycode and time for those an input method returns later. Windows select
 `KeymapStateMask`, so the `KeymapNotify` after `FocusIn` forgets keys released
-while another program had the focus. Without the XKB flag the releases between
-repeats are dropped only when they arrive with their press, as upstream does,
-and a repeat split from its release is taken as a new press. Unit tests are in
+while another program had the focus.
+
+`HeldRelease` (same file) holds back the latest `KeyRelease` of a batch of
+events. Upstream overwrote it when another release followed, so of two keys
+let go together one stayed down here; now the earlier one is queued first. With
+the XKB flag no release is dropped. Without it, the releases between repeats
+are dropped only when they arrive with their press, as upstream does, and a
+repeat split from its release is taken as a new press. Unit tests are in
 `key_repeat.rs`; with `xdotool keydown` longer than the repeat delay (660 ms
 on Xvfb), a held Escape or Ctrl+W acts once.
