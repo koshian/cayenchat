@@ -226,14 +226,7 @@ fn settings_outlive_the_daemon() {
         directory.path(),
     );
     let mut first = daemon(directory.path(), Duration::from_secs(120));
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let defaults = loop {
-        match reach.settings() {
-            Ok(settings) => break settings,
-            Err(_) => assert!(Instant::now() < deadline, "the daemon did not listen"),
-        }
-        thread::sleep(Duration::from_millis(20));
-    };
+    let defaults = wait_until_listening(directory.path(), Instant::now() + Duration::from_secs(20));
     assert_eq!(defaults, Settings::default());
     let set = reach
         .change_settings(changed(Some(ModelId::Plamo8b), Some(DeviceChoice::Gpu)))
@@ -367,12 +360,9 @@ fn a_stuck_daemon_exits_and_the_next_request_starts_a_new_one() {
         .unwrap();
     let client = Client::new(endpoint(directory.path()), PROGRAM, directory.path())
         .with_idle(Duration::from_millis(500));
-    // Listening: asked before, the client would start the real daemon.
+    // Listening: asked before, `client` would start the real daemon.
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !listening(directory.path()) {
-        assert!(Instant::now() < deadline, "the daemon did not listen");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_until_listening(directory.path(), deadline);
     let cancel = CancelToken::new();
     let stop = cancel.clone();
     let begun = directory.path().join(BEGUN);
@@ -404,20 +394,18 @@ fn a_stuck_daemon_exits_and_the_next_request_starts_a_new_one() {
     assert!(answered(&error), "{error}");
 }
 
-/// Whether the daemon of `directory` takes clients.
-fn listening(directory: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        std::os::unix::net::UnixStream::connect(endpoint(directory)).is_ok()
-    }
-    #[cfg(windows)]
-    {
-        // Looked up without opening it, which would take the pipe's instance.
-        let name = endpoint(directory);
-        let name = name.file_name().unwrap();
-        std::fs::read_dir(r"\\.\pipe\")
-            .unwrap()
-            .flatten()
-            .any(|pipe| pipe.file_name() == name)
+/// Waits for the daemon of `directory` to answer, without starting one, and
+/// returns its settings.
+fn wait_until_listening(directory: &Path, deadline: Instant) -> Settings {
+    let reach = Client::new(endpoint(directory), "/nonexistent/cayenslated", directory);
+    loop {
+        match reach.settings() {
+            Ok(settings) => return settings,
+            Err(error) => assert!(
+                Instant::now() < deadline,
+                "the daemon did not listen: {error}"
+            ),
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 }
