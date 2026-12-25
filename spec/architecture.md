@@ -2450,8 +2450,9 @@ draft that only Save registers (no Connect until then); a registered server
 has no Save button: its choices are saved with the autosave pause and its
 text fields when they lose focus (`SettingsForm::commit_server_text`, valid
 values only), and the autosave (`SaveMode::Committed`) never writes a draft
-or text still being typed. They store no password: only the Save or Connect that
-registers a draft writes its checked "save password" boxes (`write_marked_passwords`, D068). Save (`SaveMode::Explicit`)
+or text still being typed. They store no password: only the Save that
+registers a draft writes its checked "save password" boxes, after the registration
+(`write_marked_passwords`, D068). Save (`SaveMode::Explicit`)
 or Connect deletes the secrets of removed servers. Saving adds,
 renames or removes networks: a removed server is
 disconnected and its conversations, drafts and scroll state are dropped.
@@ -3885,8 +3886,8 @@ read fails the save and is not replaced.
 written the file (`SettingsWindow::file_seen`), a missing file fails the save:
 the form holds what was in it, and writing the form would bring that back. The
 read that fills the form when the window opens counts, so it is not read a second
-time to decide. A new server's Save checks before it stores the marked passwords,
-so that none is left for a server that was never registered. A change of the
+time to decide. A new server's Save stores the marked passwords only after the
+server is written, so none is left for one that was never registered. A change of the
 credential backend is refused the same way, since it too would write the form,
 and before anything is copied when the file is already gone. The edits stay in
 the window, and once the file is back the next save merges it as above. A file

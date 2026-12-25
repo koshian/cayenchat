@@ -2663,29 +2663,20 @@ impl SettingsWindow {
         if self.store_busy() {
             return;
         }
-        // Before any password is stored: one for a server that cannot be
-        // registered would be left behind (#1938).
-        if let Err(error) = self.load_file() {
-            self.feedback = Some(error);
-            cx.notify();
-            return;
-        }
         self.autosave = None;
-        // The passwords marked on a draft are written first, on the store
-        // thread; the settings follow when they are in. The shown server
-        // cannot change meanwhile (`switch_server`).
+        // Taken while the server is still a draft, and stored only once it is
+        // registered: nothing is left behind for one that never is (#2006).
         let marked = self.marked_passwords(cx);
-        self.write_marked_passwords(marked, cx, move |this, written, cx| {
-            match written.and_then(|()| this.save_settings(SaveMode::Explicit, cx)) {
-                Ok(()) => {
-                    this.autosave_error = None;
-                    this.field_error = None;
-                    this.feedback = None;
-                }
-                Err(error) => this.feedback = Some(error),
+        match self.save_settings(SaveMode::Explicit, cx) {
+            Ok(()) => {
+                self.autosave_error = None;
+                self.field_error = None;
+                self.feedback = None;
+                self.write_marked_passwords(marked, cx);
             }
-            cx.notify();
-        });
+            Err(error) => self.feedback = Some(error),
+        }
+        cx.notify();
     }
 
     /// Removes the drafts other than the shown server from `settings`: the
@@ -3336,27 +3327,33 @@ impl SettingsWindow {
             .collect()
     }
 
-    /// Writes `marked` on the store thread, in order, up to the first
-    /// failure. `then` gets the outcome, noted as `marked_passwords_written`.
+    /// Stores `marked` for the shown server, just registered, in order up to
+    /// the first failure. Each outcome is taken like that of the password's
+    /// Save button: a failed one keeps what was typed beside that button.
     fn write_marked_passwords(
         &mut self,
         marked: Vec<(Credential, Secret)>,
         cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
     ) {
         if marked.is_empty() {
-            then(self, Ok(()), cx);
             return;
         }
-        let shown = self.settings.values.selected_server.clone();
+        let Some(typed_for) = self
+            .saved
+            .profile(&self.settings.values.selected_server)
+            .cloned()
+        else {
+            return;
+        };
+        let id = typed_for.id.clone();
         self.store_wait(cx);
-        let keys: Vec<_> = marked.iter().map(|(which, _)| which.key(&shown)).collect();
         let writing = secrets::run(cx, move |store| {
             let mut written = Vec::new();
-            for ((which, secret), key) in marked.iter().zip(&keys) {
-                let result = store.set(key, secret);
+            for (which, secret) in marked {
+                let key = which.key(&typed_for.id);
+                let result = set_secret_for(store, &typed_for, &key, &secret, settings_file::load);
                 let failed = result.is_err();
-                written.push((*which, result));
+                written.push((which, result));
                 if failed {
                     break;
                 }
@@ -3367,37 +3364,17 @@ impl SettingsWindow {
             let written = writing.await;
             let _ = this.update(cx, |this, cx| {
                 this.store_done(cx);
-                let outcome = this.marked_passwords_written(&shown, written, cx);
-                then(this, outcome, cx);
+                let Some(written) = written else {
+                    let error = secrets::error_text(&this.i18n, &secrets::stopped());
+                    this.feedback = Some(this.i18n.credential_save_failed(&error));
+                    return;
+                };
+                for (which, result) in written {
+                    this.credential_done(which, &id, result, None, cx);
+                }
             });
         })
         .detach();
-    }
-
-    /// Notes the passwords the store thread wrote as saved. A failure stops
-    /// the save and keeps what was typed.
-    fn marked_passwords_written(
-        &mut self,
-        shown: &str,
-        written: Option<Vec<(Credential, Result<(), cayenchat_storage::CredentialError>)>>,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        let failed = |this: &Self, error: cayenchat_storage::CredentialError| {
-            this.i18n
-                .credential_save_failed(&secrets::error_text(&this.i18n, &error))
-        };
-        let written = written.ok_or_else(|| failed(self, secrets::stopped()))?;
-        for (which, result) in written {
-            result.map_err(|error| failed(self, error))?;
-            if let Some(profile) = self.settings.values.profile_mut(shown) {
-                which.note(profile, true);
-            }
-            // Only while the form still shows the server it was typed for.
-            if self.settings.values.selected_server == shown {
-                self.settings.set_saved(which, true, &self.i18n, cx);
-            }
-        }
-        Ok(())
     }
 
     /// Refuses to store `key` of the server `id` while the form shows it
