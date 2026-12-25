@@ -1442,12 +1442,17 @@ impl CombinedLog {
         cx: &mut Context<Self>,
     ) -> Self {
         let changed = cx.observe(&state, |this, state, cx| {
-            if this.sync(state.read(cx)) {
+            // Several batches can arrive before the pane draws again.
+            if this
+                .source
+                .is_some_and(|source| source != CombinedSource::of(state.read(cx), this.view))
+            {
+                this.source = None;
                 cx.notify();
             }
         });
-        let mut log = Self {
-            state: state.clone(),
+        Self {
+            state,
             view,
             _state_changed: changed,
             list: LogList::new(),
@@ -1459,9 +1464,7 @@ impl CombinedLog {
             wallpaper: None,
             #[cfg(test)]
             renders: 0,
-        };
-        log.sync(state.read(cx));
-        log
+        }
     }
 
     pub(crate) fn set_labels(
@@ -1488,23 +1491,20 @@ impl CombinedLog {
         self.style = style;
     }
 
-    fn sync(&mut self, state: &AppState) -> bool {
-        let source = CombinedSource::of(state, self.view);
-        if self.source == Some(source) {
-            return false;
-        }
-        self.source = Some(source);
-        let rows = self.orders.rows(state, source.selected, COMBINED_LOG_LIMIT);
-        let keys: Vec<CombinedKey> = rows.iter().map(|(key, _)| *key).collect();
-        self.list.sync(0, &keys);
-        self.rows = rows.into_iter().map(|(_, row)| row).collect();
-        true
-    }
-
     fn prepare(&mut self, cx: &mut Context<Self>) -> LogRows {
         #[cfg(test)]
         {
             self.renders += 1;
+        }
+        // A draw can also precede the observer for a change in this update.
+        let state = self.state.read(cx);
+        let source = CombinedSource::of(state, self.view);
+        if self.source != Some(source) {
+            let rows = self.orders.rows(state, source.selected, COMBINED_LOG_LIMIT);
+            let keys: Vec<CombinedKey> = rows.iter().map(|(key, _)| *key).collect();
+            self.list.sync(0, &keys);
+            self.rows = rows.into_iter().map(|(_, row)| row).collect();
+            self.source = Some(source);
         }
         let filler = log_tail_filler(
             self.list.unfilled_from(),
@@ -1796,6 +1796,39 @@ mod row_tests {
     }
 
     #[gpui::test]
+    fn combined_log_merges_changes_only_when_preparing_rows(cx: &mut gpui::TestAppContext) {
+        use super::{CombinedLog, CombinedRow, LogStyle, ViewId};
+        use gpui::AppContext as _;
+
+        crate::support::install_test_globals(cx);
+        let (mut state, [a, b]) = two_channels();
+        state.dispatch(cayenchat_app::Command::SelectChannel(a));
+        let state = cx.new(|_| state);
+        let log = cx.new(|cx| {
+            let style = LogStyle::new(&Default::default(), crate::theme::current(cx));
+            CombinedLog::new(state.clone(), ViewId::PRIMARY, style, cx)
+        });
+        log.update(cx, |log, cx| {
+            log.prepare(cx);
+        });
+        for text in ["first", "second"] {
+            state.update(cx, |state, cx| {
+                state.append_conversation_activity(b, text.into());
+                cx.notify();
+            });
+            cx.run_until_parked();
+            log.read_with(cx, |log, _| {
+                assert!(log.source.is_none());
+                assert!(log.rows.is_empty());
+            });
+        }
+        log.update(cx, |log, cx| {
+            log.prepare(cx);
+            assert_eq!(log.rows, [CombinedRow::Line(b, 0), CombinedRow::Line(b, 1)]);
+        });
+    }
+
+    #[gpui::test]
     fn combined_rows_draw_while_the_window_is_borrowed(cx: &mut gpui::TestAppContext) {
         let (chat, cx) = crate::support::window(&crate::settings_with_channels("#a"), cx);
         chat.update(cx, |chat, cx| {
@@ -1813,7 +1846,7 @@ mod row_tests {
                 state.append_system_message(network, "CTCP VERSION".into());
             });
             chat.combined_log.update(cx, |log, cx| {
-                log.sync(chat.state.read(cx));
+                log.prepare(cx);
                 assert_eq!(log.rows.len(), 2);
                 assert!(log.row(0, cx).is_some());
                 assert!(log.row(1, cx).is_some());
