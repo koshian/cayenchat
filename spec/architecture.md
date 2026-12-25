@@ -3764,7 +3764,10 @@ it), and `Settings::normalize` (load, save, export, import) keeps only
 `https://removed@host/path` in its place. That is the same destination and is
 still refused at upload, so nothing is sent elsewhere and the user re-enters
 the credential under authentication. A text without a host that could hold one
-becomes `https://removed@invalid.invalid/`. An approval of an announced URL
+becomes `https://removed@invalid.invalid/`, as does a URL within the length
+limit whose reduced form is over it, so the manual destination never turns
+empty. The settings warn about a reduced URL by its parsed user name
+(`model::uri::had_credentials_removed`). An approval of an announced URL
 with a credential is dropped.
 
 **Threads (D087, #640).** The UI thread never calls the store. Every read,

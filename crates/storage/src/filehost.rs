@@ -102,11 +102,18 @@ impl FileHostSettings {
         // older version, a hand edit or an import) is never written back
         // or exported. The mode and destination stay, and uploads to it
         // stay refused until the user corrects it.
-        if let Some(url) = cayenchat_model::uri::without_credentials(self.url.trim()) {
-            self.url = url;
-        }
+        // The length limit is on the text as read. Removing the credential
+        // can make it longer (`removed@`, percent encoding); that must not
+        // empty the URL, which would send images somewhere else.
         if self.url.len() > MAX_FILEHOST_TEXT {
             self.url.clear();
+        }
+        if let Some(url) = cayenchat_model::uri::without_credentials(self.url.trim()) {
+            self.url = if url.len() > MAX_FILEHOST_TEXT {
+                cayenchat_model::uri::UNKNOWN_REMOVED_URL.to_owned()
+            } else {
+                url
+            };
         }
         if self.username.len() > MAX_FILEHOST_TEXT {
             self.username.clear();

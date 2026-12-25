@@ -5402,6 +5402,9 @@ mod server_settings_tests {
                 .url
                 .is_empty()
         );
+        assert!(!cayenchat_upload::is_filehost_endpoint(
+            cayenchat_model::uri::UNKNOWN_REMOVED_URL
+        ));
         for url in [
             "https://files.example/up",
             "https://removed@files.example/up",

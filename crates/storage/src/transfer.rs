@@ -384,6 +384,39 @@ mod tests {
         }
     }
 
+    /// A URL within the length limit whose reduced form is over it still
+    /// stays a refused FILEHOST destination, not an empty one (#2019).
+    #[test]
+    fn a_filehost_url_grown_over_the_limit_keeps_a_refused_destination() {
+        let ascii = format!("https://u:p@files.example/{}", "a".repeat(2022));
+        assert_eq!(ascii.len(), crate::filehost::MAX_FILEHOST_TEXT);
+        let encoded = format!("https://user:pass@files.example/{}", "あ".repeat(225));
+        for url in [ascii, encoded] {
+            let mut old = sample();
+            old.servers[0].filehost.mode = crate::FileHostMode::Manual;
+            old.servers[0].filehost.url = url;
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("settings.json");
+            fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+            let loaded = crate::load_from(&path).unwrap().unwrap();
+            let saved = directory.path().join("saved.json");
+            crate::save_to(&saved, &loaded).unwrap();
+            let exported = directory.path().join("exported.json");
+            export_to(&exported, &old).unwrap();
+            let settings = [
+                loaded,
+                crate::load_from(&saved).unwrap().unwrap(),
+                read_import(&path).unwrap().settings,
+                read_import(&exported).unwrap().settings,
+            ];
+            for settings in settings {
+                let plan = settings.servers[0].filehost_plan(None).unwrap();
+                assert_eq!(plan.endpoint, cayenchat_model::uri::UNKNOWN_REMOVED_URL);
+            }
+        }
+    }
+
     #[test]
     fn plaintext_password_fields_are_rejected_during_import() {
         let directory = directory("secrets");

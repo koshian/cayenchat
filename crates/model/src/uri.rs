@@ -49,6 +49,18 @@ pub fn url_has_credentials(url: &Url) -> bool {
             .any(|(name, _)| secret(&name))
 }
 
+/// The user name marking a URL whose credential was removed.
+const REMOVED_USER: &str = "removed";
+
+/// What is kept of a URL when nothing of the entered text can be.
+pub const UNKNOWN_REMOVED_URL: &str = "https://removed@invalid.invalid/";
+
+/// Whether `text` is a URL as [`without_credentials`] leaves it. Such a URL
+/// is still refused for its user name.
+pub fn had_credentials_removed(text: &str) -> bool {
+    Url::parse(text).is_ok_and(|url| url.username() == REMOVED_USER)
+}
+
 /// What may be kept instead of a URL a user entered, when `text` holds a
 /// credential; `None` when it can be kept as it is.
 ///
@@ -59,7 +71,6 @@ pub fn url_has_credentials(url: &Url) -> bool {
 /// host is not guessed at: if it could hold a credential (`@`, `?`, `#`),
 /// nothing of it is kept.
 pub fn without_credentials(text: &str) -> Option<String> {
-    const UNKNOWN: &str = "https://removed@invalid.invalid/";
     let replacement = match Url::parse(text) {
         Ok(mut url) if url.has_host() => {
             if !url_has_credentials(&url) {
@@ -67,12 +78,12 @@ pub fn without_credentials(text: &str) -> Option<String> {
             }
             url.set_query(None);
             url.set_fragment(None);
-            match (url.set_username("removed"), url.set_password(None)) {
+            match (url.set_username(REMOVED_USER), url.set_password(None)) {
                 (Ok(()), Ok(())) => url.into(),
-                _ => UNKNOWN.to_owned(),
+                _ => UNKNOWN_REMOVED_URL.to_owned(),
             }
         }
-        _ if text.contains(['@', '?', '#']) => UNKNOWN.to_owned(),
+        _ if text.contains(['@', '?', '#']) => UNKNOWN_REMOVED_URL.to_owned(),
         _ => return None,
     };
     (replacement != text).then_some(replacement)
@@ -236,6 +247,19 @@ mod tests {
             "https://",
         ] {
             assert_eq!(without_credentials(fine), None, "{fine}");
+        }
+    }
+
+    #[test]
+    fn a_reduced_url_is_told_by_its_user_name() {
+        assert!(had_credentials_removed(UNKNOWN_REMOVED_URL));
+        assert!(had_credentials_removed("https://removed@files.example/up"));
+        for other in [
+            "",
+            "https://files.example/up?next=https://removed@example.org/",
+            "https://files.example/://removed@",
+        ] {
+            assert!(!had_credentials_removed(other), "{other}");
         }
     }
 
