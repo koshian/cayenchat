@@ -3990,8 +3990,9 @@ already made cannot be removed again, its key is recorded for the target store
 (`CopyError::left`, #2040). A write that returns an error may still have stored
 its value (the local file is renamed before its directory is flushed), so the
 failed key is read back from the target (#2049): the value just written is
-removed with the other copies (and recorded if that fails), a different value
-is left alone, and if it cannot be read the key is recorded without deleting.
+deleted (and recorded if that fails), a different value is left alone, and if
+it cannot be read the key is recorded without deleting. The read and the
+deletion share the write lock (`delete_if`), so a later writer is not deleted.
 An entry for the store still in use
 is inert, so a crash before the choice was saved shows nothing. While the
 record has an entry for a store that is not in use, the Credentials tab shows

@@ -15,6 +15,7 @@
 //! carried as [`Secret`], whose `Debug` output is redacted.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fmt, fs,
     path::{Path, PathBuf},
@@ -463,20 +464,23 @@ pub fn copy_secrets(
         if let Err(error) = to.set(key, value) {
             // A failed write can still have stored the value (the local file
             // is renamed into place before its directory is flushed, #2049),
-            // so read it back. Another value was there before and is kept.
-            let mut unknown = None;
-            match to.get(key) {
-                Ok(Some(stored)) if stored.expose() == value.expose() => {
-                    copied.keys.push((*key).clone());
-                }
-                Ok(_) => {}
-                // It may be ours or an earlier one: report it, never delete.
-                Err(_) => unknown = Some((*key).clone()),
-            }
-            // The same deletion as for the originals, on the copies: what it
-            // could not delete is reported.
+            // so it is deleted if it reads back. The read is under the write
+            // lock, so a later writer's secret is never the one deleted.
+            // The same deletion as for the originals, on the other copies:
+            // what it could not delete is reported.
             let mut left = copied.remove_originals(to);
-            left.extend(unknown);
+            let other_value = Cell::new(false);
+            let removed = to.delete_if(key, || {
+                to.get(key).is_ok_and(|stored| {
+                    let ours = stored.is_some_and(|stored| stored.expose() == value.expose());
+                    other_value.set(!ours);
+                    ours
+                })
+            });
+            // Unreadable or not deleted: it may still be there.
+            if removed.is_err() && !other_value.get() {
+                left.push((*key).clone());
+            }
             return Err(CopyError { error, left });
         }
         copied.keys.push((*key).clone());
@@ -1401,6 +1405,76 @@ mod tests {
         let (left, held) = copy_into_failing(inner, Some("earlier"), false, true);
         assert_eq!(left, [SecretKey::sasl_password("ircnet")]);
         assert_eq!(held.as_deref(), Some("earlier"));
+    }
+
+    /// A local file whose `set` fails after storing the value, and where
+    /// another program writes the key right after it is read back.
+    struct RacedReadBack {
+        inner: LocalFileBackend,
+        path: PathBuf,
+        writer: Mutex<Option<std::thread::JoinHandle<()>>>,
+    }
+
+    impl CredentialBackend for RacedReadBack {
+        fn kind(&self) -> CredentialBackendKind {
+            self.inner.kind()
+        }
+
+        fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+            let read = self.inner.get(key);
+            let other =
+                CredentialStore::with_backend(Arc::new(LocalFileBackend::new(self.path.clone())));
+            let key = key.clone();
+            let (done, finished) = std::sync::mpsc::channel();
+            *self.writer.lock().unwrap() = Some(std::thread::spawn(move || {
+                other.set(&key, &Secret::new("newer")).unwrap();
+                let _ = done.send(());
+            }));
+            // Long enough for the write to land if nothing holds it back.
+            let _ = finished.recv_timeout(std::time::Duration::from_millis(500));
+            read
+        }
+
+        fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
+            self.inner.set(key, value)?;
+            Err(CredentialError::Io("flush failed".into()))
+        }
+
+        fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
+            self.inner.delete(key)
+        }
+
+        fn write_lock_file(&self) -> Option<PathBuf> {
+            self.inner.write_lock_file()
+        }
+    }
+
+    #[test]
+    fn a_write_made_while_a_failed_copy_is_removed_is_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("credentials.json");
+        let system = memory(CredentialBackendKind::System);
+        let key = SecretKey::sasl_password("ircnet");
+        system.set(&key, &Secret::new("new")).unwrap();
+        let target = Arc::new(RacedReadBack {
+            inner: LocalFileBackend::new(path.clone()),
+            path,
+            writer: Mutex::new(None),
+        });
+        let to = CredentialStore::with_backend(target.clone());
+        let failed = copy_secrets(&system, &to, std::slice::from_ref(&key)).unwrap_err();
+        target
+            .writer
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(failed.left.is_empty());
+        let held = target.inner.get(&key).unwrap().unwrap();
+        assert_eq!(held.expose(), "newer");
+        assert_eq!(system.get(&key).unwrap().unwrap().expose(), "new");
     }
 
     #[test]
