@@ -152,7 +152,9 @@ that CayenChat itself asked for while no other model is installed (D106).
 nothing when the model is there; numbers start from the daemon's start time),
 and `models` names it once that download installed the file and the default
 model is saved, until the file is seen to be gone (removed by the daemon or
-another process). A window takes only that number as its own, so a download
+another process). The number is kept beside the file (`<file>.job`), so the
+daemon started next names it too: one that was told to leave (#1976) exits as
+soon as the download ends, maybe before the window looked. A window takes only that number as its own, so a download
 that was stopped and begun again elsewhere between two looks is not. Not
 done: moving the settings of an external server.
 
@@ -6861,10 +6863,11 @@ app loading the model) of `spec/translate-shared-state-research-2026-12-10.md`.
   names are not derived from a directory.
 - **One request per connection.** The framing of the existing `ipc` module (one
   header line, size limits, an owner-only endpoint). Closing the connection
-  cancels; no request IDs, no multiplexing. The operations are `translate` and
-  `release` (let go of a model before it is deleted). The queue and "one model
-  at a time" are those of the existing `Translator` inside the daemon.
-  Translated text is never written to a log or a file.
+  cancels; no request IDs, no multiplexing. The operations are `translate`,
+  `release` (let go of a model before it is deleted) and `leave` (below; D131
+  added the settings, server and model ones). The queue and "one model at a
+  time" are those of the existing `Translator` inside the daemon. Translated
+  text is never written to a log or a file.
 - **No settings.** The daemon reads none: each request carries the model and the
   languages. Downloading, license consent and deletion stay with the GUI; the
   daemon reads the shared model directory and keeps the SHA-256 check before
@@ -6872,6 +6875,22 @@ app loading the model) of `spec/translate-shared-state-research-2026-12-10.md`.
 - **Idle exit.** With nothing running or waiting for a set time the process
   exits. After a crash the client shows the failed translation and the next
   request starts it again; repeated crashes are spaced out.
+- **Leaving with the app (#1976).** CayenChat and Cayenslate's window program
+  send `cayenslated/2 leave` once when they quit. The daemon then exits, the
+  same way as when idle, as soon as no connection is served and no model is
+  being got or checked. The request is kept: running and waiting translations
+  and model work finish first, and requests that come in the meantime are
+  answered but do not take it back, so that a daemon does not stay in the
+  quit app's folder (on Windows it would be in the way of overwriting the
+  folder to update) while the other product goes on translating. It is only
+  sent to a daemon that is there (none is started), failures are ignored and
+  the quit waits at most 500 ms. The other product may still be open: its next
+  translation starts a daemon again and only loads the model anew. The protocol version stays `/2`; a daemon from before
+  `leave` answers an error and behaves as before. This also keeps an old
+  daemon from serving an updated app in most cases, though nothing is forced.
+  Not done: counting the products in use, a standing connection, sending it
+  from the `cayenslate` command (each run would reload the model), and ending
+  a daemon that does not respond from outside (it ends itself, below).
 - **The other entries.** `cayenslate panel` (`--panel`) stays on CayenChat's
   own socket (D102). `translate` goes to the daemon from the app and the
   command alike, so the command does not load a model itself (the in-process

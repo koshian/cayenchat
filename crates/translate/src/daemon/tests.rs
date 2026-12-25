@@ -111,7 +111,26 @@ fn run_with_source(
     opener: OpenCredentials,
     source: Source,
 ) -> Running {
-    let directory = tempdir();
+    run_in(
+        tempdir(),
+        translator,
+        idle,
+        stall,
+        credentials,
+        opener,
+        source,
+    )
+}
+
+fn run_in(
+    directory: tempfile::TempDir,
+    translator: Translator,
+    idle: Duration,
+    stall: Stall,
+    credentials: Arc<MemoryBackend>,
+    opener: OpenCredentials,
+    source: Source,
+) -> Running {
     let endpoint = endpoint(directory.path());
     let models = directory.path().join("models");
     let (done, ended) = mpsc::channel();
@@ -137,6 +156,22 @@ fn run_with_source(
 }
 
 impl Running {
+    /// The daemon that is started after this one has left: the same endpoint
+    /// and files.
+    fn next(self, source: Source) -> Running {
+        let (_, opener) = memory();
+        let translator = upper(Arc::default());
+        run_in(
+            self._directory,
+            translator,
+            KEPT,
+            unstalled(),
+            self.credentials,
+            opener,
+            source,
+        )
+    }
+
     fn client(&self) -> Client {
         // Never started: the daemon under test is already there.
         Client::new(&self.endpoint, "/nonexistent/cayenslated", "/nonexistent")
@@ -425,6 +460,75 @@ fn a_server_of_another_user_gets_no_text() {
     assert!(sent.is_empty());
     // The same server is taken when the user is the expected one.
     assert!(platform::connect_own_user(&path, deadline).is_ok());
+}
+
+/// Waits for a daemon that was asked to leave to exit, well within [`KEPT`].
+fn has_left(daemon: &Running) {
+    daemon
+        .ended
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the daemon did not leave")
+        .unwrap();
+}
+
+#[test]
+fn a_leave_with_nothing_to_do_ends_the_daemon_and_frees_the_endpoint() {
+    let daemon = run(upper(Arc::default()), KEPT);
+    ask(&daemon.client(), "a").unwrap();
+    daemon.client().leave();
+    has_left(&daemon);
+    assert!(!platform::is_held(&daemon.endpoint).unwrap());
+    // The lock and the endpoint are free again.
+    serve(
+        &daemon.endpoint,
+        upper(Arc::default()),
+        &daemon.models,
+        Duration::ZERO,
+        memory().1,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_leave_is_kept_until_the_translations_before_and_after_it_are_answered() {
+    let open = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(Seen::default());
+    let daemon = run(gated(open.clone(), seen.clone()), KEPT);
+    let client = Arc::new(daemon.client());
+    let send = |text: &'static str| {
+        let client = client.clone();
+        thread::spawn(move || ask(&client, text))
+    };
+    let running = send("wait");
+    until(|| seen.waiting.load(Ordering::SeqCst) == 1);
+    let queued = send("queued");
+    client.leave();
+    let later = send("later");
+    // Time to arrive while the first still holds the daemon.
+    thread::sleep(Duration::from_millis(200));
+    assert!(daemon.ended.try_recv().is_err());
+    open.store(true, Ordering::SeqCst);
+    assert_eq!(running.join().unwrap().unwrap().text, "WAIT");
+    assert_eq!(queued.join().unwrap().unwrap().text, "QUEUED");
+    assert_eq!(later.join().unwrap().unwrap().text, "LATER");
+    has_left(&daemon);
+}
+
+/// A daemon from before `leave` refuses it, and one that answers nothing
+/// holds it: the product's quit is held up only briefly, and nothing is
+/// started.
+#[cfg(unix)]
+#[test]
+fn a_leave_that_is_not_answered_returns_soon() {
+    let directory = tempdir();
+    let path = directory.path().join("s.sock");
+    // Never accepts.
+    let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let client = Client::new(&path, "/nonexistent/cayenslated", "/nonexistent");
+    let started = Instant::now();
+    client.leave();
+    assert!(started.elapsed() >= LEAVE_DEADLINE);
+    assert!(started.elapsed() < LEAVE_DEADLINE + Duration::from_secs(5));
 }
 
 /// Translates to upper case; `wait` neither ends nor heeds a cancellation
@@ -970,7 +1074,12 @@ fn requests_at_the_same_time_try_the_gpu_again_only_once() {
         credentials: memory().1,
         server: Mutex::new(()),
         server_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        models: Arc::new(Models::new(directory.path().to_owned(), Source::official())),
+        models: Arc::new(Models::new(
+            directory.path().to_owned(),
+            Source::official(),
+            Default::default(),
+        )),
+        busy: Default::default(),
     };
     let choose = |device| {
         daemon

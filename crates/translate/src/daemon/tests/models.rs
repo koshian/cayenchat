@@ -226,6 +226,43 @@ fn a_model_is_downloaded_verified_and_installed_by_the_daemon() {
 }
 
 #[test]
+fn a_leave_while_a_model_is_got_waits_for_the_download() {
+    let gate = Arc::new(Gate::default());
+    let daemon = serving(&gate, KEPT);
+    let client = daemon.client();
+    client.fetch_model(MODEL).unwrap();
+    until(|| status(&client).partial > 100);
+    client.leave();
+    thread::sleep(Duration::from_millis(300));
+    assert!(daemon.ended.try_recv().is_err());
+    // Later requests are answered and do not take the leave back.
+    assert_eq!(status(&client).installed_by, None);
+    gate.open();
+    has_left(&daemon);
+    assert_eq!(fs::read(store(&daemon).path()).unwrap(), body());
+}
+
+/// The window that asked learns of its download from the next daemon when
+/// this one leaves as soon as it ends (#1976); a download stopped and asked
+/// for again elsewhere has its own number there too.
+#[test]
+fn the_next_daemon_tells_which_download_installed_the_file() {
+    let gate = Arc::new(Gate::default());
+    let daemon = serving(&gate, KEPT);
+    let (window, other) = (daemon.client(), daemon.client());
+    let first = window.fetch_model(MODEL).unwrap();
+    until(|| status(&window).partial > 100);
+    other.cancel_model(MODEL).unwrap();
+    let second = other.fetch_model(MODEL).unwrap();
+    assert_ne!(first, second);
+    other.leave();
+    gate.open();
+    has_left(&daemon);
+    let next = daemon.next(source_of(serve_model(gate.clone()), good_spec));
+    assert_eq!(status(&next.client()).installed_by, second);
+}
+
+#[test]
 fn clients_getting_the_same_model_share_one_download() {
     let gate = Arc::new(Gate::default());
     let daemon = serving(&gate, KEPT);
@@ -477,6 +514,7 @@ fn a_download_and_a_removal_of_one_model_do_not_start_on_each_other() {
     let models = Arc::new(Models::new(
         directory.path().to_owned(),
         source_of(serve_model(gate), good_spec),
+        Default::default(),
     ));
     let during = models.clone();
     models
