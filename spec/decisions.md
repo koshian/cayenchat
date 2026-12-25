@@ -1073,7 +1073,7 @@ the autosave.
 replaces the #209 rule above for servers that are already saved. A server
 that is not in the saved list is a *draft*: it shows **Save** only (no
 **Connect**), is never autosaved, and is registered (its passwords are
-stored only at that Save and only if their box is checked, D068)
+stored only by that Save, after the registration, and only if their box is checked, D068)
 only when validation and the write succeed (then Save gives way to Connect);
 on failure it stays a draft, and leaving the window drops it. Save and
 Connect register only the shown draft; other drafts are never written. If
@@ -1901,11 +1901,13 @@ D021 that stored typed passwords with Save of the server.
   in the settings), not whether the password is saved. A **draft** server
   (new, not yet saved) shows each password as a field and a **Save password**
   box (off). A checked box writes nothing by itself: the server's own Save
-  or Connect, which registers it, writes the typed password of each checked
+  registers it first and only then writes the typed password of each checked
   box to the credential store that is currently selected (D014), notes it
-  saved and empties the field. With the local file, checking the box asks
-  once because the file is unencrypted. A discarded draft leaves nothing
-  behind. A **registered** server shows a field with **Save** while the
+  saved and empties the field, so a refused or failed registration stores
+  nothing (#2006). A password that then cannot be stored stays typed beside
+  the registered server's password **Save**. With the local file, checking
+  the box asks once because the file is unencrypted. A discarded draft leaves
+  nothing behind. A **registered** server shows a field with **Save** while the
   password is not saved, **Saved** with **Change** and **Delete** once saved,
   and an empty field with **Save** and **Cancel** while changing. Its
   autosave never writes a password. A saved value is never shown again.
@@ -1917,7 +1919,7 @@ D021 that stored typed passwords with Save of the server.
   store off the UI thread is one app-wide design, #640). A saved password
   shown as saved is used as saved: an unfinished change is dropped, from the
   field and the draft, when another server is selected. A save of the
-  settings writes only the checked passwords of a draft it registers and
+  settings writes only the checked passwords of a draft it has registered and
   never reads the store; an unsaved typed password is used by Connect from that form and
   dropped with the window. Whether a password is shown as
   saved comes from a note in the settings file (`server_saved`, `sasl_saved`
@@ -4681,8 +4683,8 @@ otherwise be sent the old host's passwords.
 - **What counts as a change.** `ServerProfile::host_differs`: the host after
   trimming and lower-casing. The port, TLS and every other field never delete.
 - **Where.** `save_settings` (autosave and the Save button alike) and Connect
-  (after the marked passwords are written, before anything is read for the
-  connection) compare the settings with the saved ones. All go through
+  (before anything is read for the connection) compare the settings with the
+  saved ones. All go through
   `start_host_change`; Connect goes on once the old passwords are deleted, and
   a cancel or a failure starts no connection. A change with passwords noted
   as saved (`has_host_bound_secrets`) asks in an OS dialog. For a profile whose
@@ -4731,8 +4733,8 @@ otherwise be sent the old host's passwords.
   `credentials.write.lock`), which every write and delete through a
   `CredentialStore` takes, on every backend: otherwise the delete could remove
   a password another client saved for the new destination in between. A
-  refusal is reported like any failed save. A draft server's passwords are not
-  checked: its ID is new.
+  refusal is reported like any failed save. A new server's checked passwords
+  go the same way, once it is registered (#2006).
   The file check cannot see a change the settings window itself has not saved
   (a save that failed, such as on the write lock, #1907, or text not taken
   over): while the shown server connects somewhere other than what is saved,
