@@ -943,7 +943,11 @@ and no error or `Debug` output contains the secret. Certificate verification
 never follows the IRC connection's `verify_tls_certificates` (D119).
 The UI's per-server **Prefer FILEHOST for images** choice uses that
 connection's manual or currently announced endpoint when one exists. The
-connection's announcement is cleared when it ends, closes or a replacement starts.
+connection's announcement is cleared when it ends, closes or a replacement starts,
+and is not used once the settings name another host than the connection's
+(`Session::announced_filehost`). An approval is bound to that IRC host (D119),
+and after reading an announced endpoint's password the UI also checks that the
+settings file still names it.
 The confirmation holds for the connection state it was offered in: the
 session's generation, whether it had an IRC connection, and the FILEHOST plan.
 A connection that ends, whether closed by the user or by the server, starts or
