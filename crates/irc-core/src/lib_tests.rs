@@ -10915,3 +10915,57 @@ fn channel_keys_among_many_spaces_stay_hidden() {
     let message: IrcMessage = format!("MODE #c +ov{pad}kate bob").parse().unwrap();
     assert!(redacted_wire_line(&message, false).contains("kate bob"));
 }
+
+/// A separator other than a space joins a service's name to the words after it
+/// (or to the command), so the line is read as any whitespace splits it.
+#[test]
+fn joined_service_logins_stay_hidden() {
+    for separator in ["\u{3000}", "\t", "\u{a0}"] {
+        for (line, expected) in [
+            ("PRIVMSG NickServ_identify dummy", "PRIVMSG [redacted]"),
+            ("NOTICE NickServ_identify dummy", "NOTICE [redacted]"),
+            ("SQUERY NickServ_identify dummy", "SQUERY [redacted]"),
+            ("PRIVMSG _NickServ :identify dummy", "PRIVMSG [redacted]"),
+            ("PRIVMSG NickServ_identify_dummy", "PRIVMSG [redacted]"),
+            ("PRIVMSG_NickServ identify dummy", "PRIVMSG [redacted]"),
+            ("NS_identify dummy", "NS [redacted]"),
+            ("IDENTIFY_dummy", "IDENTIFY [redacted]"),
+            ("PASS_dummy", "PASS [redacted]"),
+            ("AUTH_user dummy", "AUTH [redacted]"),
+            ("AUTHENTICATE_dummy", "AUTHENTICATE [redacted]"),
+            ("OPER_name dummy", "OPER [redacted]"),
+        ] {
+            let line = line.replace('_', separator);
+            let message: IrcMessage = line.parse().unwrap();
+            for full_tags in [false, true] {
+                assert_eq!(
+                    redacted_wire_line(&message, full_tags),
+                    expected,
+                    "{line:?}"
+                );
+            }
+        }
+    }
+    // The `:` left out, so the password is a parameter of its own.
+    let message: IrcMessage = "PRIVMSG NickServ identify dummy".parse().unwrap();
+    assert_eq!(redacted_wire_line(&message, false), "PRIVMSG [redacted]");
+    // Correctly written messages read as before.
+    for (line, expected) in [
+        (
+            "PRIVMSG NickServ :identify dummy",
+            "PRIVMSG NickServ :[redacted]",
+        ),
+        (
+            "NOTICE kate,ChanServ :identify dummy",
+            "NOTICE kate,ChanServ :[redacted]",
+        ),
+        (
+            "PRIVMSG #chan :NickServ\u{3000}identify",
+            "PRIVMSG #chan NickServ\u{3000}identify",
+        ),
+        ("AUTHENTICATE PLAIN", "AUTHENTICATE PLAIN"),
+    ] {
+        let message: IrcMessage = line.parse().unwrap();
+        assert_eq!(redacted_wire_line(&message, false), expected, "{line:?}");
+    }
+}

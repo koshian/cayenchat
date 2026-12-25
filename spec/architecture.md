@@ -2342,7 +2342,12 @@ events from `irc-core` to the UI. The transcript includes message bodies and
 masks known credential commands (always, whatever the switch): every
 `PRIVMSG`/`NOTICE`/`SQUERY` to a credential service, the `NS`/`CS`/`NICKSERV`/
 `CHANSERV`/`AUTHSERV` aliases, and `IDENTIFY`/`ID`/`LOGIN`/`REGAIN`, with no
-list of service commands (ZNC's `*status` is not covered). The UI appends
+list of service commands (ZNC's `*status` is not covered). A line the parser
+did not recognise as one of these because a full-width space, tab or NBSP
+joined its words, or a message to a service with too few or too many
+parameters (the `:` left out), is read as any whitespace splits it and shows
+only its command (#2054). This masks what is formatted from the line sent; a
+server reply that quotes the joined word back is shown as received. The UI appends
 each stage note and each IRC line to the server log of its network
 (`AppState::append_diagnostic_message`, D080), in time order with the server's
 notices, drawn muted (`DIAGNOSTIC_SENDER`); the log is selected, copied and

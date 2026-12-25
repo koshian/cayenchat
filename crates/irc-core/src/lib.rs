@@ -1854,23 +1854,41 @@ fn redacted_wire_line(message: &IrcMessage, full_tags: bool) -> String {
         IrcCommand::Raw(verb, _) if verb.eq_ignore_ascii_case("AUTH") => "AUTH [redacted]".into(),
         // Service aliases and server-side aliases for service logins: every
         // argument is hidden, whatever the service command is.
-        IrcCommand::Raw(verb, _)
-            if matches!(
-                verb.to_ascii_uppercase().as_str(),
-                "NS" | "NICKSERV"
-                    | "CS"
-                    | "CHANSERV"
-                    | "AUTHSERV"
-                    | "IDENTIFY"
-                    | "ID"
-                    | "LOGIN"
-                    | "REGAIN"
-            ) =>
-        {
-            format!("{verb} [redacted]")
-        }
-        _ => tags::transcript_line(message, full_tags),
+        IrcCommand::Raw(verb, _) if is_login_alias(verb) => format!("{verb} [redacted]"),
+        _ => misread_login(&message.command)
+            .unwrap_or_else(|| tags::transcript_line(message, full_tags)),
     }
+}
+
+/// Server-side aliases for service logins, and the service commands.
+fn is_login_alias(verb: &str) -> bool {
+    matches!(
+        verb.to_ascii_uppercase().as_str(),
+        "NS" | "NICKSERV" | "CS" | "CHANSERV" | "AUTHSERV" | "IDENTIFY" | "ID" | "LOGIN" | "REGAIN"
+    )
+}
+
+/// The masked form of a login that the parser did not recognise as one: a
+/// separator other than a space (full-width, tab, NBSP) joined its words, or a
+/// message to a service has too few or too many parameters. The words are read
+/// as any whitespace splits them, and only the command is shown, since any
+/// other word may hold the password.
+fn misread_login(command: &IrcCommand) -> Option<String> {
+    // These are what the parser did recognise, and hold no secret here.
+    if matches!(command, IrcCommand::AUTHENTICATE(_)) {
+        return None;
+    }
+    let line = String::from(command);
+    let mut words = line.split_whitespace();
+    let verb = words.next()?.to_ascii_uppercase();
+    let login = match verb.as_str() {
+        "PRIVMSG" | "NOTICE" | "SQUERY" => {
+            is_credential_target(words.next()?.trim_start_matches(':'))
+        }
+        "PASS" | "AUTH" | "AUTHENTICATE" | "OPER" => true,
+        other => is_login_alias(other),
+    };
+    login.then(|| format!("{verb} [redacted]"))
 }
 
 /// What our own message shows in its conversation: everything sent to
