@@ -127,18 +127,19 @@ impl Leftovers {
         self.list_mut(kind).retain(|key| !keys.contains(key));
     }
 
-    /// Before a switch from `from` to `to`: deletes from `to` the originals
-    /// recorded for it whose secret `from`, the store in use, no longer
-    /// holds. It was deleted since the earlier switch, and would otherwise be
-    /// in use again.
-    pub fn drop_deleted(
+    /// Before a switch from `from` to `to`: refuses it while `to` holds a
+    /// recorded original whose secret `from`, the store in use, no longer
+    /// has. Switching would bring it back into use, and the record cannot
+    /// tell the original from a value saved there since, so nothing is
+    /// deleted: a person removes it.
+    pub fn check_deleted(
         &self,
         from: &CredentialStore,
         to: &CredentialStore,
     ) -> Result<(), super::CredentialError> {
         for key in self.list(to.kind()) {
-            if from.get(key)?.is_none() {
-                to.delete(key)?;
+            if from.get(key)?.is_none() && to.get(key)?.is_some() {
+                return Err(super::CredentialError::StaleOriginals);
             }
         }
         Ok(())

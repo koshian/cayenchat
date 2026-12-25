@@ -97,38 +97,44 @@ pub(crate) fn move_secrets(
         )
     })?;
     let copied = credentials::copy_secrets(from, to, &keys)?;
-    // The copy can wait for the user, and another program may save meanwhile:
-    // check what `from` holds now, also under servers and channels added to
-    // the file since, before anything is committed (#2017).
-    if let Some(latest) = settings_file::load().map_err(MoveError::Settings)? {
-        keys.extend(all_secret_keys(&latest));
-        keys.sort();
-        keys.dedup();
-    }
-    let checked = copied.verify(from, &keys).and_then(|()| {
-        if copied.source_unavailable {
-            Ok(())
-        } else {
-            before.drop_deleted(from, to)
+    // From the last check to the deletion of the originals no other program
+    // writes or deletes a secret: what it asks for meanwhile waits (#2017).
+    let locked = cayenchat_storage::CredentialStore::lock_for_switch(from, to);
+    let (from, to) = match &locked {
+        Ok((from, to)) => (from, to),
+        Err(error) => {
+            abandon(&copied, to, &before, false);
+            return Err(error.clone().into());
         }
-    });
-    if let Err(error) = checked {
-        copied.remove_copies(to);
-        return Err(error.into());
-    }
-    // The originals are recorded before the choice is, so that a crash or a
-    // failure between the choice and the end of the deletion cannot leave
-    // them unknown (#1208). While the old store is still the one the file
-    // names, its record is not shown as a leftover. If the record cannot be
-    // written the switch does not happen.
-    let mut record = before.clone();
-    record.add(from.kind(), copied.keys());
-    let committed = record.clone();
-    if record != before
-        && let Err(error) = settings_file::save_leftovers(&record)
-    {
-        copied.remove_copies(to);
-        return Err(MoveError::Settings(error));
+    };
+    let mut committed = before.clone();
+    committed.add(from.kind(), copied.keys());
+    let ready = (|| {
+        // The copy can wait for the user, and another program may save
+        // meanwhile: check what `from` holds now, also under servers and
+        // channels added to the file since.
+        if let Some(latest) = settings_file::load().map_err(MoveError::Settings)? {
+            keys.extend(all_secret_keys(&latest));
+            keys.sort();
+            keys.dedup();
+        }
+        copied.verify(from, &keys)?;
+        if !copied.source_unavailable {
+            before.check_deleted(from, to)?;
+        }
+        // The originals are recorded before the choice is, so that a crash
+        // or a failure between the choice and the end of the deletion cannot
+        // leave them unknown (#1208). While the old store is still the one
+        // the file names, its record is not shown as a leftover. If the
+        // record cannot be written the switch does not happen.
+        if committed != before {
+            settings_file::save_leftovers(&committed).map_err(MoveError::Settings)?;
+        }
+        Ok::<_, MoveError>(())
+    })();
+    if let Err(error) = ready {
+        abandon(&copied, to, &before, false);
+        return Err(error);
     }
     // The copy can take long (a permission dialog per secret), so the file
     // is read only now, and changed in one step that sets nothing but the
@@ -148,11 +154,8 @@ pub(crate) fn move_secrets(
         let unchanged = settings_file::load()
             .is_ok_and(|file| file.is_none_or(|file| file.credential_backend != kind));
         if unchanged {
-            copied.remove_copies(to);
-            // The originals are intact and in use: nothing is left over.
-            if record != before {
-                let _ = settings_file::save_leftovers(&before);
-            }
+            // The originals are intact and in use: their record goes.
+            abandon(&copied, to, &before, committed != before);
         }
         return Err(MoveError::Settings(error));
     }
@@ -175,6 +178,24 @@ pub(crate) fn move_secrets(
         count: copied.count(),
         left_behind: left.len(),
     })
+}
+
+/// Removes the copies of a switch that did not happen and records, with what
+/// was recorded `before` it, those that may remain. `recorded` says the record
+/// was rewritten for the switch and must be put back.
+fn abandon(
+    copied: &credentials::Copied,
+    to: &cayenchat_storage::CredentialStore,
+    before: &credentials::leftovers::Leftovers,
+    recorded: bool,
+) {
+    let left = copied.remove_copies(to);
+    if recorded || !left.is_empty() {
+        let mut record = before.clone();
+        record.add(to.kind(), &left);
+        // The switch's own error is what is reported.
+        let _ = settings_file::save_leftovers(&record);
+    }
 }
 
 /// Runs on the store thread: deletes the recorded originals of every store in

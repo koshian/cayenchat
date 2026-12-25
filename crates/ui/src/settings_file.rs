@@ -3226,8 +3226,102 @@ mod tests {
         drop(file);
     }
 
+    type Step = Box<dyn FnOnce(&MemoryBackend) + Send>;
+
+    /// A store that runs a step of the test right after its first write, as
+    /// another program acting in the middle of a switch.
+    struct AfterSet {
+        inner: MemoryBackend,
+        then: std::sync::Mutex<Option<Step>>,
+    }
+
+    impl cayenchat_storage::credentials::CredentialBackend for AfterSet {
+        fn kind(&self) -> CredentialBackendKind {
+            self.inner.kind()
+        }
+
+        fn get(
+            &self,
+            key: &cayenchat_storage::SecretKey,
+        ) -> Result<Option<Secret>, cayenchat_storage::CredentialError> {
+            self.inner.get(key)
+        }
+
+        fn set(
+            &self,
+            key: &cayenchat_storage::SecretKey,
+            value: &Secret,
+        ) -> Result<(), cayenchat_storage::CredentialError> {
+            self.inner.set(key, value)?;
+            if let Some(then) = self.then.lock().unwrap().take() {
+                then(&self.inner);
+            }
+            Ok(())
+        }
+
+        fn delete(
+            &self,
+            key: &cayenchat_storage::SecretKey,
+        ) -> Result<(), cayenchat_storage::CredentialError> {
+            self.inner.delete(key)
+        }
+    }
+
+    #[test]
+    fn a_settings_file_unreadable_after_the_copy_leaves_no_copy() {
+        let settings = settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        let key = cayenchat_storage::SecretKey::uploader_token("imgbb");
+        let from = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
+            CredentialBackendKind::System,
+        )));
+        from.set(&key, &Secret::new("v")).unwrap();
+        let to = CredentialStore::with_backend(Arc::new(AfterSet {
+            inner: MemoryBackend::new(CredentialBackendKind::LocalFile),
+            then: std::sync::Mutex::new(Some(Box::new(|_| super::fail_loads(true)))),
+        }));
+        let kind = CredentialBackendKind::LocalFile;
+        let moved =
+            crate::account_settings::move_secrets(&from, &to, kind, &settings, Vec::new(), None);
+        super::fail_loads(false);
+        assert!(moved.is_err());
+        assert!(from.contains(&key).unwrap());
+        assert!(!to.contains(&key).unwrap(), "no copy is left");
+        assert!(super::load_leftovers().unwrap().is_empty());
+    }
+
+    /// Abandoning a switch keeps what another program has saved in the new
+    /// store since the copy, and records that it is there.
+    #[test]
+    fn an_abandoned_switch_keeps_what_another_program_saved_in_the_new_store() {
+        let settings = settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        let key = cayenchat_storage::SecretKey::uploader_token("imgbb");
+        let from = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
+            CredentialBackendKind::System,
+        )));
+        from.set(&key, &Secret::new("copied")).unwrap();
+        let (source, saved) = (from.clone(), key.clone());
+        let to = CredentialStore::with_backend(Arc::new(AfterSet {
+            inner: MemoryBackend::new(CredentialBackendKind::LocalFile),
+            then: std::sync::Mutex::new(Some(Box::new(move |destination| {
+                use cayenchat_storage::credentials::CredentialBackend as _;
+                destination.set(&saved, &Secret::new("theirs")).unwrap();
+                source.set(&saved, &Secret::new("changed")).unwrap();
+            }))),
+        }));
+        let kind = CredentialBackendKind::LocalFile;
+        let moved =
+            crate::account_settings::move_secrets(&from, &to, kind, &settings, Vec::new(), None);
+        assert!(moved.is_err());
+        assert_eq!(from.get(&key).unwrap().unwrap().expose(), "changed");
+        assert_eq!(to.get(&key).unwrap().unwrap().expose(), "theirs");
+        assert_eq!(super::load_leftovers().unwrap().keys(kind), [key]);
+    }
+
     /// A secret deleted after a switch does not come back from the original
-    /// that switch left behind (#2017).
+    /// that switch left behind, and a value saved over that original is not
+    /// deleted (#2017).
     #[gpui::test]
     fn switching_back_does_not_bring_back_a_deleted_secret(cx: &mut TestAppContext) {
         let settings = settings_with_channels("#a");
@@ -3248,14 +3342,20 @@ mod tests {
         assert!(go(&a, &b, CredentialBackendKind::System).is_ok());
         b.delete(&key).unwrap();
 
-        // While the original cannot be removed, the switch back stops.
+        // Another program has since saved over the original that stayed:
+        // neither that value nor the original is deleted, and the switch
+        // back stops while it is there.
+        old_backend.set_failing_deletes(false);
+        a.set(&key, &Secret::new("newer")).unwrap();
         assert!(go(&b, &a, CredentialBackendKind::LocalFile).is_err());
+        assert_eq!(a.get(&key).unwrap().unwrap().expose(), "newer");
         assert_eq!(
             super::load().unwrap().unwrap().credential_backend,
             CredentialBackendKind::System
         );
 
-        old_backend.set_failing_deletes(false);
+        // Removed by the user, the switch goes through.
+        a.delete(&key).unwrap();
         assert!(go(&b, &a, CredentialBackendKind::LocalFile).is_ok());
         assert_eq!(a.get(&key).unwrap(), None);
         assert!(super::load_leftovers().unwrap().is_empty());

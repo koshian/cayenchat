@@ -3942,8 +3942,10 @@ bring back a deleted secret or skip a delete. The local file and, outside
 macOS, the system backend (`EntryBackend`) keep nothing and ask each time.
 The macOS vault is kept in memory to spare password prompts and read again for
 every write and whenever `credentials.stamp` beside the credential file has
-changed; a writer replaces the stamp with a new random value, under the
-programs' lock, before and after writing the item. A stamp that cannot be read
+changed; a writer replaces the stamp with a new random value before writing
+the item, and both writing and reading the item hold the programs' lock, so
+no reader keeps what a write under way is about to replace, also when the
+writer dies. A stamp that cannot be read
 is an error, not "not saved". A change made by other means (Keychain Access, an
 older version that writes no stamp) is seen after a restart. On macOS the
 legacy Keychain asks
@@ -3974,17 +3976,26 @@ the new choice is saved, and only then are the originals deleted, so a failed
 copy or settings save leaves every secret in the store still in use (the
 copies are removed again). A source whose first read says it is unavailable is
 switched away from with nothing moved; one that answered and then fails stops
-the switch. Before the choice is saved, the settings file is read again and
-`Copied::verify` checks that the source still holds exactly what was copied
-under every key: a secret saved, changed or deleted meanwhile by another
-program stops the switch (#2017). Once the choice is saved the switch stands:
-an original is deleted only while it still is the copied value
-(`delete_unchanged`); if the old store refuses to delete some, or one has
-changed (`Copied::remove_originals` returns their keys), nothing is rolled
-back and the new copies stay, but the settings window shows a distinct warning
-that credentials may remain in the previous location (plaintext for the local
-file), without the secret or the error detail (CREDN-1). A secret another
-program first saves into the old store after the check is not noticed.
+the switch. From there to the deletion of the originals the switch holds the
+stores' write lock (`CredentialStore::lock_for_switch`), so a write or delete
+of another program waits instead of landing between two steps (#2017). Under
+it the settings file is read again and `Copied::verify` checks that the source
+still holds exactly what was copied under every key: a secret saved, changed
+or deleted during the copy stops the switch. It also stops while the target
+holds a recorded original (below) that the source no longer has
+(`Leftovers::check_deleted`): the record cannot tell the original from a value
+saved there since, so a person removes it rather than have it deleted or back
+in use. Every stop between the copy and the saved choice goes through one cleanup, which
+removes each copy only while it still is the copied value and records the
+ones that may remain. Once the choice is saved the switch stands: an original
+is deleted only while it still is the copied value (`delete_unchanged`); if
+the old store refuses to delete some, or one has changed
+(`Copied::remove_originals` returns their keys), nothing is rolled back and
+the new copies stay, but the settings window shows a distinct warning that
+credentials may remain in the previous location (plaintext for the local
+file), without the secret or the error detail (CREDN-1). Another running
+program keeps the store it opened until it restarts; what it saves or deletes
+in the old store after the switch does not reach the new one.
 
 **Originals left behind (#1208).** The warning above is not only a message:
 before the choice is saved, the switch writes the keys it copied to
@@ -3997,10 +4008,9 @@ Only the store thread writes it. If it cannot be read (an error, never "empty")
 or written, the switch stops before anything is committed and removes its
 copies. After the deletion, what was deleted is dropped from the record and the
 store now in use is forgotten (what it holds is live); a crash in between
-leaves a superset, which a retry trims. A switch back to a store with recorded
-originals first deletes there those the store in use no longer holds
-(`Leftovers::drop_deleted`), so a secret deleted since does not come back; if
-that delete fails, the switch stops. An entry for the store still in use
+leaves a superset, which a retry trims. A switch back to a store with a
+recorded original that the store in use no longer has stops until that entry
+is gone (`Leftovers::check_deleted`). An entry for the store still in use
 is inert, so a crash before the choice was saved shows nothing. While the
 record has an entry for a store that is not in use, the Credentials tab shows
 a warning that names the location (the file's path for the local file,
