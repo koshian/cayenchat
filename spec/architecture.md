@@ -1891,6 +1891,13 @@ password). A `MODE` is written back from the parsed modes, so one whose mode
 string holds a tab, a full-width space or another character that is not
 printable ASCII is refused before sending.
 
+The transcript hides a `JOIN` key even when the argument boundary was typed
+wrong. A full-width space, a tab or an NBSP before the key makes it part of the
+channel name, so a `JOIN` (sent or received) whose channel holds any whitespace
+is shown as `JOIN [redacted]`, as is one with too many arguments to be parsed.
+The line is still sent: such characters are allowed in a channel name. A server
+that accepts it repeats the name in other lines, which are not masked.
+
 `PREFIX` pairs role letters with `NAMES` symbols and gives their order; without
 it `NAMES` symbols are read as `~&@%+` but only `o` and `v` are paired in a
 `MODE`. A changed or withdrawn `PREFIX` publishes the member lists again and

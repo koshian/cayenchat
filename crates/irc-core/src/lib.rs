@@ -1818,6 +1818,13 @@ fn redacted_wire_line(message: &IrcMessage, full_tags: bool) -> String {
             "AUTHENTICATE [redacted]".into()
         }
         IrcCommand::OPER(name, _) => format!("OPER {name} [redacted]"),
+        // Only an ASCII space separates arguments, so a full-width space, a
+        // tab or an NBSP typed before a key leaves it in the channel. Four or
+        // more arguments stay unparsed, with the keys anywhere among them.
+        IrcCommand::JOIN(channel, ..) if channel.contains(char::is_whitespace) => {
+            "JOIN [redacted]".into()
+        }
+        IrcCommand::Raw(verb, _) if verb.eq_ignore_ascii_case("JOIN") => "JOIN [redacted]".into(),
         IrcCommand::JOIN(channel, Some(_), _) => format!("JOIN {channel} [redacted]"),
         IrcCommand::NICKSERV(_) => "NICKSERV [redacted]".into(),
         IrcCommand::CHANSERV(_) => "CHANSERV [redacted]".into(),
