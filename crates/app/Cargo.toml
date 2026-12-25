@@ -15,7 +15,7 @@ serde = { workspace = true, optional = true }
 ciborium = { version = "0.2.2", optional = true }
 cayenchat-model.workspace = true
 jiff.workspace = true
-url = "2.5.8"
+url.workspace = true
 
 # In a browser (wasm32-unknown-unknown) the standard library has no clock or
 # time zone, and `jiff::Zoned::now` panics there. Jiff's `js` feature reads
