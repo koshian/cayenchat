@@ -1656,8 +1656,10 @@ pub(crate) struct SettingsWindow {
 
 /// What a save writes of the server list (#634).
 ///
-/// A value goes from its `TextInput` (being edited) to
-/// `SettingsForm::values` (committed), to the file and
+/// A write starts from a copy of `SettingsForm::values`, which holds choices
+/// and the server text already taken over. Colors, fonts and declared text
+/// items are read from their `TextInput`s into that copy (`snapshot_with`)
+/// without going back to `values`. The copy goes to the file and
 /// `SettingsWindow::saved` (`write_form`), and from `saved` alone to the chat
 /// window (`apply_to_chat_window`). D021 lists what commits each kind of
 /// setting.
