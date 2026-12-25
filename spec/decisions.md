@@ -152,7 +152,9 @@ that CayenChat itself asked for while no other model is installed (D106).
 nothing when the model is there; numbers start from the daemon's start time),
 and `models` names it once that download installed the file and the default
 model is saved, until the file is seen to be gone (removed by the daemon or
-another process). A window takes only that number as its own, so a download
+another process). The number is kept beside the file (`<file>.job`), so the
+daemon started next names it too: one that was told to leave (#1976) exits as
+soon as the download ends, maybe before the window looked. A window takes only that number as its own, so a download
 that was stopped and begun again elsewhere between two looks is not. Not
 done: moving the settings of an external server.
 

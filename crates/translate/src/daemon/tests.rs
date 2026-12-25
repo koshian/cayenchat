@@ -87,7 +87,17 @@ fn run_with_source(
     opener: OpenCredentials,
     source: Source,
 ) -> Running {
-    let directory = tempdir();
+    run_in(tempdir(), translator, idle, credentials, opener, source)
+}
+
+fn run_in(
+    directory: tempfile::TempDir,
+    translator: Translator,
+    idle: Duration,
+    credentials: Arc<MemoryBackend>,
+    opener: OpenCredentials,
+    source: Source,
+) -> Running {
     let endpoint = endpoint(directory.path());
     let models = directory.path().join("models");
     let (done, ended) = mpsc::channel();
@@ -111,6 +121,21 @@ fn run_with_source(
 }
 
 impl Running {
+    /// The daemon that is started after this one has left: the same endpoint
+    /// and files.
+    fn next(self, source: Source) -> Running {
+        let (_, opener) = memory();
+        let translator = upper(Arc::default());
+        run_in(
+            self._directory,
+            translator,
+            KEPT,
+            self.credentials,
+            opener,
+            source,
+        )
+    }
+
     fn client(&self) -> Client {
         // Never started: the daemon under test is already there.
         Client::new(&self.endpoint, "/nonexistent/cayenslated", "/nonexistent")

@@ -15,7 +15,8 @@
 //! entry away, and a download that finds its entry gone drops its result.
 
 use std::collections::{HashMap, HashSet};
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -75,8 +76,9 @@ pub struct ModelStatus {
     /// Bytes of an interrupted download that a new one continues.
     pub partial: u64,
     /// The number [`Client::fetch_model`](super::Client::fetch_model)
-    /// answered for the download of this daemon that installed the file,
-    /// until that file is seen to be gone.
+    /// answered for the download that installed the file, until that file is
+    /// seen to be gone. It is kept beside the file, so a later daemon tells it
+    /// too: this one may leave as soon as the download ends.
     pub installed_by: Option<u64>,
     pub work: Work,
 }
@@ -223,25 +225,11 @@ struct Jobs {
     entries: HashMap<ModelId, Entry>,
     /// Models whose files are being removed: nothing else starts on them.
     removing: HashSet<ModelId>,
-    /// The download that installed each model's file; see
-    /// [`Jobs::installed`].
-    installed_by: HashMap<ModelId, u64>,
 }
 
 impl Jobs {
     fn is_current(&self, model: ModelId, id: u64) -> bool {
         self.entries.get(&model).is_some_and(|entry| entry.id == id)
-    }
-
-    /// Whether the finished file of `model` is there. When it is not, the
-    /// number of the download that installed it is forgotten, so that a file
-    /// put there later is not taken for that download's.
-    fn installed(&mut self, model: ModelId, store: &ModelStore) -> bool {
-        let installed = store.is_installed();
-        if !installed {
-            self.installed_by.remove(&model);
-        }
-        installed
     }
 
     /// Ends the work of `model`, if any, so that it applies nothing.
@@ -250,6 +238,42 @@ impl Jobs {
             entry.cancel.cancel();
         }
     }
+}
+
+/// Where the number of the download that installed a model's file is kept:
+/// beside the file, for every daemon that serves this directory.
+fn number_path(store: &ModelStore) -> PathBuf {
+    store
+        .directory()
+        .join(format!("{}.job", store.spec().file_name))
+}
+
+fn record_number(store: &ModelStore, id: u64) {
+    if let Err(error) = fs::write(number_path(store), id.to_string()) {
+        log::warn!("translation model download number not saved: {error}");
+    }
+}
+
+fn recorded_number(store: &ModelStore) -> Option<u64> {
+    let mut text = String::new();
+    // No more than a `u64` takes: what is on disk is not trusted.
+    File::open(number_path(store))
+        .ok()?
+        .take(21)
+        .read_to_string(&mut text)
+        .ok()?;
+    text.parse().ok()
+}
+
+/// Whether the finished file is there. When it is not, the number of the
+/// download that installed it is forgotten, so that a file put there later is
+/// not taken for that download's. Called with the jobs locked.
+fn installed(store: &ModelStore) -> bool {
+    let installed = store.is_installed();
+    if !installed {
+        let _ = fs::remove_file(number_path(store));
+    }
+    installed
 }
 
 pub(super) struct Models {
@@ -289,17 +313,17 @@ impl Models {
 
     /// Every model, read from the directory and the daemon's own work.
     pub(super) fn statuses(&self) -> Vec<ModelStatus> {
-        let mut jobs = self.jobs();
+        let jobs = self.jobs();
         ModelId::ALL
             .into_iter()
             .map(|model| {
                 let store = self.store(model);
-                let installed = jobs.installed(model, &store);
+                let installed = installed(&store);
                 ModelStatus {
                     model,
                     installed,
                     partial: store.partial_bytes(),
-                    installed_by: jobs.installed_by.get(&model).copied(),
+                    installed_by: installed.then(|| recorded_number(&store)).flatten(),
                     work: jobs.entries.get(&model).map_or(Work::Idle, |e| e.work),
                 }
             })
@@ -325,7 +349,7 @@ impl Models {
         {
             return Ok(Some(*id));
         }
-        if jobs.installed(model, &store) {
+        if installed(&store) {
             return Ok(None);
         }
         let id = jobs.next;
@@ -422,7 +446,7 @@ impl Models {
         match result {
             // Told only now, with the default model saved.
             Ok(()) => {
-                jobs.installed_by.insert(model, id);
+                record_number(store, id);
                 jobs.entries.remove(&model);
             }
             Err(DownloadError::Cancelled) => {
@@ -481,7 +505,7 @@ impl Models {
         jobs.removing.remove(&model);
         // Forgets the number if the file went; a failed removal that left
         // the file keeps it.
-        jobs.installed(model, &self.store(model));
+        installed(&self.store(model));
         drop(jobs);
         result
     }
