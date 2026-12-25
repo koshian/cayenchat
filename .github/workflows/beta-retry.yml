@@ -1,12 +1,12 @@
 name: Beta Retry
 
 # GitHub sometimes has no macOS runner for a job and cancels it after about 15
-# minutes. This runs the missing jobs of such a Beta Release again; the
+# minutes. This runs the missing jobs of such a beta run again; the
 # packages already built are kept. A build that ran and failed is not retried.
 
 on:
   workflow_run:
-    workflows: [Beta Release]
+    workflows: [Beta Release, Cayenslate Beta]
     types: [completed]
 
 permissions: {}
@@ -34,4 +34,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RUN: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-        run: scripts/release/retry-beta.sh "$RUN" "$ATTEMPT"
+          WORKFLOW: ${{ github.event.workflow_run.workflow_id }}
+        run: scripts/release/retry-beta.sh "$WORKFLOW" "$RUN" "$ATTEMPT"

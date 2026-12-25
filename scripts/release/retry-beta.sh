@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Runs the jobs of a failed Beta Release again, ten minutes later, when all
+# Runs the jobs of a failed beta run again, ten minutes later, when all
 # that went wrong is that GitHub had no runner for them.
 #
-# usage: retry-beta.sh RUN ATTEMPT   (needs GH_TOKEN and GH_REPO)
+# usage: retry-beta.sh WORKFLOW_ID RUN ATTEMPT   (needs GH_TOKEN and GH_REPO)
 set -euo pipefail
 
-run=$1 attempt=$2
+workflow=$1 run=$2 attempt=$3
 
 # No runner took the job: it was cancelled without one, and the run failed
 # (one cancelled by hand is "cancelled"). The jobs of an attempt do not change.
@@ -26,9 +26,9 @@ if [ "$state" != "$attempt completed failure" ]; then
   exit 0
 fi
 # A newer run publishes a newer commit; do not replace it with this one.
-latest=$(gh run list --workflow beta-release.yml --limit 1 --json databaseId --jq '.[0].databaseId')
+latest=$(gh run list --workflow "$workflow" --limit 1 --json databaseId --jq '.[0].databaseId')
 if [ "$latest" != "$run" ]; then
-  echo "::notice::A newer Beta Release has started; not retried."
+  echo "::notice::A newer run of this beta has started; not retried."
   exit 0
 fi
 gh run rerun "$run" --failed

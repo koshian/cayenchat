@@ -7265,8 +7265,9 @@ Decided:
   CayenChat's stays `v*`, which does not match it, so neither workflow starts
   for the other's tag. A Cayenslate release is never GitHub's "latest" (that
   is CayenChat's, which `releases/latest` and the WinGet generator rely on),
-  has no rolling beta, and its notes start at the previous `cayenslate-v*`
-  tag. The shared daemon `cayenslated` keeps the workspace version; it is
+  and its notes start at the previous `cayenslate-v*` tag. Its rolling beta is
+  the `cayenslate-beta` release, at most once a day (2026-12-25; first decided
+  without one). The shared daemon `cayenslated` keeps the workspace version; it is
   built from the same commit into each product's package, and a daemon of
   another protocol version runs beside this one (D125).
 - **Own files, so both install, update and uninstall independently.** The

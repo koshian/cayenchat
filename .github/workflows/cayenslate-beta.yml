@@ -1,0 +1,91 @@
+name: Cayenslate Beta
+
+# Publishes the rolling beta of Cayenslate (D130) on the `cayenslate-beta` tag,
+# by the rules of CayenChat's (beta-release.yml): the newest commit of master
+# whose CI passed, and nothing when there is none after the last beta.
+
+on:
+  # 11:17 JST, between CayenChat's two. GitHub may start scheduled runs late.
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+# Build jobs run third-party build scripts, so only the publish job can write.
+permissions:
+  contents: read
+
+# As in beta-release.yml; beta-retry.yml runs this one again too.
+concurrency:
+  group: cayenslate-beta
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Choose commit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      sha: ${{ steps.choose.outputs.sha }}
+
+    steps:
+      # The scripts and history of master, whatever commit started the run.
+      - name: Check out master
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Choose commit to publish
+        id: choose
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" != "refs/heads/master" ]; then
+            echo "::error::Run this workflow on master, not ${REF}."
+            exit 1
+          fi
+          gh run list --workflow ci.yml --branch master --event push --limit 300 \
+            --json headSha,status,conclusion > "$RUNNER_TEMP/runs.json"
+          sha=$(scripts/release/choose-beta.sh refs/tags/cayenslate-beta "$(git rev-parse HEAD)" < "$RUNNER_TEMP/runs.json")
+          echo "Commit to publish: ${sha:-none}"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+  package:
+    name: Package
+    needs: prepare
+    if: needs.prepare.outputs.sha != ''
+    uses: ./.github/workflows/cayenslate-package.yml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
+
+  publish:
+    name: Publish rolling beta
+    needs: [prepare, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      # The scripts of master, as in `prepare`; its history has the commit.
+      - name: Check out master
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Download packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      # The tag moves last, after the packages are uploaded.
+      - name: Update the release and its tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: scripts/release/publish-beta.sh cayenslate-beta Cayenslate "$SHA" dist

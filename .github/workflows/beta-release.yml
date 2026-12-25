@@ -75,10 +75,11 @@ jobs:
       contents: write
 
     steps:
-      - name: Check out tested commit
+      # The scripts of master, as in `prepare`; its history has the commit.
+      - name: Check out master
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
+          ref: master
           fetch-depth: 0
 
       - name: Download packages
@@ -89,50 +90,9 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Set release metadata
-        shell: bash
-        env:
-          SHA: ${{ needs.prepare.outputs.sha }}
-        run: |
-          echo "BUILD_DATE=$(date -u +'%Y-%m-%d')" >> "$GITHUB_ENV"
-          echo "SHORT_SHA=${SHA::7}" >> "$GITHUB_ENV"
-
-      # The release must already exist: creating it here would create the beta
-      # tag before the upload, and a failed upload would then look published.
-      - name: Update beta release
+      # The tag moves last, after the packages are uploaded.
+      - name: Update the release and its tag
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.prepare.outputs.sha }}
-        run: |
-          if ! gh release view beta >/dev/null 2>&1; then
-            echo "::error::The beta release does not exist. Create it once by hand (a prerelease on the beta tag) and run this workflow again."
-            exit 1
-          fi
-          gh release edit beta \
-            --title "CayenChat Beta ${BUILD_DATE} (${SHORT_SHA})" \
-            --target "$SHA" \
-            --prerelease \
-            --latest=false \
-            --notes "Rolling beta build from master (${SHA})."
-
-          # Upload first so a failed upload never leaves the release empty,
-          # then drop assets from older builds whose names no longer exist.
-          gh release upload beta dist/* --clobber
-
-          gh release view beta --json assets --jq '.assets[].name' |
-            while IFS= read -r asset; do
-              if [ ! -e "dist/${asset}" ]; then
-                gh release delete-asset beta "$asset" --yes
-              fi
-            done
-
-      # Last, so a failed run leaves the tag on the previous beta and the
-      # next run publishes again.
-      - name: Point beta tag at tested commit
-        env:
-          SHA: ${{ needs.prepare.outputs.sha }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -f beta "$SHA"
-          git push origin refs/tags/beta --force
+        run: scripts/release/publish-beta.sh beta CayenChat "$SHA" dist
