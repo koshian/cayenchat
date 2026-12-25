@@ -6713,9 +6713,11 @@ Credentials never go somewhere the user did not pick them for:
   after a restart or a merge with another client's write as well. An approval
   saved before the host was recorded cannot be checked: it is dropped, and
   the next upload asks once more. An announcement is used only while its
-  connection's host is the one the settings name, and an announced upload's
-  password is not sent when the settings file names another host by then
-  (#2018).
+  connection's host is the one the settings name. Just before an announced
+  upload is sent, the settings file is read again: nothing is sent when it
+  names another host by then, and a confirmation that relied on an earlier
+  approval is offered again when the file no longer holds it (the host was
+  changed and changed back, say) (#2018).
 
 HTTP certificate verification does not follow the IRC
 `verify_tls_certificates` setting: `upload::post_filehost` always verifies

@@ -329,23 +329,31 @@ impl ChatWindow {
                 return;
             }
         };
-        // Another client may have moved the server before this window heard
-        // of it: the password just read may then be the new host's (D119).
-        if filehost.plan.announced
-            && credential.is_some()
-            && !crate::settings_file::load()
-                .ok()
-                .flatten()
-                .is_some_and(|saved| {
-                    saved
-                        .profile(&filehost.profile_id)
-                        .is_some_and(|now| !now.host_differs(&filehost.plan.irc_host))
-                })
-        {
-            self.attachments.decline();
-            let notice = self.i18n.text(Key::CredentialDestinationChanged);
-            self.show_upload_notice(Key::UploadProblemTitle, &notice, window, cx);
-            return;
+        // Another client may have moved the server, or moved it and back,
+        // before this window heard of it: the file says what still holds
+        // (D119).
+        if filehost.plan.announced {
+            let file = crate::settings_file::load().ok().flatten();
+            let now = file
+                .as_ref()
+                .and_then(|file| file.profile(&filehost.profile_id))
+                .filter(|now| !now.host_differs(&filehost.plan.irc_host));
+            let Some(now) = now else {
+                self.attachments.decline();
+                let notice = self.i18n.text(Key::CredentialDestinationChanged);
+                self.show_upload_notice(Key::UploadProblemTitle, &notice, window, cx);
+                return;
+            };
+            // A confirmation that relied on an earlier approval needs it to
+            // be there still; one that asks for approval gives it.
+            if !filehost.needs_approval && !now.filehost_approved(&filehost.plan) {
+                if let Some(profile) = self.saved.profile_mut(&filehost.profile_id) {
+                    profile.filehost.approval = None;
+                }
+                self.attachments.decline();
+                self.accept_attachment(Ok(attachment), target, window, cx);
+                return;
+            }
         }
         if filehost.needs_approval {
             let approve = |settings: &mut cayenchat_storage::Settings| {

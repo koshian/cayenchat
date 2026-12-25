@@ -1673,7 +1673,25 @@ mod tests {
         });
         confirm_paste(&chat, cx);
         assert!(!dialog_filehost(&chat, cx).needs_approval);
+
+        // While that confirmation is open, another client moves the server
+        // and back: the approval it relied on is gone, so nothing is sent
+        // until it is given again.
+        let mut moved = saved.clone();
+        moved.servers[0].host = "irc.moved.example".into();
+        crate::settings_file::save(&moved).unwrap();
+        crate::settings_file::save(&saved).unwrap();
+        accept(cx);
+        cx.run_until_parked();
+        assert_eq!((fake.calls(), file_approval()), (1, None));
+        assert!(dialog_filehost(&chat, cx).needs_approval);
         dismiss(cx);
+        assert_eq!((fake.calls(), file_approval()), (1, None));
+        confirm_paste(&chat, cx);
+        accept(cx);
+        cx.run_until_parked();
+        assert_eq!(fake.calls(), 2);
+        assert!(file_approval().is_some());
 
         // The host is changed: the old host's announcement is not used, and
         // the new host's same announcement is asked again.
