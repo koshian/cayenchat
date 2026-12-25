@@ -1937,6 +1937,28 @@ fn history_lines_flagged_for_attention_are_visited_at_their_own_place() {
 }
 
 #[test]
+fn appending_lines_keeps_the_last_sequence_replaceable() {
+    let line = |sequence, text: &str| {
+        let mut message = new_message(String::new(), text.into(), Line::Text, MessageMeta::live());
+        message.sequence = sequence;
+        message
+    };
+    let mut log = Vec::new();
+    assert!(replace_lines(&mut log, 1, 1, [line(1, "one")]).is_empty());
+    assert!(replace_lines(&mut log, 3, 5, [line(3, "three"), line(4, "old")]).is_empty());
+    let replaced = replace_lines(&mut log, 4, 5, [line(4, "four")]);
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced[0].text, "old");
+    assert!(replace_lines(&mut log, 2, 2, [line(2, "two")]).is_empty());
+    assert_eq!(
+        log.iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>(),
+        ["one", "two", "three", "four"]
+    );
+}
+
+#[test]
 fn subscribed_lines_track_history_and_corrections_without_exposing_accounts() {
     let (mut state, _, id) = paging_channel();
     let account = cayenchat_model::ServicesAccount::new("alice").unwrap();
