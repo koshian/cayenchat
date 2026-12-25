@@ -6700,12 +6700,24 @@ Credentials never go somewhere the user did not pick them for:
   nothing is derived from them; the settings say so, and the upload carries
   no authentication.
 - An announced endpoint is used only after approval. The approval records
-  the endpoint, the authentication and the Basic user name; a different
-  announcement, SASL mechanism or account asks again. The prompt that shows
+  the IRC host, the endpoint, the authentication and the Basic user name; a
+  different host, announcement, SASL mechanism or account asks again
+  (#2018). The prompt that shows
   the destination and whether credentials go with it belongs to the upload
   flow that uses FILEHOST (#1396); this decision fixes what it binds. The
   manual endpoint needs no approval, since the user entered it. An imported
   settings file carries no approval and no saved-credential notes (D059).
+- The approval holds on the IRC host it was given on (the host alone, spaces
+  and case aside; not the port or TLS choices). Reading the settings drops one
+  whose host is not the server's, so changing the host and back asks again,
+  after a restart or a merge with another client's write as well. An approval
+  saved before the host was recorded cannot be checked: it is dropped, and
+  the next upload asks once more. An announcement is used only while its
+  connection's host is the one the settings name. Just before an announced
+  upload is sent, the settings file is read again: nothing is sent when it
+  names another host by then, and a confirmation that relied on an earlier
+  approval is offered again when the file no longer holds it (the host was
+  changed and changed back, say) (#2018).
 
 HTTP certificate verification does not follow the IRC
 `verify_tls_certificates` setting: `upload::post_filehost` always verifies
