@@ -16,7 +16,7 @@ prefixes dropped).
 | --- | --- | --- | --- |
 | `model` | MPL-2.0 | Protocol-independent domain types | none |
 | `irc-core` | MPL-2.0 | IRC transport and protocol | `model` |
-| `storage` | MPL-2.0 | Settings, files, logs and the credential store | none |
+| `storage` | MPL-2.0 | Settings, files, logs and the credential store | `model` |
 | `media` | MPL-2.0 | Fetching, decoding and caching of pictures | `model` |
 | `upload` | MPL-2.0 | External image and file hosting | `media`, `model`, `storage` |
 | `app` | MPL-2.0 | Chat state, commands, events and the common stream | `model` |
@@ -1891,6 +1891,13 @@ password). A `MODE` is written back from the parsed modes, so one whose mode
 string holds a tab, a full-width space or another character that is not
 printable ASCII is refused before sending.
 
+The transcript hides a `JOIN` key even when the argument boundary was typed
+wrong. A full-width space, a tab or an NBSP before the key makes it part of the
+channel name, so a `JOIN` (sent or received) whose channel holds any whitespace
+is shown as `JOIN [redacted]`, as is one with too many arguments to be parsed.
+The line is still sent: such characters are allowed in a channel name. A server
+that accepts it repeats the name in other lines, which are not masked.
+
 `PREFIX` pairs role letters with `NAMES` symbols and gives their order; without
 it `NAMES` symbols are read as `~&@%+` but only `o` and `v` are paired in a
 `MODE`. A changed or withdrawn `PREFIX` publishes the member lists again and
@@ -2346,9 +2353,15 @@ events from `irc-core` to the UI. The transcript includes message bodies and
 masks known credential commands (always, whatever the switch): every
 `PRIVMSG`/`NOTICE`/`SQUERY` to a credential service, the `NS`/`CS`/`NICKSERV`/
 `CHANSERV`/`AUTHSERV` aliases, and `IDENTIFY`/`ID`/`LOGIN`/`REGAIN`, with no
-list of service commands (ZNC's `*status` is not covered). An `OPER` is shown
-as `OPER [redacted]`, without the name: a full-width space, tab or no-break
-space typed between name and password puts both into one argument. The UI appends
+list of service commands (ZNC's `*status` is not covered). A line the parser
+did not recognise as one of these because a full-width space, tab or NBSP
+joined its words, or a message to a service with too few or too many
+parameters (the `:` left out), is read as any whitespace splits it and shows
+only its command (#2054). A recognised service recipient that holds such a
+separator is not shown either. This masks what is formatted from the line sent; a
+server reply that quotes the joined word back is shown as received. An `OPER`
+is shown as `OPER [redacted]`, without the name: a full-width space, tab or NBSP
+typed between name and password puts both into one argument. The UI appends
 each stage note and each IRC line to the server log of its network
 (`AppState::append_diagnostic_message`, D080), in time order with the server's
 notices, drawn muted (`DIAGNOSTIC_SENDER`); the log is selected, copied and
@@ -3765,6 +3778,21 @@ profile's FILEHOST mode, manual URL, Basic user name and approval are in the
 settings file (D119); the settings window takes the approval over from the
 file, as it does the notes, since only an upload writes it.
 
+The manual URL holds no credential (#2019). `model::uri::url_has_credentials`
+(a user name, password or token-like query or fragment parameter, the rule of
+`media::policy::publishable_url` too) is the one test, and
+`model::uri::without_credentials` what may be kept instead: the settings
+window refuses to take such a URL over (with the reason, without repeating
+it), and `Settings::normalize` (load, save, export, import) keeps only
+`https://removed@host/path` in its place. That is the same destination and is
+still refused at upload, so nothing is sent elsewhere and the user re-enters
+the credential under authentication. A text without a host that could hold one
+becomes `https://removed@invalid.invalid/`, as does a URL within the length
+limit whose reduced form is over it, so the manual destination never turns
+empty. The settings warn about a reduced URL by its parsed user name
+(`model::uri::had_credentials_removed`). An approval of an announced URL
+with a credential is dropped.
+
 **Threads (D087, #640).** The UI thread never calls the store. Every read,
 write, deletion, probe and backend copy is a job for `ui::secrets::run`, which
 queues it for the one `credential-store` thread and hands the result back as an
@@ -3993,7 +4021,9 @@ copies. After the deletion, what was deleted is dropped from the record and the
 store now in use is forgotten (what it holds is live); a crash in between
 leaves a superset, which a retry trims. When a copy fails midway and a copy
 already made cannot be removed again, its key is recorded for the target store
-(`CopyError::left`, #2040). An entry for the store still in use
+(`CopyError::left`, #2040). If that record cannot be written, the switch's
+error message also names the keys not recorded before and the unused location
+(#2048); nothing else remembers them. An entry for the store still in use
 is inert, so a crash before the choice was saved shows nothing. While the
 record has an entry for a store that is not in use, the Credentials tab shows
 a warning that names the location (the file's path for the local file,

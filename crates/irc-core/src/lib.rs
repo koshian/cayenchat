@@ -1820,6 +1820,13 @@ fn redacted_wire_line(message: &IrcMessage, full_tags: bool) -> String {
         // No argument is shown, the name included: after a full-width space, a
         // tab or a no-break space the "name" holds the password too.
         IrcCommand::OPER(..) => "OPER [redacted]".into(),
+        // Only an ASCII space separates arguments, so a full-width space, a
+        // tab or an NBSP typed before a key leaves it in the channel. Four or
+        // more arguments stay unparsed, with the keys anywhere among them.
+        IrcCommand::JOIN(channel, ..) if channel.contains(char::is_whitespace) => {
+            "JOIN [redacted]".into()
+        }
+        IrcCommand::Raw(verb, _) if verb.eq_ignore_ascii_case("JOIN") => "JOIN [redacted]".into(),
         IrcCommand::JOIN(channel, Some(_), _) => format!("JOIN {channel} [redacted]"),
         IrcCommand::NICKSERV(_) => "NICKSERV [redacted]".into(),
         IrcCommand::CHANSERV(_) => "CHANSERV [redacted]".into(),
@@ -1833,7 +1840,13 @@ fn redacted_wire_line(message: &IrcMessage, full_tags: bool) -> String {
                 IrcCommand::NOTICE(..) => "NOTICE",
                 _ => "SQUERY",
             };
-            format!("{verb} {target} :[redacted]")
+            // A service is also recognised in `nick@server` or a list, so
+            // what a separator joined to it may hold the password.
+            if target.contains(char::is_whitespace) {
+                format!("{verb} [redacted]")
+            } else {
+                format!("{verb} {target} :[redacted]")
+            }
         }
         IrcCommand::Raw(verb, _) if verb.eq_ignore_ascii_case("PASS") => "PASS [redacted]".into(),
         IrcCommand::Raw(verb, args) if verb.eq_ignore_ascii_case("AUTHENTICATE") => {
@@ -1851,23 +1864,55 @@ fn redacted_wire_line(message: &IrcMessage, full_tags: bool) -> String {
         IrcCommand::Raw(verb, _) if verb.eq_ignore_ascii_case("AUTH") => "AUTH [redacted]".into(),
         // Service aliases and server-side aliases for service logins: every
         // argument is hidden, whatever the service command is.
-        IrcCommand::Raw(verb, _)
-            if matches!(
-                verb.to_ascii_uppercase().as_str(),
-                "NS" | "NICKSERV"
-                    | "CS"
-                    | "CHANSERV"
-                    | "AUTHSERV"
-                    | "IDENTIFY"
-                    | "ID"
-                    | "LOGIN"
-                    | "REGAIN"
-            ) =>
-        {
-            format!("{verb} [redacted]")
-        }
-        _ => tags::transcript_line(message, full_tags),
+        IrcCommand::Raw(verb, _) if is_login_alias(verb) => format!("{verb} [redacted]"),
+        _ => misread_login(&message.command)
+            .unwrap_or_else(|| tags::transcript_line(message, full_tags)),
     }
+}
+
+/// Server-side aliases for service logins, and the service commands.
+fn is_login_alias(verb: &str) -> bool {
+    matches!(
+        verb.to_ascii_uppercase().as_str(),
+        "NS" | "NICKSERV" | "CS" | "CHANSERV" | "AUTHSERV" | "IDENTIFY" | "ID" | "LOGIN" | "REGAIN"
+    )
+}
+
+/// The masked form of a login that the parser did not recognise as one: a
+/// separator other than a space (full-width, tab, NBSP) joined its words, or a
+/// message to a service has too few or too many parameters. The words are read
+/// as any whitespace splits them, and only the command is shown, since any
+/// other word may hold the password.
+fn misread_login(command: &IrcCommand) -> Option<String> {
+    // A joined command name is unknown to the parser; only messages are also
+    // recognised with words joined or missing.
+    if !matches!(
+        command,
+        IrcCommand::Raw(..)
+            | IrcCommand::PRIVMSG(..)
+            | IrcCommand::NOTICE(..)
+            | IrcCommand::SQUERY(..)
+    ) {
+        return None;
+    }
+    let line = String::from(command);
+    let mut words = line.split_whitespace();
+    let verb = words.next()?.to_ascii_uppercase();
+    let login = match verb.as_str() {
+        "PRIVMSG" | "NOTICE" | "SQUERY" => {
+            // The recipients: the first word, and those a `,` continues to.
+            // The `:` of a trailing parameter may stand apart from them.
+            let mut listed = true;
+            words
+                .map(|word| word.trim_start_matches(':'))
+                .filter(|word| !word.is_empty())
+                .take_while(|word| std::mem::replace(&mut listed, word.ends_with(',')))
+                .any(is_credential_target)
+        }
+        "PASS" | "AUTH" | "AUTHENTICATE" | "OPER" => true,
+        other => is_login_alias(other),
+    };
+    login.then(|| format!("{verb} [redacted]"))
 }
 
 /// What our own message shows in its conversation: everything sent to
