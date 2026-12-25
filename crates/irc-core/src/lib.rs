@@ -2204,7 +2204,9 @@ fn checked_raw(wire: &str) -> Result<Outgoing, String> {
     if wire.is_empty() || wire.starts_with([':', '@']) || has_line_break(wire) {
         return Err("Invalid IRC command.".into());
     }
-    let (command, _) = split_word(wire);
+    // Only a space ends the name, as in the parser: a full-width one or a tab
+    // would stay in it, and the transcript would not know a secret command.
+    let command = wire.split_once(' ').map_or(wire, |(command, _)| command);
     if !command.bytes().all(|byte| byte.is_ascii_alphabetic()) {
         return Err("IRC command name must contain only letters.".into());
     }

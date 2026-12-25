@@ -1879,7 +1879,11 @@ escapes are read (ASCII only).
 A typed raw line (`/mode`, `/names`, `/raw` and unknown commands) is split at
 runs of ASCII spaces before `irc-proto` reads it, as the parser keeps the rest
 of a line with many spaces as one parameter; a trailing `:` parameter is kept
-as typed. A `MODE` is written back from the parsed modes, so one whose mode
+as typed. The command name of such a line ends at the first ASCII space, as
+for the parser, and must be letters only, so a full-width space or a tab after
+it is refused with an error that does not quote the line (otherwise the
+arguments would be part of the name and the transcript would not mask a
+password). A `MODE` is written back from the parsed modes, so one whose mode
 string holds a tab, a full-width space or another character that is not
 printable ASCII is refused before sending.
 
