@@ -2107,20 +2107,20 @@ mod tests {
         [super::load().unwrap().unwrap(), chat]
     }
 
-    fn type_channels(
+    fn type_nickname(
         form: &gpui::Entity<SettingsWindow>,
         cx: &mut gpui::VisualTestContext,
         text: &str,
     ) {
         form.update(cx, |form, cx| {
             form.settings
-                .channels
+                .nickname
                 .update(cx, |field, cx| field.set_text(text, cx));
         });
     }
 
-    fn channels(settings: &Settings) -> &str {
-        &settings.selected_profile().unwrap().channels
+    fn nickname(settings: &Settings) -> &str {
+        &settings.selected_profile().unwrap().nickname
     }
 
     #[gpui::test]
@@ -2131,19 +2131,19 @@ mod tests {
         let _file = TestFile::with(&settings);
         let (form, cx) = open(&settings, cx);
 
-        type_channels(&form, cx, "#b");
+        type_nickname(&form, cx, "second");
         form.update(cx, |form, cx| {
             form.settings.values.confirm_quit = !settings.confirm_quit;
             form.autosave_pause_elapsed(cx);
         });
         for held in file_and_chat(&form, cx) {
             assert_eq!(held.confirm_quit, !settings.confirm_quit);
-            assert_eq!(channels(&held), "#a");
+            assert_eq!(nickname(&held), nickname(&settings));
         }
 
         form.update(cx, |form, cx| form.autosave_now(None, cx));
         for held in file_and_chat(&form, cx) {
-            assert_eq!(channels(&held), "#b");
+            assert_eq!(nickname(&held), "second");
         }
     }
 
@@ -2160,7 +2160,7 @@ mod tests {
         theirs.show_toolbar = !settings.show_toolbar;
         super::save(&theirs).unwrap();
         super::fail_saves(true);
-        type_channels(&form, cx, "#b");
+        type_nickname(&form, cx, "second");
         form.update(cx, |form, cx| {
             form.settings.values.confirm_quit = !settings.confirm_quit;
             form.autosave_now(None, cx);
@@ -2169,26 +2169,28 @@ mod tests {
         for held in file_and_chat(&form, cx) {
             assert_eq!(held.show_toolbar, theirs.show_toolbar);
             assert_eq!(held.confirm_quit, settings.confirm_quit);
-            assert_eq!(channels(&held), "#a");
+            assert_eq!(nickname(&held), nickname(&settings));
         }
 
-        // The retry writes the committed text, not what is typed by then.
+        // The timer's retry writes the committed text, not what is typed by
+        // then.
         super::fail_saves(false);
-        type_channels(&form, cx, "#c");
+        type_nickname(&form, cx, "third");
         form.update(cx, |form, cx| {
             form.autosave_pause_elapsed(cx);
             assert!(form.autosave_error.is_none());
-            assert_eq!(form.settings.channels.read(cx).text(), "#c");
+            assert_eq!(form.settings.nickname.read(cx).text(), "third");
         });
         for held in file_and_chat(&form, cx) {
             assert_eq!(held.show_toolbar, theirs.show_toolbar);
             assert_eq!(held.confirm_quit, !settings.confirm_quit);
-            assert_eq!(channels(&held), "#b");
+            assert_eq!(nickname(&held), "second");
         }
 
+        // Leaving a field takes the text over again first.
         form.update(cx, |form, cx| form.autosave_now(None, cx));
         for held in file_and_chat(&form, cx) {
-            assert_eq!(channels(&held), "#c");
+            assert_eq!(nickname(&held), "third");
         }
     }
 
@@ -2243,7 +2245,7 @@ mod tests {
         }
 
         // Closing drops server text that never became valid.
-        type_channels(&form, cx, "#b");
+        type_nickname(&form, cx, "second");
         form.update(cx, |form, cx| {
             form.settings
                 .port
