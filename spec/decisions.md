@@ -6968,6 +6968,23 @@ executable, `cayenchat_translate::daemon` what it serves and its client):
   double a pause before the client starts the daemon again, up to 60 seconds. `release` starts no
   daemon. The daemon serves 16 connections, more than the queue, so a
   `release` gets through when translations are refused as busy.
+- **A stuck engine ends the process (#1977).** A load or computation that does
+  not return cannot be stopped, and it kept the processor and the memory
+  (#1736; the cause is not known, and this does not fix it). `cayenslated`
+  ends itself after 60 seconds (`STALL_EXIT`) when the local model's request
+  that nobody waits for any more (its client left, which is also how it
+  cancels, or a `release`) has not returned, when dropping a released model
+  has not, or when the idle exit cannot let go of the models. The time runs
+  from when the work was no longer wanted: a translation a client still waits
+  for is never cut short, however long it takes (the client's limit stays 10
+  minutes). A thread other than the worker waits, only while there is such
+  work, so nothing polls. The process ends without exit handlers or static
+  destructors (`_exit`, `TerminateProcess`), which could wait for the stuck
+  thread; the system releases the lock, and a socket left behind is replaced
+  as after a crash. One line without any text goes to standard error. Other
+  requests waiting then and a running download are cut off: nothing could be
+  translated behind a stuck worker, and a download resumes. The client never
+  kills the daemon (#1737).
 - **Owner check by the client.** On Unix the client asks the system who runs
   the server it has connected to (`SO_PEERCRED`, `getpeereid`) and sends
   nothing to another user's; the path is not trusted, since a directory above

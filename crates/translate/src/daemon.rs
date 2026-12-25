@@ -46,6 +46,11 @@
 //! model before its file is deleted, cancelling the requests for it from every
 //! client. Nothing here writes a text anywhere.
 //!
+//! An engine that is stuck cannot be stopped, so the daemon ends its process
+//! when the local model's request that nobody waits for any more (its client
+//! left, or a release) does not return within [`STALL_EXIT`], or when the
+//! models cannot be let go of that long after the idle time (#1977).
+//!
 //! The daemon also owns the model files (D131, [`models`]). `models` answers
 //! one line per model: `<model> <installed 0|1> <partial bytes>
 //! <installed by|-> <work>` with
@@ -72,6 +77,7 @@ use crate::ipc::{
     Watchdog, platform,
 };
 use crate::openai::{self, OpenAiBackend};
+use crate::stall::Stall;
 use crate::{CancelToken, Device, Error, IDLE_UNLOAD, MAX_INPUT_BYTES, MAX_QUEUED};
 use crate::{Language, ModelId, Request, Translator};
 use cayenchat_storage::{
@@ -118,6 +124,9 @@ const PROTOCOL: &str = "cayenslated/2";
 
 /// How long the daemon stays with no connection before it exits.
 pub const IDLE_EXIT: Duration = IDLE_UNLOAD;
+
+/// How long the daemon waits for what was to end before it ends its process.
+pub const STALL_EXIT: Duration = Duration::from_secs(60);
 
 /// Connections served at once. More than the translator queues, so that a
 /// `release` still gets through when translations are refused as busy.
@@ -294,7 +303,7 @@ impl Daemon {
             }
             if peer.is_gone() {
                 // Nobody awaits it: only this request stops.
-                cancel.cancel();
+                self.translator.abandon(&cancel);
                 return Err(Reason::Cancelled);
             }
         }
@@ -730,8 +739,22 @@ fn optional<T>(field: &str, parse: impl FnOnce(&str) -> Option<T>) -> Option<Opt
 /// `models`, the directory the translator reads. The endpoint's lock is held
 /// all along, so this fails at once when another daemon has it (see
 /// [`is_taken`]). The external server's API key is in the store `credentials`
-/// opens.
+/// opens. **Ends the process** when work that was to end has not ended within
+/// [`STALL_EXIT`] (see the module).
 pub fn serve(
+    endpoint: &Path,
+    translator: Translator,
+    models: &Path,
+    idle: Duration,
+    credentials: OpenCredentials,
+) -> io::Result<()> {
+    serve_stalling_after(STALL_EXIT, endpoint, translator, models, idle, credentials)
+}
+
+/// [`serve`] with a shorter wait for what was to end, for a test.
+#[doc(hidden)]
+pub fn serve_stalling_after(
+    stall: Duration,
     endpoint: &Path,
     translator: Translator,
     models: &Path,
@@ -743,20 +766,23 @@ pub fn serve(
         translator,
         models,
         idle,
+        Stall::exiting(stall),
         Source::official(),
         credentials,
     )
 }
 
-/// [`serve`] getting the models from `source`.
+/// [`serve`] with what a stall does, getting the models from `source`.
 fn serve_from(
     endpoint: &Path,
     translator: Translator,
     models: &Path,
     idle: Duration,
+    stall: Stall,
     source: Source,
     credentials: OpenCredentials,
 ) -> io::Result<()> {
+    translator.exit_if_stalled(stall.clone());
     let store = settings::Store::in_directory(models);
     let daemon = Arc::new(Daemon {
         translator: Arc::new(translator),
@@ -774,6 +800,7 @@ fn serve_from(
     daemon.models.set_busy(server.busy());
     server.run_until_idle(idle, || {
         // A request whose client left may still be loading or running.
+        let _watch = stall.watch();
         for model in ModelId::ALL {
             daemon.release(model);
         }

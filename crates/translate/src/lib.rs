@@ -36,6 +36,7 @@ pub use backends::set_directory as set_backend_directory;
 mod backends;
 mod entities;
 mod memory;
+mod stall;
 mod worker;
 
 #[cfg(feature = "llama")]

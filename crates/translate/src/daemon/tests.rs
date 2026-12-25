@@ -10,6 +10,7 @@ use super::*;
 use cayenchat_storage::credentials::MemoryBackend;
 
 mod server;
+mod stall;
 
 /// Short enough for a Unix socket even with a long `TMPDIR`.
 fn tempdir() -> tempfile::TempDir {
@@ -61,9 +62,24 @@ fn memory() -> (Arc<MemoryBackend>, OpenCredentials) {
     )
 }
 
+/// For a test that is to stall nothing.
+fn unstalled() -> Stall {
+    Stall {
+        after: STALL_EXIT,
+        stalled: Arc::new(|| {}),
+    }
+}
+
 fn run(translator: Translator, idle: Duration) -> Running {
     let (credentials, opener) = memory();
-    run_with_source(translator, idle, credentials, opener, Source::official())
+    run_with_source(
+        translator,
+        idle,
+        unstalled(),
+        credentials,
+        opener,
+        Source::official(),
+    )
 }
 
 fn run_with(
@@ -72,17 +88,25 @@ fn run_with(
     credentials: Arc<MemoryBackend>,
     opener: OpenCredentials,
 ) -> Running {
-    run_with_source(translator, idle, credentials, opener, Source::official())
+    run_with_source(
+        translator,
+        idle,
+        unstalled(),
+        credentials,
+        opener,
+        Source::official(),
+    )
 }
 
 fn run_from(translator: Translator, idle: Duration, source: Source) -> Running {
     let (credentials, opener) = memory();
-    run_with_source(translator, idle, credentials, opener, source)
+    run_with_source(translator, idle, unstalled(), credentials, opener, source)
 }
 
 fn run_with_source(
     translator: Translator,
     idle: Duration,
+    stall: Stall,
     credentials: Arc<MemoryBackend>,
     opener: OpenCredentials,
     source: Source,
@@ -93,7 +117,9 @@ fn run_with_source(
     let (done, ended) = mpsc::channel();
     let (at, kept) = (endpoint.clone(), models.clone());
     thread::spawn(move || {
-        let _ = done.send(serve_from(&at, translator, &kept, idle, source, opener));
+        let _ = done.send(serve_from(
+            &at, translator, &kept, idle, stall, source, opener,
+        ));
     });
     let deadline = Instant::now() + Duration::from_secs(20);
     // Until it listens. The idle time starts over after this connection.

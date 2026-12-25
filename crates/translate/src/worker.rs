@@ -18,11 +18,12 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use crate::model::{ModelId, ModelStore};
+use crate::stall::{Stall, Watch};
 use crate::{CancelToken, Device, Error, IDLE_UNLOAD, MAX_QUEUED, Request, daemon, prompt};
 
 /// A loaded model that can translate. Dropped when it has been idle.
@@ -163,6 +164,9 @@ struct Queue {
     started: bool,
     /// The model and the token of the request the thread is running.
     running: Option<(ModelId, CancelToken)>,
+    /// The watch over what the thread was told to let go of
+    /// ([`Translator::exit_if_stalled`]), until it has.
+    watch: Option<Watch>,
     /// Models whose files are going away: the thread drops them if loaded.
     /// Each with what to call once the thread has let go of it.
     release: Vec<(ModelId, Box<dyn FnOnce() + Send>)>,
@@ -239,9 +243,19 @@ struct Shared {
     /// Called (on the worker thread, with no lock held) when a model was
     /// loaded (also the CPU fallback) or dropped.
     changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Set for the daemon's translator only.
+    stall: OnceLock<Stall>,
 }
 
 impl Shared {
+    /// Starts watching the thread, unless it is watched already: the time is
+    /// from when something was first not wanted any more.
+    fn watch(&self, queue: &mut Queue) {
+        if queue.watch.is_none() {
+            queue.watch = self.stall.get().and_then(Stall::watch);
+        }
+    }
+
     fn choose_device(&self, queue: &mut Queue, device: Device) {
         queue.device = device;
         queue.device_revision = queue.device_revision.wrapping_add(1);
@@ -438,6 +452,7 @@ impl Translator {
                 wake: Condvar::new(),
                 active: Mutex::default(),
                 changed: Mutex::default(),
+                stall: OnceLock::new(),
             }),
             directory,
             loader: Arc::new(Mutex::new(Some((loader, idle)))),
@@ -445,6 +460,27 @@ impl Translator {
             external: false,
             service_defaults: false,
             spawn: spawn_thread,
+        }
+    }
+
+    /// Has `stall` act when the thread does not come back from a request that
+    /// is cancelled with [`Translator::abandon`] or by a release, or from
+    /// dropping a released model. A request that is still wanted is never
+    /// timed.
+    pub(crate) fn exit_if_stalled(&self, stall: Stall) {
+        let _ = self.shared.stall.set(stall);
+    }
+
+    /// Cancels the request of `cancel`, which nobody waits for any more.
+    pub(crate) fn abandon(&self, cancel: &CancelToken) {
+        cancel.cancel();
+        let mut queue = self.shared.queue.lock().unwrap();
+        if queue
+            .running
+            .as_ref()
+            .is_some_and(|(_, running)| running.same(cancel))
+        {
+            self.shared.watch(&mut queue);
         }
     }
 
@@ -524,6 +560,7 @@ impl Translator {
             && *running == model
         {
             token.cancel();
+            self.shared.watch(&mut queue);
         }
         if !queue.started || queue.closed {
             drop(queue);
@@ -657,6 +694,7 @@ impl Drop for Exit<'_> {
         let mut queue = self.0.queue.lock().unwrap_or_else(|e| e.into_inner());
         queue.closed = true;
         queue.running = None;
+        queue.watch = None;
         let waiting: Vec<_> = queue.jobs.drain(..).collect();
         // The model is already dropped (`run` declares it after this guard), so
         // the callbacks of `release_then` are let go: their receivers see the
@@ -737,12 +775,17 @@ fn run(shared: &Shared, loader: Loader, idle: Duration, slot: Option<&'static Sl
             .as_ref()
             .is_some_and(|loaded| released.iter().any(|(model, _)| *model == loaded.model))
         {
+            // Dropping it may not return either.
+            shared.watch(&mut shared.queue.lock().unwrap());
             backend = None;
         }
         for (_, done) in released {
             done();
         }
-        let Some(mut job) = job else { continue };
+        let Some(mut job) = job else {
+            shared.queue.lock().unwrap().watch = None;
+            continue;
+        };
         let result = if job.cancel.is_cancelled() {
             Err(Error::Cancelled)
         } else {
@@ -759,6 +802,10 @@ fn run(shared: &Shared, loader: Loader, idle: Duration, slot: Option<&'static Sl
         {
             let mut queue = shared.queue.lock().unwrap();
             queue.running = None;
+            // Kept for a release that is still to be carried out.
+            if queue.release.is_empty() {
+                queue.watch = None;
+            }
             // A request that failed may never have reached the backend: the
             // next one asks again.
             let model = job.request.model.unwrap_or_default();

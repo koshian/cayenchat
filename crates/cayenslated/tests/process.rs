@@ -6,11 +6,12 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cayenchat_translate::daemon::{Client, DeviceChoice, Settings, Update};
-use cayenchat_translate::{CancelToken, Device, Error, Language, ModelId, Request};
+use cayenchat_translate::daemon::{self, Client, DeviceChoice, Settings, Update};
+use cayenchat_translate::{CancelToken, Device, Error, Language, ModelId, Request, Translator};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_cayenslated");
 
@@ -320,4 +321,103 @@ fn another_model_directory_has_its_own_settings() {
         .change_settings(changed(Some(ModelId::Plamo31b), Some(DeviceChoice::Cpu)))
         .unwrap();
     assert_eq!(isolated.settings().unwrap(), Settings::default());
+}
+
+/// Set for this test program run as a daemon that gets stuck: its directory.
+const STUCK: &str = "CAYENSLATED_TEST_STUCK";
+/// The file it makes when its translation has begun.
+const BEGUN: &str = "begun";
+
+/// Not a test of its own: the daemon of
+/// [`a_stuck_daemon_exits_and_the_next_request_starts_a_new_one`], with a
+/// translation that never returns.
+#[test]
+fn stuck_daemon() {
+    let Some(directory) = std::env::var_os(STUCK).map(PathBuf::from) else {
+        return;
+    };
+    let begun = directory.join(BEGUN);
+    let translator = Translator::from_fn(move |_, _| {
+        std::fs::write(&begun, "").unwrap();
+        loop {
+            thread::park();
+        }
+    });
+    daemon::serve_stalling_after(
+        Duration::from_millis(500),
+        &endpoint(&directory),
+        translator,
+        &directory,
+        Duration::from_secs(120),
+        Arc::new(cayenchat_storage::CredentialStore::open),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_stuck_daemon_exits_and_the_next_request_starts_a_new_one() {
+    let directory = tempdir();
+    let mut stuck = Command::new(std::env::current_exe().unwrap())
+        .args(["stuck_daemon", "--exact", "--nocapture"])
+        .env(STUCK, directory.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let client = Client::new(endpoint(directory.path()), PROGRAM, directory.path())
+        .with_idle(Duration::from_millis(500));
+    // Listening: asked before, the client would start the real daemon.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !listening(directory.path()) {
+        assert!(Instant::now() < deadline, "the daemon did not listen");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let cancel = CancelToken::new();
+    let stop = cancel.clone();
+    let begun = directory.path().join(BEGUN);
+    let canceller = thread::spawn(move || {
+        while !begun.exists() {
+            assert!(Instant::now() < deadline, "the translation did not begin");
+            thread::sleep(Duration::from_millis(10));
+        }
+        stop.cancel();
+    });
+    let request = Request {
+        text: "hello".into(),
+        source: None,
+        target: Some(Language::Japanese),
+        model: None,
+    };
+    assert_eq!(
+        client.translate(&request, Device::Cpu, &cancel),
+        Err(Error::Cancelled)
+    );
+    canceller.join().unwrap();
+    assert!(!exit(&mut stuck));
+    let mut said = String::new();
+    std::io::Read::read_to_string(&mut stuck.stderr.take().unwrap(), &mut said).unwrap();
+    assert!(said.contains("did not return; exiting"), "{said}");
+    assert!(!said.contains("hello"), "{said}");
+    // What it left behind is in nobody's way.
+    let error = ask(&client);
+    assert!(answered(&error), "{error}");
+}
+
+/// Whether the daemon of `directory` takes clients.
+fn listening(directory: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::connect(endpoint(directory)).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        // Looked up without opening it, which would take the pipe's instance.
+        let name = endpoint(directory);
+        let name = name.file_name().unwrap();
+        std::fs::read_dir(r"\\.\pipe\")
+            .unwrap()
+            .flatten()
+            .any(|pipe| pipe.file_name() == name)
+    }
 }
