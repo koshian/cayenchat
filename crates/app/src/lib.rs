@@ -3086,6 +3086,11 @@ pub(crate) fn replace_lines(
     to: u64,
     lines: impl IntoIterator<Item = Message>,
 ) -> Vec<Message> {
+    // Live lines normally follow the entire log, both here and on subscribers.
+    if messages.last().is_none_or(|last| last.sequence < from) {
+        messages.extend(lines);
+        return Vec::new();
+    }
     let low = messages.partition_point(|line| line.sequence < from);
     let high = messages.partition_point(|line| line.sequence < to);
     messages.splice(low..high, lines).collect()
