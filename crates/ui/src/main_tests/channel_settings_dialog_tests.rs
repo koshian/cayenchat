@@ -696,9 +696,6 @@ fn quitting_the_application_lets_an_idle_translation_daemon_go(cx: &mut TestAppC
     let (_chat, app, _cx, file) = new_chat(cx, "#a");
     let daemon = crate::support::daemon(|request, _| Ok(request.text.clone()));
     assert!(daemon.is_listening());
-    // The quit sends `leave` once; the probe that waited for the daemon to
-    // listen must have ended, or it counts as another client.
-    std::thread::sleep(std::time::Duration::from_millis(200));
     app.update(|cx| cx.shutdown());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while daemon.is_listening() {

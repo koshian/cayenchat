@@ -58,9 +58,9 @@
 //! `cancel` stops it, and `remove` stops it, releases the model and deletes
 //! its files, refusing with `in-use` (nothing removed) or `storage`.
 //!
-//! `leave` says that a product has finished (it sends it when it quits). With
-//! no other connection and no model being got or checked, the daemon exits as
-//! when idle, without waiting for that time; otherwise nothing changes. A
+//! `leave` says that a product has finished (it sends it when it quits). Once
+//! no connection is served and no model is being got or checked, the daemon
+//! exits as when idle, without waiting for that time. Nothing takes it back. A
 //! daemon from before it answers `bad-input`, which a client ignores like any
 //! other failure.
 
@@ -70,7 +70,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -206,8 +206,8 @@ struct Daemon {
     server_requests: Arc<AtomicUsize>,
     /// The model files: getting, checking and removing them (D131).
     models: Arc<Models>,
-    /// The server's connections and work, for `leave`; set once it listens.
-    server_busy: OnceLock<Busy>,
+    /// The server's connections and work, for `leave`.
+    busy: Busy,
 }
 
 struct DeviceSeen {
@@ -555,9 +555,7 @@ impl Service for Daemon {
                 None => Err(Reason::BadInput),
             }),
             [PROTOCOL, "leave"] => Ok(Ok(Box::new(move |_: &Peer| {
-                if let Some(busy) = self.server_busy.get() {
-                    busy.leave_if_alone();
-                }
+                self.busy.leave();
                 Ok(Answer {
                     tag: None,
                     text: String::new(),
@@ -747,8 +745,8 @@ fn optional<T>(field: &str, parse: impl FnOnce(&str) -> Option<T>) -> Option<Opt
 }
 
 /// Serves `translator` at `endpoint` until no client has connected for
-/// `idle`, or a `leave` finds it with nothing to do, then lets go of its model
-/// and returns. The settings are kept in
+/// `idle` (after a `leave`, until it has nothing to do), then lets go of its
+/// model and returns. The settings are kept in
 /// `models`, the directory the translator reads. The endpoint's lock is held
 /// all along, so this fails at once when another daemon has it (see
 /// [`is_taken`]). The external server's API key is in the store `credentials`
@@ -780,6 +778,7 @@ fn serve_from(
     credentials: OpenCredentials,
 ) -> io::Result<()> {
     let store = settings::Store::in_directory(models);
+    let busy = Busy::default();
     let daemon = Arc::new(Daemon {
         translator: Arc::new(translator),
         seen: Mutex::new(DeviceSeen {
@@ -790,12 +789,10 @@ fn serve_from(
         credentials,
         server: Mutex::new(()),
         server_requests: Arc::new(AtomicUsize::new(0)),
-        models: Arc::new(Models::new(models.to_owned(), source)),
-        server_busy: OnceLock::new(),
+        models: Arc::new(Models::new(models.to_owned(), source, busy.clone())),
+        busy: busy.clone(),
     });
-    let server = Server::start_service(endpoint, daemon.clone(), MAX_CONNECTIONS)?;
-    daemon.models.set_busy(server.busy());
-    let _ = daemon.server_busy.set(server.busy());
+    let server = Server::start_service(endpoint, daemon.clone(), MAX_CONNECTIONS, busy)?;
     server.run_until_idle(idle, || {
         // A request whose client left may still be loading or running.
         for model in ModelId::ALL {

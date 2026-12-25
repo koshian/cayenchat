@@ -226,18 +226,20 @@ fn a_model_is_downloaded_verified_and_installed_by_the_daemon() {
 }
 
 #[test]
-fn a_leave_changes_nothing_while_a_model_is_got() {
+fn a_leave_while_a_model_is_got_waits_for_the_download() {
     let gate = Arc::new(Gate::default());
     let daemon = serving(&gate, KEPT);
     let client = daemon.client();
-    let job = client.fetch_model(MODEL).unwrap();
+    client.fetch_model(MODEL).unwrap();
     until(|| status(&client).partial > 100);
     client.leave();
     thread::sleep(Duration::from_millis(300));
     assert!(daemon.ended.try_recv().is_err());
+    // Later requests are answered and do not take the leave back.
+    assert_eq!(status(&client).installed_by, None);
     gate.open();
-    until(|| status(&client).installed_by == job);
-    leaves(&daemon);
+    has_left(&daemon);
+    assert_eq!(fs::read(store(&daemon).path()).unwrap(), body());
 }
 
 #[test]
@@ -492,6 +494,7 @@ fn a_download_and_a_removal_of_one_model_do_not_start_on_each_other() {
     let models = Arc::new(Models::new(
         directory.path().to_owned(),
         source_of(serve_model(gate), good_spec),
+        Default::default(),
     ));
     let during = models.clone();
     models

@@ -118,13 +118,7 @@ fn a_leave_starts_no_daemon_and_the_next_request_after_one_left_starts_another()
     let mut first = daemon(directory.path(), Duration::from_secs(120));
     let error = ask(&client);
     assert!(answered(&error), "{error}");
-    // Asked again while the connection just answered is still counted.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while first.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "the daemon did not leave");
-        client.leave();
-        thread::sleep(Duration::from_millis(20));
-    }
+    client.leave();
     assert!(exit(&mut first));
     let error = ask(&client);
     assert!(answered(&error), "{error}");

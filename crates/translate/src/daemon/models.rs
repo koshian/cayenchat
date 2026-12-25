@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -256,14 +256,12 @@ pub(super) struct Models {
     directory: PathBuf,
     source: Source,
     jobs: Mutex<Jobs>,
-    /// Counts the work against the daemon's idle time; set once the server
-    /// is there. Work started before that (a test without a server) is not
-    /// counted.
-    busy: OnceLock<Busy>,
+    /// Counts the work against the daemon's idle time.
+    busy: Busy,
 }
 
 impl Models {
-    pub(super) fn new(directory: PathBuf, source: Source) -> Self {
+    pub(super) fn new(directory: PathBuf, source: Source, busy: Busy) -> Self {
         // Downloads are numbered from the time the daemon started, so a
         // number a window kept does not name one of a later daemon.
         let next = SystemTime::now()
@@ -277,12 +275,8 @@ impl Models {
             directory,
             source,
             jobs: Mutex::new(jobs),
-            busy: OnceLock::new(),
+            busy,
         }
-    }
-
-    pub(super) fn set_busy(&self, busy: Busy) {
-        let _ = self.busy.set(busy);
     }
 
     fn store(&self, model: ModelId) -> ModelStore {
@@ -349,7 +343,7 @@ impl Models {
                 }),
             },
         );
-        let counted = self.busy.get().map(Busy::begin);
+        let counted = self.busy.begin();
         let this = self.clone();
         let spawned = thread::Builder::new()
             .name("translate-model".into())

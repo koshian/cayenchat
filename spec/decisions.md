@@ -6874,13 +6874,16 @@ app loading the model) of `spec/translate-shared-state-research-2026-12-10.md`.
   exits. After a crash the client shows the failed translation and the next
   request starts it again; repeated crashes are spaced out.
 - **Leaving with the app (#1976).** CayenChat and Cayenslate's window program
-  send `cayenslated/2 leave` once when they quit. A daemon with no other
-  connection and no model being got or checked then exits at once, the same
-  way as when idle; otherwise the request changes nothing and the idle time
-  applies. It is only sent to a daemon that is there (none is started),
-  failures are ignored and the quit waits at most 500 ms. The other product
-  may still be open: its next translation starts a daemon again and only
-  loads the model anew. The protocol version stays `/2`; a daemon from before
+  send `cayenslated/2 leave` once when they quit. The daemon then exits, the
+  same way as when idle, as soon as no connection is served and no model is
+  being got or checked. The request is kept: running and waiting translations
+  and model work finish first, and requests that come in the meantime are
+  answered but do not take it back, so that a daemon does not stay in the
+  quit app's folder (on Windows it would be in the way of overwriting the
+  folder to update) while the other product goes on translating. It is only
+  sent to a daemon that is there (none is started), failures are ignored and
+  the quit waits at most 500 ms. The other product may still be open: its next
+  translation starts a daemon again and only loads the model anew. The protocol version stays `/2`; a daemon from before
   `leave` answers an error and behaves as before. This also keeps an old
   daemon from serving an updated app in most cases, though nothing is forced.
   Not done: counting the products in use, a standing connection, sending it
