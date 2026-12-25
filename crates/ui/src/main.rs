@@ -1169,6 +1169,8 @@ impl ChatWindow {
         // The conversation log thread wakes the window when it fails or finds
         // its directory locked, so the user hears of it without waiting for
         // an IRC event.
+        #[cfg(test)]
+        conversation_log::assert_own_test_directory(&saved.conversation_log);
         let (log_wake, log_woken) = futures_channel::mpsc::channel::<()>(1);
         let log_notify: cayenchat_storage::chatlog::Notify = Arc::new(move || {
             let _ = log_wake.clone().try_send(());
