@@ -1037,7 +1037,7 @@ Save.
 | A new server (draft) | its Save | "Cancel adding", or discarding when leaving | stays a draft; Save again |
 | Auto-join dialog | its Save | Cancel, Escape, closing | dialog and rows stay, the committed list is put back |
 | A registered server's passwords and keys | their own Save (D068), into the credential store | not saved unless saved | if the store fails, the typed text stays |
-| A new server's marked passwords | the draft's Save, into the credential store before the settings | see below | see below |
+| A new server's marked passwords | the draft's Save, into the credential store once the server is registered | a discarded draft stores none | the server stays registered; see below |
 
 A failed write leaves `SettingsWindow::saved`, and so the chat window, without
 this window's unsaved changes. Changes taken over from the file are still
@@ -1049,12 +1049,12 @@ been typed since. Leaving a text field or the window, closing it and quitting
 first commit again (`autosave_now`, `save_before_leaving`), so text that is
 valid by then is written too.
 
-**Passwords and the settings file succeed or fail separately.** A draft's Save
-writes the marked passwords first, in order. Each one written empties its
-field and shows as saved; the first failure stops the Save, and that one and
-those after it stay typed. If the settings write then fails, the server stays
-a draft while the written passwords stay in the store, even after "Cancel
-adding" (#2006).
+**A draft's passwords follow its registration (D068).** Its Save registers
+the server first. If that is refused or fails, it stays a draft and nothing is
+written to the credential store (#2006). Once registered, the marked passwords
+are stored in order. Each one stored empties its field and shows as saved; the
+first failure stops there, the server stays registered, and that password and
+those after it stay typed.
 
 Exceptions keep a half-finished edit from doing damage:
 
