@@ -2756,7 +2756,7 @@ impl Settings {
                 server.verify_tls_certificates = true;
             }
             server.clean_channel_charsets();
-            server.filehost.clean();
+            server.clean_filehost();
             server.clean_keyed_channels();
         }
         // The server that versions 11–12 connected with: the saved selection,

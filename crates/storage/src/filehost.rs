@@ -43,11 +43,15 @@ impl FileHostAuth {
     pub const ALL: [Self; 3] = [Self::None, Self::Basic, Self::Bearer];
 }
 
-/// An approved announced destination. It holds for this endpoint, sent this
-/// authentication as this user, and nothing else: a changed announcement,
-/// SASL mechanism or account asks again.
+/// An approved announced destination. It holds for this endpoint, announced
+/// by this IRC host, sent this authentication as this user, and nothing else:
+/// a changed host, announcement, SASL mechanism or account asks again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileHostApproval {
+    /// The IRC host it was given on. An approval saved before this was
+    /// recorded reads as empty, which is no server's: it is asked again.
+    #[serde(default)]
+    pub irc_host: String,
     pub endpoint: String,
     pub auth: FileHostAuth,
     #[serde(default)]
@@ -130,6 +134,8 @@ pub fn sasl_http_auth(mechanism: SaslMechanism) -> Option<FileHostAuth> {
 /// It holds no secret, only the store entry to read it from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileHostPlan {
+    /// The IRC host an announced endpoint came from; empty for a manual one.
+    pub irc_host: String,
     pub endpoint: String,
     pub auth: FileHostAuth,
     /// The Basic user name; empty otherwise.
@@ -146,9 +152,10 @@ pub struct FileHostPlan {
 }
 
 impl ServerProfile {
-    /// The upload destination given what the server announces now. `None`
-    /// when FILEHOST is off, nothing is announced, or no manual endpoint is
-    /// entered. The endpoint is not checked here: `upload::post_filehost`
+    /// The upload destination given what the server announces now; the
+    /// caller passes only what a connection to this profile's host announced.
+    /// `None` when FILEHOST is off, nothing is announced, or no manual
+    /// endpoint is entered. The endpoint is not checked here: `upload::post_filehost`
     /// turns away anything but a publishable `https` URL.
     pub fn filehost_plan(&self, announced: Option<&str>) -> Option<FileHostPlan> {
         let settings = &self.filehost;
@@ -165,6 +172,7 @@ impl ServerProfile {
                     FileHostAuth::Bearer => Some(SecretKey::filehost_bearer(&self.id)),
                 };
                 Some(FileHostPlan {
+                    irc_host: String::new(),
                     endpoint: endpoint.to_owned(),
                     auth: settings.auth,
                     username: if settings.auth == FileHostAuth::Basic {
@@ -191,6 +199,7 @@ impl ServerProfile {
                     _ => (FileHostAuth::None, String::new(), None),
                 };
                 Some(FileHostPlan {
+                    irc_host: self.host.clone(),
                     endpoint: endpoint.to_owned(),
                     auth,
                     username,
@@ -203,11 +212,13 @@ impl ServerProfile {
     }
 
     /// Whether `plan` may be used without asking: a manual endpoint always,
-    /// an announced one once approved with this authentication and user.
+    /// an announced one once approved on this profile's host with this
+    /// authentication and user.
     pub fn filehost_approved(&self, plan: &FileHostPlan) -> bool {
         !plan.announced
             || self.filehost.approval.as_ref().is_some_and(|approval| {
-                approval.endpoint == plan.endpoint
+                !self.host_differs(&approval.irc_host)
+                    && approval.endpoint == plan.endpoint
                     && approval.auth == plan.auth
                     && approval.username == plan.username
             })
@@ -218,11 +229,28 @@ impl ServerProfile {
     /// approval.
     pub fn approve_filehost(&mut self, plan: &FileHostPlan) {
         if plan.announced {
+            // The host of the offer, not this copy's: another client may
+            // have moved the server since.
             self.filehost.approval = Some(FileHostApproval {
+                irc_host: plan.irc_host.clone(),
                 endpoint: plan.endpoint.clone(),
                 auth: plan.auth,
                 username: plan.username.clone(),
             });
+        }
+    }
+
+    /// Drops FILEHOST values a settings file should not hold, among them an
+    /// approval given on another host, so returning to that host asks again.
+    pub(crate) fn clean_filehost(&mut self) {
+        self.filehost.clean();
+        if self
+            .filehost
+            .approval
+            .as_ref()
+            .is_some_and(|approval| self.host_differs(&approval.irc_host))
+        {
+            self.filehost.approval = None;
         }
     }
 
@@ -371,6 +399,62 @@ mod tests {
     }
 
     #[test]
+    fn approval_holds_on_the_irc_host_it_was_given_on() {
+        let mut profile = plain_profile();
+        profile.host = "irc.a.example".into();
+        let plan = profile.filehost_plan(Some(AUTO)).unwrap();
+        profile.approve_filehost(&plan);
+        // Spaces and case do not make another host.
+        profile.host = " IRC.A.example ".into();
+        assert!(profile.filehost_approved(&profile.filehost_plan(Some(AUTO)).unwrap()));
+
+        profile.host = "irc.b.example".into();
+        let moved = profile.filehost_plan(Some(AUTO)).unwrap();
+        assert!(!profile.filehost_approved(&moved));
+        // Approving again binds it to the new host.
+        profile.approve_filehost(&moved);
+        assert!(profile.filehost_approved(&moved));
+        profile.host = "irc.a.example".into();
+        assert!(!profile.filehost_approved(&profile.filehost_plan(Some(AUTO)).unwrap()));
+
+        // An offer made before another client moved the server does not
+        // approve anything for the new host.
+        profile.host = "irc.b.example".into();
+        profile.approve_filehost(&plan);
+        assert!(!profile.filehost_approved(&profile.filehost_plan(Some(AUTO)).unwrap()));
+    }
+
+    #[test]
+    fn a_saved_approval_of_another_or_unknown_host_is_dropped_on_read() {
+        let mut settings = Settings::default();
+        let mut server = ServerProfile::new("a".into(), "a.example");
+        let plan = server.filehost_plan(Some(AUTO)).unwrap();
+        server.approve_filehost(&plan);
+        settings.servers = vec![server];
+        let read = |settings: &Settings| {
+            let bytes = serde_json::to_vec(settings).unwrap();
+            let read = crate::parse_settings(&bytes, "").unwrap();
+            read.profile("a").unwrap().filehost.approval.clone()
+        };
+        assert!(read(&settings).is_some());
+
+        // The host was changed and saved; returning to it asks again.
+        settings.servers[0].host = "b.example".into();
+        assert_eq!(read(&settings), None);
+
+        // An approval saved before the host was recorded.
+        settings.servers[0].host = "a.example".into();
+        let mut value = serde_json::to_value(&settings).unwrap();
+        value["servers"][0]["filehost"]["approval"]
+            .as_object_mut()
+            .unwrap()
+            .remove("irc_host");
+        let old: Settings = serde_json::from_value(value).unwrap();
+        assert!(!old.servers[0].filehost_approved(&plan));
+        assert_eq!(read(&old), None);
+    }
+
+    #[test]
     fn settings_save_reload_and_stay_per_profile() {
         let mut settings = Settings::default();
         let mut a = ServerProfile::new("a".into(), "a.example");
@@ -416,6 +500,7 @@ mod tests {
             url: "x".repeat(MAX_FILEHOST_TEXT + 1),
             username: "u".into(),
             approval: Some(FileHostApproval {
+                irc_host: String::new(),
                 endpoint: "y".repeat(MAX_FILEHOST_TEXT + 1),
                 auth: FileHostAuth::None,
                 username: String::new(),
