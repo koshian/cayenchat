@@ -118,3 +118,12 @@ is set. Other IME text goes through unchanged.
 
 Not compiled on Linux; check on macOS: AquaSKK ctrl-j in the alphanumeric mode
 with no marked text, the Japanese IME, ctrl-a / ctrl-e, and Cmd shortcuts.
+
+## Held keys through `doCommandBySelector:` (CayenChat #2035)
+
+A key offered to the input method that comes back through
+`doCommandBySelector:` (Escape, arrows) was delivered with `is_held: false`, so
+a held Escape would close one window after another. `keystroke_for_do_command`
+now carries the `is_held` of the native event. Type checked for
+`aarch64-apple-darwin`, not run on Linux; check on macOS that holding Escape in
+a Cayenslate text field closes one window only.
