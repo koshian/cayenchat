@@ -1010,7 +1010,51 @@ The settings window has no Save buttons. An edit is written to
 `settings.json` 500 ms after the last change (text fields, choices and
 toggles alike) and applied to the chat window: appearance, language and
 shortcuts only when they changed, the server list only when servers changed.
-Nothing reconnects; **Connect** stays as the one explicit action.
+Nothing reconnects; **Connect** stays as the one explicit action. (Server
+text fields, new servers, passwords and the auto-join dialog are exceptions,
+below.)
+
+**Where a value is, and when it moves on (#1988).**
+
+| State | Owner | Gets its value when |
+|---|---|---|
+| Being edited | the `TextInput`s (and the auto-join dialog's rows, `SettingsWindow::auto_join`) | the user types |
+| Committed: choices, checkboxes, sliders | `SettingsForm::values` | the control is used, in its callback, before any write |
+| Committed: a registered server's text, the auto-join list | `SettingsForm::values` | `commit_server_text` succeeds; the dialog's Save |
+| Read by each write: colors, fonts, declared text items | the `TextInput`s; `snapshot_with` reads them into a temporary copy of `values` and leaves `values` as it was (switching the font theme side or split fonts does put fonts there, `stash_fonts`) | the user types |
+| Saved on disk | `settings.json`; `SettingsWindow::saved` is what the window last read or wrote | `write_form` succeeds; `follow_file` (before each write and on activation) takes over other writers' changes |
+| Applied | `ChatWindow::saved` | `apply_to_chat_window`, after every write attempt and reload, hands over `SettingsWindow::saved`, never `values` |
+
+A draft's choices and host, port and display name (`sync_shown_server`,
+unvalidated) are in `values` too, but the draft is not written before its
+Save.
+
+| Kind of setting | Committed | Cancel | Failed write |
+|---|---|---|---|
+| Choices, checkboxes, sliders | at once; written after the pause | change it back | stays committed; written by the next attempt |
+| Colors, fonts and declared text items (`settings_items.rs`) | read from the field by every write, so after the pause, or with another setting's write if that comes first | type the old value back | the same; an invalid one refuses the whole write, other edits included, until fixed |
+| A registered server's text | `commit_server_text` (below), valid text only; the timer and writes caused by other settings read no server text | none; closing the window drops text that is still invalid | stays committed; see "Retries" |
+| A new server (draft) | its Save | "Cancel adding", or discarding when leaving | stays a draft; Save again |
+| Auto-join dialog | its Save | Cancel, Escape, closing | dialog and rows stay, the committed list is put back |
+| A registered server's passwords and keys | their own Save (D068), into the credential store | not saved unless saved | if the store fails, the typed text stays |
+| A new server's marked passwords | the draft's Save, into the credential store before the settings | see below | see below |
+
+A failed write leaves `SettingsWindow::saved`, and so the chat window, without
+this window's unsaved changes. Changes taken over from the file are still
+applied.
+
+**Retries.** Any later write tries again. The timer's, and one caused by
+another setting, write the server text committed before, without what has
+been typed since. Leaving a text field or the window, closing it and quitting
+first commit again (`autosave_now`, `save_before_leaving`), so text that is
+valid by then is written too.
+
+**Passwords and the settings file succeed or fail separately.** A draft's Save
+writes the marked passwords first, in order. Each one written empties its
+field and shows as saved; the first failure stops the Save, and that one and
+those after it stay typed. If the settings write then fails, the server stays
+a draft while the written passwords stay in the store, even after "Cancel
+adding" (#2006).
 
 Exceptions keep a half-finished edit from doing damage:
 

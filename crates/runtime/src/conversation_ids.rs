@@ -111,26 +111,19 @@ impl ConversationIds {
         let Some(ids) = self.channels.get(&(network, rule.fold(name))) else {
             return Pick::Missing;
         };
-        let (mut total, mut exact_count) = (0, 0);
-        let (mut first, mut exact) = (None, None);
-        for id in ids {
-            if !keep(*id) {
-                continue;
-            }
-            let is_exact = self.resume_name(network, *id) == Some(name);
-            if exact_only && !is_exact {
-                continue;
-            }
-            total += 1;
-            first.get_or_insert(*id);
-            if is_exact {
-                exact_count += 1;
-                exact = Some(*id);
+        let candidates = ids.iter().copied().filter(|id| keep(*id));
+        if !exact_only {
+            let mut matches = candidates.clone();
+            match (matches.next(), matches.next()) {
+                (None, _) => return Pick::Missing,
+                (Some(id), None) => return Pick::Found(id),
+                _ => {}
             }
         }
-        match (exact_count, total, first, exact) {
-            (1, _, _, Some(id)) | (0, 1, Some(id), _) => Pick::Found(id),
-            (0, 0, _, _) => Pick::Missing,
+        let mut exact = candidates.filter(|id| self.resume_name(network, *id) == Some(name));
+        match (exact.next(), exact.next()) {
+            (Some(id), None) => Pick::Found(id),
+            (None, _) if exact_only => Pick::Missing,
             _ => Pick::Ambiguous,
         }
     }
