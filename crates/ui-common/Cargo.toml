@@ -9,19 +9,19 @@ license = "GPL-3.0-only"
 [dependencies]
 gpui.workspace = true
 cayenchat-model.workspace = true
-unicode-segmentation = "1.12"
+unicode-segmentation.workspace = true
 serde_json.workspace = true
-sys-locale = "0.3.2"
+sys-locale.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # The login `Run` key (#153, #1695).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry"] }
+windows-sys = { workspace = true, features =["Win32_Foundation", "Win32_Security", "Win32_System_Registry"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Login items and launch agents (#153, #1695).
-objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL"] }
-objc2-service-management = { version = "0.3", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["std", "NSString", "NSURL"] }
+objc2-service-management = { workspace = true, features =["std", "SMAppService", "objc2", "objc2-foundation"] }
