@@ -2181,6 +2181,34 @@ fn many_spaces_in_a_command_do_not_change_what_is_sent() {
     }
 }
 
+/// Such a line would be sent with the secret in its command name, which the
+/// transcript does not mask.
+#[test]
+fn a_command_name_ends_only_at_a_space() {
+    for space in ['\u{3000}', '\t', '\u{a0}'] {
+        for line in [
+            format!("/quote PASS{space}dummyPW"),
+            format!("/raw PASS{space}:dummyPW"),
+            format!("/pass{space}dummyPW"),
+            format!("/register{space}alice * dummyPW"),
+            format!("/raw verify{space}alice dummyCode"),
+            format!("/quote PRIVMSG{space}NickServ :IDENTIFY dummyPW"),
+        ] {
+            assert_eq!(
+                parse_slash_command(&line, Some("#test")).unwrap_err(),
+                "IRC command name must contain only letters.",
+                "{line:?}"
+            );
+        }
+    }
+    let Ok(Outgoing::Raw(message)) = parse_slash_command("/quote PASS dummy\u{3000}PW", None)
+    else {
+        panic!("a full-width space in a parameter is sent");
+    };
+    assert_eq!(message.to_string(), "PASS dummy\u{3000}PW\r\n");
+    assert_eq!(redacted_wire_line(&message, false), "PASS [redacted]");
+}
+
 #[test]
 fn slash_commands_infer_selected_channel_and_reject_injection() {
     let wire =
