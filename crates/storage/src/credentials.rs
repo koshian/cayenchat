@@ -407,12 +407,13 @@ impl Copied {
     }
 
     /// Deletes the copies from `to` after a switch was abandoned, so no secret
-    /// is left in a store that is not in use. Errors are ignored: the originals
-    /// are intact.
-    pub fn remove_copies(&self, to: &CredentialStore) {
-        for key in &self.keys {
-            let _ = to.delete(key);
-        }
+    /// is left in a store that is not in use, and returns the keys whose copy
+    /// could not be deleted. The originals are intact, but the caller has to
+    /// record what is left or tell the user (#2059).
+    #[must_use]
+    pub fn remove_copies(&self, to: &CredentialStore) -> Vec<SecretKey> {
+        // The same deletion as for the originals, on the copies.
+        self.remove_originals(to)
     }
 }
 
@@ -460,9 +461,7 @@ pub fn copy_secrets(
     let mut copied = Copied::default();
     for (key, value) in &found {
         if let Err(error) = to.set(key, value) {
-            // The same deletion as for the originals, on the copies: what it
-            // could not delete is reported.
-            let left = copied.remove_originals(to);
+            let left = copied.remove_copies(to);
             return Err(CopyError { error, left });
         }
         copied.keys.push((*key).clone());
@@ -1209,7 +1208,7 @@ mod tests {
         assert!(system.get(&key).unwrap().is_some());
         assert_eq!(local.get(&key).unwrap().unwrap().expose(), "k");
         // Abandoned: the copy goes, the original stays.
-        copied.remove_copies(&local);
+        assert!(copied.remove_copies(&local).is_empty());
         assert!(local.get(&key).unwrap().is_none());
         assert!(system.get(&key).unwrap().is_some());
         // Committed: the original goes, the copy stays.

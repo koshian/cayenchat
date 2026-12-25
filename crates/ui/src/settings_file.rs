@@ -3298,6 +3298,81 @@ mod tests {
         drop(file);
     }
 
+    /// The switch is abandoned after the copies and they cannot be removed
+    /// (#2059): the record write failed, so the report names them.
+    #[gpui::test]
+    fn copies_left_by_an_unwritable_record_are_reported(cx: &mut TestAppContext) {
+        let settings = settings_with_channels("#a");
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let before = super::load().unwrap().unwrap().credential_backend;
+        let key = cayenchat_storage::SecretKey::uploader_token("imgbb");
+        let from = CredentialStore::with_backend(Arc::new(MemoryBackend::new(before)));
+        let to = CredentialStore::with_backend(Arc::new(MemoryBackend::failing_deletes(
+            CredentialBackendKind::LocalFile,
+        )));
+        from.set(&key, &Secret::new("hunter2-secret")).unwrap();
+        super::break_leftovers(false, true);
+        let moved = crate::account_settings::move_secrets(
+            &from,
+            &to,
+            CredentialBackendKind::LocalFile,
+            &settings,
+            vec![key.clone()],
+            None,
+        );
+        assert!(to.contains(&key).unwrap(), "the copy could not be removed");
+        assert_eq!(super::load().unwrap().unwrap().credential_backend, before);
+
+        form.update(cx, |form, cx| {
+            form.credential_backend_moved(CredentialBackendKind::LocalFile, to, moved, cx);
+            let shown = form.status_message().expect("a report");
+            // A long path is shown shortened.
+            let path = cayenchat_model::display::shown_line(&secrets::local_path_text(), Some(60));
+            let location = form.i18n.credential_leftovers_where_file(&path);
+            assert!(shown.contains(&key.name()), "{shown}");
+            assert!(shown.contains(&location), "{shown}");
+            assert!(shown.contains("cannot write the record"), "{shown}");
+            assert!(!shown.contains("hunter2"), "{shown}");
+        });
+        drop(file);
+    }
+
+    /// The settings file cannot be written after the copies and they cannot
+    /// be removed (#2059): they are recorded, and the originals, still in
+    /// use, are not.
+    #[gpui::test]
+    fn copies_left_by_an_unsaved_choice_are_recorded(cx: &mut TestAppContext) {
+        let settings = settings_with_channels("#a");
+        let file = TestFile::with(&settings);
+        let (_form, _cx) = open(&settings, cx);
+        let before = super::load().unwrap().unwrap().credential_backend;
+        let key = cayenchat_storage::SecretKey::uploader_token("imgbb");
+        let from = CredentialStore::with_backend(Arc::new(MemoryBackend::new(before)));
+        let to = CredentialStore::with_backend(Arc::new(MemoryBackend::failing_deletes(
+            CredentialBackendKind::LocalFile,
+        )));
+        from.set(&key, &Secret::new("v")).unwrap();
+        super::fail_saves(true);
+        let moved = crate::account_settings::move_secrets(
+            &from,
+            &to,
+            CredentialBackendKind::LocalFile,
+            &settings,
+            vec![key.clone()],
+            None,
+        );
+        super::fail_saves(false);
+        assert!(moved.is_err());
+        let record = super::load_leftovers().unwrap();
+        assert_eq!(
+            record.keys(CredentialBackendKind::LocalFile),
+            std::slice::from_ref(&key)
+        );
+        assert!(record.keys(before).is_empty());
+        drop(file);
+    }
+
     /// A record that cannot be read or written stops the switch before
     /// anything is committed: the originals stay in use and no copy remains.
     #[gpui::test]
