@@ -33,6 +33,14 @@ pub fn all_secret_keys(settings: &Settings) -> Vec<SecretKey> {
 /// Why moving the secrets to another store failed.
 pub(crate) enum MoveError {
     Store(cayenchat_storage::CredentialError),
+    /// A copy failed, and the copies that could not be removed again could
+    /// not be recorded either (#2048), so this report is the only warning.
+    UnrecordedCopies {
+        error: cayenchat_storage::CredentialError,
+        store: CredentialBackendKind,
+        keys: Vec<SecretKey>,
+        record_error: String,
+    },
     Settings(String),
 }
 
@@ -50,6 +58,13 @@ pub(crate) struct Moved {
     pub(crate) count: usize,
     /// Originals the old store refused to delete; the switch itself stands.
     pub(crate) left_behind: usize,
+}
+
+/// An error about the record of leftover credentials, with its file.
+fn with_record_path(error: String) -> String {
+    credentials::leftovers::path()
+        .map(|path| format!("{error} ({})", path.display()))
+        .unwrap_or(error)
 }
 
 /// Runs on the store thread: copies the secrets from `from` to `to`, records
@@ -89,23 +104,26 @@ pub(crate) fn move_secrets(
     // The record of originals that earlier switches could not delete must be
     // readable: a switch rewrites it, and one that could not be read would be
     // lost. Nothing is committed yet, so a failure here just stops.
-    let before = settings_file::load_leftovers().map_err(|error| {
-        MoveError::Settings(
-            credentials::leftovers::path()
-                .map(|path| format!("{error} ({})", path.display()))
-                .unwrap_or(error),
-        )
-    })?;
+    let before = settings_file::load_leftovers()
+        .map_err(|error| MoveError::Settings(with_record_path(error)))?;
     let copied = match credentials::copy_secrets(from, to, &keys) {
         Ok(copied) => copied,
         Err(failed) => {
             // Copies that could not be removed again stay in a store that is
             // not in use: record them so that the window warns (#2040).
-            if !failed.left.is_empty() {
-                let mut record = before.clone();
-                record.add(to.kind(), &failed.left);
-                // The copy's own error is what is reported.
-                let _ = settings_file::save_leftovers(&record);
+            let mut record = before.clone();
+            record.add(to.kind(), &failed.left);
+            // Nothing to write, or to report, if all are recorded already.
+            if !failed.left.is_empty()
+                && record != before
+                && let Err(error) = settings_file::save_leftovers(&record)
+            {
+                return Err(MoveError::UnrecordedCopies {
+                    error: failed.error,
+                    store: to.kind(),
+                    keys: failed.left,
+                    record_error: with_record_path(error),
+                });
             }
             return Err(failed.error.into());
         }
@@ -329,6 +347,18 @@ impl SettingsWindow {
             Err(error) => {
                 self.feedback = Some(match error {
                     MoveError::Store(error) => secrets::error_text(&self.i18n, &error),
+                    MoveError::UnrecordedCopies {
+                        error,
+                        store,
+                        keys,
+                        record_error,
+                    } => self.i18n.credential_copies_unrecorded(
+                        &secrets::error_text(&self.i18n, &error),
+                        &keys.len().to_string(),
+                        &self.leftover_location(store),
+                        &leftover_names(&keys),
+                        &record_error,
+                    ),
                     MoveError::Settings(error) => error,
                 });
                 cx.notify();
@@ -399,6 +429,16 @@ impl SettingsWindow {
         .detach();
     }
 
+    /// How a warning about leftover credentials names `kind`'s store.
+    fn leftover_location(&self, kind: CredentialBackendKind) -> String {
+        match kind {
+            CredentialBackendKind::System => self.i18n.text(Key::CredentialLeftoversWhereSystem),
+            CredentialBackendKind::LocalFile => self
+                .i18n
+                .credential_leftovers_where_file(&shown_name(&secrets::local_path_text())),
+        }
+    }
+
     /// The warning about originals still in a store that is no longer in
     /// use, with the button that tries to delete them. It stays until the
     /// record is empty, so a restart or a reopened window shows it again.
@@ -410,26 +450,10 @@ impl SettingsWindow {
             Ok(record) => record
                 .pending(live)
                 .map(|(kind, keys)| {
-                    let location = match kind {
-                        CredentialBackendKind::System => {
-                            self.i18n.text(Key::CredentialLeftoversWhereSystem)
-                        }
-                        CredentialBackendKind::LocalFile => {
-                            self.i18n.credential_leftovers_where_file(&shown_name(
-                                &secrets::local_path_text(),
-                            ))
-                        }
-                    };
-                    let names: Vec<_> = keys
-                        .iter()
-                        .take(10)
-                        .map(|key| shown_name(&key.name()))
-                        .collect();
-                    let more = if keys.len() > names.len() { " …" } else { "" };
                     self.i18n.credential_leftovers_warning(
                         &keys.len().to_string(),
-                        &location,
-                        &format!("{}{more}", names.join(", ")),
+                        &self.leftover_location(kind),
+                        &leftover_names(keys),
                     )
                 })
                 .collect(),
@@ -966,6 +990,17 @@ impl SettingsWindow {
 /// imported channel names, so they pass the display gate and are cut short.
 fn shown_name(text: &str) -> String {
     cayenchat_model::display::shown_line(text, Some(60))
+}
+
+/// The key names a warning about leftover credentials lists.
+fn leftover_names(keys: &[SecretKey]) -> String {
+    let names: Vec<_> = keys
+        .iter()
+        .take(10)
+        .map(|key| shown_name(&key.name()))
+        .collect();
+    let more = if keys.len() > names.len() { " …" } else { "" };
+    format!("{}{more}", names.join(", "))
 }
 
 /// The setup instructions of an upload provider, by its id. A provider added

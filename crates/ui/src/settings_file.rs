@@ -395,9 +395,10 @@ mod tests {
     use crate::localization::Key;
     use std::sync::Arc;
 
-    use cayenchat_storage::credentials::MemoryBackend;
+    use cayenchat_storage::credentials::{CredentialBackend, MemoryBackend};
     use cayenchat_storage::{
-        Appearance, CredentialBackendKind, CredentialStore, Secret, Settings, ThemeMode,
+        Appearance, CredentialBackendKind, CredentialError, CredentialStore, Secret, SecretKey,
+        Settings, ThemeMode,
     };
     use gpui::{Focusable, TestAppContext};
 
@@ -3226,34 +3227,75 @@ mod tests {
         drop(file);
     }
 
+    /// Stores one secret, then refuses the channel key and every delete.
+    struct OneWrite(MemoryBackend);
+
+    impl CredentialBackend for OneWrite {
+        fn kind(&self) -> CredentialBackendKind {
+            self.0.kind()
+        }
+        fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+            self.0.get(key)
+        }
+        fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
+            if *key == SecretKey::channel_key("ircnet", "#a") {
+                return Err(CredentialError::Access("refused".into()));
+            }
+            self.0.set(key, value)
+        }
+        fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
+            self.0.delete(key)
+        }
+    }
+
+    /// The same double failure as below, and the record cannot be written
+    /// either (#2048): the report of the switch names what may remain.
+    #[gpui::test]
+    fn a_copy_that_cannot_be_recorded_is_reported_at_once(cx: &mut TestAppContext) {
+        let settings = settings_with_channels("#a");
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let before = super::load().unwrap().unwrap().credential_backend;
+        let first = SecretKey::uploader_token("imgbb");
+        let second = SecretKey::channel_key("ircnet", "#a");
+        let from = CredentialStore::with_backend(Arc::new(MemoryBackend::new(before)));
+        let to = CredentialStore::with_backend(Arc::new(OneWrite(MemoryBackend::failing_deletes(
+            CredentialBackendKind::LocalFile,
+        ))));
+        for key in [&first, &second] {
+            from.set(key, &Secret::new("hunter2-secret")).unwrap();
+        }
+        super::break_leftovers(false, true);
+        let moved = crate::account_settings::move_secrets(
+            &from,
+            &to,
+            CredentialBackendKind::LocalFile,
+            &settings,
+            vec![first.clone(), second],
+            None,
+        );
+        assert!(super::load_leftovers().unwrap().is_empty());
+
+        form.update(cx, |form, cx| {
+            form.credential_backend_moved(CredentialBackendKind::LocalFile, to, moved, cx);
+            let shown = form.status_message().expect("a report");
+            let location = form
+                .i18n
+                .credential_leftovers_where_file(&secrets::local_path_text());
+            assert!(shown.contains("refused"), "{shown}");
+            assert!(shown.contains(&first.name()), "{shown}");
+            assert!(shown.contains(&location), "{shown}");
+            assert!(shown.contains("cannot write the record"), "{shown}");
+            assert!(!shown.contains("hunter2"), "{shown}");
+        });
+        drop(file);
+    }
+
     /// The second copy and the removal of the first both fail (#2040): the
     /// switch does not happen, and the copy left in the store not in use is
     /// recorded, so a window opened again still warns about it.
     #[gpui::test]
     fn a_copy_left_by_a_failed_switch_is_recorded_and_warned_about(cx: &mut TestAppContext) {
-        use cayenchat_storage::{CredentialError, SecretKey, credentials::CredentialBackend};
-
-        /// Stores one secret, then refuses further writes and every delete.
-        struct OneWrite(MemoryBackend);
-        impl CredentialBackend for OneWrite {
-            fn kind(&self) -> CredentialBackendKind {
-                self.0.kind()
-            }
-            fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
-                self.0.get(key)
-            }
-            fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
-                let channel = SecretKey::channel_key("ircnet", "#a");
-                if *key == channel {
-                    return Err(CredentialError::Access("refused".into()));
-                }
-                self.0.set(key, value)
-            }
-            fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
-                self.0.delete(key)
-            }
-        }
-
         let settings = settings_with_channels("#a");
         let file = TestFile::with(&settings);
         let before = super::load().unwrap().unwrap().credential_backend;
