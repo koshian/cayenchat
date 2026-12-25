@@ -3997,7 +3997,9 @@ failed key is read back from the target (#2049): the value just written is
 deleted (and recorded if that fails), a different value is left alone, and if
 it cannot be read the key is recorded without deleting. The read and the
 deletion share the write lock (`delete_if`), so a later writer is not deleted.
-An entry for the store still in use
+If that record cannot be written, the switch's error message also names the
+keys not recorded before and the unused location (#2048); nothing else
+remembers them. An entry for the store still in use
 is inert, so a crash before the choice was saved shows nothing. While the
 record has an entry for a store that is not in use, the Credentials tab shows
 a warning that names the location (the file's path for the local file,

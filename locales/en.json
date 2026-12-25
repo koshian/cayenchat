@@ -875,6 +875,7 @@
   "credential_switched_source_unavailable": "Credential storage changed. Items in the previous location could not be read, so they were not moved.",
   "credential_leftovers_warning": "{count} credential(s) may still be stored in a location that is not in use ({location}). They are not deleted yet: {names}",
   "credential_leftovers_manual": "Press Retry deletion to delete them. Each one is deleted only if the current location holds the same value; one that was changed or removed since it was copied is kept. Delete such an item yourself in the unused location, then press Retry deletion to clear the warning.",
+  "credential_copies_unrecorded": "{error} Copies of {count} credential(s) may remain in a location that is not in use ({location}): {names}. This could not be recorded ({detail}), so this window will not warn about them again or offer to delete them. Delete them there yourself if needed.",
   "credential_leftovers_where_system": "the operating system credential store",
   "credential_leftovers_where_file": "the local credentials file, which is plaintext ({path})",
   "credential_leftovers_unreadable": "The record of credentials left in an unused location could not be read ({detail}). Credentials may remain there. Fix or delete that file, then reopen this window.",
