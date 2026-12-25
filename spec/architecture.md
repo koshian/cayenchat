@@ -3981,7 +3981,9 @@ Only the store thread writes it. If it cannot be read (an error, never "empty")
 or written, the switch stops before anything is committed and removes its
 copies. After the deletion, what was deleted is dropped from the record and the
 store now in use is forgotten (what it holds is live); a crash in between
-leaves a superset, which a retry trims. An entry for the store still in use
+leaves a superset, which a retry trims. When a copy fails midway and a copy
+already made cannot be removed again, its key is recorded for the target store
+(`CopyError::left`, #2040). An entry for the store still in use
 is inert, so a crash before the choice was saved shows nothing. While the
 record has an entry for a store that is not in use, the Credentials tab shows
 a warning that names the location (the file's path for the local file,
@@ -3990,7 +3992,7 @@ and every time the window opens. A retry (a store job, so it cannot race a
 switch) deletes an original only when the store in use holds a secret of the
 same key and value; one that was changed, removed or re-created since the
 switch, or any read that fails, is kept and reported, with the text telling the
-person to delete it by hand in the previous location and retry to clear the
+person to delete it by hand in the unused location and retry to clear the
 warning (an entry already gone is dropped). Nothing is deleted by key name
 alone. Switching back to the old store forgets its entry. An unreadable record
 shows a warning instead of silence. Not covered: a switch whose old store could
