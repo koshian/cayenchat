@@ -1,6 +1,6 @@
 #!/bin/sh
 # The executables live in /usr/lib/cayenslate, where the command and the window
-# find the daemon beside them (D126). Their names in /usr/bin are links; the
+# find the daemon beside them (D139). Their names in /usr/bin are links; the
 # daemon is not linked, so it never meets CayenChat's /usr/bin/cayenslated.
 set -e
 link() { # link NAME TAKEOVER: /usr/bin/NAME -> ../lib/cayenslate/NAME

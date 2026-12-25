@@ -1,6 +1,6 @@
 name: Package Cayenslate
 
-# Builds and packages Cayenslate (D126, D130) apart from CayenChat: its own
+# Builds and packages Cayenslate (D139, D130) apart from CayenChat: its own
 # files, names and version. Shared by Cayenslate Release and Cayenslate Test
 # Build. Not meant to be started by hand.
 #

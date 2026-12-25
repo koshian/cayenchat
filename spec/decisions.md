@@ -22,6 +22,9 @@ Target both macOS and Windows from the beginning. If a required feature exposes 
 
 **Status:** Accepted
 
+The same decision is recorded in Japanese
+[further down](#d126--webui-とデスクトップの共有表示モデル境界-1596日本語版).
+
 Desktop and WebUI use the same protocol-independent presentation data types and, where practical, the same display logic. Reuse and refine existing `model` / `app` types before introducing parallel WebUI DTOs. The acceptance criterion is actual use by both UIs, reviewable at their call sites; renaming or moving a type alone does not satisfy it.
 
 Keep `AppState` as the application coordinator, not a serialized presentation model. It currently stores desktop selection and unread state alongside shared values; those interaction values belong to each frontend and are not part of the common display model. Connection profiles, credentials, local paths, handles, IRC session state and other host-only data also remain outside shared presentation data. IRC adapters translate protocol events into shared `model` / `app` values. Initial state and live updates use the same presentation types; serialization and HTTP remain transport responsibilities. Do not copy/convert the whole state when WebUI is disabled, and preserve desktop memory/performance. See `spec/architecture.md`, "Shared presentation state and host boundary", for the concrete implementation order and checks, and `spec/webui-wasm-research-2026-12-11.md` for the existing-type inventory, call-site investigation, wasm limits, and staged verification criteria.
@@ -52,6 +55,15 @@ shared loader and reverse lookup. Locale directories are tried in order until
 both reading and JSON parsing succeed; malformed or unreadable candidates do
 not prevent later directories from being used. Missing product keys fall back
 only to that product's bundled catalogs.
+
+Since this decision the crate also gained the list of measured rows
+(`log_list`), the key recorder, dialog button ordering, focus reveal and the
+login registration (`login_item`, D136); of the CayenChat crates it depends
+on `model` alone. GPUI parts that know chat or translation are not added to
+it: the chat screen shared with the WebUI is `cayenchat-panes`, and the
+translation views and settings rows of both products are
+`cayenchat-translate-ui` (both GPL-3.0-only). See the crate table in
+[architecture.md](architecture.md#workspace).
 
 ## D128 — Share the chat stream across frontends (#1239)
 
@@ -7052,7 +7064,9 @@ executable, `cayenchat_translate::daemon` what it serves and its client):
   nothing to another user's; the path is not trusted, since a directory above
   it may be somebody else's. The Windows transport already checks the server's
   user.
-# D126 — WebUI とデスクトップの共有表示モデル境界 (#1596)
+## D126 — WebUI とデスクトップの共有表示モデル境界 (#1596、日本語版)
+
+[英語版の D126](#d126--shared-presentation-model-for-the-webui) と同じ決定。
 
 デスクトップ UI と将来の WebUI は、同じ protocol-independent な
 `model` / `app::AppState` を表示状態の基準にする。初期表示とリアルタイム更新は
@@ -7131,11 +7145,15 @@ handles presentation effects and UI scheduling. Keep
 the runtime dependency graph free of GPUI and native UI crates. See
 `spec/architecture.md`, "Shared presentation state and host boundary".
 
-## D126 — Cayenslate's own window and command (#1586, part of #1568)
+## D139 — Cayenslate's own window and command (#1586, part of #1568)
 
 **Status:** Accepted; implemented for #1586 (part 2 of 4 of #1568). Packaging,
 versions and release workflows are #1588; coexistence rules (copy detection,
 settings isolation in depth) are #1587.
+
+This decision was numbered D126 until #1986, the number of the
+[shared presentation model](#d126--shared-presentation-model-for-the-webui);
+older commits, issues and pull requests may still call it that.
 
 Cayenslate is usable without installing or starting CayenChat. Two new crates
 sit on the shared boundary of #1585, next to `cayenslated`:
@@ -7189,6 +7207,8 @@ What was decided:
   and server fields and the buttons of its own file rather than the Kit
   (`gpui-component`) of CayenChat's settings window, which is part of `ui`;
   moving the settings pages onto the Kit is left for later.
+  Superseded (#1689): Cayenslate's settings window is drawn with the Kit's
+  `Settings`, sharing rows with CayenChat through `translate-ui::kit`.
 - **Not done here.** No copy-twice helper (added by D129, #1587), no packaging,
   no tags or versions of its own (#1588), no About window, and no editor for the command's
   default languages (they are in the settings file).
@@ -7198,12 +7218,12 @@ What was decided:
 **Status:** Accepted; implemented for #1587. Packaging and versions are #1588.
 
 Either product runs alone, or both together, for one user. What is shared is
-what D125 and D126 already share: the daemon `cayenslated` (one destination,
+what D125 and D139 already share: the daemon `cayenslated` (one destination,
 one copy of each model in memory) and the model directory
 (`storage::translation_model_directory`); a model one downloads the other
 uses. Everything else is each product's own. Decided:
 
-- **Settings.** `Cayenslate/settings.json` (D126) and CayenChat's
+- **Settings.** `Cayenslate/settings.json` (D139) and CayenChat's
   `settings.json` are never read or written by the other product; a broken one
   does not stop the other (`cayenslate` settings test, `storage` path test).
 - **The API key of an external server** is saved under its own credential item,
@@ -7306,7 +7326,7 @@ Decided:
   (`cayenslate-<version>-windows-<arch>.zip`) and macOS is `Cayenslate.app`
   (`com.cayenchat.cayenslate`; the Test Build another name and identifier),
   each with the window, the command and the daemon beside each other.
-- **What is shared is only what D125/D126/D129 say**: the daemon's socket,
+- **What is shared is only what D125/D139/D129 say**: the daemon's socket,
   the model directory and the copy-twice watch lock, at run time. Nothing is
   shared on disk by the packages; removing one product leaves the models and
   the other product untouched.
@@ -7330,7 +7350,7 @@ Decided:
   the window, bundled in `Cayenslate.app`, installed in hicolor by the `.deb`,
   and set on the window on X11.
 - **Accepted limitations.** Cayenslate has no About window and no version
-  display yet (D126). The licenses are only in the package (`LICENSE`,
+  display yet (D139). The licenses are only in the package (`LICENSE`,
   `THIRD_PARTY_*`, `licenses/`). Linux and Windows use the CPU, macOS uses
   Metal, and separate GPU backend modules are not shipped. The
   shared engine still sends `User-Agent: CayenChat/<version>` to an external
