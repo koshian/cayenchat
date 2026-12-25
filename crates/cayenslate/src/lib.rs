@@ -9,7 +9,7 @@
 pub mod backend;
 pub mod settings;
 
-pub use backend::{Server, daemon, daemon_program, engine_device, translator};
+pub use backend::{Server, available, daemon, engine_device, translator};
 pub use settings::Settings;
 
 /// The product's name as the window and the help show it.
