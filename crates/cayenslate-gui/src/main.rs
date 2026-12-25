@@ -22,7 +22,7 @@ use gpui::{prelude::*, *};
 
 use app::Cayenslate;
 
-actions!(cayenslate, [OpenSettings, CloseWindow, Quit]);
+actions!(cayenslate, [OpenSettings, Quit]);
 
 const HELP: &str = "\
 Usage: cayenslate-gui [--settings]
@@ -111,10 +111,18 @@ fn main() {
         });
 }
 
-/// Each window's own handler of [`CloseWindow`]: it closes as by its title
-/// bar, and the application ends with the last one through `Cayenslate::quit`.
-pub(crate) fn close_window(_: &CloseWindow, window: &mut Window, _: &mut App) {
-    window.remove_window();
+/// Each window's own Cmd/Ctrl+W: it closes as by its title bar, and the
+/// application ends with the last one through `Cayenslate::quit`. Not a key
+/// binding: an action does not say whether its key repeats a held one, and a
+/// held key must not go on to close the window that gets the focus next.
+pub(crate) fn close_window_on_key(event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
+    if event.keystroke.key == "w"
+        && event.keystroke.modifiers == Modifiers::secondary_key(cx)
+        && !event.is_held
+    {
+        window.remove_window();
+        cx.stop_propagation();
+    }
 }
 
 struct AppHandle(#[allow(dead_code)] Entity<Cayenslate>);
@@ -133,14 +141,8 @@ fn bind_keys(cx: &mut App) {
     } else {
         "ctrl-q"
     };
-    let close = if cfg!(target_os = "macos") {
-        "cmd-w"
-    } else {
-        "ctrl-w"
-    };
     cx.bind_keys([
         KeyBinding::new(settings, OpenSettings, None),
-        KeyBinding::new(close, CloseWindow, None),
         KeyBinding::new(quit, Quit, None),
         KeyBinding::new(
             "tab",
@@ -240,6 +242,27 @@ mod tests {
         assert!(open_windows(cx).is_empty());
         let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
         assert_eq!(clipboard.as_deref(), Some("kept"), "nothing is copied");
+    }
+
+    /// A held key repeats into the window that gets the focus: neither the
+    /// close key nor Escape closes that one too.
+    #[gpui::test]
+    fn a_held_key_closes_no_window(cx: &mut TestAppContext) {
+        let (_app, panel, settings) = open(cx);
+        for window in [panel, settings] {
+            for key in [CLOSE, "escape"] {
+                let mut visual = gpui::VisualTestContext::from_window(window, cx);
+                visual.update(|window, _| window.activate_window());
+                visual.run_until_parked();
+                visual.simulate_event(gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse(key).unwrap(),
+                    is_held: true,
+                    prefer_character_input: false,
+                });
+                visual.run_until_parked();
+            }
+        }
+        assert_eq!(open_windows(cx).len(), 2);
     }
 
     #[gpui::test]

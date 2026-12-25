@@ -1230,7 +1230,7 @@ impl Render for SettingsView {
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
-            .on_action(crate::close_window)
+            .on_key_down(crate::close_window_on_key)
             .on_key_down(cx.listener(Self::escape))
             .size_full()
             .bg(background)
