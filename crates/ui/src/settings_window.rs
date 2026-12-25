@@ -3456,10 +3456,11 @@ impl SettingsWindow {
         .detach();
     }
 
-    /// The store took a change that the settings file could not note.
-    fn note_failed_text(&self, error: &str) -> String {
-        self.i18n
-            .format(Key::CredentialNoteFailed, &[("error", error)])
+    /// The store took a change that the settings file could not note. The
+    /// error may quote the file, so it is drawn through the one-line gate.
+    fn note_failed_text(&self, key: Key, error: &str) -> String {
+        let error = display::shown_line(error, Some(NOTE_ERROR_LIMIT));
+        self.i18n.format(key, &[("error", &error)])
     }
 
     /// Shows the outcome of a store write, or with `deleted` (the server as
@@ -3504,7 +3505,10 @@ impl SettingsWindow {
                         }
                         self.feedback = Some(self.i18n.text(done));
                     }
-                    Err(error) => self.feedback = Some(self.note_failed_text(&error)),
+                    Err(error) => {
+                        self.feedback =
+                            Some(self.note_failed_text(Key::CredentialNoteFailed, &error));
+                    }
                 }
             }
             Err(error) => {
@@ -3845,7 +3849,8 @@ impl SettingsWindow {
     /// Notes the outcome of a store write or delete of a key like a
     /// password's (see [`Self::credential_done`]): in the form, the saved
     /// settings and the file, so showing the server later needs no read of
-    /// the store. True when both the store and the file took it.
+    /// the store. True when the store took it, noted or not: the shown public
+    /// key follows the stored key.
     pub(crate) fn key_done(
         &mut self,
         profile: &str,
@@ -3854,7 +3859,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> bool {
         let saved = deleted.is_none();
-        let mut succeeded = result.is_ok();
+        let succeeded = result.is_ok();
         match result {
             Ok(()) => {
                 let deleted = deleted.map(|shown| (shown, SecretKey::sasl_key(profile)));
@@ -3881,8 +3886,14 @@ impl SettingsWindow {
                         }));
                     }
                     Err(error) => {
-                        succeeded = false;
-                        self.feedback = Some(self.note_failed_text(&error));
+                        // Generating again makes another key, so say which
+                        // one to register.
+                        let text = if saved {
+                            Key::SaslKeyNoteFailed
+                        } else {
+                            Key::CredentialNoteFailed
+                        };
+                        self.feedback = Some(self.note_failed_text(text, &error));
                     }
                 }
             }
@@ -5179,6 +5190,8 @@ fn auto_join_box_label(i18n: &Localizer, channel: &str) -> String {
 const SUMMARY_SHOWN: usize = 5;
 /// The longest a listed name is, in characters; more is cut with `…`.
 const SUMMARY_NAME_LIMIT: usize = 100;
+/// The longest a settings file error is quoted in the status line.
+const NOTE_ERROR_LIMIT: usize = 200;
 /// The widest the auto-join list is drawn, in pixels; a longer line is cut
 /// with `…` so the Edit button stays in view.
 const SUMMARY_MAX_WIDTH: f32 = 180.0;
@@ -6042,6 +6055,58 @@ mod escape_tests {
         form.update(cx, |form, cx| form.show_public_key(cx));
         cx.run_until_parked();
         assert!(form.read_with(cx, |form, _| form.settings.sasl_public_key.is_none()));
+    }
+
+    #[gpui::test]
+    fn the_public_key_follows_the_store_when_the_note_cannot_be_written(cx: &mut TestAppContext) {
+        let settings = crate::settings_with_channels("#a");
+        let id = settings.selected_server.clone();
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = open(cx, settings);
+        let store = cx.update(|_, cx| crate::secrets::store(cx));
+        let key = SecretKey::sasl_key(&id);
+        cx.update(|window, cx| form.update(cx, |form, cx| form.generate_key(window, cx)));
+        cx.run_until_parked();
+        let old = form.read_with(cx, |form, _| form.settings.sasl_public_key.clone());
+
+        // Replaced while another program holds the file's lock.
+        crate::settings_file::lock_elsewhere(true);
+        cx.update(|window, cx| form.update(cx, |form, cx| form.generate_key(window, cx)));
+        let confirm = form.read_with(cx, |form, _| form.i18n.text(Key::SaslKeyReplaceConfirm));
+        cx.simulate_prompt_answer(&confirm);
+        cx.run_until_parked();
+        let stored = store.get(&key).unwrap().unwrap();
+        let new = cayenchat_irc_core::sasl_public_key(stored.expose()).ok();
+        assert_ne!(new, old);
+        form.read_with(cx, |form, _| {
+            assert_eq!(form.settings.sasl_public_key, new);
+            let failed = form.i18n.text(Key::SaslKeyNoteFailed);
+            let shown = form.feedback.as_deref().unwrap();
+            assert!(shown.starts_with(failed.split('{').next().unwrap()));
+        });
+
+        cx.update(|window, cx| form.update(cx, |form, cx| form.delete_key(window, cx)));
+        let confirm = form.read_with(cx, |form, _| form.i18n.text(Key::SaslKeyDeleteConfirm));
+        cx.simulate_prompt_answer(&confirm);
+        cx.run_until_parked();
+        assert!(store.get(&key).unwrap().is_none());
+        form.read_with(cx, |form, _| {
+            assert_eq!(form.settings.sasl_public_key, None);
+        });
+        crate::settings_file::lock_elsewhere(false);
+    }
+
+    #[gpui::test]
+    fn a_note_error_quoting_the_file_is_one_bounded_line(cx: &mut TestAppContext) {
+        let settings = crate::settings_with_channels("#a");
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = open(cx, settings);
+        let error = format!("abc\u{202e}HELLO\nINJECTED{}", "x".repeat(1000));
+        let shown = form.read_with(cx, |form, _| {
+            form.note_failed_text(Key::CredentialNoteFailed, &error)
+        });
+        assert!(!shown.contains(['\u{202e}', '\n']), "{shown}");
+        assert!(shown.chars().count() < 400, "{shown}");
     }
 
     #[gpui::test]

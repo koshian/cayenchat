@@ -1751,10 +1751,9 @@ mod tests {
                 (false, false)
             );
             assert_eq!(form.settings.server_password.read(cx).text(), "pw");
-            assert_ne!(
-                form.feedback,
-                Some(form.i18n.text(Key::CredentialSavedDone))
-            );
+            let shown = form.feedback.as_deref().unwrap();
+            let failed = form.i18n.text(Key::CredentialNoteFailed);
+            assert!(shown.starts_with(failed.split('{').next().unwrap()));
         });
         assert_eq!(store.get(&key).unwrap().unwrap().expose(), "pw");
         assert_eq!(super::load().unwrap().unwrap(), settings);

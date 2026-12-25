@@ -1958,7 +1958,8 @@ D021 that stored typed passwords with Save of the server.
   save, and leaves what was stored and what was typed. When the store took a
   Save or Delete (also of a SASL key) but the settings file could not note it,
   that is reported as a failure and the screen keeps what it showed before, so
-  doing the same again records it (#2014). The store is
+  doing the same again records it (#2014). The shown public key still follows
+  the store: a stored key shows its own, a deleted key shows none. The store is
   read and written on the UI thread at the moment of the action, like the
   upload tokens (a slow store can stall the UI as it does there; moving the
   store off the UI thread is one app-wide design, #640). A saved password

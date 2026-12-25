@@ -797,6 +797,7 @@
   "sasl_key_saved_done": "鍵を保存しました。公開鍵をネットワークに登録してください。",
   "sasl_key_deleted_done": "鍵を削除しました。",
   "sasl_key_save_failed": "鍵を保存できませんでした: {error}",
+  "sasl_key_note_failed": "鍵は保管しましたが、設定ファイルに記録できませんでした。もう一度同じ操作をしてください。生成し直すと別の鍵になるので、そのあとの公開鍵を登録してください。({error})",
   "sasl_key_delete_failed": "鍵を削除できませんでした: {error}",
   "sasl_key_read_failed": "鍵を読み出せませんでした: {error}",
   "sasl_key_missing": "保存された鍵がありません。生成するか読み込んでください。",

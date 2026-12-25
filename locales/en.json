@@ -797,6 +797,7 @@
   "sasl_key_saved_done": "The key was saved. Register its public key with the network.",
   "sasl_key_deleted_done": "The key was deleted.",
   "sasl_key_save_failed": "Could not save the key: {error}",
+  "sasl_key_note_failed": "The key was stored, but this could not be recorded in the settings file. Do the same operation again. Generating again makes a different key, so register the public key shown after that. ({error})",
   "sasl_key_delete_failed": "Could not delete the key: {error}",
   "sasl_key_read_failed": "Could not read the key: {error}",
   "sasl_key_missing": "There is no saved key. Generate or import one.",
