@@ -1016,13 +1016,18 @@ below.)
 
 **Where a value is, and when it moves on (#1988).**
 
-| State | Owner | Moves on when |
+| State | Owner | Gets its value when |
 |---|---|---|
-| Being edited | the `TextInput`s (and the auto-join dialog's rows, `SettingsWindow::auto_join`) | see the table below |
-| Committed: choices, checkboxes, sliders, server text taken over | `SettingsForm::values` | a write (`SettingsWindow::write_form`) |
-| Read by each write: colors, fonts, declared text items | only the `TextInput`s; `snapshot_with` reads them into a temporary copy of `values` and leaves `values` as it was | that write; if it succeeds, the copy becomes `SettingsWindow::saved` |
-| Saved on disk | `settings.json`; `SettingsWindow::saved` is what the window last read or wrote | `follow_file` (before each write and on activation) takes over other writers' changes |
+| Being edited | the `TextInput`s (and the auto-join dialog's rows, `SettingsWindow::auto_join`) | the user types |
+| Committed: choices, checkboxes, sliders | `SettingsForm::values` | the control is used, in its callback, before any write |
+| Committed: a registered server's text, the auto-join list | `SettingsForm::values` | `commit_server_text` succeeds; the dialog's Save |
+| Read by each write: colors, fonts, declared text items | the `TextInput`s; `snapshot_with` reads them into a temporary copy of `values` and leaves `values` as it was (switching the font theme side or split fonts does put fonts there, `stash_fonts`) | the user types |
+| Saved on disk | `settings.json`; `SettingsWindow::saved` is what the window last read or wrote | `write_form` succeeds; `follow_file` (before each write and on activation) takes over other writers' changes |
 | Applied | `ChatWindow::saved` | `apply_to_chat_window`, after every write attempt and reload, hands over `SettingsWindow::saved`, never `values` |
+
+A draft's choices and host, port and display name (`sync_shown_server`,
+unvalidated) are in `values` too, but the draft is not written before its
+Save.
 
 | Kind of setting | Committed | Cancel | Failed write |
 |---|---|---|---|
