@@ -201,16 +201,33 @@ that cannot be stored leaves the settings as they were. The
 key is in the credential store of the daemon under its own entry
 (`SecretKey::TranslationServiceKey`), together with the address it was saved for
 (`bind_translation_key`), and the answers carry only `none`, `saved`,
-`other-url` or `unavailable` (the store cannot be read), never the key. The
-store is the one chosen in the client that saves the key (`server-apply
-<system|local-file>`); the daemon notes it in the settings file and reads and
-deletes there, so which product started the daemon changes nothing. With no
-key saved no store is opened. The daemon counts the keys it saves
-(`revision` in the answers, kept in the settings file); `server-key delete`
-names the one the client was shown and is refused once another has been saved,
-so an old screen does not delete a newer key, while a change of the address or
-model alone refuses nothing. `server` reads the settings and the key state
-under the lock that `server-apply` holds, so it never answers half of a change.
+`other-url` or `unavailable` (the store cannot be read), never the key. Where
+keys are kept is the service's own setting (#2016): the operating system's
+store until the user chooses the plain local file, noted in the settings file
+and used whichever product saves a key or started the daemon (`server-apply
+keep`; a store an older client names is ignored). It is independent of
+CayenChat's credential choice, which moves only CayenChat's own secrets. With
+no key saved no store is opened. The daemon counts the keys it saves and moves
+(`revision` in the answers, kept in the settings file); `server-key delete` and
+a move name the one the client was shown and are refused once another has been
+saved or moved, so an old screen does not delete a newer key, while a change of
+the address or model alone refuses nothing. `server` reads the settings and the
+key state under the lock that `server-apply` holds, so it never answers half of
+a change.
+
+`server-store` reads the same with `store` and `left`; `server-store
+<system|local-file> <revision>` moves the key. The key is saved in the new
+store and read back before the settings name it, and only then is the original
+deleted; a failure before that keeps the key where it was. An original that
+cannot be deleted, or a store that does not exist in this session
+(`CredentialError::Unavailable`, so nothing can be moved out of it and the
+user would otherwise be stuck with it), is noted as `left` in the same write
+and shown in both settings windows until the copy is gone or `server-key
+delete` removes it. A locked or refusing store is not moved from. The new verb
+leaves the earlier answers unchanged, because clients of an earlier version
+reject a line they do not know. A new client reads an earlier daemon through
+`server`, says that it cannot show the store, and cannot save a key with it
+(`keep` is `bad-input` there), rather than name a store of its own.
 Both products write the address and model into their sentences through
 `cayenchat_model::display::shown_line` (`service::shown_server`).
 
