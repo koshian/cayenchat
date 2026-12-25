@@ -3819,7 +3819,8 @@ list). The account name is the same field as for the other mechanisms.
   reaches the handshake as the `password` of `SaslCredentials` (whose `Debug`
   already redacts it); the handshake clears it after signing. The settings
   file holds only `sasl_key_saved`, a note like D068's, and the store is read
-  only when the note is set or the user asks (show the public key, Connect).
+  only when the note is set or the user asks (show the public key, Generate,
+  Import, Connect).
   Removing the server deletes the key (`forget_removed_profiles`); a settings import
   clears the note. A stored value that is not a valid
   P-256 key counts as missing. Choosing another mechanism leaves the key; the
@@ -3829,7 +3830,9 @@ list). The account name is the same field as for the other mechanisms.
   Delete; the compressed public key (33 bytes, base64) is shown after making,
   importing or asking, with a Copy button that copies the public key only.
   Replacing a key (and Delete) asks first because the old key cannot be got
-  back; with the local file as the store the plaintext warning of D068 is
+  back; Generate and Import decide this by reading the store, not the note,
+  which is missing when the settings file could not take it (#2014), and ask
+  too when the store cannot be read. With the local file as the store the plaintext warning of D068 is
   asked as for a password. The server must be saved first. Import reads at
   most 16 KiB off the UI thread, accepts unencrypted PKCS#8 (`PRIVATE KEY`) and
   SEC1 (`EC PRIVATE KEY`, also after an `EC PARAMETERS` block) and refuses an
