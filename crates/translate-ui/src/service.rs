@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use cayenchat_model::display::shown_line;
+use cayenchat_storage::CredentialBackendKind;
 use cayenchat_translate::daemon::{Client, DeviceChoice, KeyStatus, ServerState, Settings, Update};
 use cayenchat_translate::{Error, ModelId};
 use gpui::{App, AppContext as _, Context, SharedString};
@@ -31,6 +32,45 @@ pub fn server_request<V: 'static>(
         let _ = weak.update(cx, |this, cx| done(this, result, cx));
     })
     .detach();
+}
+
+/// The choice of the key's store as one settings window asks for it. The
+/// plain file is moved to only once the user has said so; both answers name
+/// the key the window was shown, so that an out of date one changes nothing.
+#[derive(Debug, Default)]
+pub struct StoreChoice {
+    /// The key revision shown when the plain file was picked.
+    asked: Option<u64>,
+}
+
+impl StoreChoice {
+    /// Takes in the store picked on a window that shows `state`; returns the
+    /// revision to move the key with when it is to be moved now.
+    pub fn choose(
+        &mut self,
+        state: Option<&ServerState>,
+        to: CredentialBackendKind,
+    ) -> Option<u64> {
+        self.asked = None;
+        let state = state.filter(|state| state.store.is_some_and(|store| store != to))?;
+        let revision = state.server.key_revision;
+        if to == CredentialBackendKind::LocalFile {
+            self.asked = Some(revision);
+            return None;
+        }
+        Some(revision)
+    }
+
+    /// Takes in the answer about the plain file; returns the revision to move
+    /// the key there with.
+    pub fn answer(&mut self, yes: bool) -> Option<u64> {
+        self.asked.take().filter(|_| yes)
+    }
+
+    /// Whether the plain file is being asked about.
+    pub fn asking(&self) -> bool {
+        self.asked.is_some()
+    }
 }
 
 /// The service's address and model as a sentence shows them; `None` when no

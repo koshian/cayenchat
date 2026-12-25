@@ -10,8 +10,10 @@
 //! cayenslated/2 release <model>\n
 //! cayenslated/2 settings <model|-> <cpu|auto|gpu|->\n
 //! cayenslated/2 server
-//! cayenslated/2 server-apply <system|local-file|-> <bytes>\n<url>\n<model>\n<key>
+//! cayenslated/2 server-apply <keep|-> <bytes>\n<url>\n<model>\n<key>
 //! cayenslated/2 server-key delete <key revision shown>\n
+//! cayenslated/2 server-store
+//! cayenslated/2 server-store <system|local-file> <key revision shown>\n
 //! cayenslated/2 translate-server <source|-> <target|-> <bytes>\n<allowed url>\n<text>
 //! cayenslated/2 models\n
 //! cayenslated/2 <fetch|cancel|remove> <model>\n
@@ -32,13 +34,22 @@
 //!
 //! The external server (D131) is the service's too: `server` reads it, and
 //! `server-apply` changes the address (checked as D116/D117 do) and the model
-//! and, with a store named, saves the API key in it, bound to that address,
-//! all or nothing. The daemon notes the store beside the settings and reads
-//! and deletes there, whoever started it. Each saved key gets the next
-//! revision, and `server-key delete` is refused unless the one the client was
-//! shown is still the saved one. All three answer
+//! and, with `keep`, saves the API key, bound to that address, all or
+//! nothing. Where keys are kept is the service's own setting, the operating
+//! system's store until the user chooses another; a store a client of an
+//! earlier version names instead of `keep` is not used. The daemon notes it
+//! beside the settings and reads and deletes there, whoever started it.
+//! `server-store` with a store moves the saved key there and makes it the
+//! one for later keys. Each saved or moved key gets the next revision, and
+//! `server-key delete` and the move are refused unless the one the client
+//! was shown is still the current one. `server`, `server-apply` and
+//! `server-key` answer
 //! `url=…\nmodel=…\nkey=<none|saved|other-url|unavailable>\nrevision=<n>\n`,
-//! never the key. `translate-server` carries the address the product allowed; the
+//! never the key, and both forms of `server-store` add
+//! `store=<system|local-file>\nleft=<system|local-file|->\n`, where `left` is
+//! a store that may still hold a copy of a key moved out of it. (Separate
+//! requests, because clients of an earlier version take no other line.)
+//! `translate-server` carries the address the product allowed; the
 //! daemon sends only when it is the address it holds when the request
 //! arrives, takes the model and key together then, and keeps them for that
 //! request. It never replaces the local model nor is replaced by it.
@@ -89,8 +100,8 @@ use crate::stall::Stall;
 use crate::{CancelToken, Device, Error, IDLE_UNLOAD, MAX_INPUT_BYTES, MAX_QUEUED};
 use crate::{Language, ModelId, Request, Translator};
 use cayenchat_storage::{
-    CredentialBackendKind, CredentialStore, Secret, SecretKey, bind_translation_key,
-    translation_key_for,
+    CredentialBackendKind, CredentialError, CredentialStore, Secret, SecretKey,
+    bind_translation_key, translation_key_for,
 };
 
 pub mod installed;
@@ -107,6 +118,10 @@ const MAX_SERVER_BODY: usize = MAX_URL_BYTES + MAX_MODEL_BYTES + 4096;
 /// or gone, from one use to the next). `cayenslated` serves with
 /// [`CredentialStore::open`].
 pub type OpenCredentials = Arc<dyn Fn(CredentialBackendKind) -> CredentialStore + Send + Sync>;
+
+/// The store field of a `server-apply` that carries a key. A daemon of an
+/// earlier version refuses it, rather than take it for a store of the client.
+const KEY_GIVEN: &str = "keep";
 
 /// The name of a store on the wire and in the settings file.
 const fn store_code(kind: CredentialBackendKind) -> &'static str {
@@ -338,7 +353,90 @@ impl Daemon {
             Ok(None) => KeyStatus::None,
             Err(_) => KeyStatus::Unavailable,
         };
-        ServerState { server, key }
+        // A copy noted as left behind that is gone needs no warning.
+        let mut left = server.left_store;
+        if let Some(kind) = left
+            && matches!(
+                (self.credentials)(kind).get(&SecretKey::TranslationServiceKey),
+                Ok(None)
+            )
+            && self.store.forget_left_store().is_ok()
+        {
+            left = None;
+        }
+        ServerState {
+            store: Some(server.store()),
+            left,
+            server,
+            key,
+        }
+    }
+
+    /// Saves `secret` in the store of `kind` and returns what puts back what
+    /// that store held.
+    fn put_key(&self, kind: CredentialBackendKind, secret: &Secret) -> Result<PutKey, Reason> {
+        let store = (self.credentials)(kind);
+        // An unreadable entry can still be replaced, but not put back.
+        let previous = store.get(&SecretKey::TranslationServiceKey);
+        store
+            .set(&SecretKey::TranslationServiceKey, secret)
+            .map_err(|_| Reason::Server)?;
+        Ok(PutKey { store, previous })
+    }
+
+    /// Makes `to` where the key is kept, for a client that was shown the key
+    /// as it is now (`key_revision`). The key is saved there and read back
+    /// before the settings name that store, and only then is the original
+    /// deleted; any failure before that leaves the key where it was. An
+    /// original that cannot be deleted, or a store that is not there at all
+    /// (nothing can be moved out of it), is noted as left behind.
+    fn move_key(&self, to: CredentialBackendKind, shown: u64) -> Result<ServerState, Reason> {
+        let held = self.hold_server();
+        let server = self.store.load_server();
+        if shown != server.key_revision {
+            return Err(Reason::Server);
+        }
+        let from = server.store();
+        if to == from {
+            return Ok(self.server_state(&held));
+        }
+        let mut copied = None;
+        let mut unreachable = false;
+        if server.key_store.is_some() {
+            match (self.credentials)(from).get(&SecretKey::TranslationServiceKey) {
+                Ok(Some(secret)) => {
+                    let put = self.put_key(to, &secret)?;
+                    let read = put.store.get(&SecretKey::TranslationServiceKey);
+                    if !matches!(read, Ok(Some(read)) if read == secret) {
+                        put.undo();
+                        return Err(Reason::Server);
+                    }
+                    copied = Some(put);
+                }
+                Ok(None) => {}
+                Err(CredentialError::Unavailable(_)) => unreachable = true,
+                Err(_) => return Err(Reason::Server),
+            }
+        }
+        let has_copy = copied.is_some();
+        // The original is noted with the switch, so that a daemon that ends
+        // before deleting it does not forget it.
+        let left = (has_copy || unreachable).then_some(from);
+        if self.store.move_store(to, has_copy, left).is_err() {
+            if let Some(put) = copied {
+                put.undo();
+            }
+            return Err(Reason::Engine);
+        }
+        if has_copy
+            && (self.credentials)(from)
+                .delete(&SecretKey::TranslationServiceKey)
+                .is_ok()
+        {
+            // If this is not written, the next read finds nothing there.
+            let _ = self.store.forget_left_store();
+        }
+        Ok(self.server_state(&held))
     }
 
     /// The saved key, from the store it was saved in. With none saved no
@@ -356,52 +454,34 @@ impl Daemon {
     /// them, for that address, as one change: when the key or the settings
     /// cannot be saved, both stay as they were (a key already stored is put
     /// back). A key saved earlier stays bound to its own address and is not
-    /// sent to another one. The key goes to the store the user chose in the
-    /// client that saves it, which is noted: whoever starts a later daemon,
-    /// the key is read and deleted there.
+    /// sent to another one. The key goes to the service's store, whichever
+    /// client saves it.
     fn apply_server(
         &self,
         url: &str,
         model: &str,
-        key: Option<(&str, CredentialBackendKind)>,
+        key: Option<&str>,
     ) -> Result<ServerState, Reason> {
         let (url, model) = settings::checked_server(url, model).ok_or(Reason::BadInput)?;
         let held = self.hold_server();
-        let before = self.store.load_server().key_store;
-        // The store written to and what it held, to put back.
-        let mut replaced = None;
-        if let Some((key, kind)) = key {
+        let kind = self.store.load_server().store();
+        let mut put = None;
+        if let Some(key) = key {
             if key.is_empty() || key.contains(['\n', '\r']) {
                 return Err(Reason::BadInput);
             }
             let destination = openai::destination(&url).map_err(|_| Reason::BadInput)?;
-            let store = (self.credentials)(kind);
-            // An unreadable entry can still be replaced, but not put back.
-            let previous = store.get(&SecretKey::TranslationServiceKey);
-            store
-                .set(
-                    &SecretKey::TranslationServiceKey,
-                    &bind_translation_key(&destination, key),
-                )
-                .map_err(|_| Reason::Server)?;
-            replaced = Some((store, previous));
+            put = Some(self.put_key(kind, &bind_translation_key(&destination, key))?);
         }
-        let kind = key.map(|(_, kind)| kind);
-        if self.store.set_server(url, model, kind).is_err() {
-            if let Some((store, Ok(previous))) = replaced {
-                // A store that now refuses leaves nothing more to do; the
-                // apply is reported as failed either way.
-                let _ = match previous {
-                    Some(secret) => store.set(&SecretKey::TranslationServiceKey, &secret),
-                    None => store.delete(&SecretKey::TranslationServiceKey),
-                };
+        if self
+            .store
+            .set_server(url, model, key.map(|_| kind))
+            .is_err()
+        {
+            if let Some(put) = put {
+                put.undo();
             }
             return Err(Reason::Engine);
-        }
-        // The key saved before in the other store is not read again; remove
-        // it where that store still answers.
-        if let Some(before) = before.filter(|before| kind.is_some_and(|kind| kind != *before)) {
-            let _ = (self.credentials)(before).delete(&SecretKey::TranslationServiceKey);
         }
         Ok(self.server_state(&held))
     }
@@ -420,6 +500,14 @@ impl Daemon {
                 .delete(&SecretKey::TranslationServiceKey)
                 .map_err(|_| Reason::Server)?;
             self.store.forget_key_store().map_err(|_| Reason::Engine)?;
+        }
+        // A copy left in the other store goes too, if that store lets it.
+        if let Some(kind) = server.left_store
+            && (self.credentials)(kind)
+                .delete(&SecretKey::TranslationServiceKey)
+                .is_ok()
+        {
+            let _ = self.store.forget_left_store();
         }
         Ok(self.server_state(&held))
     }
@@ -542,6 +630,24 @@ impl Daemon {
     }
 }
 
+/// A key just saved and what its store held before.
+struct PutKey {
+    store: CredentialStore,
+    previous: Result<Option<Secret>, CredentialError>,
+}
+
+impl PutKey {
+    /// Puts the store back. A store that now refuses leaves nothing more to
+    /// do; the request is reported as failed either way.
+    fn undo(self) {
+        let _ = match self.previous {
+            Ok(Some(secret)) => self.store.set(&SecretKey::TranslationServiceKey, &secret),
+            Ok(None) => self.store.delete(&SecretKey::TranslationServiceKey),
+            Err(_) => Ok(()),
+        };
+    }
+}
+
 struct ServerRequestGuard(Arc<AtomicUsize>);
 
 impl Drop for ServerRequestGuard {
@@ -621,14 +727,29 @@ impl Service for Daemon {
                 else {
                     return Ok(Err(Reason::BadInput));
                 };
-                let store = match optional(store, store_from_code) {
-                    Some(store) if store.is_some() || key.is_empty() => store,
+                // Clients of an earlier version name their own store; the
+                // key goes to the service's all the same.
+                let with_key = match optional(store, |store| {
+                    (store == KEY_GIVEN || store_from_code(store).is_some()).then_some(())
+                }) {
+                    Some(given) if given.is_some() || key.is_empty() => given.is_some(),
                     _ => return Ok(Err(Reason::BadInput)),
                 };
                 Ok(Ok(Box::new(move |_: &Peer| {
-                    let key = store.map(|store| (key.as_str(), store));
+                    let key = with_key.then_some(key.as_str());
                     self.apply_server(&url, &model, key).map(server_answer)
                 })))
+            }
+            [PROTOCOL, "server-store"] => Ok(Ok(Box::new(move |_: &Peer| {
+                Ok(stores_answer(self.server_state(&self.hold_server())))
+            }))),
+            [PROTOCOL, "server-store", store, revision] => {
+                Ok(match (store_from_code(store), revision.parse()) {
+                    (Some(store), Ok(revision)) => Ok(Box::new(move |_: &Peer| {
+                        self.move_key(store, revision).map(stores_answer)
+                    })),
+                    _ => Err(Reason::BadInput),
+                })
             }
             [PROTOCOL, "server-key", "delete", revision] => Ok(match revision.parse() {
                 Ok(revision) => Ok(Box::new(move |_: &Peer| {
@@ -722,6 +843,13 @@ fn server_answer(state: ServerState) -> Answer {
     Answer {
         tag: None,
         text: state.server.to_text(state.key),
+    }
+}
+
+fn stores_answer(state: ServerState) -> Answer {
+    Answer {
+        tag: None,
+        text: state.to_text_with_stores(),
     }
 }
 
@@ -1099,15 +1227,33 @@ impl Client {
         })
     }
 
-    /// The external server the service holds, and whether a key is saved for
-    /// its address (never the key). Starts the daemon when there is none.
+    /// The external server the service holds, whether a key is saved for its
+    /// address (never the key) and where. Starts the daemon when there is
+    /// none. A daemon of an earlier version does not say where.
     pub fn server(&self) -> Result<ServerState, Error> {
-        self.server_exchange(format!("{PROTOCOL} server\n").as_bytes())
+        match self.server_exchange(format!("{PROTOCOL} server-store\n").as_bytes()) {
+            Err(Error::BadInput) => self.server_exchange(format!("{PROTOCOL} server\n").as_bytes()),
+            answer => answer,
+        }
+    }
+
+    /// Moves the service's key, and where it keeps one from now on, to `to`,
+    /// if the key is still the one of `revision`; otherwise, or when it
+    /// cannot be moved, [`Error::Server`] and nothing changes.
+    pub fn move_server_key(
+        &self,
+        to: CredentialBackendKind,
+        revision: u64,
+    ) -> Result<ServerState, Error> {
+        let message = format!("{PROTOCOL} server-store {} {revision}\n", store_code(to));
+        self.server_exchange(message.as_bytes())
     }
 
     /// What a product's "apply" of its server form does: the address and
     /// model become the service's and `key`, if one was typed, is saved for
-    /// that address in its store, all or nothing. An incomplete server, or an
+    /// that address in the service's store, all or nothing. A daemon of an
+    /// earlier version takes no key this way ([`Error::BadInput`]): it would
+    /// need this client to name a store. An incomplete server, or an
     /// address the backend refuses (D116, D117), is [`Error::BadInput`]; a key
     /// that cannot be stored is [`Error::Server`]. Nothing is sent anywhere,
     /// and a key saved earlier stays bound to its own address.
@@ -1115,27 +1261,31 @@ impl Client {
         &self,
         url: &str,
         model: &str,
-        key: Option<(&str, CredentialBackendKind)>,
+        key: Option<&str>,
     ) -> Result<ServerState, Error> {
         let line_break = |value: &str| value.contains(['\n', '\r']);
         if line_break(url)
             || line_break(model)
-            || key.is_some_and(|(key, _)| key.is_empty() || line_break(key))
+            || key.is_some_and(|key| key.is_empty() || line_break(key))
         {
             return Err(Error::BadInput);
         }
-        let (store, key) = key.map_or(("-", ""), |(key, store)| (store_code(store), key));
+        let (given, key) = key.map_or(("-", ""), |key| (KEY_GIVEN, key));
         let body = format!("{url}\n{model}\n{key}");
-        let mut message = format!("{PROTOCOL} server-apply {store} {}\n", body.len()).into_bytes();
+        let mut message = format!("{PROTOCOL} server-apply {given} {}\n", body.len()).into_bytes();
         message.extend_from_slice(body.as_bytes());
-        self.server_exchange(&message)
+        let applied = self.server_exchange(&message)?;
+        // That answer does not say where the key is kept.
+        Ok(self.server().unwrap_or(applied))
     }
 
     /// Deletes the saved key, if it is still the one of `revision`
     /// ([`ServerSettings::key_revision`] of the state shown); otherwise
     /// [`Error::Server`].
     pub fn delete_server_key(&self, revision: u64) -> Result<ServerState, Error> {
-        self.server_exchange(format!("{PROTOCOL} server-key delete {revision}\n").as_bytes())
+        let deleted =
+            self.server_exchange(format!("{PROTOCOL} server-key delete {revision}\n").as_bytes())?;
+        Ok(self.server().unwrap_or(deleted))
     }
 
     fn server_exchange(&self, message: &[u8]) -> Result<ServerState, Error> {

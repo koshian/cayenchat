@@ -8,6 +8,7 @@ license = "GPL-3.0-only"
 
 [dependencies]
 cayenchat-model.workspace = true
+cayenchat-storage.workspace = true
 cayenchat-translate.workspace = true
 cayenchat-ui-common.workspace = true
 gpui.workspace = true
@@ -21,7 +22,6 @@ futures-channel.workspace = true
 log.workspace = true
 
 [dev-dependencies]
-cayenchat-storage.workspace = true
 gpui ={ workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 

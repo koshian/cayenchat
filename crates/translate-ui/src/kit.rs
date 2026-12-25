@@ -10,6 +10,7 @@
 
 use std::rc::Rc;
 
+use cayenchat_storage::CredentialBackendKind;
 use cayenchat_ui_common::{
     input::{SettingsInputAppearance, TextInput},
     theme::UiTheme,
@@ -317,6 +318,120 @@ pub fn server_items<V: 'static>(this: &WeakEntity<V>, rows: ServerRows<V>) -> Ve
     })
     .keywords(terms);
     vec![field(url), field(model), status]
+}
+
+/// Where the service keeps the API key, shared by both products, and the
+/// host's ends of choosing it.
+pub struct KeyStoreRows<V> {
+    pub title: SharedString,
+    pub hint: SharedString,
+    pub system: SharedString,
+    pub local: SharedString,
+    /// The service's store; `None` when the running service does not say.
+    pub current: Option<CredentialBackendKind>,
+    /// Shown in place of the choice then.
+    pub old_service: SharedString,
+    /// That a copy of a moved key may remain somewhere.
+    pub left: Option<SharedString>,
+    /// While the plain file is asked about: the warning, "use it", "cancel".
+    pub confirm: Option<[SharedString; 3]>,
+    pub choose: fn(&mut V, CredentialBackendKind, &mut Context<V>),
+    pub answer: fn(&mut V, bool, &mut Context<V>),
+    pub button: ModelButtonRenderer,
+}
+
+/// The rows of [`KeyStoreRows`]. The plain file is never chosen without the
+/// question below the choice being answered.
+pub fn key_store_items<V: 'static>(
+    this: &WeakEntity<V>,
+    rows: KeyStoreRows<V>,
+) -> Vec<SettingItem> {
+    let KeyStoreRows {
+        title,
+        hint,
+        system,
+        local,
+        current,
+        old_service,
+        left,
+        confirm,
+        choose,
+        answer,
+        button,
+    } = rows;
+    let terms = [title.clone(), hint.clone()];
+    let warning = |text: SharedString, terms: [SharedString; 2]| {
+        element_item(this, move |_, _, cx| {
+            div()
+                .debug_selector(|| "translation-server-key-store-warning".into())
+                .text_color(cx.theme().warning)
+                .child(text.clone())
+                .into_any_element()
+        })
+        .keywords(terms)
+    };
+    let Some(current) = current else {
+        return vec![warning(old_service, terms)];
+    };
+    let code = |kind| match kind {
+        CredentialBackendKind::System => SharedString::from("system"),
+        CredentialBackendKind::LocalFile => SharedString::from("local"),
+    };
+    let target = this.clone();
+    let mut items = vec![choice_item(
+        title,
+        hint,
+        vec![
+            (code(CredentialBackendKind::System), system),
+            (code(CredentialBackendKind::LocalFile), local),
+        ],
+        move |_| code(current),
+        move |chosen, cx| {
+            let kind = if chosen.as_ref() == "local" {
+                CredentialBackendKind::LocalFile
+            } else {
+                CredentialBackendKind::System
+            };
+            let _ = target.update(cx, |this, cx| choose(this, kind, cx));
+        },
+    )];
+    items.extend(left.map(|left| warning(left, terms.clone())));
+    if let Some([text, yes, no]) = confirm {
+        items.push(
+            element_item(this, move |_, _, cx| {
+                let (yes_click, no_click) = (
+                    cx.listener(move |this, _: &ClickEvent, _, cx| answer(this, true, cx)),
+                    cx.listener(move |this, _: &ClickEvent, _, cx| answer(this, false, cx)),
+                );
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_color(cx.theme().warning).child(text.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(button(
+                                "translation-server-key-store-confirm".into(),
+                                yes.clone(),
+                                Box::new(yes_click),
+                                cx,
+                            ))
+                            .child(button(
+                                "translation-server-key-store-cancel".into(),
+                                no.clone(),
+                                Box::new(no_click),
+                                cx,
+                            )),
+                    )
+                    .into_any_element()
+            })
+            .keywords(terms),
+        );
+    }
+    items
 }
 
 /// What a search for the address or the model of the external server finds

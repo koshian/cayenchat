@@ -22,7 +22,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::translation::{DeviceStatus, device_setting};
-use cayenchat_storage::TranslationBackend;
+use cayenchat_storage::{CredentialBackendKind, TranslationBackend};
 use cayenchat_translate::ModelId;
 use cayenchat_translate::daemon::{Failure, ModelError, ModelStatus, Update};
 use cayenchat_translate::download::{Phase, Progress};
@@ -35,6 +35,7 @@ use gpui_component::setting::SettingItem;
 use crate::{
     SettingsWindow,
     localization::Key,
+    secrets,
     settings_kit::{EnglishSearch as _, element_item, field_item},
     settings_theme::{self, switch_field},
     translate_daemon,
@@ -45,9 +46,9 @@ use crate::{
 const CONSENT_FADE_MS: u64 = 150;
 
 use cayenchat_translate_ui::kit::{
-    KeyControls, ServerRows, ServerState, key_controls, server_items,
+    KeyControls, KeyStoreRows, ServerRows, ServerState, key_controls, key_store_items, server_items,
 };
-use cayenchat_translate_ui::service::{self, ServerView, Shared};
+use cayenchat_translate_ui::service::{self, ServerView, Shared, StoreChoice};
 use cayenchat_translate_ui::settings::{
     BackendChoice, ModelActionHandler, ModelRowLabels, ModelStatusTexts, ServerField,
     ServerKeyStatus, ServerSettings, model_status, size_text,
@@ -73,6 +74,8 @@ pub(crate) struct TranslationSettings {
     service: Shared,
     /// The service's server and whether a key is saved for it.
     server: ServerView,
+    /// Where the service keeps the key, while this window asks about it.
+    store_choice: StoreChoice,
     /// How this window looks at the daemon's models.
     following: Follow,
     /// Models this window asked the daemon to get, with the number of the
@@ -101,6 +104,7 @@ impl TranslationSettings {
             command_failed: false,
             service: Shared::default(),
             server: ServerView::default(),
+            store_choice: StoreChoice::default(),
             following: Follow::default(),
             asked: HashMap::new(),
         }
@@ -697,7 +701,93 @@ impl SettingsWindow {
                 )
                 .into_any_element()
         }));
+        items.extend(self.key_store_rows(this));
         items
+    }
+
+    /// Where the service keeps the key (#2016): its setting, not this app's
+    /// credential store.
+    fn key_store_rows(&self, this: &WeakEntity<Self>) -> Vec<SettingItem> {
+        let i18n = &self.i18n;
+        let Some(state) = self.translation.server.state() else {
+            return Vec::new();
+        };
+        let place = |kind| {
+            i18n.text(match kind {
+                CredentialBackendKind::System => Key::CredentialSystem,
+                CredentialBackendKind::LocalFile => Key::CredentialLocal,
+            })
+        };
+        key_store_items(
+            this,
+            KeyStoreRows {
+                title: i18n.text(Key::TranslationServerKeyStore).into(),
+                hint: i18n.text(Key::TranslationServerKeyStoreHint).into(),
+                system: place(CredentialBackendKind::System).into(),
+                local: place(CredentialBackendKind::LocalFile).into(),
+                current: state.store,
+                old_service: i18n.text(Key::TranslationServerKeyStoreOldService).into(),
+                left: state
+                    .left
+                    .map(|left| i18n.translation_server_key_store_left(&place(left)).into()),
+                confirm: self.translation.store_choice.asking().then(|| {
+                    [
+                        i18n.credential_local_detail(&secrets::local_path_text())
+                            .into(),
+                        i18n.text(Key::CredentialSwitchConfirm).into(),
+                        i18n.text(Key::Cancel).into(),
+                    ]
+                }),
+                choose: Self::choose_key_store,
+                answer: Self::answer_key_store,
+                button: settings_model_button,
+            },
+        )
+    }
+
+    pub(crate) fn choose_key_store(&mut self, to: CredentialBackendKind, cx: &mut Context<Self>) {
+        let server = self.translation.server.state();
+        if let Some(revision) = self.translation.store_choice.choose(server, to) {
+            self.move_server_key(to, revision, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn answer_key_store(&mut self, yes: bool, cx: &mut Context<Self>) {
+        if let Some(revision) = self.translation.store_choice.answer(yes) {
+            self.move_server_key(CredentialBackendKind::LocalFile, revision, cx);
+        }
+        cx.notify();
+    }
+
+    fn move_server_key(
+        &mut self,
+        to: CredentialBackendKind,
+        revision: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((client, _)) = translate_daemon::daemon() else {
+            return;
+        };
+        service::server_request(
+            client,
+            move |client| client.move_server_key(to, revision),
+            |this, result, cx| {
+                let said = match result {
+                    Ok(state) => {
+                        this.translation.server = ServerView::Read(state);
+                        Key::TranslationServerKeyStoreMoved
+                    }
+                    Err(_) => {
+                        this.refresh_translation_server(cx);
+                        Key::TranslationServerKeyStoreFailed
+                    }
+                };
+                this.feedback = Some(this.i18n.text(said));
+                cx.notify();
+            },
+            cx,
+        );
     }
 
     /// The address, the model and the key of the server: the rows both
@@ -775,10 +865,15 @@ impl SettingsWindow {
         let i18n = &self.i18n;
         // Showing the row never reads the store (#642); the safe snapshot
         // of the shared server rows says whether a key is saved.
+        // A copy left behind is deleted the same way.
         let has_saved = matches!(
             settings.key_status(),
             ServerKeyStatus::ForCurrentUrl | ServerKeyStatus::ForOtherUrl
-        );
+        ) || self
+            .translation
+            .server
+            .state()
+            .is_some_and(|state| state.left.is_some());
         key_controls(
             KeyControls {
                 input: self.translation_key.clone(),
@@ -818,15 +913,11 @@ impl SettingsWindow {
             cx.notify();
             return;
         };
-        let store = self.saved.credential_backend;
         let with_key = key.is_some();
         let allowed = url.clone();
         service::server_request(
             client,
-            move |client| {
-                let key = key.as_deref().map(|key| (key, store));
-                client.apply_server(&url, &model, key)
-            },
+            move |client| client.apply_server(&url, &model, key.as_deref()),
             move |this: &mut Self, result, cx| {
                 let done = match result {
                     Ok(state) => {
@@ -860,7 +951,7 @@ impl SettingsWindow {
     }
 
     /// Applies the fields and saves the typed key in the service, which keeps
-    /// it in the credential store of this app's choice.
+    /// it in its own store.
     pub(crate) fn save_server_key(&mut self, cx: &mut Context<Self>) {
         let key = self.translation_key.read(cx).text().trim().to_owned();
         if key.is_empty() {
