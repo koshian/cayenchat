@@ -51,19 +51,21 @@ impl NameRule {
         ch.to_ascii_lowercase()
     }
 
+    fn folded_chars(self, name: &str) -> impl Iterator<Item = char> + '_ {
+        name.chars().map(move |ch| self.fold_char(ch))
+    }
+
     /// `name` folded for use as a key. Byte offsets stay valid in the
     /// original.
     pub fn fold(self, name: &str) -> String {
-        name.chars().map(|ch| self.fold_char(ch)).collect()
+        let mut folded = String::with_capacity(name.len());
+        folded.extend(self.folded_chars(name));
+        folded
     }
 
     /// Whether two names are the same under this rule, without allocating.
     pub fn same(self, left: &str, right: &str) -> bool {
-        left.len() == right.len()
-            && left
-                .chars()
-                .map(|ch| self.fold_char(ch))
-                .eq(right.chars().map(|ch| self.fold_char(ch)))
+        left.len() == right.len() && self.folded_chars(left).eq(self.folded_chars(right))
     }
 }
 

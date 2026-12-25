@@ -32,6 +32,8 @@ publish = false
 # the `ui` crate is GPL-3.0-only (D042).
 
 [workspace.dependencies]
+# A dependency that two or more crates use is stated here once; crates take it
+# with `workspace = true` and add only the features of their own.
 cayenchat-model = { path = "crates/model" }
 cayenchat-app = { path = "crates/app" }
 cayenchat-runtime = { path = "crates/runtime" }
@@ -43,6 +45,9 @@ cayenchat-translate-cli = { path = "crates/translate-cli" }
 cayenchat-panes = { path = "crates/panes" }
 cayenchat-ui-common = { path = "crates/ui-common" }
 cayenchat-translate-ui = { path = "crates/translate-ui" }
+cayenchat-storage = { path = "crates/storage" }
+cayenchat-webui-server = { path = "crates/webui-server" }
+cayenslate = { path = "crates/cayenslate" }
 # Local translation (#1162). A git reference, pinned by commit: crates.io's
 # 0.1.161 vendors a llama.cpp that has the `plamo3` model architecture but not
 # the `plamo3` tokenizer, so PLaMo 3 Translate's GGUF fails to load there
@@ -69,11 +74,48 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 http = "1"
 http-body-util = "0.1"
-hyper = { version = "1.11", features = ["server", "http1"] }
-hyper-util = { version = "0.1.20", features = ["server", "http1", "tokio"] }
+# Each side adds its own feature (`server`, `client`, `client-legacy`).
+hyper = { version = "1.11", features = ["http1"] }
+hyper-util = { version = "0.1.20", features = ["http1", "tokio"] }
 dirs = "5"
 base64 = "0.22"
 flate2 = "1.1"
+url = "2.5.8"
+log = "0.4"
+tempfile = "3"
+sha2 = "0.10"
+zeroize = "1"
+libc = "0.2"
+libloading = "0.8"
+embed-resource = "3"
+# The blocking client of `media` and `upload`: rustls/ring, no compression, no
+# cookies. `translate` needs a newer minimum and states its own.
+ureq = { version = "3.4", default-features = false, features = ["rustls"] }
+# Each crate adds the codecs it needs.
+image = { version = "0.25", default-features = false }
+unicode-segmentation = "1.12"
+sys-locale = "0.3.2"
+futures-channel = "0.3"
+# Pin the native-theme connector AND its core together, and the transitive macro
+# crate too: the connector needs gpui-component 0.9.1 and gpui-pre 0.3.12
+# (#1081).
+native-theme-gpui = { version = "=0.7.1", default-features = false, features = ["svg-rasterize", "widgets"] }
+# Read the OS accent colors, fonts and accessibility settings (D019, #1202):
+# the portal on Linux, AppKit on macOS, the registry/WinRT on Windows. The
+# translation highlight reads the portal's accent itself (`desktop`); KDE's
+# reader (`linux-kde`) is for the settings window's look on Plasma, and adds
+# `configparser` (MIT OR LGPL-3.0-or-later).
+native-theme = { version = "=0.7.1", default-features = false, features = ["linux-kde", "linux-portal", "macos", "windows"] }
+native-theme-derive = "=0.7.1"
+gpui-component = { version = "=0.9.1", default-features = false }
+gpui-base = { version = "=0.9.1", default-features = false }
+gpui-kit-assets = { version = "=0.9.1", default-features = false }
+# Platform bindings: each crate names the features it uses.
+windows-sys = "0.61"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false }
+objc2-app-kit = { version = "0.3", default-features = false }
+objc2-service-management = { version = "0.3", default-features = false }
 
 [patch.crates-io]
 # gpui-pre 0.3.12 compiles its queue and Wayland layer-shell modules on Linux
