@@ -3987,7 +3987,12 @@ copies. After the deletion, what was deleted is dropped from the record and the
 store now in use is forgotten (what it holds is live); a crash in between
 leaves a superset, which a retry trims. When a copy fails midway and a copy
 already made cannot be removed again, its key is recorded for the target store
-(`CopyError::left`, #2040). An entry for the store still in use
+(`CopyError::left`, #2040). A write that returns an error may still have stored
+its value (the local file is renamed before its directory is flushed), so the
+failed key is read back from the target (#2049): the value just written is
+removed with the other copies (and recorded if that fails), a different value
+is left alone, and if it cannot be read the key is recorded without deleting.
+An entry for the store still in use
 is inert, so a crash before the choice was saved shows nothing. While the
 record has an entry for a store that is not in use, the Credentials tab shows
 a warning that names the location (the file's path for the local file,
