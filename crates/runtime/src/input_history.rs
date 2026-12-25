@@ -26,7 +26,7 @@ struct Browsing {
 /// Whether `text` carries a credential and must not be kept where an Up key
 /// (or a shared screen) could show it again: commands to the services that
 /// take passwords (`cayenchat_irc_core::is_credential_service`), `/oper`,
-/// `/pass`, `/auth`, a `/join` or `/mode` with a channel key, and `/raw`
+/// `/pass`, `/auth`, `/register`, `/verify`, a `/join` or `/mode` with a channel key, and `/raw`
 /// forms of those, or anything typed in a private conversation with such a
 /// service (`private_peer`). Mirrors what
 /// the core hides from the transcript, but wider: any message to those
@@ -47,6 +47,7 @@ pub fn is_sensitive(text: &str, private_peer: Option<&str>) -> bool {
         // Server-side aliases for service logins; unknown slash commands are
         // sent as raw lines, so these also go out as typed.
         "IDENTIFY" | "ID" | "LOGIN" | "REGAIN" => true,
+        _ if cayenchat_irc_core::is_account_registration_command(&verb) => true,
         // `/join #channel key`: the second word is a channel key.
         "JOIN" => words.nth(1).is_some(),
         // Without a channel the sender puts the selected one first; an empty
@@ -317,6 +318,10 @@ mod tests {
             "/raw id pw",
             "/quote LOGIN alice pw",
             "/ identify pw",
+            "/register alice a@example.org pw",
+            "/VERIFY alice code",
+            "/raw Register * * pw",
+            "/quote verify alice code",
         ];
         let mut history = InputHistory::default();
         for line in secret {

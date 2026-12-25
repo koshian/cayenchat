@@ -1776,6 +1776,13 @@ fn without_channel_key(message: &IrcMessage) -> Option<IrcMessage> {
     Some(redacted)
 }
 
+/// Whether `verb` is an IRCv3 `draft/account-registration` command:
+/// `REGISTER` carries a password and `VERIFY` a verification code. The
+/// transcript and the input history hide both.
+pub fn is_account_registration_command(verb: &str) -> bool {
+    verb.eq_ignore_ascii_case("REGISTER") || verb.eq_ignore_ascii_case("VERIFY")
+}
+
 /// An `AUTHENTICATE` argument that carries no payload: `+`, `*` or a
 /// mechanism name. Anything else is base64 data and stays out of the log.
 fn is_authenticate_marker(data: &str) -> bool {
@@ -1852,6 +1859,9 @@ fn redacted_wire_line(message: &IrcMessage, full_tags: bool) -> String {
         }
         // `/quote AUTH user password` on networks with a server-side AUTH.
         IrcCommand::Raw(verb, _) if verb.eq_ignore_ascii_case("AUTH") => "AUTH [redacted]".into(),
+        IrcCommand::Raw(verb, _) if is_account_registration_command(verb) => {
+            format!("{} [redacted]", verb.to_ascii_uppercase())
+        }
         // Service aliases and server-side aliases for service logins: every
         // argument is hidden, whatever the service command is.
         IrcCommand::Raw(verb, _)

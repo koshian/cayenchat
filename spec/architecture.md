@@ -4023,7 +4023,9 @@ clears its password after use.
 The UI's stderr logger keeps `ureq`, `rustls` and keyring crates at warning
 level even under `RUST_LOG=trace`; `irc-core` and `irc-proto` log no lines.
 The copied connection transcript masks credential commands
-as before; it is independent of the Experimental tab's debug file logging.
+(including `REGISTER` and `VERIFY` of IRCv3 `draft/account-registration`, which
+the input history does not keep either); it is independent of the Experimental
+tab's debug file logging.
 The vendored XIM x11rb client (the one the app uses) logs only the name of
 each request it sends or receives, at every level: the requests carry the text
 being composed and committed, and the forwarded key events (#1361). The unused

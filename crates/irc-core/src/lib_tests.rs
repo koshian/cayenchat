@@ -171,6 +171,26 @@ fn both_paths(command: IrcCommand) -> String {
 }
 
 #[test]
+fn account_registration_secrets_stay_out_of_the_transcript() {
+    for (typed, shown) in [
+        (
+            "/register alice a@example.org dummypw",
+            "REGISTER [redacted]",
+        ),
+        ("/Verify alice dummycode", "VERIFY [redacted]"),
+        ("/quote REGISTER * * dummypw", "REGISTER [redacted]"),
+        ("/raw verify alice dummycode", "VERIFY [redacted]"),
+    ] {
+        let Outgoing::Raw(message) = parse_slash_command(typed, None).unwrap() else {
+            panic!("{typed} is not a raw line");
+        };
+        for full_tags in [false, true] {
+            assert_eq!(redacted_wire_line(&message, full_tags), shown, "{typed}");
+        }
+    }
+}
+
+#[test]
 fn credentials_to_other_networks_services_stay_out_of_the_transcript() {
     let line = both_paths;
     assert_eq!(
