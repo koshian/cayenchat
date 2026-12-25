@@ -4027,10 +4027,13 @@ failed key is read back from the target (#2049): the value just written is
 deleted (and recorded if that fails), a different value is left alone, and if
 it cannot be read the key is recorded without deleting. The read and the
 deletion share the write lock (`delete_if`), so a later writer is not deleted.
-If that record cannot be written, the switch's error message also names the
-keys not recorded before and the unused location (#2048); nothing else
-remembers them. An entry for the store still in use
-is inert, so a crash before the choice was saved shows nothing. While the
+When the switch is abandoned after all copies were made (the record or the
+settings file could not be written) and a copy cannot be removed
+(`Copied::remove_copies`), its key is recorded for the target store in the
+same way (#2059). In either case, if that record cannot be written, the
+switch's error message also names the keys not recorded before and the unused
+location (#2048); nothing else remembers them. An entry for the store still in
+use is inert, so a crash before the choice was saved shows nothing. While the
 record has an entry for a store that is not in use, the Credentials tab shows
 a warning that names the location (the file's path for the local file,
 plaintext, said in the text), the key names (each through `shown_line`, cut to 60 characters), and a "Retry deletion" button, after a restart
