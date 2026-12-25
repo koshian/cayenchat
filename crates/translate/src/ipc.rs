@@ -166,6 +166,8 @@ struct Counts {
     /// Background work that outlives its connection (a model download): the
     /// server is not idle while any runs.
     work: usize,
+    /// Asked to leave without the idle time; a later connection takes it back.
+    leave: bool,
 }
 
 impl Active {
@@ -177,6 +179,7 @@ impl Active {
         }
         state.connections += 1;
         state.entered += 1;
+        state.leave = false;
         drop(state);
         self.ended.notify_all();
         Some(Count {
@@ -218,7 +221,7 @@ impl Active {
     }
 
     /// Waits until no connection has been served for `idle`, with no work
-    /// running either.
+    /// running either, or, once asked to leave, only until both have ended.
     fn wait_quiet(&self, idle: Duration) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -226,6 +229,9 @@ impl Active {
                 .ended
                 .wait_while(state, |state| state.connections > 0 || state.work > 0)
                 .unwrap_or_else(|e| e.into_inner());
+            if state.leave {
+                return;
+            }
             let seen = state.entered;
             let (next, _) = self
                 .ended
@@ -271,6 +277,16 @@ pub(crate) struct Busy(Arc<Active>);
 impl Busy {
     pub(crate) fn begin(&self) -> Held {
         self.0.begin_work()
+    }
+
+    /// Asked on a connection, has the server leave once that one has ended
+    /// instead of after its idle time, unless another connection is served or
+    /// work runs: then nothing changes. A connection that comes before the
+    /// server has noticed takes the request back; one after that is served
+    /// before it leaves, as when it leaves as idle.
+    pub(crate) fn leave_if_alone(&self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.leave = state.connections == 1 && state.work == 0;
     }
 }
 

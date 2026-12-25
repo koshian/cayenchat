@@ -690,6 +690,24 @@ fn quitting_the_application_saves_an_edit_still_waiting(cx: &mut TestAppContext)
     drop(file);
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn quitting_the_application_lets_an_idle_translation_daemon_go(cx: &mut TestAppContext) {
+    let (_chat, app, _cx, file) = new_chat(cx, "#a");
+    let daemon = crate::support::daemon(|request, _| Ok(request.text.clone()));
+    assert!(daemon.is_listening());
+    // The quit sends `leave` once; the probe that waited for the daemon to
+    // listen must have ended, or it counts as another client.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    app.update(|cx| cx.shutdown());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while daemon.is_listening() {
+        assert!(std::time::Instant::now() < deadline, "the daemon stayed");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    drop(file);
+}
+
 #[gpui::test]
 fn a_dropped_image_is_cut_to_the_chosen_range_and_kept_as_the_wallpaper(cx: &mut TestAppContext) {
     use cayenchat_media::avatar_edit::Region;

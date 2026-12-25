@@ -401,6 +401,73 @@ fn a_server_of_another_user_gets_no_text() {
     assert!(platform::connect_own_user(&path, deadline).is_ok());
 }
 
+/// Sends `leave` until the daemon has exited: a connection that has only just
+/// been answered may still be counted, and then the request changes nothing.
+fn leaves(daemon: &Running) {
+    let client = daemon.client();
+    until(|| {
+        client.leave();
+        daemon.ended.try_recv().is_ok_and(|ended| ended.is_ok())
+    });
+}
+
+#[test]
+fn a_leave_with_nothing_to_do_ends_the_daemon_and_frees_the_endpoint() {
+    let daemon = run(upper(Arc::default()), KEPT);
+    ask(&daemon.client(), "a").unwrap();
+    leaves(&daemon);
+    assert!(!platform::is_held(&daemon.endpoint).unwrap());
+    // The lock and the endpoint are free again.
+    serve(
+        &daemon.endpoint,
+        upper(Arc::default()),
+        &daemon.models,
+        Duration::ZERO,
+        memory().1,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_leave_changes_nothing_while_translations_run_or_wait() {
+    let open = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(Seen::default());
+    let daemon = run(gated(open.clone(), seen.clone()), KEPT);
+    let client = Arc::new(daemon.client());
+    let send = |text: &'static str| {
+        let client = client.clone();
+        thread::spawn(move || ask(&client, text))
+    };
+    let running = send("wait");
+    until(|| seen.waiting.load(Ordering::SeqCst) == 1);
+    let queued = send("queued");
+    client.leave();
+    open.store(true, Ordering::SeqCst);
+    assert_eq!(running.join().unwrap().unwrap().text, "WAIT");
+    assert_eq!(queued.join().unwrap().unwrap().text, "QUEUED");
+    // Past its idle time or not, it is still there, until asked again.
+    thread::sleep(Duration::from_millis(300));
+    assert!(daemon.ended.try_recv().is_err());
+    leaves(&daemon);
+}
+
+/// A daemon from before `leave` refuses it, and one that answers nothing
+/// holds it: the product's quit is held up only briefly, and nothing is
+/// started.
+#[cfg(unix)]
+#[test]
+fn a_leave_that_is_not_answered_returns_soon() {
+    let directory = tempdir();
+    let path = directory.path().join("s.sock");
+    // Never accepts.
+    let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let client = Client::new(&path, "/nonexistent/cayenslated", "/nonexistent");
+    let started = Instant::now();
+    client.leave();
+    assert!(started.elapsed() >= LEAVE_DEADLINE);
+    assert!(started.elapsed() < LEAVE_DEADLINE + Duration::from_secs(5));
+}
+
 /// Translates to upper case; `wait` neither ends nor heeds a cancellation
 /// until `open` is set, like an engine that is loading a model.
 fn gated(open: Arc<AtomicBool>, seen: Arc<Seen>) -> Translator {
@@ -945,6 +1012,7 @@ fn requests_at_the_same_time_try_the_gpu_again_only_once() {
         server: Mutex::new(()),
         server_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         models: Arc::new(Models::new(directory.path().to_owned(), Source::official())),
+        server_busy: Default::default(),
     };
     let choose = |device| {
         daemon

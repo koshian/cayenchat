@@ -1504,6 +1504,8 @@ impl ChatWindow {
             // What is queued is written before the process ends, if the disk
             // lets it.
             this.conversation_logs.finish(Duration::from_secs(2));
+            // An idle translation daemon does not stay behind the app.
+            translate_daemon::leave();
             async {}
         })
         .detach();

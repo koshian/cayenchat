@@ -226,6 +226,21 @@ fn a_model_is_downloaded_verified_and_installed_by_the_daemon() {
 }
 
 #[test]
+fn a_leave_changes_nothing_while_a_model_is_got() {
+    let gate = Arc::new(Gate::default());
+    let daemon = serving(&gate, KEPT);
+    let client = daemon.client();
+    let job = client.fetch_model(MODEL).unwrap();
+    until(|| status(&client).partial > 100);
+    client.leave();
+    thread::sleep(Duration::from_millis(300));
+    assert!(daemon.ended.try_recv().is_err());
+    gate.open();
+    until(|| status(&client).installed_by == job);
+    leaves(&daemon);
+}
+
+#[test]
 fn clients_getting_the_same_model_share_one_download() {
     let gate = Arc::new(Gate::default());
     let daemon = serving(&gate, KEPT);

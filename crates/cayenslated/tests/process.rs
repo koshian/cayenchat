@@ -108,6 +108,29 @@ fn clients_that_start_together_are_all_served_and_the_daemon_leaves_when_idle() 
 }
 
 #[test]
+fn a_leave_starts_no_daemon_and_the_next_request_after_one_left_starts_another() {
+    let directory = tempdir();
+    let client = Client::new(endpoint(directory.path()), PROGRAM, directory.path())
+        .with_idle(Duration::from_millis(500));
+    client.leave();
+    #[cfg(unix)]
+    assert!(!endpoint(directory.path()).exists());
+    let mut first = daemon(directory.path(), Duration::from_secs(120));
+    let error = ask(&client);
+    assert!(answered(&error), "{error}");
+    // Asked again while the connection just answered is still counted.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while first.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the daemon did not leave");
+        client.leave();
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(exit(&mut first));
+    let error = ask(&client);
+    assert!(answered(&error), "{error}");
+}
+
+#[test]
 fn a_killed_daemon_is_started_again_by_the_next_request() {
     let directory = tempdir();
     let client = Client::new(endpoint(directory.path()), PROGRAM, directory.path())

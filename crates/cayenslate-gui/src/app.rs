@@ -130,6 +130,13 @@ impl Cayenslate {
         // Also with the helper off, so that no registration is left over.
         this.copy_helper_want = background::wanted(&this.settings);
         this.apply_copy_helper(cx);
+        // However the program ends, an idle translation daemon does not stay
+        // behind it.
+        cx.on_app_quit(|_, _| {
+            backend::leave();
+            async {}
+        })
+        .detach();
         this
     }
 

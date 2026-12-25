@@ -6861,10 +6861,11 @@ app loading the model) of `spec/translate-shared-state-research-2026-12-10.md`.
   names are not derived from a directory.
 - **One request per connection.** The framing of the existing `ipc` module (one
   header line, size limits, an owner-only endpoint). Closing the connection
-  cancels; no request IDs, no multiplexing. The operations are `translate` and
-  `release` (let go of a model before it is deleted). The queue and "one model
-  at a time" are those of the existing `Translator` inside the daemon.
-  Translated text is never written to a log or a file.
+  cancels; no request IDs, no multiplexing. The operations are `translate`,
+  `release` (let go of a model before it is deleted) and `leave` (below; D131
+  added the settings, server and model ones). The queue and "one model at a
+  time" are those of the existing `Translator` inside the daemon. Translated
+  text is never written to a log or a file.
 - **No settings.** The daemon reads none: each request carries the model and the
   languages. Downloading, license consent and deletion stay with the GUI; the
   daemon reads the shared model directory and keeps the SHA-256 check before
@@ -6872,6 +6873,19 @@ app loading the model) of `spec/translate-shared-state-research-2026-12-10.md`.
 - **Idle exit.** With nothing running or waiting for a set time the process
   exits. After a crash the client shows the failed translation and the next
   request starts it again; repeated crashes are spaced out.
+- **Leaving with the app (#1976).** CayenChat and Cayenslate's window program
+  send `cayenslated/2 leave` once when they quit. A daemon with no other
+  connection and no model being got or checked then exits at once, the same
+  way as when idle; otherwise the request changes nothing and the idle time
+  applies. It is only sent to a daemon that is there (none is started),
+  failures are ignored and the quit waits at most 500 ms. The other product
+  may still be open: its next translation starts a daemon again and only
+  loads the model anew. The protocol version stays `/2`; a daemon from before
+  `leave` answers an error and behaves as before. This also keeps an old
+  daemon from serving an updated app in most cases, though nothing is forced.
+  Not done: counting the products in use, a standing connection, sending it
+  from the `cayenslate` command (each run would reload the model), and ending
+  a daemon that does not respond (#1977).
 - **The other entries.** `cayenslate panel` (`--panel`) stays on CayenChat's
   own socket (D102). `translate` goes to the daemon from the app and the
   command alike, so the command does not load a model itself (the in-process
