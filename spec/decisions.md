@@ -6901,7 +6901,7 @@ app loading the model) of `spec/translate-shared-state-research-2026-12-10.md`.
   daemon from serving an updated app in most cases, though nothing is forced.
   Not done: counting the products in use, a standing connection, sending it
   from the `cayenslate` command (each run would reload the model), and ending
-  a daemon that does not respond (#1977).
+  a daemon that does not respond from outside (it ends itself, below).
 - **A failed download is told before leaving (#1980).** Why a download failed
   is kept only in the daemon's memory, so that a later daemon shows no old
   failure. So that the windows watching the download are still told, a failed
@@ -7004,6 +7004,24 @@ executable, `cayenchat_translate::daemon` what it serves and its client):
   double a pause before the client starts the daemon again, up to 60 seconds. `release` starts no
   daemon. The daemon serves 16 connections, more than the queue, so a
   `release` gets through when translations are refused as busy.
+- **A stuck engine ends the process (#1977).** A load or computation that does
+  not return cannot be stopped, and it kept the processor and the memory
+  (#1736; the cause is not known, and this does not fix it). `cayenslated`
+  ends itself after 60 seconds (`STALL_EXIT`) when the local model's request
+  that nobody waits for any more (its client left, which is also how it
+  cancels, or a `release`) has not returned, when dropping a model that was
+  released or has been idle has not (a `release` that arrives during that drop
+  can only queue), or when the idle exit cannot let go of the models. The time runs
+  from when the work was no longer wanted: a translation a client still waits
+  for is never cut short, however long it takes (the client's limit stays 10
+  minutes). A thread other than the worker waits, only while there is such
+  work, so nothing polls. The process ends without exit handlers or static
+  destructors (`_exit`, `TerminateProcess`), which could wait for the stuck
+  thread; the system releases the lock, and a socket left behind is replaced
+  as after a crash. One line without any text goes to standard error. Other
+  requests waiting then and a running download are cut off: nothing could be
+  translated behind a stuck worker, and a download resumes. The client never
+  kills the daemon (#1737).
 - **Owner check by the client.** On Unix the client asks the system who runs
   the server it has connected to (`SO_PEERCRED`, `getpeereid`) and sends
   nothing to another user's; the path is not trusted, since a directory above
