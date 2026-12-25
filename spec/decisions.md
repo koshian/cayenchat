@@ -6891,6 +6891,12 @@ app loading the model) of `spec/translate-shared-state-research-2026-12-10.md`.
   Not done: counting the products in use, a standing connection, sending it
   from the `cayenslate` command (each run would reload the model), and ending
   a daemon that does not respond from outside (it ends itself, below).
+- **A failed download is told before leaving (#1980).** Why a download failed
+  is kept only in the daemon's memory, so that a later daemon shows no old
+  failure. So that the windows watching the download are still told, a failed
+  one keeps the daemon for five seconds more, like work; they look twice a
+  second. Not covered: a window opened after that shows only the partial file
+  and the download button, as after the idle exit.
 - **The other entries.** `cayenslate panel` (`--panel`) stays on CayenChat's
   own socket (D102). `translate` goes to the daemon from the app and the
   command alike, so the command does not load a model itself (the in-process
