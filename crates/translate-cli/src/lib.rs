@@ -5,9 +5,10 @@
 //! credentials.
 //!
 //! Without `--panel` it reads standard input to the end and writes the
-//! translation to standard output, asking the shared daemon (D125) or the
-//! external server of the settings; CayenChat need not be running. With
-//! `--panel` it delegates to the host and prints nothing. When it cannot
+//! translation to standard output, asking the shared daemon (D125), which
+//! also asks the external server of the settings (D131); CayenChat need not be
+//! running. With `--panel` it delegates to the host and prints nothing, or
+//! shows the message of a host that no longer has a panel. When it cannot
 //! translate or open a panel it says why on standard error and exits with a
 //! non-zero status.
 

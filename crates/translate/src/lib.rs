@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Local translation with PLaMo 3 Translate (#1162).
+//! Translation for CayenChat and Cayenslate: local with PLaMo 3 Translate
+//! (#1162) or by an external server, and the daemon that does it (D125, D131).
 //!
 //! Nothing here depends on GPUI or on IRC. The pieces:
 //!
@@ -18,8 +19,13 @@
 //!   releases it after a while without use, and runs one request at a time.
 //!   It loads on the CPU, or on a GPU when [`Device::Gpu`] is chosen and one
 //!   can be used (else on the CPU, #1392). A request names its source and target language and can
-//!   be cancelled at any moment (the second pull request, "translate and
-//!   send", uses both).
+//!   be cancelled at any moment. A client of the daemon uses the same worker,
+//!   which then sends each request there instead of loading a model.
+//! - [`daemon`]: what `cayenslated` serves, and its client.
+//! - [`openai`]: the request to an OpenAI-compatible server (D116), which the
+//!   daemon sends (D131).
+//! - [`ipc`]: the owner-only socket or pipe the daemon and Cayenslate's window
+//!   listen on.
 //!
 //! The llama.cpp engine is behind the `llama` cargo feature. Without it every
 //! request fails with [`Error::Unavailable`] and the rest still builds.
