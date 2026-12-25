@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! GPUI-free runtime state shared by CayenChat hosts.
+//! GPUI-free host operations shared by CayenChat's desktop and headless hosts
+//! (D134): joins `cayenchat-irc-core` and the settings and credential store to
+//! `cayenchat-app`.
 
 pub mod channel_keys;
 pub mod charset_command;

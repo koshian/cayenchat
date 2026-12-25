@@ -634,7 +634,7 @@ setting.
 
 #### Packaging and releasing Cayenslate
 
-Cayenslate (D126, D130) is packaged by `cayenslate-package.yml`, with its own
+Cayenslate (D139, D130) is packaged by `cayenslate-package.yml`, with its own
 release (`cayenslate-release.yml`) and Test Build (`cayenslate-test-build.yml`)
 beside CayenChat's; `package.yml`, `release.yml` and `beta-release.yml` build
 and publish CayenChat alone. Targets: Linux x86_64 `.deb`, Windows x86_64 and
@@ -1902,14 +1902,14 @@ with 1 (2 for a wrong command line, an unknown model included).
   Japanese; `--from auto` detects it). The release build is a GUI program, so
   run it from a console or redirect its output.
 
-#### Cayenslate without CayenChat (#1586, D126)
+#### Cayenslate without CayenChat (#1586, D139)
 
 `cargo build -p cayenslate -p cayenslate-gui -p cayenslated [--features llama]`
 makes the command `cayenslate`, the window `cayenslate-gui` and the daemon
 `cayenslated`; the first two look for the daemon (and `cayenslate` for the
 window) in the folder of their own executable. `cayenslate` is the command of
 the section above as an executable of its own: the same options, input and
-output, but with Cayenslate's settings (`Cayenslate/settings.json`; see D126)
+output, but with Cayenslate's settings (`Cayenslate/settings.json`; see D139)
 and, for `--panel`, Cayenslate's window, which it starts when it is not running.
 `cayenslate-gui [--settings]` opens the translation window; Ctrl+, (Cmd+, on
 macOS) opens the settings, where the models are downloaded after the license

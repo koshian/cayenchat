@@ -5,6 +5,10 @@
 //! Linux, FreeBSD) or a named pipe (Windows), reachable by the owner only and
 //! never by the network.
 //!
+//! Cayenslate's window listens here, for `panel` alone (D139); CayenChat no
+//! longer does (D131). The daemon (`crate::daemon`) uses the same transport
+//! with a protocol of its own.
+//!
 //! The wire format is one request and one answer per connection. Both start
 //! with a header line, then the bytes it announces:
 //!
