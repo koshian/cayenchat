@@ -404,7 +404,10 @@ mod tests {
                     !values.confirm_server_dblclick_disconnect;
                 values.confirm_channel_dblclick_part = !values.confirm_channel_dblclick_part;
                 values.unread_log_position = UnreadLogPosition::Latest;
-                values.conversation_log.channels = !values.conversation_log.channels;
+                // Not the switches: saving them would start a real log writer
+                // in the user's data directory, whose thread wakes the test
+                // scheduler when another test holds the lock (#2008).
+                values.conversation_log.directory = Some("elsewhere".into());
                 values.menu_bar_auto_hide = !values.menu_bar_auto_hide;
                 values.linux_display = LinuxDisplay::X11;
                 values.appearance.compact_urls = !values.appearance.compact_urls;
