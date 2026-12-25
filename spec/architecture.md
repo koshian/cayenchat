@@ -583,7 +583,7 @@ desktop UI.
 
 ### Browser screen (#1386)
 
-Desktop `ChatWindow::render_chat` and `webui::WebSession::render` supply data,
+Desktop `ChatWindow::render_chat_screen` and `webui::WebSession::render` supply data,
 features and frames for host listeners and backgrounds to
 `panes::screen::ChatScreen`. It builds the conversation log, input, member
 list and tree, then lays out the columns,
