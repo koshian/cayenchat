@@ -15,6 +15,7 @@
 //! cayenslated/2 translate-server <source|-> <target|-> <bytes>\n<allowed url>\n<text>
 //! cayenslated/2 models\n
 //! cayenslated/2 <fetch|cancel|remove> <model>\n
+//! cayenslated/2 leave\n
 //! ok <bytes>[ <cpu|gpu|cpu-fallback>]\n<text>
 //! err <reason> <bytes>\n<message>
 //! ```
@@ -56,6 +57,12 @@
 //! there), which `models` names as `installed by` when that one installed it.
 //! `cancel` stops it, and `remove` stops it, releases the model and deletes
 //! its files, refusing with `in-use` (nothing removed) or `storage`.
+//!
+//! `leave` says that a product has finished (it sends it when it quits). Once
+//! no connection is served and no model is being got or checked, the daemon
+//! exits as when idle, without waiting for that time. Nothing takes it back. A
+//! daemon from before it answers `bad-input`, which a client ignores like any
+//! other failure.
 
 use std::ffi::OsString;
 use std::io::{self, Read};
@@ -68,7 +75,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::ipc::{
-    self, Answer, CALL_DEADLINE, ClientError, Duplex, Peer, Reason, Reply, Server, Service,
+    self, Answer, Busy, CALL_DEADLINE, ClientError, Duplex, Peer, Reason, Reply, Server, Service,
     Watchdog, platform,
 };
 use crate::openai::{self, OpenAiBackend};
@@ -146,6 +153,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// daemon that answers nothing. Generous for a machine that is swapping.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(30);
 
+/// How long [`Client::leave`] may hold up the quit of its product.
+const LEAVE_DEADLINE: Duration = Duration::from_millis(500);
+
 fn device_code(device: Device) -> &'static str {
     match device {
         Device::Cpu => "cpu",
@@ -196,6 +206,8 @@ struct Daemon {
     server_requests: Arc<AtomicUsize>,
     /// The model files: getting, checking and removing them (D131).
     models: Arc<Models>,
+    /// The server's connections and work, for `leave`.
+    busy: Busy,
 }
 
 struct DeviceSeen {
@@ -542,6 +554,13 @@ impl Service for Daemon {
                 })),
                 None => Err(Reason::BadInput),
             }),
+            [PROTOCOL, "leave"] => Ok(Ok(Box::new(move |_: &Peer| {
+                self.busy.leave();
+                Ok(Answer {
+                    tag: None,
+                    text: String::new(),
+                })
+            }))),
             [PROTOCOL, "models"] => Ok(Ok(Box::new(move |_: &Peer| {
                 Ok(Answer {
                     tag: None,
@@ -726,7 +745,8 @@ fn optional<T>(field: &str, parse: impl FnOnce(&str) -> Option<T>) -> Option<Opt
 }
 
 /// Serves `translator` at `endpoint` until no client has connected for
-/// `idle`, then lets go of its model and returns. The settings are kept in
+/// `idle` (after a `leave`, until it has nothing to do), then lets go of its
+/// model and returns. The settings are kept in
 /// `models`, the directory the translator reads. The endpoint's lock is held
 /// all along, so this fails at once when another daemon has it (see
 /// [`is_taken`]). The external server's API key is in the store `credentials`
@@ -758,6 +778,7 @@ fn serve_from(
     credentials: OpenCredentials,
 ) -> io::Result<()> {
     let store = settings::Store::in_directory(models);
+    let busy = Busy::default();
     let daemon = Arc::new(Daemon {
         translator: Arc::new(translator),
         seen: Mutex::new(DeviceSeen {
@@ -768,10 +789,10 @@ fn serve_from(
         credentials,
         server: Mutex::new(()),
         server_requests: Arc::new(AtomicUsize::new(0)),
-        models: Arc::new(Models::new(models.to_owned(), source)),
+        models: Arc::new(Models::new(models.to_owned(), source, busy.clone())),
+        busy: busy.clone(),
     });
-    let server = Server::start_service(endpoint, daemon.clone(), MAX_CONNECTIONS)?;
-    daemon.models.set_busy(server.busy());
+    let server = Server::start_service(endpoint, daemon.clone(), MAX_CONNECTIONS, busy)?;
     server.run_until_idle(idle, || {
         // A request whose client left may still be loading or running.
         for model in ModelId::ALL {
@@ -1217,6 +1238,22 @@ impl Client {
         )
         .map(drop)
         .map_err(Called::into_error)
+    }
+
+    /// Tells the daemon that this product has finished, so that one with
+    /// nothing else to do exits now rather than after its idle time. No daemon
+    /// is started, every failure is ignored, and it returns within
+    /// [`LEAVE_DEADLINE`].
+    pub fn leave(&self) {
+        let deadline = Instant::now() + LEAVE_DEADLINE;
+        let Ok(mut stream) = platform::connect_own_user(&self.endpoint, deadline) else {
+            return;
+        };
+        // Declared after the stream: dropped (and ended) before it closes.
+        let Ok(_watchdog) = Watchdog::start_cancellable(stream.as_ref(), deadline, None) else {
+            return;
+        };
+        let _ = ipc::send(stream.as_mut(), format!("{PROTOCOL} leave\n").as_bytes());
     }
 
     fn connect(&self) -> io::Result<Box<dyn Duplex>> {

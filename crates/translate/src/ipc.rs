@@ -166,6 +166,8 @@ struct Counts {
     /// Background work that outlives its connection (a model download): the
     /// server is not idle while any runs.
     work: usize,
+    /// Asked to leave without the idle time; nothing takes it back.
+    leave: bool,
 }
 
 impl Active {
@@ -218,7 +220,7 @@ impl Active {
     }
 
     /// Waits until no connection has been served for `idle`, with no work
-    /// running either.
+    /// running either, or, once asked to leave, only until both have ended.
     fn wait_quiet(&self, idle: Duration) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -226,6 +228,9 @@ impl Active {
                 .ended
                 .wait_while(state, |state| state.connections > 0 || state.work > 0)
                 .unwrap_or_else(|e| e.into_inner());
+            if state.leave {
+                return;
+            }
             let seen = state.entered;
             let (next, _) = self
                 .ended
@@ -263,14 +268,22 @@ impl Drop for Held {
     }
 }
 
-/// Starts background work of a server (see [`Held`]). Cloned out of it, so
-/// the service that is handed to the server can start work.
-#[derive(Clone)]
+/// A server's count of connections and work, through which its service starts
+/// background work (see [`Held`]) and asks it to leave. Made before the server
+/// and handed to both, so the service has it before the first request.
+#[derive(Clone, Default)]
 pub(crate) struct Busy(Arc<Active>);
 
 impl Busy {
     pub(crate) fn begin(&self) -> Held {
         self.0.begin_work()
+    }
+
+    /// Asked on a connection, has the server leave as soon as no connection is
+    /// served and no work runs, instead of after its idle time. Those that
+    /// come until then are served as usual.
+    pub(crate) fn leave(&self) {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).leave = true;
     }
 }
 
@@ -567,14 +580,24 @@ impl Server {
         limits: Limits,
     ) -> io::Result<Self> {
         let service = Arc::new(Commands(handler));
-        Self::start_with(path, service, wait, cancelled, limits, MAX_CONNECTIONS)
+        Self::start_with(
+            path,
+            service,
+            wait,
+            cancelled,
+            limits,
+            MAX_CONNECTIONS,
+            Busy::default(),
+        )
     }
 
-    /// Starts a server of `service` that serves `max_connections` at once.
+    /// Starts a server of `service` that serves `max_connections` at once,
+    /// counted in `busy`, which is this server's alone.
     pub(crate) fn start_service(
         path: &Path,
         service: Arc<dyn Service>,
         max_connections: usize,
+        busy: Busy,
     ) -> io::Result<Self> {
         Self::start_with(
             path,
@@ -583,6 +606,7 @@ impl Server {
             || false,
             Limits::DEFAULT,
             max_connections,
+            busy,
         )
     }
 
@@ -593,6 +617,7 @@ impl Server {
         cancelled: impl Fn() -> bool,
         limits: Limits,
         max_connections: usize,
+        Busy(active): Busy,
     ) -> io::Result<Self> {
         let previous = PREVIOUS
             .lock()
@@ -610,7 +635,6 @@ impl Server {
         if cancelled() {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
-        let active = Arc::new(Active::default());
         let listener = Arc::new(Bound {
             listener: platform::bind(path)?,
             _held: active.listen(),
@@ -662,11 +686,6 @@ impl Server {
         self.join_accepting();
         self.active.wait_served();
         unload();
-    }
-
-    /// Where background work is counted against this server's idle time.
-    pub(crate) fn busy(&self) -> Busy {
-        Busy(self.active.clone())
     }
 
     /// Wakes the accept thread until it has ended, for at most [`RELEASE_WAIT`].

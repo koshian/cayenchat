@@ -1032,7 +1032,9 @@ there: the app and `cayenslate` use `Translator::daemon`, the same worker,
 queue and cancellation, whose backend sends each request with the chosen device
 (`ui`: `translate_daemon.rs` finds the executable beside its own and holds the
 one client). `ui` does not link llama.cpp. `cayenslate --panel` stays on the
-app's socket.
+app's socket. When they quit, CayenChat and `cayenslate-gui` send `leave`
+(`Client::leave`) so the daemon exits once it has nothing left to do, without
+waiting for its idle time (D125, #1976).
 
 Local translation of messages (#1162, D098), without GPUI or IRC types
 (MPL-2.0): the PFML3 prompt as segments (`prompt`), the model file and its
