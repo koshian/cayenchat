@@ -6973,8 +6973,9 @@ executable, `cayenchat_translate::daemon` what it serves and its client):
   (#1736; the cause is not known, and this does not fix it). `cayenslated`
   ends itself after 60 seconds (`STALL_EXIT`) when the local model's request
   that nobody waits for any more (its client left, which is also how it
-  cancels, or a `release`) has not returned, when dropping a released model
-  has not, or when the idle exit cannot let go of the models. The time runs
+  cancels, or a `release`) has not returned, when dropping a model that was
+  released or has been idle has not (a `release` that arrives during that drop
+  can only queue), or when the idle exit cannot let go of the models. The time runs
   from when the work was no longer wanted: a translation a client still waits
   for is never cut short, however long it takes (the client's limit stays 10
   minutes). A thread other than the worker waits, only while there is such

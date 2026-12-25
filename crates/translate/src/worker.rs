@@ -465,8 +465,8 @@ impl Translator {
 
     /// Has `stall` act when the thread does not come back from a request that
     /// is cancelled with [`Translator::abandon`] or by a release, or from
-    /// dropping a released model. A request that is still wanted is never
-    /// timed.
+    /// dropping a model that was released or has been idle. A request that is
+    /// still wanted is never timed.
     pub(crate) fn exit_if_stalled(&self, stall: Stall) {
         let _ = self.shared.stall.set(stall);
     }
@@ -762,11 +762,15 @@ fn run(shared: &Shared, loader: Loader, idle: Duration, slot: Option<&'static Sl
                     let (next, timeout) = shared.wake.wait_timeout(queue, idle).unwrap();
                     queue = next;
                     if timeout.timed_out() && queue.jobs.is_empty() {
+                        // Nobody wants the model any more, and dropping it
+                        // may not return; a release would then only queue.
+                        shared.watch(&mut queue);
                         // Freeing a model takes time, and tells the hook:
                         // neither under the lock the callers need.
                         drop(queue);
                         backend = None;
                         queue = shared.queue.lock().unwrap();
+                        queue.watch = None;
                     }
                 }
             }

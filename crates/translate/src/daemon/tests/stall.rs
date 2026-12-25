@@ -116,7 +116,11 @@ fn a_cancelled_request_that_returns_in_time_is_not_a_stall() {
 }
 
 /// A model that cannot be dropped until `open` is set.
-struct Stuck(Arc<AtomicBool>);
+struct Stuck {
+    open: Arc<AtomicBool>,
+    /// Set when the drop began.
+    dropping: Arc<AtomicBool>,
+}
 
 impl Backend for Stuck {
     fn translate(&mut self, request: &Request, _: &CancelToken) -> Result<String, Error> {
@@ -126,15 +130,24 @@ impl Backend for Stuck {
 
 impl Drop for Stuck {
     fn drop(&mut self) {
-        while !self.0.load(Ordering::SeqCst) {
+        self.dropping.store(true, Ordering::SeqCst);
+        while !self.open.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(5));
         }
     }
 }
 
-fn undroppable(open: Arc<AtomicBool>, unload_after: Duration) -> Translator {
+fn undroppable(
+    open: Arc<AtomicBool>,
+    dropping: Arc<AtomicBool>,
+    unload_after: Duration,
+) -> Translator {
     let loader: Loader = Box::new(move |_, device, _| {
-        Ok((Box::new(Stuck(open.clone())) as Box<dyn Backend>, device))
+        let stuck = Stuck {
+            open: open.clone(),
+            dropping: dropping.clone(),
+        };
+        Ok((Box::new(stuck) as Box<dyn Backend>, device))
     });
     Translator::with_loader(loader, unload_after)
 }
@@ -142,7 +155,7 @@ fn undroppable(open: Arc<AtomicBool>, unload_after: Duration) -> Translator {
 #[test]
 fn a_released_model_that_cannot_be_dropped_is_a_stall() {
     let open = Arc::new(AtomicBool::new(false));
-    let (daemon, noted) = watched(undroppable(open.clone(), KEPT), KEPT);
+    let (daemon, noted) = watched(undroppable(open.clone(), Arc::default(), KEPT), KEPT);
     ask(&daemon.client(), "a").unwrap();
     expect_none(&noted);
     let client = daemon.client();
@@ -153,11 +166,39 @@ fn a_released_model_that_cannot_be_dropped_is_a_stall() {
 }
 
 #[test]
+fn an_idle_model_that_cannot_be_dropped_is_a_stall_also_when_released() {
+    let open = Arc::new(AtomicBool::new(false));
+    let dropping = Arc::new(AtomicBool::new(false));
+    let translator = undroppable(open.clone(), dropping.clone(), Duration::from_millis(50));
+    let (daemon, noted) = watched(translator, KEPT);
+    ask(&daemon.client(), "a").unwrap();
+    until(|| dropping.load(Ordering::SeqCst));
+    // The worker cannot take this up: it only queues.
+    let client = daemon.client();
+    let released = thread::spawn(move || client.release(ModelId::default()));
+    expect_stall(&noted);
+    open.store(true, Ordering::SeqCst);
+    released.join().unwrap().unwrap();
+}
+
+#[test]
+fn an_idle_model_that_is_dropped_in_time_is_not_a_stall() {
+    let dropping = Arc::new(AtomicBool::new(false));
+    let open = Arc::new(AtomicBool::new(true));
+    let translator = undroppable(open, dropping.clone(), Duration::from_millis(50));
+    let (daemon, noted) = watched(translator, KEPT);
+    ask(&daemon.client(), "a").unwrap();
+    until(|| dropping.load(Ordering::SeqCst));
+    expect_none(&noted);
+}
+
+#[test]
 fn an_idle_exit_that_cannot_let_go_of_the_model_is_a_stall() {
     let open = Arc::new(AtomicBool::new(false));
     // The engine is stuck unloading, so the release at the idle exit is never
     // taken up.
-    let (daemon, noted) = watched(undroppable(open.clone(), Duration::from_millis(50)), SHORT);
+    let translator = undroppable(open.clone(), Arc::default(), Duration::from_millis(50));
+    let (daemon, noted) = watched(translator, SHORT);
     ask(&daemon.client(), "a").unwrap();
     expect_stall(&noted);
     assert!(daemon.ended.try_recv().is_err());

@@ -48,8 +48,9 @@
 //!
 //! An engine that is stuck cannot be stopped, so the daemon ends its process
 //! when the local model's request that nobody waits for any more (its client
-//! left, or a release) does not return within [`STALL_EXIT`], or when the
-//! models cannot be let go of that long after the idle time (#1977).
+//! left, or a release) does not return within [`STALL_EXIT`], when a released
+//! or idle model is not dropped within it, or when the models cannot be let go
+//! of that long after the idle time (#1977).
 //!
 //! The daemon also owns the model files (D131, [`models`]). `models` answers
 //! one line per model: `<model> <installed 0|1> <partial bytes>
