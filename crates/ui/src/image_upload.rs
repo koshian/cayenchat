@@ -586,7 +586,7 @@ impl ChatWindow {
         if image && !profile.filehost.prefer_for_images {
             return None;
         }
-        let plan = profile.filehost_plan(session.filehost.as_deref())?;
+        let plan = profile.filehost_plan(session.announced_filehost(profile))?;
         let filehost = FileHostUpload {
             profile_id: profile.id.clone(),
             network,
@@ -1479,11 +1479,8 @@ mod tests {
     fn an_announced_preferred_filehost_names_the_endpoint_before_approval(cx: &mut TestAppContext) {
         let (chat, _, _, cx) = open_chat(cx, None, None);
         chat.update(cx, |chat, _| {
-            let session = chat.sessions.values_mut().next().unwrap();
-            let profile_id = session.profile_id.clone();
-            session.filehost = Some("https://files.example/upload".into());
-            let profile = chat.saved.profile_mut(&profile_id).unwrap();
-            profile.filehost.prefer_for_images = true;
+            announce(chat);
+            chat.saved.servers[0].filehost.prefer_for_images = true;
         });
         cx.write_to_clipboard(image_clipboard());
         cx.dispatch_action(crate::input::Paste);
@@ -1539,10 +1536,8 @@ mod tests {
         let fake = Arc::new(FakeUploader::succeeding(URL));
         let (chat, _, _, cx) = open_chat(cx, Some(fake.clone()), None);
         chat.update(cx, |chat, _| {
-            let session = chat.sessions.values_mut().next().unwrap();
-            let profile = chat.saved.profile_mut(&session.profile_id).unwrap();
-            session.filehost = Some("https://files.example/upload".into());
-            profile.filehost.prefer_for_images = true;
+            announce(chat);
+            chat.saved.servers[0].filehost.prefer_for_images = true;
         });
         cx.write_to_clipboard(image_clipboard());
         cx.dispatch_action(crate::input::Paste);
@@ -1571,6 +1566,125 @@ mod tests {
         assert!(title.contains("Fake Host"), "{title}");
         assert_eq!(fake.calls(), 0, "re-offering does not upload");
         dismiss(cx);
+    }
+
+    /// Has the first server's connection, to the host its settings name,
+    /// announce a FILEHOST.
+    fn announce(chat: &mut ChatWindow) {
+        let session = chat
+            .sessions
+            .get_mut(&cayenchat_model::NetworkId(1))
+            .unwrap();
+        let host = chat
+            .saved
+            .profile(&session.profile_id)
+            .unwrap()
+            .host
+            .clone();
+        session.active_config = Some(cayenchat_irc_core::ConnectionConfig::tls(
+            host,
+            "me".into(),
+            Vec::new(),
+        ));
+        session.filehost = Some("https://files.example/upload".into());
+    }
+
+    /// Pastes an image and makes its confirmation ready to send.
+    fn confirm_paste(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) {
+        cx.write_to_clipboard(image_clipboard());
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        let options = chat.read_with(cx, |chat, _| chat.upload_dialog.as_ref().unwrap().options);
+        chat.update(cx, |chat, cx| {
+            chat.upload_converted(
+                options,
+                true,
+                super::Preview {
+                    original: None,
+                    made: Some((None, 1)),
+                    ready: Ok(prepared_png()),
+                },
+                cx,
+            )
+        });
+    }
+
+    /// An approval holds on the IRC host it was given on: after the host is
+    /// changed, the same announced destination is asked again, and no
+    /// password goes out before it is.
+    #[gpui::test]
+    fn an_announced_filehost_is_approved_per_irc_host(cx: &mut TestAppContext) {
+        let fake = Arc::new(FakeUploader::succeeding(URL));
+        let (chat, _, store, cx) = open_chat_with(cx, None, None, "#a", |settings| {
+            let server = &mut settings.servers[0];
+            server.sasl_enabled = true;
+            server.sasl_mechanism = cayenchat_storage::SaslMechanism::Plain;
+            server.sasl_username = "acct".into();
+            server.filehost.prefer_for_images = true;
+        });
+        let saved = chat.read_with(cx, |chat, _| chat.saved.clone());
+        let _file = crate::settings_file::TestFile::with(&saved);
+        store
+            .set(
+                &saved.servers[0].sasl_password_key(),
+                &Secret::new("password"),
+            )
+            .unwrap();
+        chat.update(cx, |chat, _| {
+            chat.filehost_override = Some(fake.clone());
+            announce(chat);
+        });
+        let file_approval = || {
+            let file = crate::settings_file::load().unwrap().unwrap();
+            file.servers[0].filehost.approval.clone()
+        };
+
+        // Declined: nothing is sent or approved.
+        confirm_paste(&chat, cx);
+        assert!(dialog_filehost(&chat, cx).needs_approval);
+        dismiss(cx);
+        assert_eq!((fake.calls(), file_approval()), (0, None));
+
+        // Another client moves the server before this window hears of it.
+        let mut moved = saved.clone();
+        moved.servers[0].host = "irc.moved.example".into();
+        crate::settings_file::save(&moved).unwrap();
+        confirm_paste(&chat, cx);
+        accept(cx);
+        cx.run_until_parked();
+        assert_eq!((fake.calls(), file_approval()), (0, None));
+        cx.simulate_prompt_answer("Close");
+        cx.run_until_parked();
+
+        // Approved on the host, and not asked again for a reconnect to it.
+        crate::settings_file::save(&saved).unwrap();
+        confirm_paste(&chat, cx);
+        accept(cx);
+        cx.run_until_parked();
+        assert_eq!(fake.calls(), 1);
+        assert_eq!(file_approval().unwrap().irc_host, saved.servers[0].host);
+        chat.update(cx, |chat, _| {
+            chat.sessions
+                .get_mut(&cayenchat_model::NetworkId(1))
+                .unwrap()
+                .lifecycle
+                .connecting();
+            announce(chat);
+        });
+        confirm_paste(&chat, cx);
+        assert!(!dialog_filehost(&chat, cx).needs_approval);
+        dismiss(cx);
+
+        // The host is changed: the old host's announcement is not used, and
+        // the new host's same announcement is asked again.
+        chat.update(cx, |chat, _| {
+            chat.saved.servers[0].host = "irc.other.example".into();
+            let network = cayenchat_model::NetworkId(1);
+            assert!(chat.filehost_upload(network, false).is_none());
+            announce(chat);
+            let (_, offer) = chat.filehost_upload(network, false).unwrap();
+            assert!(!chat.saved.servers[0].filehost_approved(&offer.plan));
+        });
     }
 
     /// Pastes an image for the first server, set to a manual FILEHOST with

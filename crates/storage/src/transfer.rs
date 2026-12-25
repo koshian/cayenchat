@@ -325,6 +325,7 @@ mod tests {
         filehost.basic_saved = true;
         filehost.bearer_saved = true;
         filehost.approval = Some(crate::FileHostApproval {
+            irc_host: "irc.example".into(),
             endpoint: "https://announced.example/up".into(),
             auth: crate::FileHostAuth::Basic,
             username: "alice".into(),

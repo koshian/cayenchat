@@ -17,7 +17,7 @@ use cayenchat_irc_core::{
 };
 use cayenchat_model::NetworkId;
 use cayenchat_model::names::NameRule;
-use cayenchat_storage::Secret;
+use cayenchat_storage::{Secret, ServerProfile};
 
 /// A connection stage log line with the elapsed time since it started.
 pub fn stage_line(elapsed: Option<std::time::Duration>, text: &str) -> String {
@@ -313,6 +313,17 @@ impl Session {
             filehost: None,
             peer_avatars: PeerAvatarConnection::default(),
         }
+    }
+
+    /// The FILEHOST endpoint this connection announced, when the connection
+    /// is to `profile`'s host. After the host is changed, the old host's
+    /// announcement is not used with the new host's settings and passwords.
+    pub fn announced_filehost(&self, profile: &ServerProfile) -> Option<&str> {
+        let config = self.active_config.as_ref()?;
+        if profile.host_differs(&config.host) {
+            return None;
+        }
+        self.filehost.as_deref()
     }
 
     /// Records the runtime features requested when a connection starts.
