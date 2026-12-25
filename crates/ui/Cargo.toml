@@ -71,46 +71,39 @@ cayenchat-translate.workspace = true
 cayenchat-translate-cli.workspace = true
 cayenchat-ui-common.workspace = true
 cayenchat-panes.workspace = true
-cayenchat-webui-server = { path = "../webui-server" }
+cayenchat-webui-server.workspace = true
 cayenchat-translate-ui.workspace = true
 cayenchat-model.workspace = true
-cayenchat-storage = { path = "../storage" }
+cayenchat-storage.workspace = true
 gpui.workspace = true
 # Pixel buffers for GPUI's `RenderImage`; the same crate GPUI decodes with.
-image = { version = "0.25", default-features = false }
+image.workspace = true
 gpui_platform.workspace = true
-# Pin the connector AND its core together, and the transitive macro crate too:
-# the connector needs gpui-component 0.9.1 and gpui-pre 0.3.12 (#1081).
-native-theme-gpui = { version = "=0.7.1", default-features = false, features = ["svg-rasterize", "widgets"] }
-# Read the OS accent colors, fonts and accessibility settings (D019, #1202):
-# the portal on Linux, AppKit on macOS, the registry/WinRT on Windows. The
-# translation highlight reads the portal's accent itself (`desktop`); KDE's
-# reader (`linux-kde`) is for the settings window's look on Plasma, and adds
-# `configparser` (MIT OR LGPL-3.0-or-later).
-native-theme = { version = "=0.7.1", default-features = false, features = ["linux-kde", "linux-portal", "macos", "windows"] }
-native-theme-derive = "=0.7.1"
-gpui-component = { version = "=0.9.1", default-features = false }
+native-theme-gpui.workspace = true
+native-theme.workspace = true
+native-theme-derive.workspace = true
+gpui-component.workspace = true
 # The Kit's selectable plain text (Apache-2.0), for the About window's build
 # information (#1321). gpui-component already depends on this exact crate.
-gpui-base = { version = "=0.9.1", default-features = false }
+gpui-base.workspace = true
 # The Kit's icons (Apache-2.0): the minus and plus of its number input, the
 # magnifier of its search field, the carets of its selects. gpui-component
 # already depends on this exact crate.
-gpui-kit-assets = { version = "=0.9.1", default-features = false }
-unicode-segmentation = "1.12"
+gpui-kit-assets.workspace = true
+unicode-segmentation.workspace = true
 serde_json.workspace = true
 jiff.workspace = true
-sys-locale = "0.3.2"
-tempfile = "3"
-log = "0.4"
+sys-locale.workspace = true
+tempfile.workspace = true
+log.workspace = true
 # OS notifications: org.freedesktop.Notifications over zbus on Linux/BSD,
 # NSUserNotification on macOS, WinRT toasts on Windows.
 notify-rust = "4.18"
 # Wakes the chat window from the conversation log thread.
-futures-channel = "0.3"
+futures-channel.workspace = true
 futures-util.workspace = true
 # Overwrites a private key file's text once it was read.
-zeroize = "1"
+zeroize.workspace = true
 
 [features]
 # Local translation (#1162) no longer needs a feature here: the app asks the
@@ -132,8 +125,8 @@ demo = ["cayenchat-storage/test-build", "preview-fixture"]
 [dev-dependencies]
 cayenchat-app = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-sha2 = "0.10"
+image = { workspace = true, features = ["jpeg", "png"] }
+sha2.workspace = true
 
 # The same systems as `cfg(unix_desktop)` in build.rs, which cannot be used here.
 [target.'cfg(target_os = "freebsd")'.dependencies]
@@ -148,9 +141,9 @@ ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
 signal-hook = "0.4.5"
 # Loads the system's libheif when a HEIC is to be converted (D109). Already in
 # GPUI's tree.
-libloading = "0.8"
+libloading.workspace = true
 # The JPEG encoder for that conversion.
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { workspace = true, features = ["jpeg"] }
 
 # Linux only (not `unix_desktop`): logind does not exist on FreeBSD.
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -160,11 +153,11 @@ gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 zbus = "5"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 raw-window-handle = "0.6.2"
-windows-sys = { version = "0.61", features = [
+windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_Storage_Packaging_Appx",
@@ -184,26 +177,26 @@ windows-sys = { version = "0.61", features = [
 # HEIC/HEIF conversion with WIC (D109).
 windows = { version = "0.61", default-features = false, features = ["ApplicationModel", "Foundation", "Win32_Graphics_Imaging", "Win32_System_Com"] }
 # Writes the JPEG of that conversion; `media` and `upload` already build it.
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
-gpui = { workspace = true, features = ["windows-manifest"] }
+image = { workspace = true, features = ["jpeg"] }
+gpui ={ workspace = true, features = ["windows-manifest"] }
 
 [build-dependencies]
 serde_json.workspace = true
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
-embed-resource = "3"
+embed-resource.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Reads the bundle identifier for notifications; already in GPUI's tree.
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSString", "NSNotification", "NSObjCRuntime", "NSArray", "NSEnumerator", "block2"] }
+objc2-foundation = { workspace = true, features = ["std", "NSBundle", "NSString", "NSNotification", "NSObjCRuntime", "NSArray", "NSEnumerator", "block2"] }
 # The copy helper's autorelease pools; the version GPUI already uses.
-objc2 = "0.6"
+objc2.workspace = true
 # Wake: NSWorkspaceDidWakeNotification; also in GPUI's tree.
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "NSPasteboard", "NSPasteboardItem"] }
+objc2-app-kit = { workspace = true, features =["std", "NSWorkspace", "NSPasteboard", "NSPasteboardItem"] }
 block2 = "0.6"
 # Sleep: the run loop of the IOKit power thread (the IOKit functions are
 # declared in wake.rs); the versions GPUI already uses.
 core-foundation = "=0.10.0"
 core-foundation-sys = "0.8"
 # Login-item registration (#153).
-objc2-service-management = { version = "0.3", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
+objc2-service-management = { workspace = true, features =["std", "SMAppService", "objc2", "objc2-foundation"] }

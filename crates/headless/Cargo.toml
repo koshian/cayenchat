@@ -24,10 +24,10 @@ cayenchat-app.workspace = true
 cayenchat-irc-core.workspace = true
 cayenchat-model.workspace = true
 cayenchat-runtime.workspace = true
-cayenchat-storage = { path = "../storage" }
-cayenchat-webui-server = { path = "../webui-server", optional = true }
+cayenchat-storage.workspace = true
+cayenchat-webui-server = { workspace = true, optional = true }
 tokio.workspace = true
 
 [dev-dependencies]
 cayenchat-app = { workspace = true, features = ["test-support"] }
-tempfile = "3"
+tempfile.workspace = true

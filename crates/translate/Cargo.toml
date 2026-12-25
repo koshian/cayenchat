@@ -23,10 +23,10 @@ license = "MPL-2.0"
 llama = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2", "dep:libloading"]
 
 [dependencies]
-hyper = { version = "1.11", features = ["client", "http1"] }
+hyper = { workspace = true, features = ["client"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "native-tokio", "http1", "tls12"] }
-hyper-util = { version = "0.1.20", features = ["client-legacy", "http1", "tokio"] }
-http-body-util = "0.1"
+hyper-util = { workspace = true, features = ["client-legacy"] }
+http-body-util.workspace = true
 bytes = "1"
 # The external backend picks its TLS provider explicitly; other crates in the
 # workspace enable a second one, so the process default cannot be relied on.
@@ -34,18 +34,18 @@ rustls.workspace = true
 tokio.workspace = true
 # Shared by the resumable model downloader.
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
-url = "2.5.8"
-sha2 = "0.10"
+url.workspace = true
+sha2.workspace = true
 # The HTML standard's named character reference table (#1175); already in the lockfile.
 markup5ever = "0.12"
 llama-cpp-2 = { workspace = true, optional = true }
-log = "0.4"
+log.workspace = true
 serde_json.workspace = true
 # The service keeps the external server's API key in the credential store (D131).
-cayenchat-storage = { path = "../storage" }
+cayenchat-storage.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 # The dynamic backends (`--cfg cayenchat_dynamic_backends`, not on Windows
 # ARM64, where the pinned build cannot make modules): the feature of the same
@@ -54,13 +54,13 @@ libc = "0.2"
 [target.'cfg(all(cayenchat_dynamic_backends, not(all(windows, target_arch = "aarch64"))))'.dependencies]
 llama-cpp-2 = { workspace = true, features = ["dynamic-backends"], optional = true }
 llama-cpp-sys-2 = { workspace = true, optional = true }
-libloading = { version = "0.8", optional = true }
+libloading = { workspace = true, optional = true }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(cayenchat_dynamic_backends)"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_Security_Authorization",
@@ -74,6 +74,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
 # Captures the HTTP stack's tracing events in the credential leak test.
 tracing = "0.1"

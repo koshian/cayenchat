@@ -15,7 +15,7 @@ jiff.workspace = true
 keyring = "4.2"
 uuid = { version = "1", features = ["v4"] }
 # Tells apart the long names that are cut to fit a file name.
-sha2 = "0.10"
+sha2.workspace = true
 base64.workspace = true
 # Compresses `.cayentheme` files (already in the tree through GPUI).
 flate2.workspace = true
@@ -25,11 +25,11 @@ flate2.workspace = true
 security-framework = "3"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 # `MoveFileExW` with write-through makes the replacing rename durable.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [features]
 # Test builds keep settings and the local credential file in a fresh
@@ -38,6 +38,6 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 test-build = []
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
 # Checks that `is_bidi_control` here covers the range the display uses.
 cayenchat-model.workspace = true
