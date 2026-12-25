@@ -915,8 +915,7 @@ impl SettingsWindow {
         let daemon = translate_daemon::daemon();
         // A key goes with the revision this window shows, so that it is not
         // saved where the screen does not say.
-        let shown = self.translation.server.state();
-        let shown = shown.map(|state| state.server.key_revision);
+        let shown = self.translation.server.key_save_revision();
         if key.is_some() && shown.is_none() {
             self.refresh_translation_server(cx);
             self.feedback = Some(self.i18n.text(Key::TranslationServerApplyFailed));
@@ -2314,6 +2313,54 @@ mod tests {
             let state = form.translation.server.state().expect("the server is read");
             assert_eq!(state.server.url, "https://translate.example/v1");
         });
+        drop(service);
+    }
+
+    /// A daemon of an earlier version answers with a revision and no store.
+    /// A newer daemon that took its place before the save gets no key until
+    /// the window has shown where it keeps it.
+    #[gpui::test]
+    fn a_key_is_not_saved_from_a_screen_that_cannot_say_where(cx: &mut TestAppContext) {
+        use cayenchat_storage::{CredentialBackendKind, CredentialStore, credentials};
+        use cayenchat_translate::daemon::{KeyStatus, ServerState};
+        use cayenchat_translate_ui::service::ServerView;
+        let store = Arc::new(credentials::MemoryBackend::new(
+            CredentialBackendKind::System,
+        ));
+        let service = crate::support::daemon_with_credentials(
+            |_, _| Err(cayenchat_translate::Error::NoModel),
+            Arc::new(move |_| CredentialStore::with_backend(store.clone())),
+        );
+        let client = crate::translate_daemon::daemon().unwrap().0;
+        let url = "https://translate.example/v1";
+        let current = client.apply_server(url, "m", None).unwrap();
+        let (form, cx) = open(cx, M::Plamo0_8b, None, true);
+        cx.executor().allow_parking();
+        form.update(cx, |form, cx| {
+            form.translation.server = ServerView::Read(ServerState {
+                store: None,
+                ..current
+            });
+            for (id, text) in [
+                ("translation-server-url", url),
+                ("translation-server-model", "m"),
+            ] {
+                let field = form.settings.item_field(id).unwrap();
+                field.update(cx, |field, cx| field.set_text(text, cx));
+            }
+            form.translation_key
+                .update(cx, |field, cx| field.set_text("secret", cx));
+            form.save_server_key(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(client.server().unwrap().key, KeyStatus::None);
+        form.update(cx, |form, cx| {
+            let shown = form.translation.server.state().expect("read again");
+            assert!(shown.store.is_some());
+            form.save_server_key(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(client.server().unwrap().key, KeyStatus::ForCurrentUrl);
         drop(service);
     }
 

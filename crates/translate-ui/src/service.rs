@@ -113,6 +113,15 @@ impl ServerView {
         }
     }
 
+    /// The revision a typed key is saved with. None while the window cannot
+    /// say where the key is kept: a daemon of an earlier version has a
+    /// revision too, and a newer one may take its place before the save.
+    pub fn key_save_revision(&self) -> Option<u64> {
+        self.state()
+            .filter(|state| state.store.is_some())
+            .map(|state| state.server.key_revision)
+    }
+
     /// Takes in an answer; a failed request keeps what an earlier one said.
     pub fn answered(&mut self, result: Result<ServerState, Error>) {
         match result {

@@ -597,7 +597,7 @@ impl SettingsView {
         };
         // A key goes with the revision this window shows, so that it is not
         // saved where the screen does not say.
-        let shown = self.server.state().map(|state| state.server.key_revision);
+        let shown = self.server.key_save_revision();
         if key.is_some() && shown.is_none() {
             self.refresh_server(cx);
             self.feedback = Some(i18n.text("translation_server_apply_failed"));
