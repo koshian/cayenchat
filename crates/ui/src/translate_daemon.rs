@@ -32,6 +32,14 @@ pub(crate) fn translator() -> Option<Translator> {
     daemon().map(|(client, models)| Translator::daemon_defaults(client, models))
 }
 
+/// Tells the daemon that the app is quitting, so that one with nothing else to
+/// do exits now ([`Client::leave`]: it starts none and returns quickly).
+pub(crate) fn leave() {
+    if let Some((client, _)) = daemon() {
+        client.leave();
+    }
+}
+
 /// Makes the daemon let go of `model`, whose file is going away, then calls
 /// `done` with whether it has: false when it refused or could not be asked,
 /// and may still hold the file. The wait is on a thread of its own; without a

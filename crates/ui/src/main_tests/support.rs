@@ -43,6 +43,12 @@ impl FakeDaemon {
     pub(crate) fn install(&self, model: cayenchat_translate::ModelId) {
         put_model(self.directory.path(), model);
     }
+
+    /// Whether the daemon still takes clients.
+    #[cfg(unix)]
+    pub(crate) fn is_listening(&self) -> bool {
+        self.directory.path().join("d").join("daemon.sock").exists()
+    }
 }
 
 /// Puts a file of `model`'s size (sparse) in `directory`, which passes for

@@ -51,6 +51,15 @@ pub fn daemon() -> Option<Daemon> {
         .clone()
 }
 
+/// Tells the daemon that this program is quitting, so that one with nothing
+/// else to do exits now ([`Client::leave`]: it starts none and returns
+/// quickly).
+pub fn leave() {
+    if let Some((client, _)) = daemon() {
+        client.leave();
+    }
+}
+
 /// The engine's device for a choice of the settings: both GPU choices ask for
 /// a GPU, which the daemon replaces by the CPU when none can be used (D120).
 pub fn engine_device(choice: TranslationDevice) -> Device {
