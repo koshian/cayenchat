@@ -98,6 +98,13 @@ impl Default for FileHostSettings {
 impl FileHostSettings {
     /// Drops values a settings file should not hold.
     pub(crate) fn clean(&mut self) {
+        // Credentials belong in the store, so a URL holding one (from an
+        // older version, a hand edit or an import) is never written back
+        // or exported. The mode and destination stay, and uploads to it
+        // stay refused until the user corrects it.
+        if let Some(url) = cayenchat_model::uri::without_credentials(self.url.trim()) {
+            self.url = url;
+        }
         if self.url.len() > MAX_FILEHOST_TEXT {
             self.url.clear();
         }
@@ -105,7 +112,11 @@ impl FileHostSettings {
             self.username.clear();
         }
         if self.approval.as_ref().is_some_and(|a| {
-            a.endpoint.len() > MAX_FILEHOST_TEXT || a.username.len() > MAX_FILEHOST_TEXT
+            a.endpoint.len() > MAX_FILEHOST_TEXT
+                || a.username.len() > MAX_FILEHOST_TEXT
+                // An announced URL with a credential is refused at upload
+                // anyway, so its approval is not worth keeping.
+                || cayenchat_model::uri::without_credentials(&a.endpoint).is_some()
         }) {
             self.approval = None;
         }
@@ -281,7 +292,7 @@ mod tests {
         assert_eq!(profile.filehost_plan(None).unwrap(), plan);
         // An empty manual endpoint is none, and the announcement does not
         // stand in for it. Any other value goes to the upload, which checks
-        // it where it is used (`storage` does not depend on `model`).
+        // it where it is used.
         profile.filehost.url = "  ".into();
         assert_eq!(profile.filehost_plan(Some(AUTO)), None);
 

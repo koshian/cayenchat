@@ -16,7 +16,7 @@ prefixes dropped).
 | --- | --- | --- | --- |
 | `model` | MPL-2.0 | Protocol-independent domain types | none |
 | `irc-core` | MPL-2.0 | IRC transport and protocol | `model` |
-| `storage` | MPL-2.0 | Settings, files, logs and the credential store | none |
+| `storage` | MPL-2.0 | Settings, files, logs and the credential store | `model` |
 | `media` | MPL-2.0 | Fetching, decoding and caching of pictures | `model` |
 | `upload` | MPL-2.0 | External image and file hosting | `media`, `model`, `storage` |
 | `app` | MPL-2.0 | Chat state, commands, events and the common stream | `model` |
@@ -3754,6 +3754,18 @@ secrets, and a backend switch moves them (`connection_secret_keys`). The
 profile's FILEHOST mode, manual URL, Basic user name and approval are in the
 settings file (D119); the settings window takes the approval over from the
 file, as it does the notes, since only an upload writes it.
+
+The manual URL holds no credential (#2019). `model::uri::url_has_credentials`
+(a user name, password or token-like query or fragment parameter, the rule of
+`media::policy::publishable_url` too) is the one test, and
+`model::uri::without_credentials` what may be kept instead: the settings
+window refuses to take such a URL over (with the reason, without repeating
+it), and `Settings::normalize` (load, save, export, import) keeps only
+`https://removed@host/path` in its place. That is the same destination and is
+still refused at upload, so nothing is sent elsewhere and the user re-enters
+the credential under authentication. A text without a host that could hold one
+becomes `https://removed@invalid.invalid/`. An approval of an announced URL
+with a credential is dropped.
 
 **Threads (D087, #640).** The UI thread never calls the store. Every read,
 write, deletion, probe and backend copy is a job for `ui::secrets::run`, which

@@ -341,6 +341,49 @@ mod tests {
         assert_eq!(filehost.username, "alice");
     }
 
+    /// A settings file of an older version may hold a manual URL with
+    /// credentials: loading, saving, exporting and importing it all keep the
+    /// destination and drop the secret (#2019).
+    #[test]
+    fn credentials_in_a_manual_filehost_url_are_never_written_again() {
+        let mut old = sample();
+        let filehost = &mut old.servers[0].filehost;
+        filehost.mode = crate::FileHostMode::Manual;
+        filehost.url = "https://alice:s3cret@files.example/up?token=t0ken".into();
+        filehost.approval = Some(crate::FileHostApproval {
+            endpoint: "https://bob:an0ther@announced.example/up".into(),
+            auth: crate::FileHostAuth::None,
+            username: String::new(),
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let loaded = crate::load_from(&path).unwrap().unwrap();
+        let saved = directory.path().join("saved.json");
+        crate::save_to(&saved, &old).unwrap();
+        let exported = directory.path().join("exported.json");
+        export_to(&exported, &old).unwrap();
+        for written in [&saved, &exported] {
+            let text = fs::read_to_string(written).unwrap();
+            for secret in ["s3cret", "t0ken", "an0ther"] {
+                assert!(!text.contains(secret), "{text}");
+            }
+        }
+        let imported = read_import(&path).unwrap().settings;
+        for settings in [loaded, imported, read_import(&exported).unwrap().settings] {
+            let server = &settings.servers[0];
+            assert_eq!(server.filehost.mode, crate::FileHostMode::Manual);
+            assert_eq!(server.filehost.url, "https://removed@files.example/up");
+            assert_eq!(server.filehost.approval, None);
+            // Still FILEHOST, not another destination.
+            assert_eq!(
+                server.filehost_plan(None).unwrap().endpoint,
+                server.filehost.url
+            );
+        }
+    }
+
     #[test]
     fn plaintext_password_fields_are_rejected_during_import() {
         let directory = directory("secrets");

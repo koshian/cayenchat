@@ -605,7 +605,11 @@ impl SettingsWindow {
                         &form.filehost_url
                     }),
                 );
-                if !cayenchat_upload::is_filehost_endpoint(settings.url.trim()) {
+                // What loading kept of a URL with credentials still has the
+                // `removed` user name, so it gets the reason and the fix.
+                if settings.url.contains("://removed@") {
+                    items.push(self.note_item(this, Key::FilehostUrlCredentials, true));
+                } else if !cayenchat_upload::is_filehost_endpoint(settings.url.trim()) {
                     items.push(self.note_item(this, Key::FilehostUrlInvalid, true));
                 }
                 let auths = FileHostAuth::ALL;

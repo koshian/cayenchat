@@ -6715,6 +6715,13 @@ check as a warning. Changing the manual URL keeps the saved credentials,
 like changing the password itself: it is the user's own choice of
 destination, made in the settings.
 
+**No credential in the manual URL (2026-12-25, #2019).** A URL with a user
+name, password or token-like parameter is not only refused at upload but not
+kept: the settings do not take it over, and one already in a file is reduced
+to `https://removed@host/path` when loaded, so no save or export writes the
+secret again. Clearing the URL instead was rejected, since images would then
+go to the application-wide provider without the user choosing it.
+
 ## D120 — Explicit translation device selection and CPU fallback (#1392)
 
 **Status:** Accepted (CPU default; explicit GPU preference)

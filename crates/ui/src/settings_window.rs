@@ -647,6 +647,10 @@ impl SettingsForm {
             _ if settings.servers.is_empty() => 6667,
             _ => return Err(i18n_error(settings.language, Key::PortInvalid)),
         };
+        let filehost_url = value(&self.filehost_url);
+        if cayenchat_model::uri::without_credentials(&filehost_url).is_some() {
+            return Err(i18n_error(settings.language, Key::FilehostUrlCredentials));
+        }
         if let Some(profile) = settings.selected_profile_mut() {
             profile.host = host;
             profile.port = port;
@@ -660,7 +664,7 @@ impl SettingsForm {
             profile.display_name = value(&self.display_name);
             profile.channels = value(&self.channels);
             profile.sasl_username = value(&self.sasl_username);
-            profile.filehost.url = value(&self.filehost_url);
+            profile.filehost.url = filehost_url;
             profile.filehost.username = value(&self.filehost_username);
             let avatar = value(&self.avatar_url);
             profile.stop_sharing_unless(&avatar);
@@ -5375,6 +5379,37 @@ mod server_settings_tests {
             text(&form.sasl_username, cx),
             text(&form.server_password, cx) + &text(&form.sasl_password, cx),
         ]
+    }
+
+    /// A manual FILEHOST URL with a credential is not taken over, and the
+    /// reason does not repeat it (#2019). A valid one then is, and what
+    /// loading left of an old one does not block saving.
+    #[gpui::test]
+    fn a_filehost_url_with_credentials_is_not_taken_over(cx: &mut TestAppContext) {
+        let mut form = form(configured_a(), cx);
+        type_into(
+            &form.filehost_url,
+            "https://alice:s3cret@files.example/up",
+            cx,
+        );
+        let error = cx.read(|cx| form.commit_server_text(true, cx)).unwrap_err();
+        assert!(!error.contains("s3cret") && !error.contains("alice"));
+        assert!(
+            form.values
+                .selected_profile()
+                .unwrap()
+                .filehost
+                .url
+                .is_empty()
+        );
+        for url in [
+            "https://files.example/up",
+            "https://removed@files.example/up",
+        ] {
+            type_into(&form.filehost_url, url, cx);
+            cx.read(|cx| form.commit_server_text(true, cx)).unwrap();
+            assert_eq!(form.values.selected_profile().unwrap().filehost.url, url);
+        }
     }
 
     /// The FILEHOST endpoint, user name and credential notes belong to the
