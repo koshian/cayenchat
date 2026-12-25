@@ -2342,7 +2342,9 @@ events from `irc-core` to the UI. The transcript includes message bodies and
 masks known credential commands (always, whatever the switch): every
 `PRIVMSG`/`NOTICE`/`SQUERY` to a credential service, the `NS`/`CS`/`NICKSERV`/
 `CHANSERV`/`AUTHSERV` aliases, and `IDENTIFY`/`ID`/`LOGIN`/`REGAIN`, with no
-list of service commands (ZNC's `*status` is not covered). The UI appends
+list of service commands (ZNC's `*status` is not covered). An `OPER` is shown
+as `OPER [redacted]`, without the name: a full-width space, tab or no-break
+space typed between name and password puts both into one argument. The UI appends
 each stage note and each IRC line to the server log of its network
 (`AppState::append_diagnostic_message`, D080), in time order with the server's
 notices, drawn muted (`DIAGNOSTIC_SENDER`); the log is selected, copied and
