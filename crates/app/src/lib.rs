@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Application state and commands, independent of any rendering framework.
+//! Chat state, commands, events, the connection lifecycle and the common
+//! stream (D128), independent of any rendering framework, IRC transport and
+//! storage.
 pub mod activity;
 pub mod amazon;
 pub mod attachments;
