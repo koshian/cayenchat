@@ -97,6 +97,25 @@ pub(crate) fn move_secrets(
         )
     })?;
     let copied = credentials::copy_secrets(from, to, &keys)?;
+    // The copy can wait for the user, and another program may save meanwhile:
+    // check what `from` holds now, also under servers and channels added to
+    // the file since, before anything is committed (#2017).
+    if let Some(latest) = settings_file::load().map_err(MoveError::Settings)? {
+        keys.extend(all_secret_keys(&latest));
+        keys.sort();
+        keys.dedup();
+    }
+    let checked = copied.verify(from, &keys).and_then(|()| {
+        if copied.source_unavailable {
+            Ok(())
+        } else {
+            before.drop_deleted(from, to)
+        }
+    });
+    if let Err(error) = checked {
+        copied.remove_copies(to);
+        return Err(error.into());
+    }
     // The originals are recorded before the choice is, so that a crash or a
     // failure between the choice and the end of the deletion cannot leave
     // them unknown (#1208). While the old store is still the one the file

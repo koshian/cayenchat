@@ -3226,6 +3226,42 @@ mod tests {
         drop(file);
     }
 
+    /// A secret deleted after a switch does not come back from the original
+    /// that switch left behind (#2017).
+    #[gpui::test]
+    fn switching_back_does_not_bring_back_a_deleted_secret(cx: &mut TestAppContext) {
+        let settings = settings_with_channels("#a");
+        let file = TestFile::with(&settings);
+        let (_form, _cx) = open(&settings, cx);
+        let key = cayenchat_storage::SecretKey::uploader_token("imgbb");
+        let old_backend = Arc::new(MemoryBackend::failing_deletes(
+            CredentialBackendKind::LocalFile,
+        ));
+        let a = CredentialStore::with_backend(old_backend.clone());
+        let b = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
+            CredentialBackendKind::System,
+        )));
+        a.set(&key, &Secret::new("v")).unwrap();
+        let go = |from: &CredentialStore, to: &CredentialStore, kind| {
+            crate::account_settings::move_secrets(from, to, kind, &settings, Vec::new(), None)
+        };
+        assert!(go(&a, &b, CredentialBackendKind::System).is_ok());
+        b.delete(&key).unwrap();
+
+        // While the original cannot be removed, the switch back stops.
+        assert!(go(&b, &a, CredentialBackendKind::LocalFile).is_err());
+        assert_eq!(
+            super::load().unwrap().unwrap().credential_backend,
+            CredentialBackendKind::System
+        );
+
+        old_backend.set_failing_deletes(false);
+        assert!(go(&b, &a, CredentialBackendKind::LocalFile).is_ok());
+        assert_eq!(a.get(&key).unwrap(), None);
+        assert!(super::load_leftovers().unwrap().is_empty());
+        drop(file);
+    }
+
     /// A record that cannot be read or written stops the switch before
     /// anything is committed: the originals stay in use and no copy remains.
     #[gpui::test]

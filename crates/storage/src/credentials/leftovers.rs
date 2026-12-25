@@ -127,6 +127,23 @@ impl Leftovers {
         self.list_mut(kind).retain(|key| !keys.contains(key));
     }
 
+    /// Before a switch from `from` to `to`: deletes from `to` the originals
+    /// recorded for it whose secret `from`, the store in use, no longer
+    /// holds. It was deleted since the earlier switch, and would otherwise be
+    /// in use again.
+    pub fn drop_deleted(
+        &self,
+        from: &CredentialStore,
+        to: &CredentialStore,
+    ) -> Result<(), super::CredentialError> {
+        for key in self.list(to.kind()) {
+            if from.get(key)?.is_none() {
+                to.delete(key)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Reads the record. A missing file is an empty record; a file that
     /// cannot be read or understood is an error, which the caller shows
     /// instead of treating it as "nothing left".
@@ -207,7 +224,7 @@ impl Leftovers {
                     continue;
                 }
             }
-            if old.delete(key).is_ok() {
+            if old.delete_unchanged(key, &original).is_ok() {
                 result.removed += 1;
                 done.push(key.clone());
             } else {
