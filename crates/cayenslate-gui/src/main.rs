@@ -22,7 +22,7 @@ use gpui::{prelude::*, *};
 
 use app::Cayenslate;
 
-actions!(cayenslate, [OpenSettings, Quit]);
+actions!(cayenslate, [OpenSettings, CloseWindow, Quit]);
 
 const HELP: &str = "\
 Usage: cayenslate-gui [--settings]
@@ -111,6 +111,12 @@ fn main() {
         });
 }
 
+/// Each window's own handler of [`CloseWindow`]: it closes as by its title
+/// bar, and the application ends with the last one through `Cayenslate::quit`.
+pub(crate) fn close_window(_: &CloseWindow, window: &mut Window, _: &mut App) {
+    window.remove_window();
+}
+
 struct AppHandle(#[allow(dead_code)] Entity<Cayenslate>);
 impl Global for AppHandle {}
 
@@ -127,8 +133,14 @@ fn bind_keys(cx: &mut App) {
     } else {
         "ctrl-q"
     };
+    let close = if cfg!(target_os = "macos") {
+        "cmd-w"
+    } else {
+        "ctrl-w"
+    };
     cx.bind_keys([
         KeyBinding::new(settings, OpenSettings, None),
+        KeyBinding::new(close, CloseWindow, None),
         KeyBinding::new(quit, Quit, None),
         KeyBinding::new(
             "tab",
@@ -171,4 +183,171 @@ fn bind_keys(cx: &mut App) {
             Some("TranslatePanel > TextInput"),
         ),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use cayenchat_translate_ui::panel::Panel;
+    // Named imports: `super::*` would bring in `gpui::test`, which shadows
+    // the standard `test` that `#[gpui::test]` expands to.
+    use gpui::{
+        AnyWindowHandle, AppContext as _, ClipboardItem, Entity, Focusable as _, Modifiers,
+        MouseButton, TestAppContext, point, px,
+    };
+
+    use super::{app::Cayenslate, bind_keys};
+    use crate::settings_window::SettingsView;
+
+    const CLOSE: &str = if cfg!(target_os = "macos") {
+        "cmd-w"
+    } else {
+        "ctrl-w"
+    };
+
+    fn open(cx: &mut TestAppContext) -> (Entity<Cayenslate>, AnyWindowHandle, AnyWindowHandle) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            bind_keys(cx);
+        });
+        let app = cx.new(|_| Cayenslate::for_test(Default::default()));
+        let panel = cx.add_window(|_, cx| Panel::new(app.downgrade(), cx));
+        let settings = cx.add_window(|window, cx| SettingsView::new(app.downgrade(), window, cx));
+        cx.run_until_parked();
+        (app, panel.into(), settings.into())
+    }
+
+    fn press(window: AnyWindowHandle, key: &str, cx: &mut TestAppContext) {
+        cx.update_window(window, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window, key);
+        cx.run_until_parked();
+    }
+
+    fn open_windows(cx: &mut TestAppContext) -> Vec<AnyWindowHandle> {
+        cx.update(|cx| cx.windows())
+    }
+
+    /// The key closes the window in front and no other, with a text field
+    /// focused (the translation window starts in its original) or not.
+    #[gpui::test]
+    fn the_close_key_closes_only_the_window_in_front(cx: &mut TestAppContext) {
+        let (_app, panel, settings) = open(cx);
+        cx.write_to_clipboard(ClipboardItem::new_string("kept".into()));
+        press(panel, CLOSE, cx);
+        assert_eq!(open_windows(cx), [settings]);
+        press(settings, CLOSE, cx);
+        assert!(open_windows(cx).is_empty());
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(clipboard.as_deref(), Some("kept"), "nothing is copied");
+    }
+
+    #[gpui::test]
+    fn escape_closes_only_the_window_in_front(cx: &mut TestAppContext) {
+        let (_app, panel, settings) = open(cx);
+        press(settings, "escape", cx);
+        assert_eq!(open_windows(cx), [panel]);
+        press(panel, "escape", cx);
+        assert!(open_windows(cx).is_empty());
+    }
+
+    /// The control that had the focus can leave the window (the license
+    /// question's buttons do): Escape still reaches the window.
+    #[gpui::test]
+    fn escape_closes_a_window_that_lost_its_focus(cx: &mut TestAppContext) {
+        let (_app, panel, settings) = open(cx);
+        for window in [panel, settings] {
+            cx.update_window(window, |_, window, cx| window.blur(cx))
+                .unwrap();
+            press(window, "escape", cx);
+        }
+        assert!(open_windows(cx).is_empty());
+    }
+
+    /// The first Escape cancels the key recording, the second closes.
+    #[gpui::test]
+    fn escape_that_ends_a_key_recording_keeps_the_window(cx: &mut TestAppContext) {
+        let (_app, _panel, settings) = open(cx);
+        let view = settings.downcast::<SettingsView>().unwrap();
+        view.update(cx, |view, window, cx| view.toggle_key_recording(window, cx))
+            .unwrap();
+        press(settings, "escape", cx);
+        assert_eq!(open_windows(cx).len(), 2);
+        assert!(
+            view.read_with(cx, |view, _| view.recording.is_none())
+                .unwrap()
+        );
+        press(settings, "escape", cx);
+        assert_eq!(open_windows(cx).len(), 1);
+    }
+
+    /// The license question is answered with no before the window closes.
+    #[gpui::test]
+    fn escape_declines_the_license_question_first(cx: &mut TestAppContext) {
+        let (_app, _panel, settings) = open(cx);
+        let view = settings.downcast::<SettingsView>().unwrap();
+        view.update(cx, |view, _, cx| {
+            view.ask_license(cayenchat_translate::ModelId::ALL[0], cx)
+        })
+        .unwrap();
+        press(settings, "escape", cx);
+        assert_eq!(open_windows(cx).len(), 2);
+        assert!(
+            view.read_with(cx, |view, _| view.consent.is_none())
+                .unwrap()
+        );
+        press(settings, "escape", cx);
+        assert_eq!(open_windows(cx).len(), 1);
+    }
+
+    /// An input method's Escape ends the composition and nothing else.
+    #[gpui::test]
+    fn escape_while_composing_keeps_the_window(cx: &mut TestAppContext) {
+        let (_app, panel, _settings) = open(cx);
+        let view = panel.downcast::<Panel<Cayenslate>>().unwrap();
+        let source = view
+            .read_with(cx, |panel, _| panel.pair.source.clone())
+            .unwrap();
+        cx.update_window(panel, |_, window, cx| {
+            source.update(cx, |input, cx| {
+                gpui::EntityInputHandler::replace_and_mark_text_in_range(
+                    input, None, "に", None, window, cx,
+                );
+                window.focus(&input.focus_handle(cx), cx);
+            });
+        })
+        .unwrap();
+        press(panel, "escape", cx);
+        assert_eq!(open_windows(cx).len(), 2);
+    }
+
+    /// An edit menu is closed first, also after Tab took the focus from its
+    /// field.
+    #[gpui::test]
+    fn escape_closes_an_edit_menu_before_the_window(cx: &mut TestAppContext) {
+        let (_app, panel, _settings) = open(cx);
+        let view = panel.downcast::<Panel<Cayenslate>>().unwrap();
+        let source = view
+            .read_with(cx, |panel, _| panel.pair.source.clone())
+            .unwrap();
+        for tabbed in [false, true] {
+            let mut visual = gpui::VisualTestContext::from_window(panel, cx);
+            visual.update(|window, _| window.activate_window());
+            visual.run_until_parked();
+            // Inside the original's field, below its language button.
+            visual.simulate_mouse_down(
+                point(px(100.), px(100.)),
+                MouseButton::Right,
+                Modifiers::none(),
+            );
+            visual.run_until_parked();
+            assert!(source.read_with(cx, |input, _| input.has_menu()));
+            if tabbed {
+                press(panel, "tab", cx);
+            }
+            press(panel, "escape", cx);
+            assert!(!source.read_with(cx, |input, _| input.has_menu()));
+            assert_eq!(open_windows(cx).len(), 2);
+        }
+    }
 }

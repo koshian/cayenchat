@@ -40,14 +40,14 @@ pub struct SettingsView {
     app: WeakEntity<Cayenslate>,
     entries: [ModelEntry; 4],
     /// The model whose license is being asked about.
-    consent: Option<ModelId>,
+    pub(crate) consent: Option<ModelId>,
     url: Entity<TextInput>,
     server_model: Entity<TextInput>,
     key: Entity<TextInput>,
     feedback: Option<String>,
     /// The key of "Translate from other apps" is being recorded; the notice
     /// says why the last key pressed was not taken.
-    recording: Option<KeyRecording>,
+    pub(crate) recording: Option<KeyRecording>,
     /// The copy helper the settings ask for is not running.
     helper_failed: bool,
     /// The default model and the device, which the daemon keeps and
@@ -64,7 +64,7 @@ pub struct SettingsView {
     _activation: Subscription,
 }
 
-struct KeyRecording {
+pub(crate) struct KeyRecording {
     notice: Option<&'static str>,
     _subscription: Subscription,
     /// Recording ends when the window's own focus is left (the search field,
@@ -187,6 +187,10 @@ impl SettingsView {
                 cx.notify();
             }
         });
+        // A button that had the focus may leave the window; its keys (Escape)
+        // would then reach nothing.
+        cx.on_focus_lost(window, |this, window, cx| window.focus(&this.focus, cx))
+            .detach();
         let mut view = Self {
             _activation: activation,
             entries,
@@ -339,7 +343,7 @@ impl SettingsView {
     // ----- the key of "Translate from other apps" -----
 
     /// Starts recording a key; again while recording stops.
-    fn toggle_key_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_key_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.recording.take().is_some() {
             cx.notify();
             return;
@@ -471,7 +475,7 @@ impl SettingsView {
 
     // ----- models -----
 
-    fn ask_license(&mut self, model: ModelId, cx: &mut Context<Self>) {
+    pub(crate) fn ask_license(&mut self, model: ModelId, cx: &mut Context<Self>) {
         self.consent = Some(model);
         cx.notify();
     }
@@ -1191,6 +1195,23 @@ impl SettingsView {
     }
 }
 
+impl SettingsView {
+    /// An Escape that nothing inside took (the key recording, the search
+    /// field, a list or a menu) answers the license question with no, and
+    /// otherwise closes the window.
+    fn escape(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let inputs = [&self.url, &self.server_model, &self.key];
+        if !cayenchat_translate_ui::panel::escape_left(event, &inputs, cx) {
+            return;
+        }
+        if self.consent.take().is_some() {
+            cx.notify();
+        } else {
+            window.remove_window();
+        }
+    }
+}
+
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         kit::sync(cx);
@@ -1209,6 +1230,8 @@ impl Render for SettingsView {
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
+            .on_action(crate::close_window)
+            .on_key_down(cx.listener(Self::escape))
             .size_full()
             .bg(background)
             .text_color(foreground)

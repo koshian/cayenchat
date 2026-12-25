@@ -49,6 +49,28 @@ pub trait PanelHost: Sized + 'static {
     }
 }
 
+/// Whether a key that nothing above the fields took is an Escape left to close
+/// the window with. One press does one thing: a repeat of a held key is not a
+/// new Escape, an input method composing in a field keeps it, and an edit menu
+/// left open (the focus can leave it by Tab) is closed instead.
+pub fn escape_left(event: &KeyDownEvent, inputs: &[&Entity<TextInput>], cx: &mut App) -> bool {
+    if event.keystroke.key != "escape"
+        || event.keystroke.modifiers.modified()
+        || event.is_held
+        || inputs.iter().any(|input| input.read(cx).is_composing())
+    {
+        return false;
+    }
+    let mut menu = false;
+    for input in inputs {
+        if input.read(cx).has_menu() {
+            input.update(cx, |input, cx| input.close_menu(cx));
+            menu = true;
+        }
+    }
+    !menu
+}
+
 /// Shared translation panel state and controls. The application owns the
 /// window and supplies only its services, catalog and theme colors.
 pub struct Panel<H: PanelHost> {
@@ -458,6 +480,14 @@ impl<H: PanelHost> Render for Panel<H> {
         if std::mem::take(&mut self.focus_source) {
             let source = self.pair.source.focus_handle(cx);
             window.focus(&source, cx);
+            // A control that had the focus may leave the window (the model
+            // button, with an external server): its keys (Escape) would then
+            // reach nothing.
+            cx.on_focus_lost(window, |this, window, cx| {
+                let source = this.pair.source.focus_handle(cx);
+                window.focus(&source, cx);
+            })
+            .detach();
         }
         self.show_question(window, cx);
         let theme = self.theme(cx);
@@ -585,6 +615,8 @@ impl<H: PanelHost> Render for Panel<H> {
                 } else if key == "escape" && std::mem::take(&mut this.model_open) {
                     cx.notify();
                     cx.stop_propagation();
+                } else if escape_left(event, &[&this.pair.source, &this.pair.translated], cx) {
+                    window.remove_window();
                 }
             }))
             .child(render(View {
