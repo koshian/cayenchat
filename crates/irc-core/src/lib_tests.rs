@@ -10903,6 +10903,28 @@ fn held_lines_for_a_user_who_left_are_not_sent_after_the_alive_check() {
     }
 }
 
+#[test]
+fn join_keys_behind_a_wrong_argument_boundary_stay_hidden() {
+    for (line, expected) in [
+        ("JOIN #chan", "JOIN #chan"),
+        ("JOIN #chan dummy", "JOIN #chan [redacted]"),
+        ("JOIN #a,#b dummy,dummy", "JOIN #a,#b [redacted]"),
+        ("JOIN #chan\u{3000}dummy", "JOIN [redacted]"),
+        ("JOIN #chan\tdummy", "JOIN [redacted]"),
+        ("JOIN #chan\u{a0}dummy", "JOIN [redacted]"),
+        ("join #a,#b\u{3000}dummy", "JOIN [redacted]"),
+        ("JOIN #a\u{3000}dummy other", "JOIN [redacted]"),
+        ("JOIN :#chan dummy", "JOIN [redacted]"),
+        (":me!u@h JOIN :#chan\u{3000}dummy", "JOIN [redacted]"),
+        ("JOIN #a, #b dummy, dummy", "JOIN [redacted]"),
+    ] {
+        let message: IrcMessage = line.parse().unwrap();
+        for full_tags in [false, true] {
+            assert_eq!(redacted_wire_line(&message, full_tags), expected, "{line}");
+        }
+    }
+}
+
 /// Past the parser's parameter limit the rest of a line stays in one
 /// parameter: the mode string, a nickname or even the channel then holds the
 /// later words.
