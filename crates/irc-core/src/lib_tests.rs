@@ -1334,8 +1334,30 @@ fn diagnostic_wire_preserves_messages_and_redacts_credentials() {
     );
     assert_eq!(
         line(IrcCommand::OPER("alice".into(), "oper-secret".into())),
-        "OPER alice [redacted]"
+        "OPER [redacted]"
     );
+    // Typed with a separator that is not a space, the password is part of
+    // another argument, with any number of arguments.
+    for typed in [
+        "OPER alice oper-secret",
+        "OPER alice\u{3000}oper-secret",
+        "OPER alice\toper-secret",
+        "OPER alice\u{a0}oper-secret",
+        "OPER alice\u{3000}oper-secret extra",
+        "oper alice oper-secret extra",
+        "OPER :alice oper-secret",
+    ] {
+        let Ok(Outgoing::Raw(message)) = checked_raw(typed) else {
+            panic!("not sent: {typed:?}");
+        };
+        for full_tags in [false, true] {
+            assert_eq!(
+                redacted_wire_line(&message, full_tags),
+                "OPER [redacted]",
+                "{typed:?}"
+            );
+        }
+    }
     assert_eq!(
         line(IrcCommand::JOIN(
             "#test".into(),

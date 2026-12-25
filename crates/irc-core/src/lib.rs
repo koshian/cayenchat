@@ -1824,7 +1824,9 @@ fn redacted_wire_line(message: &IrcMessage, full_tags: bool) -> String {
         IrcCommand::AUTHENTICATE(data) if !is_authenticate_marker(data) => {
             "AUTHENTICATE [redacted]".into()
         }
-        IrcCommand::OPER(name, _) => format!("OPER {name} [redacted]"),
+        // No argument is shown, the name included: after a full-width space, a
+        // tab or a no-break space the "name" holds the password too.
+        IrcCommand::OPER(..) => "OPER [redacted]".into(),
         // Only an ASCII space separates arguments, so a full-width space, a
         // tab or an NBSP typed before a key leaves it in the channel. Four or
         // more arguments stay unparsed, with the keys anywhere among them.
@@ -1864,12 +1866,7 @@ fn redacted_wire_line(message: &IrcMessage, full_tags: bool) -> String {
                 "AUTHENTICATE [redacted]".into()
             }
         }
-        IrcCommand::Raw(verb, args) if verb.eq_ignore_ascii_case("OPER") => {
-            format!(
-                "OPER {} [redacted]",
-                args.first().map(String::as_str).unwrap_or("")
-            )
-        }
+        IrcCommand::Raw(verb, _) if verb.eq_ignore_ascii_case("OPER") => "OPER [redacted]".into(),
         // `/quote AUTH user password` on networks with a server-side AUTH.
         IrcCommand::Raw(verb, _) if verb.eq_ignore_ascii_case("AUTH") => "AUTH [redacted]".into(),
         IrcCommand::Raw(verb, _) if is_account_registration_command(verb) => {
