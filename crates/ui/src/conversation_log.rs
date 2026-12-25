@@ -12,9 +12,22 @@ use gpui::{prelude::*, *};
 
 use crate::{ChatWindow, SettingsWindow, settings_theme};
 
+/// A test never writes to the user's own logs: the writer thread of a test
+/// that finds them locked by another also wakes GPUI's test scheduler, which
+/// fails the test (#2004).
+#[cfg(test)]
+pub(crate) fn assert_own_test_directory(options: &ConversationLog) {
+    assert!(
+        !options.enabled() || options.directory.is_some(),
+        "a test that logs conversations must set the log directory"
+    );
+}
+
 impl ChatWindow {
     /// Follows the saved settings.
     pub(crate) fn apply_conversation_log(&mut self, options: &ConversationLog) {
+        #[cfg(test)]
+        assert_own_test_directory(options);
         self.conversation_logs.apply(options);
     }
 
