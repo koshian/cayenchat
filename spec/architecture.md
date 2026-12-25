@@ -1605,7 +1605,9 @@ combined log compares `CombinedSource` for its own `ViewId`. It excludes the
 selected conversation, counts remaining nonempty conversations, and checks
 their maximum revision and the length and latest sequence of the system log.
 Removing an older log changes the count. Adding a line advances the shared
-revision clock even when the line is historical. Typing in the selected
+revision clock even when the line is historical. The first change invalidates
+the combined rows. The pane merges the latest state once when preparing
+the next draw, even if several batches arrived. Typing in the selected
 channel requires no merge. Other row inputs ask for a redraw where they
 change, with `ChatWindow::redraw_logs` (appearance) or
 `redraw_channel_log` (search, translation, avatar pictures and avatar
