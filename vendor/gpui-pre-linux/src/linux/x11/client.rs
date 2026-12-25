@@ -43,7 +43,8 @@ use super::{
     XimHandler, XimReconnect, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
     get_reply, get_valuator_axis_index, give_up_stalled_xim, handle_connection_error,
-    handle_xim_error, modifiers_from_state, pressed_button_from_mask, reconnect, xcb_flush,
+    handle_xim_error, key_repeat::KeyRepeats, modifiers_from_state, pressed_button_from_mask,
+    reconnect, xcb_flush,
 };
 
 use crate::linux::{
@@ -225,6 +226,7 @@ pub struct X11ClientState {
     pub(crate) pre_edit_text: Option<String>,
     pub(crate) composing: bool,
     pub(crate) pre_key_char_down: Option<Keystroke>,
+    key_repeats: KeyRepeats,
     pub(crate) cursor_handle: cursor::Handle,
     pub(crate) cursor_styles: HashMap<xproto::Window, CursorStyle>,
     pub(crate) cursor_cache: HashMap<CursorStyle, Option<xproto::Cursor>>,
@@ -428,6 +430,22 @@ impl X11Connection {
         )?;
         anyhow::ensure!(xkb.supported, "X server does not support XKB");
 
+        // A held key sends presses only, so that `KeyRepeats` can tell them
+        // from new ones. A server that cannot sends releases between them,
+        // which the event loop drops when they arrive with their press.
+        get_reply(
+            || "Failed to set detectable auto-repeat",
+            xcb_connection.xkb_per_client_flags(
+                xkb::ID::USE_CORE_KBD.into(),
+                xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT,
+                xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT,
+                0u32.into(),
+                0u32.into(),
+                0u32.into(),
+            ),
+        )
+        .log_err();
+
         let events = xkb::EventType::STATE_NOTIFY
             | xkb::EventType::MAP_NOTIFY
             | xkb::EventType::NEW_KEYBOARD_NOTIFY;
@@ -541,6 +559,7 @@ impl X11Connection {
                 pre_edit_text: None,
                 pre_key_char_down: None,
                 composing: false,
+                key_repeats: KeyRepeats::default(),
 
                 cursor_handle,
                 cursor_styles: HashMap::default(),
@@ -748,6 +767,8 @@ impl X11Client {
 
             for event in events.into_iter() {
                 let mut state = self.0.borrow_mut();
+                // Before an input method takes the key: in the order it came.
+                state.key_repeats.track(&event);
                 if !state.has_xim() {
                     drop(state);
                     self.handle_event(event);
@@ -1284,11 +1305,12 @@ impl X11Client {
                     }
                     keystroke
                 };
+                let is_held = state.key_repeats.is_repeat(event.detail, event.time);
                 drop(state);
                 window.handle_input_for(
                     PlatformInput::KeyDown(gpui::KeyDownEvent {
                         keystroke,
-                        is_held: false,
+                        is_held,
                         prefer_character_input: false,
                     }),
                     target,
