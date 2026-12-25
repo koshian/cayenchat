@@ -96,7 +96,20 @@ pub(crate) fn move_secrets(
                 .unwrap_or(error),
         )
     })?;
-    let copied = credentials::copy_secrets(from, to, &keys)?;
+    let copied = match credentials::copy_secrets(from, to, &keys) {
+        Ok(copied) => copied,
+        Err(failed) => {
+            // Copies that could not be removed again stay in a store that is
+            // not in use: record them so that the window warns (#2040).
+            if !failed.left.is_empty() {
+                let mut record = before.clone();
+                record.add(to.kind(), &failed.left);
+                // The copy's own error is what is reported.
+                let _ = settings_file::save_leftovers(&record);
+            }
+            return Err(failed.error.into());
+        }
+    };
     // The originals are recorded before the choice is, so that a crash or a
     // failure between the choice and the end of the deletion cannot leave
     // them unknown (#1208). While the old store is still the one the file

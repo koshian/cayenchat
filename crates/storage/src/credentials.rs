@@ -416,15 +416,33 @@ impl Copied {
     }
 }
 
+/// Why [`copy_secrets`] failed.
+#[derive(Debug)]
+pub struct CopyError {
+    pub error: CredentialError,
+    /// Keys whose copy could not be removed again, so they may still be in
+    /// the target. The caller has to keep a record of them (`leftovers`).
+    pub left: Vec<SecretKey>,
+}
+
+impl From<CredentialError> for CopyError {
+    fn from(error: CredentialError) -> Self {
+        Self {
+            error,
+            left: Vec::new(),
+        }
+    }
+}
+
 /// Copies `keys` from `from` to `to` and leaves the originals in place, so the
 /// caller can commit the switch (save the settings) before removing them. An
 /// unusable source is reported rather than blocking a switch away from it. If
-/// a copy fails, the copies made so far are removed again.
+/// a copy fails, the copies made so far are removed again (see [`CopyError`]).
 pub fn copy_secrets(
     from: &CredentialStore,
     to: &CredentialStore,
     keys: &[SecretKey],
-) -> Result<Copied, CredentialError> {
+) -> Result<Copied, CopyError> {
     let mut found = Vec::new();
     for key in keys {
         match from.get(key) {
@@ -436,14 +454,16 @@ pub fn copy_secrets(
                     source_unavailable: true,
                 });
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
     }
     let mut copied = Copied::default();
     for (key, value) in &found {
         if let Err(error) = to.set(key, value) {
-            copied.remove_copies(to);
-            return Err(error);
+            // The same deletion as for the originals, on the copies: what it
+            // could not delete is reported.
+            let left = copied.remove_originals(to);
+            return Err(CopyError { error, left });
         }
         copied.keys.push((*key).clone());
     }
@@ -1262,6 +1282,26 @@ mod tests {
             assert!(system.contains(key).unwrap(), "original of {key:?} kept");
             assert!(!to.contains(key).unwrap(), "copy of {key:?} removed");
         }
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_removed_again_is_reported() {
+        let system = memory(CredentialBackendKind::System);
+        let keys = [
+            SecretKey::sasl_password("ircnet"),
+            SecretKey::server_password("ircnet"),
+        ];
+        for key in &keys {
+            system.set(key, &Secret::new("v")).unwrap();
+        }
+        let to = CredentialStore::with_backend(Arc::new(FailingAfter {
+            inner: MemoryBackend::failing_deletes(CredentialBackendKind::LocalFile),
+            allowed: Mutex::new(1),
+        }));
+        let failed = copy_secrets(&system, &to, &keys).unwrap_err();
+        // Only the copy that was made, not the one that was never written.
+        assert_eq!(failed.left, &keys[..1]);
+        assert!(matches!(failed.error, CredentialError::Unavailable(_)));
     }
 
     #[test]

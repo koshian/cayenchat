@@ -943,7 +943,11 @@ and no error or `Debug` output contains the secret. Certificate verification
 never follows the IRC connection's `verify_tls_certificates` (D119).
 The UI's per-server **Prefer FILEHOST for images** choice uses that
 connection's manual or currently announced endpoint when one exists. The
-connection's announcement is cleared when it ends, closes or a replacement starts.
+connection's announcement is cleared when it ends, closes or a replacement starts,
+and is not used once the settings name another host than the connection's
+(`Session::announced_filehost`). An approval is bound to that IRC host (D119),
+and after reading an announced endpoint's password the UI also checks that the
+settings file still names it.
 The confirmation holds for the connection state it was offered in: the
 session's generation, whether it had an IRC connection, and the FILEHOST plan.
 A connection that ends, whether closed by the user or by the server, starts or
@@ -3981,7 +3985,9 @@ Only the store thread writes it. If it cannot be read (an error, never "empty")
 or written, the switch stops before anything is committed and removes its
 copies. After the deletion, what was deleted is dropped from the record and the
 store now in use is forgotten (what it holds is live); a crash in between
-leaves a superset, which a retry trims. An entry for the store still in use
+leaves a superset, which a retry trims. When a copy fails midway and a copy
+already made cannot be removed again, its key is recorded for the target store
+(`CopyError::left`, #2040). An entry for the store still in use
 is inert, so a crash before the choice was saved shows nothing. While the
 record has an entry for a store that is not in use, the Credentials tab shows
 a warning that names the location (the file's path for the local file,
@@ -3990,7 +3996,7 @@ and every time the window opens. A retry (a store job, so it cannot race a
 switch) deletes an original only when the store in use holds a secret of the
 same key and value; one that was changed, removed or re-created since the
 switch, or any read that fails, is kept and reported, with the text telling the
-person to delete it by hand in the previous location and retry to clear the
+person to delete it by hand in the unused location and retry to clear the
 warning (an entry already gone is dropped). Nothing is deleted by key name
 alone. Switching back to the old store forgets its entry. An unreadable record
 shows a warning instead of silence. Not covered: a switch whose old store could
