@@ -268,6 +268,11 @@ in-process host and one primary view. Set `default-features = false` on the
 headless dependency to omit the daemon, WebUI server and HTTP listener.
 The default `daemon` feature keeps the usual `cayenchatd` build.
 
+The [crate documentation](../crates/headless/src/lib.rs) says which types an
+embedding client may depend on, including how far into `app` and `runtime`,
+and which typed failure each operation returns. A failure a front end has to
+branch on gets a variant there, not only a message.
+
 For a GUI, keep the Tokio runtime running independently of the GUI loop and
 enter it for client calls. For example, enable Tokio's `rt-multi-thread`
 feature in the GUI crate, build a runtime with

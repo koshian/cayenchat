@@ -126,7 +126,7 @@ extern "C" fn cc_result(h: &Handle) -> *const c_char {
 #[unsafe(no_mangle)]
 extern "C" fn cc_select(h: &mut Handle, id: u32) -> i32 {
     let result = h.client.select(ConversationId(id));
-    h.result(result.map(|()| 0))
+    h.result(result.map(|()| 0).map_err(String::from))
 }
 
 #[unsafe(no_mangle)]
@@ -164,7 +164,7 @@ unsafe extern "C" fn cc_submit(h: &mut Handle, line: *const c_char, paste_to: u3
             h.output = safe(reply.unwrap_or_default());
             0
         }
-        Err(error) => h.result(Err(error)),
+        Err(error) => h.result(Err(error.into())),
     }
 }
 
