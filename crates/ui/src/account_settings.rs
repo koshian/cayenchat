@@ -34,8 +34,9 @@ pub fn all_secret_keys(settings: &Settings) -> Vec<SecretKey> {
 pub(crate) enum MoveError {
     Store(cayenchat_storage::CredentialError),
     Settings(String),
-    /// A switch was abandoned, and the copies that could not be removed again
-    /// could not be recorded either, so this report is the only warning.
+    /// A switch failed, and the copies that could not be removed again could
+    /// not be recorded either (#2048, #2059), so this report is the only
+    /// warning.
     UnrecordedCopies {
         cause: Box<MoveError>,
         store: CredentialBackendKind,
@@ -67,19 +68,18 @@ fn with_record_path(error: String) -> String {
         .unwrap_or(error)
 }
 
-/// The error of a switch abandoned after its copies were made. The copies
+/// The error of a switch that failed during or after the copy. The copies
 /// were removed again, except `left`: those are recorded on top of `before`
-/// for the unused `store`, so that the window warns (#2059). `restore` says
-/// that the record on disk goes back to `before` even with nothing left. If
-/// `left` cannot be recorded, the error names them: nothing else will.
+/// for the unused `store`, so that the window warns (#2040, #2059). `restore`
+/// says that the record on disk goes back to `before` even with nothing left.
+/// If `left` cannot be recorded, the error names them: nothing else will.
 fn abandoned(
-    cause: String,
+    cause: MoveError,
     store: CredentialBackendKind,
     left: Vec<SecretKey>,
     before: &credentials::leftovers::Leftovers,
     restore: bool,
 ) -> MoveError {
-    let cause = MoveError::Settings(cause);
     // Those recorded earlier are warned about whatever happens here.
     let unrecorded: Vec<_> = left
         .into_iter()
@@ -145,15 +145,13 @@ pub(crate) fn move_secrets(
     let copied = match credentials::copy_secrets(from, to, &keys) {
         Ok(copied) => copied,
         Err(failed) => {
-            // Copies that could not be removed again stay in a store that is
-            // not in use: record them so that the window warns (#2040).
-            if !failed.left.is_empty() {
-                let mut record = before.clone();
-                record.add(to.kind(), &failed.left);
-                // The copy's own error is what is reported.
-                let _ = settings_file::save_leftovers(&record);
-            }
-            return Err(failed.error.into());
+            return Err(abandoned(
+                failed.error.into(),
+                to.kind(),
+                failed.left,
+                &before,
+                false,
+            ));
         }
     };
     // The originals are recorded before the choice is, so that a crash or a
@@ -168,7 +166,8 @@ pub(crate) fn move_secrets(
         && let Err(error) = settings_file::save_leftovers(&record)
     {
         let left = copied.remove_copies(to);
-        return Err(abandoned(error, to.kind(), left, &before, false));
+        let cause = MoveError::Settings(error);
+        return Err(abandoned(cause, to.kind(), left, &before, false));
     }
     // The copy can take long (a permission dialog per secret), so the file
     // is read only now, and changed in one step that sets nothing but the
@@ -191,7 +190,8 @@ pub(crate) fn move_secrets(
             let left = copied.remove_copies(to);
             // The originals are intact and in use: they are not left over.
             let restore = record != before;
-            return Err(abandoned(error, to.kind(), left, &before, restore));
+            let cause = MoveError::Settings(error);
+            return Err(abandoned(cause, to.kind(), left, &before, restore));
         }
         return Err(MoveError::Settings(error));
     }
