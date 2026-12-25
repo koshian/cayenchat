@@ -7,6 +7,7 @@ publish.workspace = true
 license = "MPL-2.0"
 
 [dependencies]
+cayenchat-model.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 dirs.workspace = true
@@ -39,5 +40,3 @@ test-build = []
 
 [dev-dependencies]
 tempfile.workspace = true
-# Checks that `is_bidi_control` here covers the range the display uses.
-cayenchat-model.workspace = true
