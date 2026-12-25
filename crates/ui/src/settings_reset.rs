@@ -435,6 +435,9 @@ mod tests {
                 values.experimental.debug_logging = !values.experimental.debug_logging;
             }),
         ];
+        // An autosave starts the log writer for the dirtied settings: never
+        // in the user's own directory, whose lock others may hold (#2004).
+        let logs = crate::support::tempdir().unwrap();
         let (form, cx) = form(SettingsTab::Application, cx);
         let is_default =
             |form: &gpui::Entity<SettingsWindow>, tab, cx: &mut gpui::VisualTestContext| {
@@ -446,6 +449,7 @@ mod tests {
                 for (_, change) in dirty {
                     change(&mut form.settings.values);
                 }
+                form.settings.values.conversation_log.directory = Some(logs.path().into());
                 cx.notify();
             });
             for (tab, _) in dirty {
