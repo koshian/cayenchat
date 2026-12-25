@@ -136,7 +136,7 @@ use cayenchat_panes::log::{
     LogColors, MessageFormat, MessageLine, PhraseJoins, TimeColumn, combined_text, message_row,
     message_text, sender_prefix, styled_log_text,
 };
-use cayenchat_panes::screen::{ChatScreen, Layout};
+use cayenchat_panes::screen::{ChatScreen, Combined, Layout};
 use cayenchat_runtime::connection::{
     channel_encodings, char_ref_mode, follow_channel_settings, ircv3_options, nick_collision,
     same_server, saved_connection_secrets,
@@ -5665,6 +5665,8 @@ impl ChatWindow {
                 .map_or(0, |p| p.channel_tree.read(cx).renders)
     }
 
+    /// The chat window's content: the screen, then the menus, prompts and
+    /// dialogs over it, and the handlers that reach all of them.
     fn render_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         #[cfg(test)]
         {
@@ -5674,780 +5676,21 @@ impl ChatWindow {
         self.search_refresh_if_stale(window, cx);
         self.search_reveal_step(window, cx);
         let search_bar = self.render_search_bar(cx);
-        let selection = self.state.read(cx).selection();
         let mut origin = decorations::content_origin(window);
         origin.y += self.menu_bar.height();
         if self.toolbar_shown {
             origin.y += toolbar::HEIGHT;
         }
-        let log_id = match selection {
-            Selection::Channel(id) => id.0,
-            Selection::Server(id) => u32::MAX - id.0,
-            Selection::None => u32::MAX,
-        };
-        let border = theme.border;
-        let look = self.channel_log_look(theme, cx);
-        let standard = self.appearance.wallpapers(theme.dark).clone();
-        // Every picture the settings may show in any area: the channels' and
-        // the standard in the log, and the standard of the others. Switching
-        // between channels does not load again, and one area letting go of a
-        // shared picture does not release what another still names.
-        let appearance = &self.appearance;
-        let configured = || {
-            let standard = &appearance.wallpapers(theme.dark);
-            let looks = std::iter::once(None)
-                .chain(appearance.channel_looks.iter().map(Some))
-                .filter_map(|look| {
-                    channel_look::resolve(look, &standard.channel_log, theme).wallpaper
-                });
-            let others = [
-                (&standard.combined_log, theme.panes.combined_log),
-                (&standard.member_list, theme.panes.member_list),
-                (&standard.channel_tree, theme.panes.channel_tree),
-            ]
-            .into_iter()
-            .filter_map(|(region, pane)| {
-                channel_look::region_wallpaper(region, pane, theme.dark).0
-            });
-            looks.chain(others).collect::<Vec<_>>()
-        };
-        let wallpaper = self.wallpapers.element(
-            WallpaperRegion::ChannelLog,
-            look.wallpaper.as_ref(),
-            configured,
-            look.background,
-            look.theme.panes.channel_log.a < 1.,
-            window,
-            cx,
-        );
-        let frame_slice = self.wallpapers.channel_log.slice(look.background);
-        let (request, background) = channel_look::region_wallpaper(
-            &standard.combined_log,
-            theme.panes.combined_log,
-            theme.dark,
-        );
-        let combined_wallpaper = self.wallpapers.element(
-            WallpaperRegion::CombinedLog,
-            request.as_ref(),
-            configured,
-            background,
-            theme.panes.combined_log.a < 1.,
-            window,
-            cx,
-        );
-        let combined_slice = self.wallpapers.combined_log.slice(background);
-        let (request, background) = channel_look::region_wallpaper(
-            &standard.member_list,
-            theme.panes.member_list,
-            theme.dark,
-        );
-        let members_wallpaper = self.wallpapers.element(
-            WallpaperRegion::MemberList,
-            request.as_ref(),
-            configured,
-            background,
-            false,
-            window,
-            cx,
-        );
-        let (request, background) = channel_look::region_wallpaper(
-            &standard.channel_tree,
-            theme.panes.channel_tree,
-            theme.dark,
-        );
-        let tree_wallpaper = self.wallpapers.element(
-            WallpaperRegion::ChannelTree,
-            request.as_ref(),
-            configured,
-            background,
-            false,
-            window,
-            cx,
-        );
-        // A member list or tree whose picture is on show paints its whole
-        // background in the backdrop (`channel_look::Layers`), none of its own
-        // under it. The logs are painted by their rows when translucent.
-        let (members_shown, tree_shown) = (members_wallpaper.is_some(), tree_wallpaper.is_some());
-        let appearance = &self.appearance;
-        let fonts = appearance.fonts(theme.dark);
         let translucent = self.backdrop.see_through();
-        let draft_row_height = self.draft_row_height(theme.dark);
-        let input_size = pane_text_size(fonts.input_font_size, None);
-        // The input draws its own text size, so the pane's size goes to it.
-        let draft = self.draft_for(selection, cx);
-        draft.update(cx, |input, _| {
-            input.set_font_size(input_size.map(f32::from));
-        });
-        let channel_log_bg = look.theme.panes.channel_log;
-        let combined_bg = theme.panes.combined_log;
+        let screen = self.render_chat_screen(theme, window, cx);
 
-        // Panes that do not change while the draft is edited are separate cached
-        // views: typing redraws this window, but they reuse their last layout
-        // and paint until the chat state they show is notified.
-        let panes = self
-            .panes
-            .get_or_insert_with(|| {
-                ChatPanes::new(&self.state, self.previews.rows.spinners.clone(), cx)
-            })
-            .clone();
-        let channel_log = div()
-            .id(("channel-log", log_id))
-            .debug_selector(|| "channel-log-frame".to_owned())
-            .key_context("ChannelLog")
-            .track_focus(&self.log_focus)
-            .on_action(cx.listener(Self::copy_log_selection))
-            .on_action(cx.listener(Self::copy_log_selection_menu))
-            // A right click off the message rows (blank space or a log
-            // without rows) offers the menu without a speaker.
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.open_log_menu(event.position, None, window, cx);
-                    cx.stop_propagation();
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.channel_log.update(cx, |log, _| log.finish_selection())
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.channel_log.update(cx, |log, _| log.finish_selection())
-                }),
-            )
-            .relative()
-            .overflow_hidden()
-            .map(|d| log_surface(d, channel_log_bg))
-            .when(!fonts.channel_log_font.is_empty(), |d| {
-                d.font_family(fonts.channel_log_font.clone())
-            })
-            .when_some(channel_log_text_size(&look, fonts), |d, size| {
-                d.text_size(size)
-            })
-            .when_some(
-                pane_line_height(appearance.channel_log_line_height),
-                |d, ratio| d.line_height(relative(ratio)),
-            )
-            .when_some(look.text, |d, color| d.text_color(color))
-            .children(wallpaper)
-            .children(log_frame(channel_log_bg, frame_slice.as_ref()))
-            .child(DraftInput::forward_from(&self.draft_input, &self.log_focus));
-
-        let combined_log = div()
-            .id("combined-log")
-            .debug_selector(|| "combined-log-frame".to_owned())
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .map(|d| log_surface(d, combined_bg))
-            .children(combined_wallpaper)
-            .children(log_frame(combined_bg, combined_slice.as_ref()))
-            .when(!fonts.combined_log_font.is_empty(), |d| {
-                d.font_family(fonts.combined_log_font.clone())
-            })
-            .when_some(
-                pane_text_size(fonts.combined_log_font_size, None),
-                |d, size| d.text_size(size),
-            )
-            .when_some(
-                pane_line_height(appearance.combined_log_line_height),
-                |d, ratio| d.line_height(relative(ratio)),
-            );
-
-        self.combined_log.update(cx, |log, cx| {
-            let style = LogStyle {
-                slice: combined_slice,
-                ..LogStyle::new(appearance, theme)
-            };
-            log.set_style(style, self.wallpapers.combined_log.image_id(), cx);
-        });
-
-        let member_frame = div()
-            .key_context("MemberList")
-            .track_focus(&self.members_focus)
-            .on_key_down(cx.listener(Self::members_key_down))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| window.focus(&this.members_focus, cx)),
-            )
-            .when(!members_shown, |d| d.bg(theme.panes.member_list))
-            .when(!fonts.member_list_font.is_empty(), |d| {
-                d.font_family(fonts.member_list_font.clone())
-            })
-            .when_some(
-                pane_text_size(fonts.member_list_font_size, Some(LIST_PANE_TEXT_SIZE)),
-                |d, size| d.text_size(size),
-            )
-            .children(members_wallpaper)
-            .child(DraftInput::forward_from(
-                &self.draft_input,
-                &self.members_focus,
-            ));
-
-        // The bottom edge of the draft row is the handle between the logs;
-        // a double click restores the even split.
-        let split_handle = div()
-            .id("log-split-handle")
-            .absolute()
-            .top(px(-3.))
-            .left_0()
-            .right_0()
-            .h(px(6.))
-            .cursor(CursorStyle::ResizeUpDown)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    if event.click_count >= 2 {
-                        this.log_split = DEFAULT_LOG_SPLIT;
-                        this.schedule_layout_save(cx);
-                    } else {
-                        this.log_split_dragging = true;
-                    }
-                    cx.notify();
-                }),
-            );
-        let editor = InputPane::Editor {
-            input: draft,
-            height: px(draft_row_height),
-            background: theme.surface,
-            font: (!fonts.input_font.is_empty()).then(|| fonts.input_font.clone().into()),
-            size: input_size,
-            drop_files: Some((
-                theme.selected,
-                Box::new(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                    this.drop_paths(paths.paths(), paths.keep_alive(), window, cx)
-                })),
-            )),
-            upload: self.upload_status().map(|status| Upload {
-                status,
-                color: theme.text_secondary,
-                cancel_label: self.i18n.text(Key::UploadCancel),
-                cancel: Box::new(cx.listener(|this, _, window, cx| this.cancel_upload(window, cx))),
-            }),
-        };
-        let column_bounds = self.left_column_bounds.clone();
-        let left = div()
-            .child(
-                canvas(
-                    move |bounds, _, _| column_bounds.set(Some(bounds)),
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if this.log_split_dragging {
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        this.drag_log_split(event.position.y, cx);
-                    } else {
-                        this.log_split_dragging = false;
-                    }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.log_split_dragging = false),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.log_split_dragging = false),
-            );
-        let right_column_bounds = self.right_column_bounds.clone();
-        let right = div().child(
-            canvas(
-                move |bounds, _, _| right_column_bounds.set(Some(bounds)),
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .size_full(),
-        );
-        let tree_frame = div()
-            .key_context("ChannelTree")
-            .track_focus(&self.tree_focus)
-            .on_key_down(cx.listener(Self::tree_key_down))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| window.focus(&this.tree_focus, cx)),
-            )
-            .when(!tree_shown, |d| d.bg(theme.panes.channel_tree))
-            .children(tree_wallpaper)
-            .child(DraftInput::forward_from(
-                &self.draft_input,
-                &self.tree_focus,
-            ));
-
-        let column_height = self
-            .right_column_bounds
-            .get()
-            .map(|bounds| f32::from(bounds.size.height));
-        let right_max =
-            (f32::from(window.viewport_size().width) - LEFT_MIN_WIDTH).max(RIGHT_WIDTH_MIN);
-        let layout = Layout::new(
-            self.right_width,
-            RIGHT_WIDTH_MIN..=right_max,
-            self.members_height,
-            column_height,
-            RIGHT_PANE_MIN_HEIGHT,
-        );
-        self.member_list.update(cx, |list, cx| {
-            list.avatar_draw = self.avatar_draw(self.state.read(cx));
-        });
-        let screen = ChatScreen {
-            header: None, // The native window title already shows the conversation.
-            left,
-            right,
-            log_frame: cayenchat_panes::log_pane::LogFrame {
-                surface: channel_log,
-                grow: self.log_split * 2.,
-                overlay: Some(panes.preview_spinners.clone().into_any_element()),
-            },
-            log: log_view::DesktopLog::Channel(self.channel_log.clone()),
-            input: editor,
-            combined: Some(cayenchat_panes::screen::Combined {
-                log: log_view::DesktopLog::Combined(self.combined_log.clone()),
-                surface: combined_log,
-                grow: (1. - self.log_split) * 2.,
-                split_handle: split_handle.into_any_element(),
-            }),
-            member_frame,
-            members: member_list::DesktopMembers(self.member_list.clone()),
-            tree_frame,
-            tree: panes.channel_tree.clone(),
-        }
-        .draw(
-            layout,
-            border,
-            window,
-            cx,
-            |this, width, cx| {
-                this.right_width = width;
-                this.schedule_layout_save(cx);
-            },
-            |this, height, cx| {
-                this.members_height = Some(height);
-                this.schedule_layout_save(cx);
-            },
-        );
-
-        let server_menu =
-            self.server_menu.as_ref().map(|menu| {
-                let network = menu.network;
-                let session = self.sessions.get(&network);
-                let connected = session.is_some_and(|session| session.irc.is_some());
-                let can_disconnect = self.can_disconnect(network);
-                let registered = self.registered_connection(network, cx).is_ok();
-                // A server not connected in this run offers Connect, not Reconnect.
-                let connect_key = if session.is_some_and(ServerSession::used) {
-                    Key::Reconnect
-                } else {
-                    Key::Connect
-                };
-                div()
-                    .id("server-context-menu")
-                    .occlude()
-                    .w(px(176.))
-                    .p_1()
-                    .bg(theme.surface)
-                    .border_1()
-                    .border_color(border)
-                    .shadow_md()
-                    .child(
-                        div()
-                            .id("server-menu-reconnect")
-                            .px_2()
-                            .py_1()
-                            .child(self.i18n.text(connect_key))
-                            .when(!connected, |d| {
-                                d.cursor_pointer()
-                                    .hover(|d| d.bg(theme.hover_strong))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.reconnect(network, window, cx);
-                                    }))
-                            })
-                            .when(connected, |d| d.text_color(theme.text_muted)),
-                    )
-                    .child(
-                        div()
-                            .id("server-menu-disconnect")
-                            .px_2()
-                            .py_1()
-                            .child(self.i18n.text(Key::Disconnect))
-                            .when(can_disconnect, |d| {
-                                d.cursor_pointer()
-                                    .hover(|d| d.bg(theme.hover_strong))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.disconnect(network, cx);
-                                    }))
-                            })
-                            .when(!can_disconnect, |d| d.text_color(theme.text_muted)),
-                    )
-                    .child(div().my_1().border_t_1().border_color(theme.separator))
-                    .children(
-                        [
-                            (MemberPromptKind::Join, Key::ServerMenuJoin),
-                            (MemberPromptKind::Nick, Key::ServerMenuNick),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (kind, key))| {
-                            div()
-                                .id(("server-menu-prompt", index))
-                                .px_2()
-                                .py_1()
-                                .child(self.i18n.text(key))
-                                .when(registered, |d| {
-                                    d.cursor_pointer()
-                                        .hover(|d| d.bg(theme.hover_strong))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_server_prompt(kind, window, cx)
-                                        }))
-                                })
-                                .when(!registered, |d| d.text_color(theme.text_muted))
-                        }),
-                    )
-                    .child(div().my_1().border_t_1().border_color(theme.separator))
-                    .child(
-                        div()
-                            .id("server-menu-settings")
-                            .px_2()
-                            .py_1()
-                            .cursor_pointer()
-                            .hover(|d| d.bg(theme.hover_strong))
-                            .child(self.i18n.text(Key::ServerMenuSettings))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_server_settings(window, cx)
-                            })),
-                    )
-                    .child(div().my_1().border_t_1().border_color(theme.separator))
-                    .children([(true, Key::TreeMoveUp), (false, Key::TreeMoveDown)].map(
-                        |(up, key)| {
-                            let position = self
-                                .state
-                                .read(cx)
-                                .networks()
-                                .iter()
-                                .position(|server| server.id == network);
-                            let last = self.state.read(cx).networks().len().saturating_sub(1);
-                            let enabled =
-                                position.is_some_and(|at| if up { at > 0 } else { at < last });
-                            div()
-                                .id(key.as_str())
-                                .px_2()
-                                .py_1()
-                                .child(self.i18n.text(key))
-                                .when(enabled, |d| {
-                                    d.cursor_pointer()
-                                        .hover(|d| d.bg(theme.hover_strong))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.move_server(up, window, cx)
-                                        }))
-                                })
-                                .when(!enabled, |d| d.text_color(theme.text_muted))
-                        },
-                    ))
-            });
-        let channel_menu =
-            self.channel_menu.as_ref().map(|menu| {
-                let registered = self.registered_connection(menu.network, cx).is_ok();
-                let mut popup = div()
-                    .id("channel-context-menu")
-                    .occlude()
-                    .w(px(176.))
-                    .p_1()
-                    .bg(theme.surface)
-                    .border_1()
-                    .border_color(border)
-                    .shadow_md();
-                let moves = [
-                    (MoveTo::Up, Key::TreeMoveUp),
-                    (MoveTo::Down, Key::TreeMoveDown),
-                    (MoveTo::First, Key::TreeMoveFirst),
-                    (MoveTo::Last, Key::TreeMoveLast),
-                ]
-                .map(|(to, key)| {
-                    div()
-                        .id(key.as_str())
-                        .px_2()
-                        .py_1()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(theme.hover_strong))
-                        .child(self.i18n.text(key))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.move_menu_conversation(to, cx)),
-                        )
-                });
-                if menu.groups_open && !menu.private {
-                    return self.render_group_choices(popup, cx);
-                }
-                if menu.private {
-                    return popup
-                        .child(
-                            div()
-                                .id("channel-menu-close")
-                                .px_2()
-                                .py_1()
-                                .cursor_pointer()
-                                .hover(|d| d.bg(theme.hover_strong))
-                                .child(self.i18n.text(Key::ConversationClose))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_private_conversation(cx)
-                                })),
-                        )
-                        .child(div().my_1().border_t_1().border_color(theme.separator))
-                        .children(moves)
-                        .into_any_element();
-                }
-                for (join, key) in [(true, Key::ChannelJoin), (false, Key::ChannelPart)] {
-                    let enabled = registered && menu.joined != join;
-                    popup = popup.child(
-                        div()
-                            .id(if join {
-                                "channel-menu-join"
-                            } else {
-                                "channel-menu-part"
-                            })
-                            .px_2()
-                            .py_1()
-                            .child(self.i18n.text(key))
-                            .when(enabled, |d| {
-                                d.cursor_pointer()
-                                    .hover(|d| d.bg(theme.hover_strong))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.channel_menu_command(join, cx)
-                                    }))
-                            })
-                            .when(!enabled, |d| d.text_color(theme.text_muted)),
-                    );
-                }
-                popup
-                    .child(div().my_1().border_t_1().border_color(theme.separator))
-                    .child(
-                        div()
-                            .id("channel-menu-group")
-                            .px_2()
-                            .py_1()
-                            .cursor_pointer()
-                            .hover(|d| d.bg(theme.hover_strong))
-                            .child(format!("{} ›", self.i18n.text(Key::GroupMove)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(menu) = this.channel_menu.as_mut() {
-                                    menu.groups_open = true;
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .when(menu.grouped, |d| {
-                        d.child(
-                            div()
-                                .id("channel-menu-ungroup")
-                                .px_2()
-                                .py_1()
-                                .cursor_pointer()
-                                .hover(|d| d.bg(theme.hover_strong))
-                                .child(self.i18n.text(Key::GroupReturn))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.return_menu_channel_to_server(cx)
-                                })),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("channel-menu-settings")
-                            .px_2()
-                            .py_1()
-                            .cursor_pointer()
-                            .hover(|d| d.bg(theme.hover_strong))
-                            .child(self.i18n.text(Key::ChannelSettingsMenu))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_channel_settings(window, cx)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("channel-menu-remove")
-                            .px_2()
-                            .py_1()
-                            .cursor_pointer()
-                            .hover(|d| d.bg(theme.hover_strong))
-                            .child(self.i18n.text(Key::ChannelRemove))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_remove_channel_prompt(window, cx)
-                            })),
-                    )
-                    .child(div().my_1().border_t_1().border_color(theme.separator))
-                    .children(moves)
-                    .into_any_element()
-            });
+        // Some of these take the focus when first shown, so keep this order.
+        let server_menu = self.render_server_menu(cx);
+        let channel_menu = self.render_channel_menu(cx);
         let group_menu = self.render_group_menu(cx);
-        let log_menu = self.log_menu.as_ref().map(|menu| {
-            let registered = self.registered_connection(menu.network, cx).is_ok();
-            let mut groups = Vec::new();
-            if menu.translate.is_some() && self.translation.ready() {
-                groups.push(vec![(
-                    LogMenuChoice::Translate,
-                    self.i18n.text(Key::LogMenuTranslate),
-                    true,
-                )]);
-            }
-            if menu.url.is_some() {
-                groups.push(vec![(
-                    LogMenuChoice::CopyUrl,
-                    self.i18n.text(Key::LogMenuCopyUrl),
-                    true,
-                )]);
-            }
-            groups.push(vec![
-                (
-                    LogMenuChoice::Copy,
-                    self.i18n.text(Key::LogMenuCopy),
-                    self.has_log_selection(menu.source, cx),
-                ),
-                (
-                    LogMenuChoice::Paste,
-                    self.i18n.text(Key::LogMenuPaste),
-                    menu.can_paste,
-                ),
-            ]);
-            if !menu.private && matches!(menu.source, Selection::Channel(_)) {
-                groups.push(vec![
-                    (
-                        LogMenuChoice::Mode,
-                        self.i18n.text(Key::LogMenuMode),
-                        registered,
-                    ),
-                    (
-                        LogMenuChoice::Topic,
-                        self.i18n.text(Key::LogMenuTopic),
-                        registered,
-                    ),
-                ]);
-            }
-            groups.push(vec![(
-                LogMenuChoice::Nick,
-                self.i18n.text(Key::LogMenuNick),
-                registered,
-            )]);
-            if let Some(sender) = &menu.sender {
-                groups.push(vec![(
-                    LogMenuChoice::Private,
-                    self.i18n.format_nickname(Key::LogMenuPrivate, sender),
-                    true,
-                )]);
-            }
-            let mut popup = div()
-                .id("log-context-menu")
-                .occlude()
-                .w(px(230.))
-                .p_1()
-                .bg(theme.surface)
-                .border_1()
-                .border_color(border)
-                .shadow_md();
-            for (group, entries) in groups.into_iter().enumerate() {
-                if group > 0 {
-                    popup = popup.child(div().my_1().border_t_1().border_color(theme.separator));
-                }
-                for (index, (choice, label, enabled)) in entries.into_iter().enumerate() {
-                    popup = popup.child(
-                        div()
-                            .id(("log-menu-item", group * 8 + index))
-                            .px_2()
-                            .py_1()
-                            .child(label)
-                            .when(enabled, |d| {
-                                d.cursor_pointer()
-                                    .hover(|d| d.bg(theme.hover_strong))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.log_menu_choice(choice, window, cx)
-                                    }))
-                            })
-                            .when(!enabled, |d| d.text_color(theme.text_muted)),
-                    );
-                }
-            }
-            popup
-        });
+        let log_menu = self.render_log_menu(cx);
         let member_menu = self.render_member_menu(window, cx);
-        if let Some(prompt) = self.member_prompt.as_mut()
-            && prompt.focus_pending
-        {
-            prompt.focus_pending = false;
-            window.focus(&prompt.input.focus_handle(cx), cx);
-        }
-        let viewport = window.viewport_size();
-        let member_prompt = self.member_prompt.as_ref().map(|prompt| {
-            let title = member_prompt_title(&self.i18n, prompt.kind, &prompt.nickname);
-            let position = prompt.position.unwrap_or_else(|| {
-                point(
-                    ((viewport.width - px(300.)) / 2.).max(px(0.)),
-                    ((viewport.height - px(140.)) / 2.).max(px(0.)),
-                )
-            });
-            let submit = self.i18n.text(match prompt.kind {
-                MemberPromptKind::Join => Key::ChannelJoin,
-                MemberPromptKind::Nick | MemberPromptKind::Mode | MemberPromptKind::Topic => {
-                    Key::NicknameChangeSubmit
-                }
-                MemberPromptKind::PrivateMessage | MemberPromptKind::Invite => Key::MemberSubmit,
-            });
-            div()
-                .id("member-prompt")
-                .debug_selector(|| "member-prompt".into())
-                // Clicks on the dialog must not reach the message input behind it.
-                .occlude()
-                .absolute()
-                .left(position.x - origin.x)
-                .top(position.y - origin.y)
-                .w(px(300.))
-                .p_2()
-                .bg(theme.surface)
-                .border_1()
-                .border_color(border)
-                .shadow_md()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(div().font_weight(FontWeight::BOLD).child(title))
-                .child(prompt.input.clone())
-                .when_some(self.prompt_feedback.clone(), |d, feedback| {
-                    d.child(div().text_color(theme.warning).child(feedback))
-                })
-                .child(
-                    button_order::row(div().flex().gap_2())
-                        .child(
-                            div()
-                                .id("member-prompt-submit")
-                                .debug_selector(|| "member-prompt-submit".into())
-                                .px_2()
-                                .py_1()
-                                .bg(theme.selected)
-                                .cursor_pointer()
-                                .child(submit)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.submit_member_prompt(window, cx)
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("member-prompt-cancel")
-                                .debug_selector(|| "member-prompt-cancel".into())
-                                .px_2()
-                                .py_1()
-                                .border_1()
-                                .border_color(border)
-                                .cursor_pointer()
-                                .child(self.i18n.text(Key::Cancel))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.cancel_member_prompt(window, cx)
-                                })),
-                        ),
-                )
-        });
+        let member_prompt = self.render_member_prompt(origin, window, cx);
         let nick_prompts = self.render_nick_prompts(origin, window, cx);
         let key_prompts = self.render_key_prompts(origin, window, cx);
         let credential_prompts = self.render_credential_prompts(origin, window, cx);
@@ -6578,6 +5821,857 @@ impl ChatWindow {
             .when_some(quit_dialog, |d, dialog| d.child(dialog))
             .into_any_element()
     }
+
+    /// The chat screen under the overlays: the logs and the input on the
+    /// left, the member list over the channel tree on the right.
+    fn render_chat_screen(
+        &mut self,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let selection = self.state.read(cx).selection();
+        // Each region loads its own wallpaper; keep the order of these four.
+        let channel_log = self.render_channel_log_frame(selection, theme, window, cx);
+        let combined = self.render_combined_log_pane(theme, window, cx);
+        let member_frame = self.render_member_frame(theme, window, cx);
+        let tree_frame = self.render_tree_frame(theme, window, cx);
+        let editor = self.render_input_pane(selection, theme, cx);
+        let left = self.render_left_column(cx);
+        let right = self.render_right_column();
+
+        // Panes that do not change while the draft is edited are separate cached
+        // views: typing redraws this window, but they reuse their last layout
+        // and paint until the chat state they show is notified.
+        let panes = self
+            .panes
+            .get_or_insert_with(|| {
+                ChatPanes::new(&self.state, self.previews.rows.spinners.clone(), cx)
+            })
+            .clone();
+        let column_height = self
+            .right_column_bounds
+            .get()
+            .map(|bounds| f32::from(bounds.size.height));
+        let right_max =
+            (f32::from(window.viewport_size().width) - LEFT_MIN_WIDTH).max(RIGHT_WIDTH_MIN);
+        let layout = Layout::new(
+            self.right_width,
+            RIGHT_WIDTH_MIN..=right_max,
+            self.members_height,
+            column_height,
+            RIGHT_PANE_MIN_HEIGHT,
+        );
+        self.member_list.update(cx, |list, cx| {
+            list.avatar_draw = self.avatar_draw(self.state.read(cx));
+        });
+        ChatScreen {
+            header: None, // The native window title already shows the conversation.
+            left,
+            right,
+            log_frame: cayenchat_panes::log_pane::LogFrame {
+                surface: channel_log,
+                grow: self.log_split * 2.,
+                overlay: Some(panes.preview_spinners.clone().into_any_element()),
+            },
+            log: log_view::DesktopLog::Channel(self.channel_log.clone()),
+            input: editor,
+            combined: Some(combined),
+            member_frame,
+            members: member_list::DesktopMembers(self.member_list.clone()),
+            tree_frame,
+            tree: panes.channel_tree.clone(),
+        }
+        .draw(
+            layout,
+            theme.border,
+            window,
+            cx,
+            |this, width, cx| {
+                this.right_width = width;
+                this.schedule_layout_save(cx);
+            },
+            |this, height, cx| {
+                this.members_height = Some(height);
+                this.schedule_layout_save(cx);
+            },
+        )
+    }
+
+    /// The box around the selected conversation's log: its focus, menu and
+    /// selection handlers, colors, font and wallpaper.
+    fn render_channel_log_frame(
+        &mut self,
+        selection: Selection,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let log_id = match selection {
+            Selection::Channel(id) => id.0,
+            Selection::Server(id) => u32::MAX - id.0,
+            Selection::None => u32::MAX,
+        };
+        let look = self.channel_log_look(theme, cx);
+        let wallpaper = self.wallpapers.element(
+            WallpaperRegion::ChannelLog,
+            look.wallpaper.as_ref(),
+            || configured_wallpapers(&self.appearance, theme),
+            look.background,
+            look.theme.panes.channel_log.a < 1.,
+            window,
+            cx,
+        );
+        let frame_slice = self.wallpapers.channel_log.slice(look.background);
+        let appearance = &self.appearance;
+        let fonts = appearance.fonts(theme.dark);
+        let channel_log_bg = look.theme.panes.channel_log;
+        div()
+            .id(("channel-log", log_id))
+            .debug_selector(|| "channel-log-frame".to_owned())
+            .key_context("ChannelLog")
+            .track_focus(&self.log_focus)
+            .on_action(cx.listener(Self::copy_log_selection))
+            .on_action(cx.listener(Self::copy_log_selection_menu))
+            // A right click off the message rows (blank space or a log
+            // without rows) offers the menu without a speaker.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.open_log_menu(event.position, None, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.channel_log.update(cx, |log, _| log.finish_selection())
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.channel_log.update(cx, |log, _| log.finish_selection())
+                }),
+            )
+            .relative()
+            .overflow_hidden()
+            .map(|d| log_surface(d, channel_log_bg))
+            .when(!fonts.channel_log_font.is_empty(), |d| {
+                d.font_family(fonts.channel_log_font.clone())
+            })
+            .when_some(channel_log_text_size(&look, fonts), |d, size| {
+                d.text_size(size)
+            })
+            .when_some(
+                pane_line_height(appearance.channel_log_line_height),
+                |d, ratio| d.line_height(relative(ratio)),
+            )
+            .when_some(look.text, |d, color| d.text_color(color))
+            .children(wallpaper)
+            .children(log_frame(channel_log_bg, frame_slice.as_ref()))
+            .child(DraftInput::forward_from(&self.draft_input, &self.log_focus))
+    }
+
+    /// The combined log under the input, with the handle that splits the
+    /// two logs. Also gives the log its style for this draw.
+    fn render_combined_log_pane(
+        &mut self,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Combined<log_view::DesktopLog> {
+        let (request, background) = channel_look::region_wallpaper(
+            &self.appearance.wallpapers(theme.dark).combined_log,
+            theme.panes.combined_log,
+            theme.dark,
+        );
+        let combined_wallpaper = self.wallpapers.element(
+            WallpaperRegion::CombinedLog,
+            request.as_ref(),
+            || configured_wallpapers(&self.appearance, theme),
+            background,
+            theme.panes.combined_log.a < 1.,
+            window,
+            cx,
+        );
+        let combined_slice = self.wallpapers.combined_log.slice(background);
+        let appearance = &self.appearance;
+        let fonts = appearance.fonts(theme.dark);
+        let combined_bg = theme.panes.combined_log;
+        let combined_log = div()
+            .id("combined-log")
+            .debug_selector(|| "combined-log-frame".to_owned())
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .map(|d| log_surface(d, combined_bg))
+            .children(combined_wallpaper)
+            .children(log_frame(combined_bg, combined_slice.as_ref()))
+            .when(!fonts.combined_log_font.is_empty(), |d| {
+                d.font_family(fonts.combined_log_font.clone())
+            })
+            .when_some(
+                pane_text_size(fonts.combined_log_font_size, None),
+                |d, size| d.text_size(size),
+            )
+            .when_some(
+                pane_line_height(appearance.combined_log_line_height),
+                |d, ratio| d.line_height(relative(ratio)),
+            );
+
+        self.combined_log.update(cx, |log, cx| {
+            let style = LogStyle {
+                slice: combined_slice,
+                ..LogStyle::new(appearance, theme)
+            };
+            log.set_style(style, self.wallpapers.combined_log.image_id(), cx);
+        });
+
+        // The bottom edge of the draft row is the handle between the logs;
+        // a double click restores the even split.
+        let split_handle = div()
+            .id("log-split-handle")
+            .absolute()
+            .top(px(-3.))
+            .left_0()
+            .right_0()
+            .h(px(6.))
+            .cursor(CursorStyle::ResizeUpDown)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    if event.click_count >= 2 {
+                        this.log_split = DEFAULT_LOG_SPLIT;
+                        this.schedule_layout_save(cx);
+                    } else {
+                        this.log_split_dragging = true;
+                    }
+                    cx.notify();
+                }),
+            );
+        Combined {
+            log: log_view::DesktopLog::Combined(self.combined_log.clone()),
+            surface: combined_log,
+            grow: (1. - self.log_split) * 2.,
+            split_handle: split_handle.into_any_element(),
+        }
+    }
+
+    /// The box around the member list: its focus, keys and wallpaper.
+    fn render_member_frame(
+        &mut self,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (request, background) = channel_look::region_wallpaper(
+            &self.appearance.wallpapers(theme.dark).member_list,
+            theme.panes.member_list,
+            theme.dark,
+        );
+        let members_wallpaper = self.wallpapers.element(
+            WallpaperRegion::MemberList,
+            request.as_ref(),
+            || configured_wallpapers(&self.appearance, theme),
+            background,
+            false,
+            window,
+            cx,
+        );
+        // A member list or tree whose picture is on show paints its whole
+        // background in the backdrop (`channel_look::Layers`), none of its own
+        // under it. The logs are painted by their rows when translucent.
+        let members_shown = members_wallpaper.is_some();
+        let fonts = self.appearance.fonts(theme.dark);
+        div()
+            .key_context("MemberList")
+            .track_focus(&self.members_focus)
+            .on_key_down(cx.listener(Self::members_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| window.focus(&this.members_focus, cx)),
+            )
+            .when(!members_shown, |d| d.bg(theme.panes.member_list))
+            .when(!fonts.member_list_font.is_empty(), |d| {
+                d.font_family(fonts.member_list_font.clone())
+            })
+            .when_some(
+                pane_text_size(fonts.member_list_font_size, Some(LIST_PANE_TEXT_SIZE)),
+                |d, size| d.text_size(size),
+            )
+            .children(members_wallpaper)
+            .child(DraftInput::forward_from(
+                &self.draft_input,
+                &self.members_focus,
+            ))
+    }
+
+    /// The box around the channel tree: its focus, keys and wallpaper.
+    fn render_tree_frame(
+        &mut self,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (request, background) = channel_look::region_wallpaper(
+            &self.appearance.wallpapers(theme.dark).channel_tree,
+            theme.panes.channel_tree,
+            theme.dark,
+        );
+        let tree_wallpaper = self.wallpapers.element(
+            WallpaperRegion::ChannelTree,
+            request.as_ref(),
+            || configured_wallpapers(&self.appearance, theme),
+            background,
+            false,
+            window,
+            cx,
+        );
+        let tree_shown = tree_wallpaper.is_some();
+        div()
+            .key_context("ChannelTree")
+            .track_focus(&self.tree_focus)
+            .on_key_down(cx.listener(Self::tree_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| window.focus(&this.tree_focus, cx)),
+            )
+            .when(!tree_shown, |d| d.bg(theme.panes.channel_tree))
+            .children(tree_wallpaper)
+            .child(DraftInput::forward_from(
+                &self.draft_input,
+                &self.tree_focus,
+            ))
+    }
+
+    /// The selected conversation's draft input, with file drops and the
+    /// upload in progress.
+    fn render_input_pane(
+        &mut self,
+        selection: Selection,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> InputPane {
+        let fonts = self.appearance.fonts(theme.dark);
+        let draft_row_height = self.draft_row_height(theme.dark);
+        let input_size = pane_text_size(fonts.input_font_size, None);
+        // The input draws its own text size, so the pane's size goes to it.
+        let draft = self.draft_for(selection, cx);
+        draft.update(cx, |input, _| {
+            input.set_font_size(input_size.map(f32::from));
+        });
+        InputPane::Editor {
+            input: draft,
+            height: px(draft_row_height),
+            background: theme.surface,
+            font: (!fonts.input_font.is_empty()).then(|| fonts.input_font.clone().into()),
+            size: input_size,
+            drop_files: Some((
+                theme.selected,
+                Box::new(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                    this.drop_paths(paths.paths(), paths.keep_alive(), window, cx)
+                })),
+            )),
+            upload: self.upload_status().map(|status| Upload {
+                status,
+                color: theme.text_secondary,
+                cancel_label: self.i18n.text(Key::UploadCancel),
+                cancel: Box::new(cx.listener(|this, _, window, cx| this.cancel_upload(window, cx))),
+            }),
+        }
+    }
+
+    /// The left column's frame, which measures itself and follows a drag of
+    /// the handle between the logs.
+    fn render_left_column(&self, cx: &mut Context<Self>) -> Div {
+        let column_bounds = self.left_column_bounds.clone();
+        div()
+            .child(
+                canvas(
+                    move |bounds, _, _| column_bounds.set(Some(bounds)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.log_split_dragging {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        this.drag_log_split(event.position.y, cx);
+                    } else {
+                        this.log_split_dragging = false;
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.log_split_dragging = false),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.log_split_dragging = false),
+            )
+    }
+
+    /// The right column's frame, which measures itself for the splitter.
+    fn render_right_column(&self) -> Div {
+        let right_column_bounds = self.right_column_bounds.clone();
+        div().child(
+            canvas(
+                move |bounds, _, _| right_column_bounds.set(Some(bounds)),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+    }
+
+    /// The open context menu of a server in the tree.
+    fn render_server_menu(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let theme = theme::current(cx);
+        let border = theme.border;
+        self.server_menu.as_ref().map(|menu| {
+            let network = menu.network;
+            let session = self.sessions.get(&network);
+            let connected = session.is_some_and(|session| session.irc.is_some());
+            let can_disconnect = self.can_disconnect(network);
+            let registered = self.registered_connection(network, cx).is_ok();
+            // A server not connected in this run offers Connect, not Reconnect.
+            let connect_key = if session.is_some_and(ServerSession::used) {
+                Key::Reconnect
+            } else {
+                Key::Connect
+            };
+            div()
+                .id("server-context-menu")
+                .occlude()
+                .w(px(176.))
+                .p_1()
+                .bg(theme.surface)
+                .border_1()
+                .border_color(border)
+                .shadow_md()
+                .child(
+                    div()
+                        .id("server-menu-reconnect")
+                        .px_2()
+                        .py_1()
+                        .child(self.i18n.text(connect_key))
+                        .when(!connected, |d| {
+                            d.cursor_pointer()
+                                .hover(|d| d.bg(theme.hover_strong))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.reconnect(network, window, cx);
+                                }))
+                        })
+                        .when(connected, |d| d.text_color(theme.text_muted)),
+                )
+                .child(
+                    div()
+                        .id("server-menu-disconnect")
+                        .px_2()
+                        .py_1()
+                        .child(self.i18n.text(Key::Disconnect))
+                        .when(can_disconnect, |d| {
+                            d.cursor_pointer()
+                                .hover(|d| d.bg(theme.hover_strong))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.disconnect(network, cx);
+                                }))
+                        })
+                        .when(!can_disconnect, |d| d.text_color(theme.text_muted)),
+                )
+                .child(div().my_1().border_t_1().border_color(theme.separator))
+                .children(
+                    [
+                        (MemberPromptKind::Join, Key::ServerMenuJoin),
+                        (MemberPromptKind::Nick, Key::ServerMenuNick),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (kind, key))| {
+                        div()
+                            .id(("server-menu-prompt", index))
+                            .px_2()
+                            .py_1()
+                            .child(self.i18n.text(key))
+                            .when(registered, |d| {
+                                d.cursor_pointer()
+                                    .hover(|d| d.bg(theme.hover_strong))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_server_prompt(kind, window, cx)
+                                    }))
+                            })
+                            .when(!registered, |d| d.text_color(theme.text_muted))
+                    }),
+                )
+                .child(div().my_1().border_t_1().border_color(theme.separator))
+                .child(
+                    div()
+                        .id("server-menu-settings")
+                        .px_2()
+                        .py_1()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme.hover_strong))
+                        .child(self.i18n.text(Key::ServerMenuSettings))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.open_server_settings(window, cx)
+                            }),
+                        ),
+                )
+                .child(div().my_1().border_t_1().border_color(theme.separator))
+                .children(
+                    [(true, Key::TreeMoveUp), (false, Key::TreeMoveDown)].map(|(up, key)| {
+                        let position = self
+                            .state
+                            .read(cx)
+                            .networks()
+                            .iter()
+                            .position(|server| server.id == network);
+                        let last = self.state.read(cx).networks().len().saturating_sub(1);
+                        let enabled =
+                            position.is_some_and(|at| if up { at > 0 } else { at < last });
+                        div()
+                            .id(key.as_str())
+                            .px_2()
+                            .py_1()
+                            .child(self.i18n.text(key))
+                            .when(enabled, |d| {
+                                d.cursor_pointer()
+                                    .hover(|d| d.bg(theme.hover_strong))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.move_server(up, window, cx)
+                                    }))
+                            })
+                            .when(!enabled, |d| d.text_color(theme.text_muted))
+                    }),
+                )
+        })
+    }
+
+    /// The open context menu of a conversation in the tree, or its groups.
+    fn render_channel_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = theme::current(cx);
+        let border = theme.border;
+        self.channel_menu.as_ref().map(|menu| {
+            let registered = self.registered_connection(menu.network, cx).is_ok();
+            let mut popup = div()
+                .id("channel-context-menu")
+                .occlude()
+                .w(px(176.))
+                .p_1()
+                .bg(theme.surface)
+                .border_1()
+                .border_color(border)
+                .shadow_md();
+            let moves = [
+                (MoveTo::Up, Key::TreeMoveUp),
+                (MoveTo::Down, Key::TreeMoveDown),
+                (MoveTo::First, Key::TreeMoveFirst),
+                (MoveTo::Last, Key::TreeMoveLast),
+            ]
+            .map(|(to, key)| {
+                div()
+                    .id(key.as_str())
+                    .px_2()
+                    .py_1()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(theme.hover_strong))
+                    .child(self.i18n.text(key))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.move_menu_conversation(to, cx)),
+                    )
+            });
+            if menu.groups_open && !menu.private {
+                return self.render_group_choices(popup, cx);
+            }
+            if menu.private {
+                return popup
+                    .child(
+                        div()
+                            .id("channel-menu-close")
+                            .px_2()
+                            .py_1()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(theme.hover_strong))
+                            .child(self.i18n.text(Key::ConversationClose))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.close_private_conversation(cx)),
+                            ),
+                    )
+                    .child(div().my_1().border_t_1().border_color(theme.separator))
+                    .children(moves)
+                    .into_any_element();
+            }
+            for (join, key) in [(true, Key::ChannelJoin), (false, Key::ChannelPart)] {
+                let enabled = registered && menu.joined != join;
+                popup = popup.child(
+                    div()
+                        .id(if join {
+                            "channel-menu-join"
+                        } else {
+                            "channel-menu-part"
+                        })
+                        .px_2()
+                        .py_1()
+                        .child(self.i18n.text(key))
+                        .when(enabled, |d| {
+                            d.cursor_pointer()
+                                .hover(|d| d.bg(theme.hover_strong))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.channel_menu_command(join, cx)
+                                }))
+                        })
+                        .when(!enabled, |d| d.text_color(theme.text_muted)),
+                );
+            }
+            popup
+                .child(div().my_1().border_t_1().border_color(theme.separator))
+                .child(
+                    div()
+                        .id("channel-menu-group")
+                        .px_2()
+                        .py_1()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme.hover_strong))
+                        .child(format!("{} ›", self.i18n.text(Key::GroupMove)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(menu) = this.channel_menu.as_mut() {
+                                menu.groups_open = true;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .when(menu.grouped, |d| {
+                    d.child(
+                        div()
+                            .id("channel-menu-ungroup")
+                            .px_2()
+                            .py_1()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(theme.hover_strong))
+                            .child(self.i18n.text(Key::GroupReturn))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.return_menu_channel_to_server(cx)
+                                }),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .id("channel-menu-settings")
+                        .px_2()
+                        .py_1()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme.hover_strong))
+                        .child(self.i18n.text(Key::ChannelSettingsMenu))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_channel_settings(window, cx)
+                        })),
+                )
+                .child(
+                    div()
+                        .id("channel-menu-remove")
+                        .px_2()
+                        .py_1()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme.hover_strong))
+                        .child(self.i18n.text(Key::ChannelRemove))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_remove_channel_prompt(window, cx)
+                        })),
+                )
+                .child(div().my_1().border_t_1().border_color(theme.separator))
+                .children(moves)
+                .into_any_element()
+        })
+    }
+
+    /// The open context menu of the channel log or the combined log.
+    fn render_log_menu(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let theme = theme::current(cx);
+        let border = theme.border;
+        self.log_menu.as_ref().map(|menu| {
+            let registered = self.registered_connection(menu.network, cx).is_ok();
+            let mut groups = Vec::new();
+            if menu.translate.is_some() && self.translation.ready() {
+                groups.push(vec![(
+                    LogMenuChoice::Translate,
+                    self.i18n.text(Key::LogMenuTranslate),
+                    true,
+                )]);
+            }
+            if menu.url.is_some() {
+                groups.push(vec![(
+                    LogMenuChoice::CopyUrl,
+                    self.i18n.text(Key::LogMenuCopyUrl),
+                    true,
+                )]);
+            }
+            groups.push(vec![
+                (
+                    LogMenuChoice::Copy,
+                    self.i18n.text(Key::LogMenuCopy),
+                    self.has_log_selection(menu.source, cx),
+                ),
+                (
+                    LogMenuChoice::Paste,
+                    self.i18n.text(Key::LogMenuPaste),
+                    menu.can_paste,
+                ),
+            ]);
+            if !menu.private && matches!(menu.source, Selection::Channel(_)) {
+                groups.push(vec![
+                    (
+                        LogMenuChoice::Mode,
+                        self.i18n.text(Key::LogMenuMode),
+                        registered,
+                    ),
+                    (
+                        LogMenuChoice::Topic,
+                        self.i18n.text(Key::LogMenuTopic),
+                        registered,
+                    ),
+                ]);
+            }
+            groups.push(vec![(
+                LogMenuChoice::Nick,
+                self.i18n.text(Key::LogMenuNick),
+                registered,
+            )]);
+            if let Some(sender) = &menu.sender {
+                groups.push(vec![(
+                    LogMenuChoice::Private,
+                    self.i18n.format_nickname(Key::LogMenuPrivate, sender),
+                    true,
+                )]);
+            }
+            let mut popup = div()
+                .id("log-context-menu")
+                .occlude()
+                .w(px(230.))
+                .p_1()
+                .bg(theme.surface)
+                .border_1()
+                .border_color(border)
+                .shadow_md();
+            for (group, entries) in groups.into_iter().enumerate() {
+                if group > 0 {
+                    popup = popup.child(div().my_1().border_t_1().border_color(theme.separator));
+                }
+                for (index, (choice, label, enabled)) in entries.into_iter().enumerate() {
+                    popup = popup.child(
+                        div()
+                            .id(("log-menu-item", group * 8 + index))
+                            .px_2()
+                            .py_1()
+                            .child(label)
+                            .when(enabled, |d| {
+                                d.cursor_pointer()
+                                    .hover(|d| d.bg(theme.hover_strong))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.log_menu_choice(choice, window, cx)
+                                    }))
+                            })
+                            .when(!enabled, |d| d.text_color(theme.text_muted)),
+                    );
+                }
+            }
+            popup
+        })
+    }
+
+    /// The prompt opened from a menu (nickname, topic, invite and the like),
+    /// focused when first shown. `origin` is where the window's content starts.
+    fn render_member_prompt(
+        &mut self,
+        origin: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let theme = theme::current(cx);
+        let border = theme.border;
+        if let Some(prompt) = self.member_prompt.as_mut()
+            && prompt.focus_pending
+        {
+            prompt.focus_pending = false;
+            window.focus(&prompt.input.focus_handle(cx), cx);
+        }
+        let viewport = window.viewport_size();
+        self.member_prompt.as_ref().map(|prompt| {
+            let title = member_prompt_title(&self.i18n, prompt.kind, &prompt.nickname);
+            let position = prompt.position.unwrap_or_else(|| {
+                point(
+                    ((viewport.width - px(300.)) / 2.).max(px(0.)),
+                    ((viewport.height - px(140.)) / 2.).max(px(0.)),
+                )
+            });
+            let submit = self.i18n.text(match prompt.kind {
+                MemberPromptKind::Join => Key::ChannelJoin,
+                MemberPromptKind::Nick | MemberPromptKind::Mode | MemberPromptKind::Topic => {
+                    Key::NicknameChangeSubmit
+                }
+                MemberPromptKind::PrivateMessage | MemberPromptKind::Invite => Key::MemberSubmit,
+            });
+            div()
+                .id("member-prompt")
+                .debug_selector(|| "member-prompt".into())
+                // Clicks on the dialog must not reach the message input behind it.
+                .occlude()
+                .absolute()
+                .left(position.x - origin.x)
+                .top(position.y - origin.y)
+                .w(px(300.))
+                .p_2()
+                .bg(theme.surface)
+                .border_1()
+                .border_color(border)
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().font_weight(FontWeight::BOLD).child(title))
+                .child(prompt.input.clone())
+                .when_some(self.prompt_feedback.clone(), |d, feedback| {
+                    d.child(div().text_color(theme.warning).child(feedback))
+                })
+                .child(
+                    button_order::row(div().flex().gap_2())
+                        .child(
+                            div()
+                                .id("member-prompt-submit")
+                                .debug_selector(|| "member-prompt-submit".into())
+                                .px_2()
+                                .py_1()
+                                .bg(theme.selected)
+                                .cursor_pointer()
+                                .child(submit)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_member_prompt(window, cx)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("member-prompt-cancel")
+                                .debug_selector(|| "member-prompt-cancel".into())
+                                .px_2()
+                                .py_1()
+                                .border_1()
+                                .border_color(border)
+                                .cursor_pointer()
+                                .child(self.i18n.text(Key::Cancel))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cancel_member_prompt(window, cx)
+                                })),
+                        ),
+                )
+        })
+    }
 }
 
 impl ChatWindow {
@@ -6687,6 +6781,28 @@ impl ChatPanes {
                 .into(),
         }
     }
+}
+
+/// Every picture the settings may show in any area: the channels' and the
+/// standard in the log, and the standard of the others. Switching between
+/// channels does not load again, and one area letting go of a shared picture
+/// does not release what another still names.
+fn configured_wallpapers(
+    appearance: &Appearance,
+    theme: Theme,
+) -> Vec<channel_look::WallpaperRequest> {
+    let standard = &appearance.wallpapers(theme.dark);
+    let looks = std::iter::once(None)
+        .chain(appearance.channel_looks.iter().map(Some))
+        .filter_map(|look| channel_look::resolve(look, &standard.channel_log, theme).wallpaper);
+    let others = [
+        (&standard.combined_log, theme.panes.combined_log),
+        (&standard.member_list, theme.panes.member_list),
+        (&standard.channel_tree, theme.panes.channel_tree),
+    ]
+    .into_iter()
+    .filter_map(|(region, pane)| channel_look::region_wallpaper(region, pane, theme.dark).0);
+    looks.chain(others).collect()
 }
 
 /// Places a context menu at the pointer, moving it back inside the window when
