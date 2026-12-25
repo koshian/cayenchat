@@ -1050,8 +1050,9 @@ runs only there. CayenChat and Cayenslate use `Translator::daemon_defaults`
 server), with the same worker, queue, cancellation and result clean-up as a
 model in the process, so every use of the `ui` crate's one shared translator
 follows the backend the settings choose (#1390; the settings also show the
-device the loaded model actually runs on, D122, #1468). Each program finds the
-executable beside its own (`ui`: `translate_daemon.rs`), and none but
+device the loaded model actually runs on, D122, #1468). CayenChat and
+Cayenslate find the daemon in one place, `daemon::installed`: the executable
+beside their own, the destination and the model directory; none but
 `cayenslated` links llama.cpp. When they quit, CayenChat and `cayenslate-gui`
 send `leave`
 (`Client::leave`) so the daemon exits once it has nothing left to do, without

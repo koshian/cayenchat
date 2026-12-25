@@ -3,56 +3,17 @@
 //! the user's translation daemon (D125) with the model files of this user, or
 //! the external server of the settings (D116, D117).
 
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
-
 use cayenchat_storage::{TranslationBackend, TranslationDevice};
-use cayenchat_translate::daemon::{Client, DeviceChoice};
+use cayenchat_translate::daemon::DeviceChoice;
 use cayenchat_translate::openai;
 use cayenchat_translate::{Device, Error, Translator};
 
 use crate::settings::Settings;
 
-/// The daemon's client and the directory of the models it reads.
-pub type Daemon = (Arc<Client>, PathBuf);
-
-/// The daemon's executable: beside this one, links resolved.
-pub fn daemon_program() -> Option<&'static PathBuf> {
-    static PROGRAM: OnceLock<Option<PathBuf>> = OnceLock::new();
-    PROGRAM
-        .get_or_init(|| {
-            let executable = std::env::current_exe().ok()?;
-            // Not on Windows, where it would make a `\\?\` path.
-            #[cfg(unix)]
-            let executable = executable.canonicalize().unwrap_or(executable);
-            let program = executable
-                .parent()?
-                .join(format!("cayenslated{}", std::env::consts::EXE_SUFFIX));
-            program.is_file().then_some(program)
-        })
-        .as_ref()
-}
-
-/// This user's daemon, the one CayenChat uses too: its destination and the
-/// model directory are the same, so a model is downloaded and loaded once.
-/// `None` without its executable or the directories it needs.
-pub fn daemon() -> Option<Daemon> {
-    static DAEMON: OnceLock<Option<Daemon>> = OnceLock::new();
-    DAEMON
-        .get_or_init(|| {
-            let program = daemon_program()?;
-            let endpoint = cayenchat_storage::translation_daemon_path()
-                .inspect_err(|error| log::warn!("translation daemon: {error}"))
-                .ok()?;
-            let models = cayenchat_storage::translation_model_directory().ok()?;
-            let client = Client::new(endpoint, program, &models);
-            Some((Arc::new(client), models))
-        })
-        .clone()
-}
+pub use cayenchat_translate::daemon::installed::{Daemon, available, daemon};
 
 /// Tells the daemon that this program is quitting, so that one with nothing
-/// else to do exits now ([`Client::leave`]: it starts none and returns
+/// else to do exits now (`Client::leave`: it starts none and returns
 /// quickly).
 pub fn leave() {
     if let Some((client, _)) = daemon() {
