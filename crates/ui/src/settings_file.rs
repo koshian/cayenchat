@@ -2097,6 +2097,168 @@ mod tests {
         assert_eq!(super::load().unwrap(), None);
     }
 
+    /// What the file holds and what the chat window has applied (#1988).
+    fn file_and_chat(
+        form: &gpui::Entity<SettingsWindow>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> [Settings; 2] {
+        let owner = form.read_with(cx, |form, _| form.owner);
+        let chat = owner.update(cx, |chat, _, _| chat.saved.clone()).unwrap();
+        [super::load().unwrap().unwrap(), chat]
+    }
+
+    fn type_nickname(
+        form: &gpui::Entity<SettingsWindow>,
+        cx: &mut gpui::VisualTestContext,
+        text: &str,
+    ) {
+        form.update(cx, |form, cx| {
+            form.settings
+                .nickname
+                .update(cx, |field, cx| field.set_text(text, cx));
+        });
+    }
+
+    fn nickname(settings: &Settings) -> &str {
+        &settings.selected_profile().unwrap().nickname
+    }
+
+    #[gpui::test]
+    fn text_being_typed_stays_out_of_the_timer_and_of_another_settings_save(
+        cx: &mut TestAppContext,
+    ) {
+        let settings = settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+
+        type_nickname(&form, cx, "second");
+        form.update(cx, |form, cx| {
+            form.settings.values.confirm_quit = !settings.confirm_quit;
+            form.autosave_pause_elapsed(cx);
+        });
+        for held in file_and_chat(&form, cx) {
+            assert_eq!(held.confirm_quit, !settings.confirm_quit);
+            assert_eq!(nickname(&held), nickname(&settings));
+        }
+
+        form.update(cx, |form, cx| form.autosave_now(None, cx));
+        for held in file_and_chat(&form, cx) {
+            assert_eq!(nickname(&held), "second");
+        }
+    }
+
+    #[gpui::test]
+    fn a_failed_save_is_not_applied_and_the_retry_writes_what_was_committed(
+        cx: &mut TestAppContext,
+    ) {
+        let settings = settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+
+        // Another program's change is taken over even when the write fails.
+        let mut theirs = settings.clone();
+        theirs.show_toolbar = !settings.show_toolbar;
+        super::save(&theirs).unwrap();
+        super::fail_saves(true);
+        type_nickname(&form, cx, "second");
+        form.update(cx, |form, cx| {
+            form.settings.values.confirm_quit = !settings.confirm_quit;
+            form.autosave_now(None, cx);
+            assert!(form.autosave_error.is_some());
+        });
+        for held in file_and_chat(&form, cx) {
+            assert_eq!(held.show_toolbar, theirs.show_toolbar);
+            assert_eq!(held.confirm_quit, settings.confirm_quit);
+            assert_eq!(nickname(&held), nickname(&settings));
+        }
+
+        // The timer's retry writes the committed text, not what is typed by
+        // then.
+        super::fail_saves(false);
+        type_nickname(&form, cx, "third");
+        form.update(cx, |form, cx| {
+            form.autosave_pause_elapsed(cx);
+            assert!(form.autosave_error.is_none());
+            assert_eq!(form.settings.nickname.read(cx).text(), "third");
+        });
+        for held in file_and_chat(&form, cx) {
+            assert_eq!(held.show_toolbar, theirs.show_toolbar);
+            assert_eq!(held.confirm_quit, !settings.confirm_quit);
+            assert_eq!(nickname(&held), "second");
+        }
+
+        // Leaving a field takes the text over again first.
+        form.update(cx, |form, cx| form.autosave_now(None, cx));
+        for held in file_and_chat(&form, cx) {
+            assert_eq!(nickname(&held), "third");
+        }
+    }
+
+    #[gpui::test]
+    fn an_invalid_color_holds_the_other_edits_back_until_it_is_fixed(cx: &mut TestAppContext) {
+        let settings = settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let type_color = |cx: &mut gpui::VisualTestContext, text: &str| {
+            form.update(cx, |form, cx| {
+                form.settings
+                    .notice_color
+                    .update(cx, |field, cx| field.set_text(text, cx));
+            });
+        };
+
+        type_color(cx, "#12");
+        form.update(cx, |form, cx| {
+            form.settings.values.confirm_quit = !settings.confirm_quit;
+            form.autosave_pause_elapsed(cx);
+            assert!(form.autosave_error.is_some());
+        });
+        for held in file_and_chat(&form, cx) {
+            assert_eq!(held, settings);
+        }
+
+        type_color(cx, "#123456");
+        form.update(cx, |form, cx| form.autosave_pause_elapsed(cx));
+        for held in file_and_chat(&form, cx) {
+            assert_eq!(held.confirm_quit, !settings.confirm_quit);
+            assert_eq!(held.appearance.notice_color, "#123456");
+        }
+    }
+
+    #[gpui::test]
+    fn what_is_cancelled_reaches_neither_the_file_nor_the_chat_window(cx: &mut TestAppContext) {
+        let settings = settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+
+        // A new server, with another setting saved while it is typed.
+        form.update(cx, |form, cx| {
+            form.add_server("new.example", cx);
+            form.settings.values.confirm_quit = !settings.confirm_quit;
+            form.autosave_pause_elapsed(cx);
+            form.cancel_new_server(cx);
+            form.autosave_now(None, cx);
+        });
+        for held in file_and_chat(&form, cx) {
+            assert_eq!(held.confirm_quit, !settings.confirm_quit);
+            assert_eq!(held.servers, settings.servers);
+        }
+
+        // Closing drops server text that never became valid.
+        type_nickname(&form, cx, "second");
+        form.update(cx, |form, cx| {
+            form.settings
+                .port
+                .update(cx, |field, cx| field.set_text("bad", cx));
+        });
+        form.update_in(cx, |form, window, cx| {
+            assert!(form.save_or_discard(false, window, cx));
+        });
+        for held in file_and_chat(&form, cx) {
+            assert_eq!(held.servers, settings.servers);
+        }
+    }
+
     #[gpui::test]
     fn leaving_with_edits_a_save_failed_for_asks(cx: &mut TestAppContext) {
         let settings = connectable("#a");
