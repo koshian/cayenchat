@@ -341,7 +341,7 @@ impl Cayenslate {
                 self.refresh_models(cx);
             }
             if !self.model_usable(Some(model)) {
-                let reason = if backend::daemon_program().is_some() {
+                let reason = if backend::available() {
                     Reason::NoModel
                 } else {
                     Reason::Unavailable
@@ -349,7 +349,7 @@ impl Cayenslate {
                 let _ = answer.send(Err(reason));
                 return;
             }
-        } else if backend::daemon_program().is_none() {
+        } else if !backend::available() {
             let _ = answer.send(Err(Reason::Unavailable));
             return;
         }
@@ -655,8 +655,7 @@ impl PanelHost for Cayenslate {
         match self.server() {
             Some(server) => server.is_set_up(),
             None => {
-                backend::daemon_program().is_some()
-                    && model.is_none_or(|model| self.installed.contains(&model))
+                backend::available() && model.is_none_or(|model| self.installed.contains(&model))
             }
         }
     }
@@ -674,7 +673,7 @@ impl PanelHost for Cayenslate {
     }
 
     fn engine_available() -> bool {
-        backend::daemon_program().is_some()
+        backend::available()
     }
 
     fn text(&self, key: TextKey) -> String {

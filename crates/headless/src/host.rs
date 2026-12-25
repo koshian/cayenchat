@@ -29,7 +29,7 @@ use cayenchat_storage::{CredentialStore, Settings};
 use tokio::sync::mpsc;
 
 mod client;
-pub use client::Client;
+pub use client::{Client, InputError, SendError};
 mod connect;
 pub use connect::{ChannelKeyRequest, Failure, NicknameRequest, PasswordRequest};
 #[cfg(feature = "daemon")]
