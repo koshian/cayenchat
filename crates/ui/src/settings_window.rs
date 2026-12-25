@@ -1464,9 +1464,12 @@ pub(crate) enum FontTarget {
 }
 
 /// The auto-join dialog of the selected server: one row per entry, in JOIN
-/// order. Edits are written back to the form's `channels` field.
+/// order. The rows are a draft: only Save writes them to the form's
+/// `channels` field; closing any other way drops them.
 pub(crate) struct AutoJoinDialog {
     pub(crate) rows: Vec<AutoJoinRow>,
+    /// Why the last Save could not write the file.
+    pub(crate) error: Option<String>,
     /// Holds the keyboard focus while no row is being edited, so typing and
     /// Tab never reach the form behind the dialog.
     pub(crate) focus: FocusHandle,
@@ -1477,8 +1480,21 @@ pub(crate) struct AutoJoinDialog {
 pub(crate) struct AutoJoinRow {
     pub(crate) name: Entity<TextInput>,
     pub(crate) enabled: bool,
-    /// Writes the name back while it is edited.
-    _subscription: Subscription,
+}
+
+impl AutoJoinDialog {
+    /// The draft as the `channels` field writes it.
+    fn channels(&self, cx: &App) -> String {
+        let entries: Vec<AutoJoinEntry> = self
+            .rows
+            .iter()
+            .map(|row| AutoJoinEntry {
+                name: row.name.read(cx).text().to_owned(),
+                enabled: row.enabled,
+            })
+            .collect();
+        cayenchat_storage::format_auto_join(&entries)
+    }
 }
 
 /// The color picker open under one color row of the appearance settings.
@@ -2090,7 +2106,13 @@ impl SettingsWindow {
         let moved = mine.host_differs(&now.host);
         self.settings
             .follow_server_text(base, mine, &now, moved, cx);
-        if now.channels != mine.channels && self.auto_join.is_some() {
+        // A dialog with no edit follows the file; an edited draft is kept
+        // and replaces the whole list on Save.
+        let unedited = |dialog: &AutoJoinDialog| {
+            let base = cayenchat_storage::parse_auto_join(&mine.channels);
+            dialog.channels(cx) == cayenchat_storage::format_auto_join(&base)
+        };
+        if now.channels != mine.channels && self.auto_join.as_ref().is_some_and(unedited) {
             let rows = cayenchat_storage::parse_auto_join(&now.channels)
                 .iter()
                 .map(|entry| self.auto_join_row(&entry.name, entry.enabled, cx))
@@ -4028,11 +4050,9 @@ impl SettingsWindow {
 
     fn auto_join_row(&self, name: &str, enabled: bool, cx: &mut Context<Self>) -> AutoJoinRow {
         let input = cx.new(|cx| crate::input::settings_field("#channel", name, false, cx));
-        let _subscription = cx.observe(&input, |this, _, cx| this.sync_auto_join(cx));
         AutoJoinRow {
             name: input,
             enabled,
-            _subscription,
         }
     }
 
@@ -4173,6 +4193,9 @@ impl SettingsWindow {
                     .overflow_y_scroll()
                     .child(list),
             )
+            .when_some(dialog.error.clone(), |d, error| {
+                d.child(div().text_color(theme.warning).child(error))
+            })
             .child(
                 div()
                     .flex()
@@ -4185,10 +4208,22 @@ impl SettingsWindow {
                             })),
                     )
                     .child(
-                        settings_theme::button("auto-join-done", true, cx)
-                            .child(self.i18n.text(Key::AutoJoinDone))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.close_auto_join(window, cx)),
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                settings_theme::button("auto-join-cancel", false, cx)
+                                    .child(self.i18n.text(Key::Cancel))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_auto_join(window, cx)
+                                    })),
+                            )
+                            .child(
+                                settings_theme::button("auto-join-save", true, cx)
+                                    .child(self.i18n.text(Key::Save))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_auto_join(window, cx)
+                                    })),
                             ),
                     ),
             );
@@ -4218,18 +4253,17 @@ impl SettingsWindow {
         window.focus(&focus, cx);
         self.auto_join = Some(AutoJoinDialog {
             rows,
+            error: None,
             focus,
             scroll: ScrollHandle::new(),
         });
         cx.notify();
     }
 
-    /// Done: the channels are saved now, with no Save button of the
-    /// Connection tab needed.
+    /// Closes the dialog, dropping its draft (Cancel and Escape).
     pub(crate) fn close_auto_join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.auto_join = None;
         window.focus(&self.nav_focus, cx);
-        self.autosave_now(None, cx);
         cx.notify();
     }
 
@@ -4461,29 +4495,41 @@ impl SettingsWindow {
         Self::another_frame(window, cx);
     }
 
-    /// Stores the dialog's rows in the `channels` field and in the shown
-    /// server, so the autosave of a registered server writes them without
-    /// the field having to lose focus; a draft keeps them until Save.
-    fn sync_auto_join(&mut self, cx: &mut Context<Self>) {
-        let Some(dialog) = &self.auto_join else {
-            return;
-        };
-        let entries: Vec<AutoJoinEntry> = dialog
-            .rows
-            .iter()
-            .map(|row| AutoJoinEntry {
-                name: row.name.read(cx).text().to_owned(),
-                enabled: row.enabled,
-            })
-            .collect();
-        let text = cayenchat_storage::format_auto_join(&entries);
+    /// Puts `channels` in the `channels` field and in the shown server.
+    fn set_shown_channels(&mut self, channels: &str, cx: &mut Context<Self>) {
         if let Some(profile) = self.settings.values.selected_profile_mut() {
-            profile.channels = text.trim().to_owned();
+            profile.channels = channels.trim().to_owned();
         }
         self.settings
             .channels
-            .update(cx, |field, cx| field.set_text(&text, cx));
-        cx.notify();
+            .update(cx, |field, cx| field.set_text(channels, cx));
+    }
+
+    /// Save: the draft replaces the shown server's whole list and is written
+    /// at once (a new server keeps it until its own Save). A failed write
+    /// keeps the dialog and puts the saved list back, so no later autosave
+    /// writes the draft.
+    pub(crate) fn save_auto_join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The write would be put off (`autosave_committed`); press again.
+        if self.store_busy() {
+            return;
+        }
+        let Some(channels) = self.auto_join.as_ref().map(|dialog| dialog.channels(cx)) else {
+            return;
+        };
+        let id = self.settings.values.selected_server.clone();
+        self.set_shown_channels(&channels, cx);
+        if self.shown_server_registered() && !self.autosave_committed(cx) {
+            if let Some(saved) = self.saved.profile(&id).map(|p| p.channels.clone()) {
+                self.set_shown_channels(&saved, cx);
+            }
+            if let Some(dialog) = &mut self.auto_join {
+                dialog.error = self.autosave_error.clone();
+            }
+            cx.notify();
+            return;
+        }
+        self.close_auto_join(window, cx);
     }
 
     pub(crate) fn edit_auto_join(
@@ -4494,7 +4540,7 @@ impl SettingsWindow {
         if let Some(dialog) = &mut self.auto_join {
             change(&mut dialog.rows);
         }
-        self.sync_auto_join(cx);
+        cx.notify();
     }
 
     fn open_auto_join_channel_settings(&mut self, index: usize, cx: &mut Context<Self>) {

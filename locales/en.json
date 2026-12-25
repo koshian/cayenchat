@@ -176,7 +176,6 @@
   "auto_join_title": "Auto-join channels",
   "auto_join_hint": "Channels are joined in this order after connecting. Unchecked ones are kept but skipped.",
   "auto_join_add": "Add channel",
-  "auto_join_done": "Done",
   "auto_join_move_up": "↑",
   "auto_join_move_down": "↓",
   "auto_join_delete": "Delete",
