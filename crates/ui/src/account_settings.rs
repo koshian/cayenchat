@@ -55,8 +55,9 @@ pub(crate) struct Moved {
 /// Runs on the store thread: copies the secrets from `from` to `to`, records
 /// `kind` in the settings file, then deletes the originals (or, if the
 /// choice cannot be recorded, the copies). A failed deletion of an original
-/// is reported in [`Moved`], not undone. The file is read after the copy,
-/// right before it is written (see below). Returns what moved.
+/// is reported in [`Moved`], not undone. The stores' write lock is held from
+/// start to end, so no other program writes, deletes or switches meanwhile
+/// (#2017); what it asks for waits. Returns what moved.
 pub(crate) fn move_secrets(
     from: &cayenchat_storage::CredentialStore,
     to: &cayenchat_storage::CredentialStore,
@@ -76,7 +77,23 @@ pub(crate) fn move_secrets(
             left_behind: 0,
         });
     }
+    let locked = cayenchat_storage::CredentialStore::lock_for_switch(&[from.clone(), to.clone()])?;
+    let [from, to] = &locked[..] else {
+        unreachable!("one locked store for each given");
+    };
     let saved = settings_file::load().map_err(MoveError::Settings)?;
+    // Another program has switched already: its secrets are in `to`, and
+    // what is left in `from` must not be copied over them.
+    if saved
+        .as_ref()
+        .is_some_and(|saved| saved.credential_backend == kind)
+    {
+        return Ok(Moved {
+            source_unavailable: false,
+            count: 0,
+            left_behind: 0,
+        });
+    }
     // Known to be gone already: stop before anything is copied.
     if saved.is_none()
         && let Some(error) = &missing
@@ -96,45 +113,27 @@ pub(crate) fn move_secrets(
                 .unwrap_or(error),
         )
     })?;
+    before.check_deleted(from, to)?;
     let copied = credentials::copy_secrets(from, to, &keys)?;
-    // From the last check to the deletion of the originals no other program
-    // writes or deletes a secret: what it asks for meanwhile waits (#2017).
-    let locked = cayenchat_storage::CredentialStore::lock_for_switch(from, to);
-    let (from, to) = match &locked {
-        Ok((from, to)) => (from, to),
-        Err(error) => {
-            abandon(&copied, to, &before, false);
-            return Err(error.clone().into());
-        }
-    };
+    // The originals are recorded before the choice is, so that a crash or a
+    // failure between the choice and the end of the deletion cannot leave
+    // them unknown (#1208). While the old store is still the one the file
+    // names, its record is not shown as a leftover. If the record cannot be
+    // written the switch does not happen.
     let mut committed = before.clone();
     committed.add(from.kind(), copied.keys());
-    let ready = (|| {
-        // The copy can wait for the user, and another program may save
-        // meanwhile: check what `from` holds now, also under servers and
-        // channels added to the file since.
-        if let Some(latest) = settings_file::load().map_err(MoveError::Settings)? {
-            keys.extend(all_secret_keys(&latest));
-            keys.sort();
-            keys.dedup();
-        }
-        copied.verify(from, &keys)?;
-        if !copied.source_unavailable {
-            before.check_deleted(from, to)?;
-        }
-        // The originals are recorded before the choice is, so that a crash
-        // or a failure between the choice and the end of the deletion cannot
-        // leave them unknown (#1208). While the old store is still the one
-        // the file names, its record is not shown as a leftover. If the
-        // record cannot be written the switch does not happen.
+    // A settings file that can no longer be read cannot be changed either:
+    // stop while the copies can still be removed.
+    let ready = settings_file::load().and_then(|_| {
         if committed != before {
-            settings_file::save_leftovers(&committed).map_err(MoveError::Settings)?;
+            settings_file::save_leftovers(&committed)
+        } else {
+            Ok(())
         }
-        Ok::<_, MoveError>(())
-    })();
+    });
     if let Err(error) = ready {
         abandon(&copied, to, &before, false);
-        return Err(error);
+        return Err(MoveError::Settings(error));
     }
     // The copy can take long (a permission dialog per secret), so the file
     // is read only now, and changed in one step that sets nothing but the
@@ -206,6 +205,20 @@ pub(crate) fn retry_originals(
     olds: &[cayenchat_storage::CredentialStore],
     live: &cayenchat_storage::CredentialStore,
 ) -> Result<(usize, usize), String> {
+    // No other program switches or writes between the comparisons and the
+    // deletions (#2017).
+    let mut stores = olds.to_vec();
+    stores.push(live.clone());
+    let locked = cayenchat_storage::CredentialStore::lock_for_switch(&stores)
+        .map_err(|error| error.to_string())?;
+    let (live, olds) = locked.split_last().expect("`live` was pushed");
+    // Another program may have switched since this one opened its store: the
+    // store in use is the one the file names.
+    let chosen = settings_file::load()?.map(|file| file.credential_backend);
+    let live = olds
+        .iter()
+        .find(|old| Some(old.kind()) == chosen)
+        .unwrap_or(live);
     let mut record = settings_file::load_leftovers()?;
     let mut removed = 0;
     for old in olds {

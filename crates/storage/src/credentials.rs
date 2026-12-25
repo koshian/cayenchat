@@ -204,11 +204,9 @@ pub enum CredentialError {
     /// The saved settings no longer send this entry where the secret was
     /// typed for, so it was not stored (#1874).
     DestinationChanged,
-    /// A secret was saved, changed or deleted by someone else while it was
-    /// being moved or deleted here, so it was left as it is (#2017).
-    ChangedElsewhere,
     /// The store being switched to still holds an original of a secret that
-    /// the store in use no longer has, so switching would bring it back.
+    /// cannot be found in the store in use, so switching might bring back a
+    /// deleted one (#2017).
     StaleOriginals,
 }
 
@@ -220,11 +218,8 @@ impl fmt::Display for CredentialError {
             Self::Io(detail) => write!(f, "Could not access the credential file: {detail}"),
             Self::Format(detail) => write!(f, "Stored credentials are unreadable: {detail}"),
             Self::DestinationChanged => f.write_str("The server settings were changed elsewhere"),
-            Self::ChangedElsewhere => {
-                f.write_str("Stored credentials were changed elsewhere; try again")
-            }
             Self::StaleOriginals => {
-                f.write_str("The other store still holds credentials deleted from this one")
+                f.write_str("The other store holds credentials not found in this one")
             }
         }
     }
@@ -290,16 +285,15 @@ impl CredentialStore {
         }
     }
 
-    /// `from` and `to` with their write locks held until both returned stores
-    /// are dropped: no other program writes or deletes through a
-    /// [`CredentialStore`] between the steps of a switch. Use only the
-    /// returned stores meanwhile; a write through any other one waits.
-    pub fn lock_for_switch(from: &Self, to: &Self) -> Result<(Self, Self), CredentialError> {
-        let mut paths: Vec<PathBuf> = [from, to]
+    /// `stores` with their write locks held until all returned stores are
+    /// dropped: no other program writes, deletes or switches meanwhile. Use
+    /// only the returned stores; a write through any other one waits.
+    pub fn lock_for_switch(stores: &[Self]) -> Result<Vec<Self>, CredentialError> {
+        let mut paths: Vec<PathBuf> = stores
             .iter()
             .filter_map(|store| store.backend.write_lock_file())
             .collect();
-        // The two usually share one file, which a second lock would wait for
+        // Stores usually share one file, which a second lock would wait for
         // forever. Sorted, so that two switches cannot wait for each other.
         paths.sort();
         paths.dedup();
@@ -308,11 +302,13 @@ impl CredentialStore {
             .map(|path| ProgramsLock::take(Some(path)))
             .collect::<Result<Vec<_>, _>>()?
             .into();
-        let holding = |store: &Self| Self {
-            held: Some(locks.clone()),
-            ..store.clone()
-        };
-        Ok((holding(from), holding(to)))
+        Ok(stores
+            .iter()
+            .map(|store| Self {
+                held: Some(locks.clone()),
+                ..store.clone()
+            })
+            .collect())
     }
 
     /// How many writes and deletes through this store, or a clone of it,
@@ -372,19 +368,6 @@ impl CredentialStore {
         self.counted(self.backend.delete(key))
     }
 
-    /// Deletes the secret only while it still is `value`, so one that was
-    /// saved since `value` was read is kept
-    /// ([`CredentialError::ChangedElsewhere`]). An entry already gone is
-    /// success.
-    pub fn delete_unchanged(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
-        let _writes = self.lock_writes()?;
-        match self.get(key)? {
-            None => Ok(()),
-            Some(current) if current == *value => self.counted(self.backend.delete(key)),
-            Some(_) => self.counted(Err(CredentialError::ChangedElsewhere)),
-        }
-    }
-
     /// Stores `value` only if `wanted` holds, asked before and again after
     /// the write (which can wait for the user to unlock the store); an entry
     /// no longer wanted is deleted. No other write or delete through a
@@ -436,8 +419,6 @@ impl CredentialStore {
 #[derive(Debug, Default)]
 pub struct Copied {
     keys: Vec<SecretKey>,
-    /// The value copied for each of `keys`.
-    values: Vec<Secret>,
     /// The old backend could not be read, so nothing was copied from it.
     pub source_unavailable: bool,
 }
@@ -452,34 +433,8 @@ impl Copied {
         &self.keys
     }
 
-    /// Checks, before the switch is committed, that `from` still holds what
-    /// was copied and nothing else under `keys`: another program may have
-    /// saved, changed or deleted a secret during the copy
-    /// ([`CredentialError::ChangedElsewhere`]).
-    pub fn verify(
-        &self,
-        from: &CredentialStore,
-        keys: &[SecretKey],
-    ) -> Result<(), CredentialError> {
-        if self.source_unavailable {
-            return Ok(());
-        }
-        for key in keys {
-            let copied = self
-                .keys
-                .iter()
-                .position(|copied| copied == key)
-                .map(|index| &self.values[index]);
-            if from.get(key)?.as_ref() != copied {
-                return Err(CredentialError::ChangedElsewhere);
-            }
-        }
-        Ok(())
-    }
-
     /// Deletes the originals from `from` and returns the keys whose original
-    /// could not be deleted, or was changed since the copy. A leftover
-    /// original must not fail the switch (the
+    /// could not be deleted. A leftover original must not fail the switch (the
     /// new store is already committed), but the caller has to tell the user
     /// and keep a record of them (`leftovers`, #1208), since a plaintext
     /// original may remain. Error values are dropped, never shown.
@@ -487,16 +442,14 @@ impl Copied {
     pub fn remove_originals(&self, from: &CredentialStore) -> Vec<SecretKey> {
         self.keys
             .iter()
-            .zip(&self.values)
-            .filter(|(key, value)| from.delete_unchanged(key, value).is_err())
-            .map(|(key, _)| key.clone())
+            .filter(|key| from.delete(key).is_err())
+            .cloned()
             .collect()
     }
 
     /// Deletes the copies from `to` after a switch was abandoned, so no secret
-    /// is left in a store that is not in use. A copy that another program has
-    /// changed since is kept. Returns the keys that may still be in `to`, for
-    /// the caller to record (`leftovers`).
+    /// is left in a store that is not in use. Returns the keys that may still
+    /// be in `to`, for the caller to record (`leftovers`).
     #[must_use]
     pub fn remove_copies(&self, to: &CredentialStore) -> Vec<SecretKey> {
         // The same rule as for the originals.
@@ -536,7 +489,6 @@ pub fn copy_secrets(
             return Err(error);
         }
         copied.keys.push(key.clone());
-        copied.values.push(value);
     }
     Ok(copied)
 }
@@ -911,9 +863,9 @@ impl CredentialBackend for VaultBackend {
         }
         // Held over the read of the vault, so that no write is half done, and
         // from the read of an old entry to its move, so that a delete by
-        // another program cannot come between and be undone. Without the
-        // lock no program can write either, so reading still works.
-        let programs = ProgramsLock::take(self.lock_path.as_deref());
+        // another program cannot come between and be undone. Reading without
+        // it could keep a value that a writer is about to replace.
+        let _programs = ProgramsLock::take(self.lock_path.as_deref())?;
         if let Some(value) = self.loaded(&mut state)?.get(&name) {
             return Ok(Some(Secret::new(value.clone())));
         }
@@ -926,13 +878,10 @@ impl CredentialBackend for VaultBackend {
             state.separate_checked.insert(name);
             return Ok(None);
         };
-        // Without the lock the old entry stays where it is, for a later try.
-        if programs.is_ok() {
-            let mut secrets = self.reload(&mut state)?.clone();
-            secrets.insert(name.clone(), value.clone());
-            if self.store(&mut state, secrets).is_ok() {
-                self.clear_separate(&mut state, &name);
-            }
+        let mut secrets = self.reload(&mut state)?.clone();
+        secrets.insert(name.clone(), value.clone());
+        if self.store(&mut state, secrets).is_ok() {
+            self.clear_separate(&mut state, &name);
         }
         Ok(Some(Secret::new(value)))
     }
@@ -1798,7 +1747,10 @@ mod tests {
         let key = SecretKey::sasl_password("ircnet");
         open().set(&key, &Secret::new("v")).unwrap();
         // Both stores use one lock file, taken once.
-        let (from, to) = CredentialStore::lock_for_switch(&open(), &open()).unwrap();
+        let locked = CredentialStore::lock_for_switch(&[open(), open()]).unwrap();
+        let [from, to] = &locked[..] else {
+            panic!("two stores");
+        };
         let (done, deleted) = std::sync::mpsc::channel();
         let (other, asked) = (open(), key.clone());
         let writer = std::thread::spawn(move || {
@@ -1809,7 +1761,7 @@ mod tests {
         assert!(from.contains(&key).unwrap());
         // The switch's own writes go on.
         to.set(&key, &Secret::new("moved")).unwrap();
-        drop((from, to));
+        drop(locked);
         writer.join().unwrap();
         assert_eq!(deleted.recv().unwrap(), Ok(()));
         assert!(!open().contains(&key).unwrap());
@@ -1828,32 +1780,19 @@ mod tests {
         ));
     }
 
-    /// A value another program saves between the copy and the commit, or
-    /// between the commit and the deletion, is never deleted.
+    /// A vault whose lock cannot be taken is not read: what a writer is
+    /// about to replace must not be kept.
     #[test]
-    fn a_secret_changed_during_a_switch_is_not_deleted() {
-        let from = memory(CredentialBackendKind::System);
-        let to = memory(CredentialBackendKind::LocalFile);
-        let keys = [
-            SecretKey::server_password("ircnet"),
-            SecretKey::sasl_password("ircnet"),
-        ];
-        from.set(&keys[0], &Secret::new("old")).unwrap();
-        let copied = copy_secrets(&from, &to, &keys).unwrap();
-        assert_eq!(copied.verify(&from, &keys), Ok(()));
-        from.set(&keys[1], &Secret::new("added")).unwrap();
-        assert_eq!(
-            copied.verify(&from, &keys),
-            Err(CredentialError::ChangedElsewhere)
-        );
-        from.delete(&keys[1]).unwrap();
-        from.set(&keys[0], &Secret::new("new")).unwrap();
-        assert_eq!(
-            copied.verify(&from, &keys),
-            Err(CredentialError::ChangedElsewhere)
-        );
-        assert_eq!(copied.remove_originals(&from), [keys[0].clone()]);
-        assert_eq!(from.get(&keys[0]).unwrap().unwrap().expose(), "new");
+    fn a_vault_that_cannot_be_locked_is_not_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let lock = directory.path().join("credentials.lock");
+        fs::create_dir(&lock).unwrap();
+        let entries = Arc::new(FakeEntries::default());
+        let vault = VaultBackend::new(entries).with_lock_file(lock);
+        assert!(matches!(
+            vault.get(&SecretKey::sasl_password("ircnet")),
+            Err(CredentialError::Io(_))
+        ));
     }
 
     /// Answers one read, then stops.

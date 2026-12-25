@@ -411,8 +411,6 @@ fn a_write_queued_during_a_move_lands_in_the_new_store(cx: &mut TestAppContext) 
         }));
         (release, from)
     });
-    // The read for the copy, and the one before the original is deleted.
-    release.send(()).unwrap();
     release.send(()).unwrap();
     let started = std::time::Instant::now();
     while to.get(&key).unwrap().is_none_or(|v| v.expose() != "new") {

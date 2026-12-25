@@ -22,7 +22,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{CredentialBackendKind, CredentialStore, SecretKey};
+use super::{CredentialBackendKind, CredentialError, CredentialStore, SecretKey};
 
 const VERSION: u32 = 1;
 
@@ -128,18 +128,25 @@ impl Leftovers {
     }
 
     /// Before a switch from `from` to `to`: refuses it while `to` holds a
-    /// recorded original whose secret `from`, the store in use, no longer
-    /// has. Switching would bring it back into use, and the record cannot
-    /// tell the original from a value saved there since, so nothing is
-    /// deleted: a person removes it.
+    /// recorded original whose secret cannot be found in `from`, the store in
+    /// use (deleted there, or `from` cannot be read). Switching might bring a
+    /// deleted secret back, and the record cannot tell the original from a
+    /// value saved there since, so nothing is deleted: a person removes it.
     pub fn check_deleted(
         &self,
         from: &CredentialStore,
         to: &CredentialStore,
-    ) -> Result<(), super::CredentialError> {
+    ) -> Result<(), CredentialError> {
         for key in self.list(to.kind()) {
-            if from.get(key)?.is_none() && to.get(key)?.is_some() {
-                return Err(super::CredentialError::StaleOriginals);
+            if to.get(key)?.is_none() {
+                continue;
+            }
+            match from.get(key) {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(CredentialError::Unavailable(_)) => {
+                    return Err(CredentialError::StaleOriginals);
+                }
+                Err(error) => return Err(error),
             }
         }
         Ok(())
@@ -225,7 +232,7 @@ impl Leftovers {
                     continue;
                 }
             }
-            if old.delete_unchanged(key, &original).is_ok() {
+            if old.delete(key).is_ok() {
                 result.removed += 1;
                 done.push(key.clone());
             } else {

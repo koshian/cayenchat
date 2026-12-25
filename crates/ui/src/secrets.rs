@@ -433,7 +433,6 @@ pub fn error_text(i18n: &Localizer, error: &CredentialError) -> String {
     match error {
         CredentialError::Unavailable(_) => i18n.credential_error_unavailable(&detail),
         CredentialError::DestinationChanged => i18n.text(Key::CredentialDestinationChanged),
-        CredentialError::ChangedElsewhere => i18n.text(Key::CredentialChangedElsewhere),
         CredentialError::StaleOriginals => i18n.text(Key::CredentialStaleOriginals),
         _ => i18n.credential_error(&detail),
     }
