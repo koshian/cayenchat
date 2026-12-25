@@ -1079,8 +1079,19 @@ the form and the error stay for a retry; edits are never discarded without a
 successful save (so while the file cannot be written the window stays open).
 Quits by the system or a signal cannot be refused. A registered
 server shows no Save button and saves its changes itself, including its
-auto-join channels (add, delete, enable, reorder; **Done** saves at once),
-IRCv3 options, the selected server and a confirmed removal:
+auto-join channels (add, delete, enable, reorder; see below), IRCv3 options,
+the selected server and a confirmed removal.
+
+The auto-join dialog is the exception to saving as you edit (#1981): its rows
+are a draft, so a half-typed name never reaches the file or the channel list.
+**Save** replaces the server's whole list and writes it at once (a new server
+keeps it until its own Save); Cancel, Escape and closing the settings window
+drop the draft without asking. A failed write keeps the dialog, its draft and
+the reason, and leaves the saved list as it was. A change of the list made
+elsewhere is taken into a dialog with no edit; an edited draft is kept and
+wins on Save.
+
+What the settings window saves by itself:
 
 - Choices and checkboxes are saved with the usual 500 ms autosave.
 - Text fields are *committed* when the field loses focus, the settings tab
@@ -6891,6 +6902,12 @@ app loading the model) of `spec/translate-shared-state-research-2026-12-10.md`.
   Not done: counting the products in use, a standing connection, sending it
   from the `cayenslate` command (each run would reload the model), and ending
   a daemon that does not respond (#1977).
+- **A failed download is told before leaving (#1980).** Why a download failed
+  is kept only in the daemon's memory, so that a later daemon shows no old
+  failure. So that the windows watching the download are still told, a failed
+  one keeps the daemon for five seconds more, like work; they look twice a
+  second. Not covered: a window opened after that shows only the partial file
+  and the download button, as after the idle exit.
 - **The other entries.** `cayenslate panel` (`--panel`) stays on CayenChat's
   own socket (D102). `translate` goes to the daemon from the app and the
   command alike, so the command does not load a model itself (the in-process

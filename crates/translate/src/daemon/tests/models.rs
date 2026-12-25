@@ -130,6 +130,7 @@ fn source_of(url: String, spec: fn(ModelId) -> ModelSpec) -> Source {
             download::download_from(&url, false, store, cancel, progress)
         }),
         release_within: Duration::from_secs(5),
+        failure_kept: Duration::ZERO,
     }
 }
 
@@ -311,6 +312,7 @@ fn a_download_that_fails_is_reported_and_can_be_retried() {
             Err(download::DownloadError::Network("down".into()))
         }),
         release_within: Duration::from_secs(5),
+        failure_kept: Duration::ZERO,
     };
     let daemon = run_from(upper(Arc::default()), KEPT, source);
     let client = daemon.client();
@@ -319,6 +321,34 @@ fn a_download_that_fails_is_reported_and_can_be_retried() {
     client.fetch_model(MODEL).unwrap();
     until(|| attempts.load(Ordering::SeqCst) == 2);
     until(|| status(&client).work == Work::Failed(Failure::Network));
+}
+
+/// The other product quits while a model is got, and the download then fails:
+/// the window still watching is told before the daemon leaves (#1980), and the
+/// next daemon has no old failure to show.
+#[test]
+fn a_leave_waits_for_a_failed_download_to_be_told() {
+    let gate = Arc::new(Gate::default());
+    let fail = gate.clone();
+    let source = Source {
+        fetch: Arc::new(move |_, _, _| {
+            until(|| fail.open.load(Ordering::SeqCst));
+            Err(download::DownloadError::Network("down".into()))
+        }),
+        failure_kept: Duration::from_secs(2),
+        ..source_of(String::new(), good_spec)
+    };
+    let daemon = run_from(upper(Arc::default()), KEPT, source);
+    let client = daemon.client();
+    client.fetch_model(MODEL).unwrap();
+    client.leave();
+    gate.open();
+    // As late as a window's next look.
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(status(&client).work, Work::Failed(Failure::Network));
+    has_left(&daemon);
+    let next = daemon.next(source_of(String::new(), good_spec));
+    assert_eq!(status(&next.client()).work, Work::Idle);
 }
 
 #[test]
