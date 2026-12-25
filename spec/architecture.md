@@ -2350,7 +2350,8 @@ list of service commands (ZNC's `*status` is not covered). A line the parser
 did not recognise as one of these because a full-width space, tab or NBSP
 joined its words, or a message to a service with too few or too many
 parameters (the `:` left out), is read as any whitespace splits it and shows
-only its command (#2054). This masks what is formatted from the line sent; a
+only its command (#2054). A recognised service recipient that holds such a
+separator is not shown either. This masks what is formatted from the line sent; a
 server reply that quotes the joined word back is shown as received. The UI appends
 each stage note and each IRC line to the server log of its network
 (`AppState::append_diagnostic_message`, D080), in time order with the server's

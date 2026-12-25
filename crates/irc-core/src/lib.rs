@@ -1831,7 +1831,13 @@ fn redacted_wire_line(message: &IrcMessage, full_tags: bool) -> String {
                 IrcCommand::NOTICE(..) => "NOTICE",
                 _ => "SQUERY",
             };
-            format!("{verb} {target} :[redacted]")
+            // A service is also recognised in `nick@server` or a list, so
+            // what a separator joined to it may hold the password.
+            if target.contains(char::is_whitespace) {
+                format!("{verb} [redacted]")
+            } else {
+                format!("{verb} {target} :[redacted]")
+            }
         }
         IrcCommand::Raw(verb, _) if verb.eq_ignore_ascii_case("PASS") => "PASS [redacted]".into(),
         IrcCommand::Raw(verb, args) if verb.eq_ignore_ascii_case("AUTHENTICATE") => {
@@ -1874,8 +1880,15 @@ fn is_login_alias(verb: &str) -> bool {
 /// as any whitespace splits them, and only the command is shown, since any
 /// other word may hold the password.
 fn misread_login(command: &IrcCommand) -> Option<String> {
-    // These are what the parser did recognise, and hold no secret here.
-    if matches!(command, IrcCommand::AUTHENTICATE(_)) {
+    // A joined command name is unknown to the parser; only messages are also
+    // recognised with words joined or missing.
+    if !matches!(
+        command,
+        IrcCommand::Raw(..)
+            | IrcCommand::PRIVMSG(..)
+            | IrcCommand::NOTICE(..)
+            | IrcCommand::SQUERY(..)
+    ) {
         return None;
     }
     let line = String::from(command);
@@ -1883,7 +1896,14 @@ fn misread_login(command: &IrcCommand) -> Option<String> {
     let verb = words.next()?.to_ascii_uppercase();
     let login = match verb.as_str() {
         "PRIVMSG" | "NOTICE" | "SQUERY" => {
-            is_credential_target(words.next()?.trim_start_matches(':'))
+            // The recipients: the first word, and those a `,` continues to.
+            // The `:` of a trailing parameter may stand apart from them.
+            let mut listed = true;
+            words
+                .map(|word| word.trim_start_matches(':'))
+                .filter(|word| !word.is_empty())
+                .take_while(|word| std::mem::replace(&mut listed, word.ends_with(',')))
+                .any(is_credential_target)
         }
         "PASS" | "AUTH" | "AUTHENTICATE" | "OPER" => true,
         other => is_login_alias(other),

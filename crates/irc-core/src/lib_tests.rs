@@ -10956,6 +10956,23 @@ fn joined_service_logins_stay_hidden() {
             ("PRIVMSG _NickServ :identify dummy", "PRIVMSG [redacted]"),
             ("PRIVMSG NickServ_identify_dummy", "PRIVMSG [redacted]"),
             ("PRIVMSG_NickServ identify dummy", "PRIVMSG [redacted]"),
+            // The service is still recognised, with the password joined to it.
+            (
+                "PRIVMSG NickServ@services.example_REGISTER_dummy a@example.org",
+                "PRIVMSG [redacted]",
+            ),
+            (
+                "PRIVMSG NickServ,bob_REGISTER_dummy a@example.org",
+                "PRIVMSG [redacted]",
+            ),
+            (
+                "NOTICE NickServ@services.example_identify_dummy :",
+                "NOTICE [redacted]",
+            ),
+            // A `:` apart from the service's name, and a broken list.
+            ("PRIVMSG :_NickServ identify dummy", "PRIVMSG [redacted]"),
+            ("PRIVMSG : NickServ identify dummy", "PRIVMSG [redacted]"),
+            ("PRIVMSG bob,_NickServ identify dummy", "PRIVMSG [redacted]"),
             ("NS_identify dummy", "NS [redacted]"),
             ("IDENTIFY_dummy", "IDENTIFY [redacted]"),
             ("PASS_dummy", "PASS [redacted]"),
@@ -10986,6 +11003,10 @@ fn joined_service_logins_stay_hidden() {
         (
             "NOTICE kate,ChanServ :identify dummy",
             "NOTICE kate,ChanServ :[redacted]",
+        ),
+        (
+            "PRIVMSG NickServ@services.example :identify dummy",
+            "PRIVMSG NickServ@services.example :[redacted]",
         ),
         (
             "PRIVMSG #chan :NickServ\u{3000}identify",
