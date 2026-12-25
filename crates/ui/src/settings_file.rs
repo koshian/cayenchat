@@ -589,27 +589,148 @@ mod tests {
         form.update(cx, |form, cx| {
             form.edit_auto_join(|rows| rows[1].enabled = true, cx);
             form.edit_auto_join(|rows| rows[0].enabled = false, cx);
-            form.edit_auto_join(|rows| rows.swap(0, 2), cx);
-            assert_eq!(channels(form, cx), "#c,#b,-#a");
             form.edit_auto_join(
                 |rows| {
                     rows.remove(1);
                 },
                 cx,
             );
-            assert_eq!(channels(form, cx), "#c,-#a");
             let name = form.auto_join.as_ref().unwrap().rows[0].name.clone();
             name.update(cx, |name, cx| name.set_text("#renamed", cx));
         });
+        // However long the pause, the draft stays in the dialog, even when
+        // another setting is saved meanwhile (#1981).
+        form.update(cx, |form, cx| {
+            form.settings
+                .nickname
+                .update(cx, |field, cx| field.set_text("Other", cx));
+            form.autosave_now(None, cx);
+        });
+        cx.executor()
+            .advance_clock(crate::settings_window::AUTOSAVE_DELAY * 2);
         cx.run_until_parked();
-        // Done saves the list without the Connection tab's Save button.
+        let saved = super::load().unwrap().unwrap();
+        assert_eq!(saved.selected_profile().unwrap().nickname, "Other");
+        assert_eq!(saved.selected_profile().unwrap().channels, "#a,-#b,#c");
+        // Save writes the list without the Connection tab's Save button.
         form.update_in(cx, |form, window, cx| {
-            assert_eq!(channels(form, cx), "#renamed,-#a");
-            form.close_auto_join(window, cx);
+            assert_eq!(channels(form, cx), "#a,-#b,#c");
+            form.save_auto_join(window, cx);
+            assert!(form.auto_join.is_none());
+            assert_eq!(channels(form, cx), "-#renamed,#c");
             assert!(!form.servers_unsaved(cx));
         });
         let saved = super::load().unwrap().unwrap();
-        assert_eq!(saved.selected_profile().unwrap().channels, "#renamed,-#a");
+        assert_eq!(saved.selected_profile().unwrap().channels, "-#renamed,#c");
+        drop(file);
+    }
+
+    #[gpui::test]
+    fn leaving_the_auto_join_dialog_without_save_drops_the_draft(cx: &mut TestAppContext) {
+        let settings = settings_with_channels("#a");
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let draft = |cx: &mut gpui::VisualTestContext| {
+            form.update_in(cx, |form, window, cx| form.open_auto_join(window, cx));
+            cx.run_until_parked();
+            form.update(cx, |form, cx| {
+                let rows = &form.auto_join.as_ref().unwrap().rows;
+                assert_eq!(rows.len(), 1);
+                let name = rows[0].name.clone();
+                assert_eq!(name.read(cx).text(), "#a");
+                name.update(cx, |name, cx| name.set_text("#Cay", cx));
+            });
+            cx.run_until_parked();
+        };
+        let unchanged = |cx: &mut gpui::VisualTestContext| {
+            cx.executor()
+                .advance_clock(crate::settings_window::AUTOSAVE_DELAY * 2);
+            cx.run_until_parked();
+            let saved = super::load().unwrap().unwrap();
+            assert_eq!(saved.selected_profile().unwrap().channels, "#a");
+        };
+
+        // Cancel.
+        draft(cx);
+        form.update_in(cx, |form, window, cx| form.close_auto_join(window, cx));
+        unchanged(cx);
+        // Escape.
+        draft(cx);
+        cx.simulate_keystrokes("escape");
+        assert!(form.read_with(cx, |form, _| form.auto_join.is_none()));
+        unchanged(cx);
+        // Closing the settings window.
+        draft(cx);
+        assert!(cx.simulate_close());
+        unchanged(cx);
+        drop(file);
+    }
+
+    #[gpui::test]
+    fn a_failed_save_keeps_the_auto_join_draft_for_a_retry(cx: &mut TestAppContext) {
+        let settings = settings_with_channels("#a");
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        form.update_in(cx, |form, window, cx| form.open_auto_join(window, cx));
+        form.update(cx, |form, cx| {
+            let name = form.auto_join.as_ref().unwrap().rows[0].name.clone();
+            name.update(cx, |name, cx| name.set_text("#b", cx));
+        });
+        super::lock_elsewhere(true);
+        form.update_in(cx, |form, window, cx| {
+            form.save_auto_join(window, cx);
+            let dialog = form.auto_join.as_ref().expect("the dialog stays");
+            assert!(dialog.error.is_some());
+            assert_eq!(dialog.rows[0].name.read(cx).text(), "#b");
+        });
+        super::lock_elsewhere(false);
+        // A later autosave does not write what was not saved.
+        cx.executor()
+            .advance_clock(crate::settings_window::AUTOSAVE_DELAY * 2);
+        cx.run_until_parked();
+        let saved = super::load().unwrap().unwrap();
+        assert_eq!(saved.selected_profile().unwrap().channels, "#a");
+        form.update_in(cx, |form, window, cx| {
+            form.save_auto_join(window, cx);
+            assert!(form.auto_join.is_none());
+        });
+        let saved = super::load().unwrap().unwrap();
+        assert_eq!(saved.selected_profile().unwrap().channels, "#b");
+        drop(file);
+    }
+
+    #[gpui::test]
+    fn only_an_unedited_auto_join_draft_follows_the_file(cx: &mut TestAppContext) {
+        let settings = settings_with_channels("#a");
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let elsewhere = |channels: &'static str, cx: &mut gpui::VisualTestContext| {
+            super::update(|file| {
+                file.selected_profile_mut().unwrap().channels = channels.into();
+                Ok(())
+            })
+            .unwrap();
+            form.update(cx, |form, cx| form.reload_changed_settings(cx));
+        };
+        let first = |cx: &mut gpui::VisualTestContext| {
+            form.read_with(cx, |form, cx| {
+                let dialog = form.auto_join.as_ref().unwrap();
+                dialog.rows[0].name.read(cx).text().to_owned()
+            })
+        };
+
+        form.update_in(cx, |form, window, cx| form.open_auto_join(window, cx));
+        elsewhere("#b", cx);
+        assert_eq!(first(cx), "#b");
+        form.update(cx, |form, cx| {
+            let name = form.auto_join.as_ref().unwrap().rows[0].name.clone();
+            name.update(cx, |name, cx| name.set_text("#mine", cx));
+        });
+        elsewhere("#c", cx);
+        assert_eq!(first(cx), "#mine");
+        form.update_in(cx, |form, window, cx| form.save_auto_join(window, cx));
+        let saved = super::load().unwrap().unwrap();
+        assert_eq!(saved.selected_profile().unwrap().channels, "#mine");
         drop(file);
     }
 

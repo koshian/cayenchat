@@ -1079,8 +1079,19 @@ the form and the error stay for a retry; edits are never discarded without a
 successful save (so while the file cannot be written the window stays open).
 Quits by the system or a signal cannot be refused. A registered
 server shows no Save button and saves its changes itself, including its
-auto-join channels (add, delete, enable, reorder; **Done** saves at once),
-IRCv3 options, the selected server and a confirmed removal:
+auto-join channels (add, delete, enable, reorder; see below), IRCv3 options,
+the selected server and a confirmed removal.
+
+The auto-join dialog is the exception to saving as you edit (#1981): its rows
+are a draft, so a half-typed name never reaches the file or the channel list.
+**Save** replaces the server's whole list and writes it at once (a new server
+keeps it until its own Save); Cancel, Escape and closing the settings window
+drop the draft without asking. A failed write keeps the dialog, its draft and
+the reason, and leaves the saved list as it was. A change of the list made
+elsewhere is taken into a dialog with no edit; an edited draft is kept and
+wins on Save.
+
+What the settings window saves by itself:
 
 - Choices and checkboxes are saved with the usual 500 ms autosave.
 - Text fields are *committed* when the field loses focus, the settings tab
