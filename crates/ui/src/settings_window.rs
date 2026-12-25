@@ -1408,16 +1408,16 @@ impl SettingsForm {
 /// its notes. `deleted` is the key of a delete and the server as it was when
 /// Delete was asked for. False, with nothing to be noted anywhere, when the
 /// file now sends that key elsewhere: the note stands for the new
-/// destination's entry, which may have been saved since (#1889).
+/// destination's entry, which may have been saved since (#1889). After an
+/// error nothing is to be noted either: the window keeps showing what the
+/// file says, so the user can do the same again (#2014).
 fn note_in_file(
     id: &str,
     deleted: Option<(&ServerProfile, SecretKey)>,
     note: impl FnOnce(&mut ServerProfile),
-) -> bool {
-    let mut moved = false;
-    // A note that could not be written stays in this window only, and the
-    // next save takes the file's again (`storage::merge`).
-    let _ = settings_file::update(|file| {
+) -> Result<bool, String> {
+    let (_, moved) = settings_file::update(|file| {
+        let mut moved = false;
         if let Some(server) = file.profile_mut(id) {
             moved =
                 deleted.is_some_and(|(shown, key)| !same_secret_destination(server, shown, &key));
@@ -1425,9 +1425,9 @@ fn note_in_file(
                 note(server);
             }
         }
-        Ok(())
-    });
-    !moved
+        Ok(moved)
+    })?;
+    Ok(!moved)
 }
 
 /// Whether the profile is noted as having saved server and SASL passwords.
@@ -3446,6 +3446,12 @@ impl SettingsWindow {
         .detach();
     }
 
+    /// The store took a change that the settings file could not note.
+    fn note_failed_text(&self, error: &str) -> String {
+        self.i18n
+            .format(Key::CredentialNoteFailed, &[("error", error)])
+    }
+
     /// Shows the outcome of a store write, or with `deleted` (the server as
     /// it was when Delete was asked for) of a delete.
     pub(crate) fn credential_done(
@@ -3467,24 +3473,29 @@ impl SettingsWindow {
                 // The settings file notes it, so showing the server later
                 // needs no read of the store.
                 let deleted = deleted.map(|shown| (shown, which.key(profile)));
-                if note_in_file(profile, deleted, |server| {
+                match note_in_file(profile, deleted, |server| {
                     which.note(server, saved);
                 }) {
-                    if self.settings.values.selected_server == profile {
-                        self.settings.set_saved(which, saved, &self.i18n, cx);
+                    Ok(noted) => {
+                        if noted {
+                            if self.settings.values.selected_server == profile {
+                                self.settings.set_saved(which, saved, &self.i18n, cx);
+                            }
+                            if let Some(server) = self.settings.values.profile_mut(profile) {
+                                which.note(server, saved);
+                            }
+                            if let Some(server) = self.saved.profile_mut(profile) {
+                                which.note(server, saved);
+                            }
+                            let _ = self.owner.update(cx, |owner, _, _| {
+                                owner.follow_credential_note(profile, which, saved)
+                            });
+                            self.schedule_autosave(cx);
+                        }
+                        self.feedback = Some(self.i18n.text(done));
                     }
-                    if let Some(server) = self.settings.values.profile_mut(profile) {
-                        which.note(server, saved);
-                    }
-                    if let Some(server) = self.saved.profile_mut(profile) {
-                        which.note(server, saved);
-                    }
-                    let _ = self.owner.update(cx, |owner, _, _| {
-                        owner.follow_credential_note(profile, which, saved)
-                    });
-                    self.schedule_autosave(cx);
+                    Err(error) => self.feedback = Some(self.note_failed_text(&error)),
                 }
-                self.feedback = Some(self.i18n.text(done));
             }
             Err(error) => {
                 self.feedback = Some(self.i18n.format(
@@ -3824,7 +3835,7 @@ impl SettingsWindow {
     /// Notes the outcome of a store write or delete of a key like a
     /// password's (see [`Self::credential_done`]): in the form, the saved
     /// settings and the file, so showing the server later needs no read of
-    /// the store.
+    /// the store. True when both the store and the file took it.
     pub(crate) fn key_done(
         &mut self,
         profile: &str,
@@ -3833,29 +3844,37 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> bool {
         let saved = deleted.is_none();
-        let succeeded = result.is_ok();
+        let mut succeeded = result.is_ok();
         match result {
             Ok(()) => {
                 let deleted = deleted.map(|shown| (shown, SecretKey::sasl_key(profile)));
-                if note_in_file(profile, deleted, |server| {
+                match note_in_file(profile, deleted, |server| {
                     server.sasl_key_saved = saved;
                 }) {
-                    if let Some(server) = self.settings.values.profile_mut(profile) {
-                        server.sasl_key_saved = saved;
+                    Ok(noted) => {
+                        if noted {
+                            if let Some(server) = self.settings.values.profile_mut(profile) {
+                                server.sasl_key_saved = saved;
+                            }
+                            if let Some(server) = self.saved.profile_mut(profile) {
+                                server.sasl_key_saved = saved;
+                            }
+                            let _ = self
+                                .owner
+                                .update(cx, |owner, _, _| owner.follow_key_note(profile, saved));
+                            self.schedule_autosave(cx);
+                        }
+                        self.feedback = Some(self.i18n.text(if saved {
+                            Key::SaslKeySavedDone
+                        } else {
+                            Key::SaslKeyDeletedDone
+                        }));
                     }
-                    if let Some(server) = self.saved.profile_mut(profile) {
-                        server.sasl_key_saved = saved;
+                    Err(error) => {
+                        succeeded = false;
+                        self.feedback = Some(self.note_failed_text(&error));
                     }
-                    let _ = self
-                        .owner
-                        .update(cx, |owner, _, _| owner.follow_key_note(profile, saved));
-                    self.schedule_autosave(cx);
                 }
-                self.feedback = Some(self.i18n.text(if saved {
-                    Key::SaslKeySavedDone
-                } else {
-                    Key::SaslKeyDeletedDone
-                }));
             }
             Err(error) => {
                 self.feedback = Some(self.i18n.format(

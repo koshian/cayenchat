@@ -21,6 +21,7 @@
   "credential_destination_unsaved": "The connection settings shown here are not saved yet. Try again after they are saved.",
   "credential_save_failed": "Could not save the password: {error}",
   "credential_delete_failed": "Could not delete the saved password: {error}",
+  "credential_note_failed": "Credential storage was changed, but the change could not be recorded in the settings file. Do the same operation again. ({error})",
   "credential_prompt_title": "A password is needed to connect",
   "credential_prompt_account": "SASL account",
   "credential_prompt_sasl_rejected": "The SASL account or password seems to be wrong",
