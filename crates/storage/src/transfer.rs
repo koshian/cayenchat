@@ -348,10 +348,13 @@ mod tests {
     #[test]
     fn credentials_in_a_manual_filehost_url_are_never_written_again() {
         let mut old = sample();
+        let irc_host = old.servers[0].host.clone();
         let filehost = &mut old.servers[0].filehost;
         filehost.mode = crate::FileHostMode::Manual;
         filehost.url = "https://alice:s3cret@files.example/up?token=t0ken".into();
         filehost.approval = Some(crate::FileHostApproval {
+            // Given on this host, so only the credential can drop it.
+            irc_host,
             endpoint: "https://bob:an0ther@announced.example/up".into(),
             auth: crate::FileHostAuth::None,
             username: String::new(),
