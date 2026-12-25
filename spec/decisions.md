@@ -998,7 +998,32 @@ The settings window has no Save buttons. An edit is written to
 `settings.json` 500 ms after the last change (text fields, choices and
 toggles alike) and applied to the chat window: appearance, language and
 shortcuts only when they changed, the server list only when servers changed.
-Nothing reconnects; **Connect** stays as the one explicit action.
+Nothing reconnects; **Connect** stays as the one explicit action. (Server
+text fields, new servers, passwords and the auto-join dialog are exceptions,
+below.)
+
+**Where a value is, and when it moves on (#1988).**
+
+| State | Owner | Moves on when |
+|---|---|---|
+| Being edited | the `TextInput`s (and the auto-join dialog's rows, `SettingsWindow::auto_join`) | see the table below |
+| Committed | `SettingsForm::values` | a write (`SettingsWindow::write_form`) |
+| Saved on disk | `settings.json`; `SettingsWindow::saved` is what the window last read or wrote | `follow_file` (before each write and on activation) takes over other writers' changes |
+| Applied | `ChatWindow::saved` | `apply_to_chat_window`, after every write attempt and reload, hands over `SettingsWindow::saved`, never `values` |
+
+| Kind of setting | Committed | Cancel | Failed write |
+|---|---|---|---|
+| Choices, checkboxes, sliders | at once; written after the pause | change it back | stays committed; written by the next attempt |
+| Colors, fonts and declared text items (`settings_items.rs`) | read from the field by every write, so after the pause, or with another setting's write if that comes first | type the old value back | the same; an invalid one refuses the whole write, other edits included, until fixed |
+| A registered server's text | `commit_server_text` (below), valid text only; the timer and writes caused by other settings read no server text | none; closing the window drops text that is still invalid | stays committed; the next attempt writes it, without what has been typed since |
+| A new server (draft) | its Save | "Cancel adding", or discarding when leaving | stays a draft; Save again |
+| Auto-join dialog | its Save | Cancel, Escape, closing | dialog and rows stay, the committed list is put back |
+| Passwords and keys | their own Save (D068), into the credential store | not saved unless saved | the typed text stays |
+
+A failed write leaves `SettingsWindow::saved`, and so the chat window, without
+this window's unsaved changes. Changes taken over from the file are still
+applied. It is tried again by any later write: the next edit, leaving the
+window, closing it or quitting.
 
 Exceptions keep a half-finished edit from doing damage:
 

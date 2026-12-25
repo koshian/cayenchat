@@ -534,6 +534,8 @@ impl SettingsForm {
     /// Writes the shown server's host, port and display name back to the
     /// values, so tabs that list servers show what was typed before saving.
     /// Nothing else is read, and an unusable port is left as it was.
+    /// Only for a draft: the text is not validated, and only a draft in
+    /// `values` is left out of the autosave.
     pub(crate) fn sync_shown_server(&mut self, cx: &App) {
         let value = |field: &Entity<TextInput>| field.read(cx).text().trim().to_owned();
         let port = self.port.read(cx).text().trim().parse().ok();
@@ -1653,6 +1655,12 @@ pub(crate) struct SettingsWindow {
 }
 
 /// What a save writes of the server list (#634).
+///
+/// A value goes from its `TextInput` (being edited) to
+/// `SettingsForm::values` (committed), to the file and
+/// `SettingsWindow::saved` (`write_form`), and from `saved` alone to the chat
+/// window (`apply_to_chat_window`). D021 lists what commits each kind of
+/// setting.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SaveMode {
     /// The registered servers as committed so far. A draft and text still
