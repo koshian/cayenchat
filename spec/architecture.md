@@ -4021,10 +4021,16 @@ copies. After the deletion, what was deleted is dropped from the record and the
 store now in use is forgotten (what it holds is live); a crash in between
 leaves a superset, which a retry trims. When a copy fails midway and a copy
 already made cannot be removed again, its key is recorded for the target store
-(`CopyError::left`, #2040). When the switch is abandoned after all copies were
-made (the record or the settings file could not be written) and a copy cannot
-be removed (`Copied::remove_copies`), its key is recorded for the target store
-in the same way (#2059). In either case, if that record cannot be written, the
+(`CopyError::left`, #2040). A write that returns an error may still have stored
+its value (the local file is renamed before its directory is flushed), so the
+failed key is read back from the target (#2049): the value just written is
+deleted (and recorded if that fails), a different value is left alone, and if
+it cannot be read the key is recorded without deleting. The read and the
+deletion share the write lock (`delete_if`), so a later writer is not deleted.
+When the switch is abandoned after all copies were made (the record or the
+settings file could not be written) and a copy cannot be removed
+(`Copied::remove_copies`), its key is recorded for the target store in the
+same way (#2059). In either case, if that record cannot be written, the
 switch's error message also names the keys not recorded before and the unused
 location (#2048); nothing else remembers them. An entry for the store still in
 use is inert, so a crash before the choice was saved shows nothing. While the
