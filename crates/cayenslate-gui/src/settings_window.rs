@@ -805,7 +805,7 @@ impl SettingsView {
     /// The default model, the device and the models to download.
     fn model_group(&mut self, this: &WeakEntity<Self>, i18n: &Text) -> SettingGroup {
         let mut items = Vec::new();
-        if backend::daemon_program().is_none() {
+        if !backend::available() {
             items.push(Self::note(this, i18n.text("cayenslate_no_daemon"), true));
         }
         // The daemon keeps the model and the device; without it there is

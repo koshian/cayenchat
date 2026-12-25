@@ -3,27 +3,21 @@
 //! it is, whether this install has it, and the one client every use shares.
 //! The model is loaded there, never in the app or `cayenslate`.
 
-use std::path::PathBuf;
-use std::sync::Arc;
 use std::thread;
 
-use cayenchat_translate::daemon::Client;
 use cayenchat_translate::{ModelId, Translator};
 
 #[cfg(not(test))]
-pub(crate) use installed::{available, daemon};
+pub(crate) use cayenchat_translate::daemon::installed::{available, daemon};
 #[cfg(test)]
 pub(crate) use testing::{available, daemon, models, set_available, set_daemon, set_models};
 
 /// The daemon's end of the model files (D131): it gets, checks and removes
 /// them. `None` without a daemon.
 #[cfg(not(test))]
-pub(crate) fn models() -> Option<Arc<dyn cayenchat_translate_ui::models::Service>> {
-    daemon().map(|(client, _)| client as Arc<dyn cayenchat_translate_ui::models::Service>)
+pub(crate) fn models() -> Option<std::sync::Arc<dyn cayenchat_translate_ui::models::Service>> {
+    daemon().map(|(client, _)| client as _)
 }
-
-/// The daemon's client and the directory of the models it reads.
-pub(crate) type Daemon = (Arc<Client>, PathBuf);
 
 /// A translator that asks the daemon; `None` without one. The device, and
 /// the model a request does not name, are the daemon's settings, which both
@@ -33,7 +27,7 @@ pub(crate) fn translator() -> Option<Translator> {
 }
 
 /// Tells the daemon that the app is quitting, so that one with nothing else to
-/// do exits now ([`Client::leave`]: it starts none and returns quickly).
+/// do exits now (`Client::leave`: it starts none and returns quickly).
 pub(crate) fn leave() {
     if let Some((client, _)) = daemon() {
         client.leave();
@@ -64,57 +58,6 @@ pub(crate) fn release(model: ModelId, done: impl FnOnce(bool) + Send + 'static) 
     }
 }
 
-#[cfg(not(test))]
-mod installed {
-    use std::path::PathBuf;
-    use std::sync::{Arc, OnceLock};
-
-    use cayenchat_translate::daemon::Client;
-
-    use super::Daemon;
-
-    /// The daemon's executable: beside this one, wherever a link to this one
-    /// is (the `cayenslate` of macOS).
-    fn program() -> Option<&'static PathBuf> {
-        static PROGRAM: OnceLock<Option<PathBuf>> = OnceLock::new();
-        PROGRAM
-            .get_or_init(|| {
-                let executable = std::env::current_exe().ok()?;
-                // Not on Windows, where it would make a `\\?\` path.
-                #[cfg(unix)]
-                let executable = executable.canonicalize().unwrap_or(executable);
-                let program = executable
-                    .parent()?
-                    .join(format!("cayenslated{}", std::env::consts::EXE_SUFFIX));
-                program.is_file().then_some(program)
-            })
-            .as_ref()
-    }
-
-    /// Whether this install can translate with a local model: it has the
-    /// daemon.
-    pub(crate) fn available() -> bool {
-        program().is_some()
-    }
-
-    /// This user's daemon; `None` without its executable or the directories it
-    /// needs.
-    pub(crate) fn daemon() -> Option<Daemon> {
-        static DAEMON: OnceLock<Option<Daemon>> = OnceLock::new();
-        DAEMON
-            .get_or_init(|| {
-                let program = program()?;
-                let endpoint = cayenchat_storage::translation_daemon_path()
-                    .inspect_err(|error| log::warn!("translation daemon: {error}"))
-                    .ok()?;
-                let models = cayenchat_storage::translation_model_directory().ok()?;
-                let client = Client::new(endpoint, program, &models);
-                Some((Arc::new(client), models))
-            })
-            .clone()
-    }
-}
-
 /// A test never reaches the user's daemon or models: it says whether there is
 /// a daemon, and gives its own if it needs one. Per thread, as each test is.
 #[cfg(test)]
@@ -122,9 +65,8 @@ mod testing {
     use std::cell::{Cell, RefCell};
     use std::sync::Arc;
 
+    use cayenchat_translate::daemon::installed::Daemon;
     use cayenchat_translate_ui::models::Service;
-
-    use super::Daemon;
 
     thread_local! {
         static MODELS: RefCell<Option<Arc<dyn Service>>> = const { RefCell::new(None) };

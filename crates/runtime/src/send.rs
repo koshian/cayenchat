@@ -97,12 +97,18 @@ pub fn join_channels<K>(
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
+    /// There is no connection to send on.
     Offline,
+    /// The connection has not registered yet.
     Registering,
+    /// No conversation that can be addressed: the server row, or a channel
+    /// whose server name is no longer known, as after PART or a disconnect.
     NoTarget,
+    /// Text typed into a channel that is not joined.
     NotJoined,
+    /// The line was not queued, for the reason to show.
     Irc(String),
 }
 

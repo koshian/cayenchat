@@ -93,6 +93,7 @@ use cayenchat_storage::{
     translation_key_for,
 };
 
+pub mod installed;
 mod models;
 mod settings;
 pub use settings::{DeviceChoice, KeyStatus, ServerSettings, ServerState, Settings, Update};
