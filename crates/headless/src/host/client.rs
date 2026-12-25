@@ -7,11 +7,60 @@ use cayenchat_model::ConversationId;
 use cayenchat_runtime::{KeyJoin, input_history::InputHistory, mentions, send};
 use cayenchat_storage::{CredentialStore, Settings};
 use std::{
+    fmt,
     task::{Context, Poll, Waker},
     time::Duration,
 };
 use tokio::sync::mpsc;
 
+pub use send::Error as SendError;
+
+/// Why [`Client::select`], [`Client::submit`] or [`Client::paste`] did nothing
+/// or failed. `Display` gives an English line for a front end that does not
+/// word its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InputError {
+    /// No conversation has this ID.
+    UnknownConversation,
+    /// The paste looks like it holds credentials, so it was not sent.
+    Sensitive,
+    /// The line could not be sent. The text in [`SendError::Irc`] may repeat
+    /// input or server text: pass it through `cayenchat_model::display`.
+    Send(SendError),
+}
+
+impl fmt::Display for InputError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::UnknownConversation => "Unknown conversation",
+            Self::Sensitive => "Refusing to paste possible credentials as chat text",
+            Self::Send(SendError::Offline) => "Not connected",
+            Self::Send(SendError::Registering) => "Waiting for registration",
+            Self::Send(SendError::NotJoined) => "Waiting for JOIN",
+            Self::Send(SendError::NoTarget) => "Select a conversation",
+            Self::Send(SendError::Irc(reason)) => reason,
+        })
+    }
+}
+
+impl std::error::Error for InputError {}
+
+impl From<SendError> for InputError {
+    fn from(error: SendError) -> Self {
+        Self::Send(error)
+    }
+}
+
+/// For callers that only show the line.
+impl From<InputError> for String {
+    fn from(error: InputError) -> Self {
+        error.to_string()
+    }
+}
+
+/// The embedded host. See the [crate documentation](crate) for what an
+/// embedding client may depend on.
 pub struct Client {
     pub(super) host: Host,
     inbox: mpsc::Receiver<Message>,
@@ -122,8 +171,10 @@ impl Client {
         self.host.state.is_highlighted(id)
     }
 
-    pub fn select(&mut self, id: ConversationId) -> Result<(), String> {
-        self.chat().conversation(id).ok_or("Unknown conversation")?;
+    pub fn select(&mut self, id: ConversationId) -> Result<(), InputError> {
+        self.chat()
+            .conversation(id)
+            .ok_or(InputError::UnknownConversation)?;
         self.host.state.dispatch(Command::SelectChannel(id));
         Ok(())
     }
@@ -163,12 +214,15 @@ impl Client {
     }
 
     /// A confirmed paste remains literal even if it looks like a command.
-    pub fn paste(&mut self, id: ConversationId, text: &str) -> Result<(), String> {
+    pub fn paste(&mut self, id: ConversationId, text: &str) -> Result<(), InputError> {
         let host = &self.host;
-        let row = host.state.conversation(id).ok_or("Unknown conversation")?;
+        let row = host
+            .state
+            .conversation(id)
+            .ok_or(InputError::UnknownConversation)?;
         let peer = host.ids.peer_name(row.network, id);
         if cayenchat_runtime::input_history::is_sensitive(text, peer) {
-            return Err("Refusing to paste possible credentials as chat text".into());
+            return Err(InputError::Sensitive);
         }
         send::paste(
             &host.state,
@@ -178,12 +232,12 @@ impl Client {
             id,
             &[text.to_owned()],
             false,
-        )
-        .map_err(send_error)
+        )?;
+        Ok(())
     }
 
     /// Return local feedback separately from the server's message stream.
-    pub fn submit(&mut self, text: &str) -> Result<Option<&'static str>, String> {
+    pub fn submit(&mut self, text: &str) -> Result<Option<&'static str>, InputError> {
         let host = &mut self.host;
         let result = send::typed(
             &mut host.state,
@@ -193,8 +247,7 @@ impl Client {
             text,
             false,
             None,
-        )
-        .map_err(send_error)?;
+        )?;
         let (select, sent) = match result {
             send::Outcome::Help(_) => {
                 return Ok(Some(
@@ -205,7 +258,7 @@ impl Client {
                 return Ok(Some("Change the channel encoding in the desktop settings."));
             }
             send::Outcome::Join(network, channels, selection) => {
-                let session = host.sessions.get_mut(&network).ok_or("Not connected")?;
+                let session = host.sessions.get_mut(&network).ok_or(SendError::Offline)?;
                 let rule = host.state.name_rule(network);
                 let keyed: Vec<_> = channels.into_iter().map(|name| (name, ())).collect();
                 let sent = send::join_channels(
@@ -255,7 +308,7 @@ impl Client {
         if let Some(id) = select {
             host.state.dispatch(Command::SelectChannel(id));
         }
-        sent?;
+        sent.map_err(SendError::Irc)?;
         Ok(None)
     }
 }
@@ -273,16 +326,6 @@ impl Host {
             .selected_channel()
             .filter(|row| row.is_private())?;
         self.ids.peer_name(row.network, row.id)
-    }
-}
-
-fn send_error(error: send::Error) -> String {
-    match error {
-        send::Error::Offline => "Not connected".to_string(),
-        send::Error::Registering => "Waiting for registration".into(),
-        send::Error::NotJoined => "Waiting for JOIN".into(),
-        send::Error::NoTarget => "Select a conversation".into(),
-        send::Error::Irc(reason) => reason,
     }
 }
 

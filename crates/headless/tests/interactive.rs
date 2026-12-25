@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A toolkit thread using only the public, event-driven client API.
 use cayenchat_app::ConnectionStatus;
-use cayenchat_headless::host::{Client, Failure};
+use cayenchat_headless::host::{Client, Failure, InputError, SendError};
+use cayenchat_model::ConversationId;
 use cayenchat_storage::{
     CredentialBackendKind, CredentialStore, Secret, SecretKey, ServerProfile, Settings,
     credentials::{CredentialBackend, CredentialError, MemoryBackend},
@@ -153,6 +154,8 @@ fn server(listener: TcpListener) {
                 out.write_all(b":next!me@host JOIN #room\r\n").unwrap();
             } else if line == "JOIN #side" {
                 out.write_all(b":next!me@host JOIN #side\r\n").unwrap();
+            } else if line.starts_with("PART #side") {
+                out.write_all(b":next!me@host PART #side\r\n").unwrap();
             } else if line == "JOIN #locked" {
                 out.write_all(
                     b":irc 475 next #other :bad key\r\n:irc 475 next #LOCKED :bad key\r\n",
@@ -242,6 +245,10 @@ async fn a_manual_connection_can_answer_a_refusal_join_chat_and_quit() {
         let nick = client.nickname_request(net).unwrap();
         assert_eq!(nick.rejected, "me");
         assert_eq!(
+            client.submit("early"),
+            Err(InputError::Send(SendError::Registering))
+        );
+        assert_eq!(
             client.answer_nickname(&nick, "invalid name"),
             Err(Failure::Nickname)
         );
@@ -250,12 +257,31 @@ async fn a_manual_connection_can_answer_a_refusal_join_chat_and_quit() {
         until(&mut client, &|c| {
             c.chat().status(net) == Some(&ConnectionStatus::Online)
         });
+        // The server itself is selected: there is nowhere to say this.
+        assert_eq!(
+            client.submit("nowhere"),
+            Err(InputError::Send(SendError::NoTarget))
+        );
+        let unknown = ConversationId(u32::MAX);
+        assert_eq!(client.select(unknown), Err(InputError::UnknownConversation));
+        assert_eq!(
+            client.paste(unknown, "text"),
+            Err(InputError::UnknownConversation)
+        );
         client.submit("/join #room").unwrap();
         until(&mut client, &|c| {
             c.selected()
                 .is_some_and(|id| c.chat().is_active_channel(id))
         });
         let room = client.selected().unwrap();
+        assert_eq!(
+            client.paste(room, "/msg NickServ identify test-secret"),
+            Err(InputError::Sensitive)
+        );
+        assert!(matches!(
+            client.submit(&"x".repeat(1000)),
+            Err(InputError::Send(SendError::Irc(_)))
+        ));
         client.submit("/join #locked").unwrap();
         until(&mut client, &|c| !c.channel_key_requests().is_empty());
         assert_eq!(client.channel_key_requests().len(), 1);
@@ -280,6 +306,14 @@ async fn a_manual_connection_can_answer_a_refusal_join_chat_and_quit() {
         });
         assert_eq!(client.selected(), side);
         assert!(client.channel_key_requests().is_empty());
+        let parted = side.unwrap();
+        client.select(parted).unwrap();
+        client.submit("/part").unwrap();
+        until(&mut client, &|c| !c.chat().is_active_channel(parted));
+        assert_eq!(
+            client.submit("after part"),
+            Err(InputError::Send(SendError::NotJoined))
+        );
         client.select(room).unwrap();
         client.submit("hello room").unwrap();
         until(&mut client, &|c| {
@@ -313,6 +347,15 @@ async fn a_manual_connection_can_answer_a_refusal_join_chat_and_quit() {
                 Some(ConnectionStatus::Disconnected(_))
             )
         });
+        // A paste finds its channel first, which the disconnect has forgotten.
+        assert_eq!(
+            client.paste(room, "gone"),
+            Err(InputError::Send(SendError::NoTarget))
+        );
+        assert_eq!(
+            client.submit("gone"),
+            Err(InputError::Send(SendError::Offline))
+        );
         assert!(store.get(&key).unwrap().is_none());
     })
     .await

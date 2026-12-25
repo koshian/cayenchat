@@ -1,42 +1,66 @@
 # Architecture
 
-This document describes the intended architecture. Keep it concise and update it when major boundaries change.
+This document describes the architecture. Keep it concise and update it when major boundaries change.
 
 ## Core rule
 
 IRC/network logic must not depend on the GUI framework.
 
-A plausible initial workspace is:
+## Workspace
 
-```text
-crates/
-  model/
-  irc-core/
-  storage/
-  upload/
-  app/
-  ui/
-```
+The crates under `crates/`. "Uses" lists the direct dependencies on other
+workspace crates in normal builds (dev-dependencies left out; `cayenchat-`
+prefixes dropped).
 
-The exact crate boundaries may evolve as implementation experience accumulates.
+| Crate | License | Responsibility | Uses |
+| --- | --- | --- | --- |
+| `model` | MPL-2.0 | Protocol-independent domain types | none |
+| `irc-core` | MPL-2.0 | IRC transport and protocol | `model` |
+| `storage` | MPL-2.0 | Settings, files, logs and the credential store | none |
+| `media` | MPL-2.0 | Fetching, decoding and caching of pictures | `model` |
+| `upload` | MPL-2.0 | External image and file hosting | `media`, `model`, `storage` |
+| `app` | MPL-2.0 | Chat state, commands, events and the common stream | `model` |
+| `runtime` | MPL-2.0 | Host operations that join IRC, storage and `app` | `app`, `irc-core`, `model`, `storage` |
+| `headless` | MPL-2.0 | Host without a window: `cayenchatd` and the embedded client | `app`, `irc-core`, `model`, `runtime`, `storage`, `webui-server` (optional) |
+| `webui-server` | MPL-2.0 | Local read-only HTTP transport of the WebUI | `app`, `model` |
+| `translate` | MPL-2.0 | Translation engine, model files, daemon protocol, local IPC | `storage` |
+| `translate-cli` | MPL-2.0 | Command line shared by both products | `model`, `translate` |
+| `cayenslated` | MPL-2.0 | The translation daemon executable | `translate`, `storage` |
+| `cayenslate` | MPL-2.0 | Cayenslate's command line and settings | `model`, `translate`, `translate-cli`, `storage` |
+| `ui-common` | GPL-3.0-only | GPUI components with no chat or translation knowledge | `model` |
+| `panes` | GPL-3.0-only | GPUI chat screen shared by desktop and WebUI | `app`, `model`, `ui-common` |
+| `translate-ui` | GPL-3.0-only | GPUI translation views and settings rows of both products, copy helper | `model`, `translate`, `ui-common` |
+| `ui` | GPL-3.0-only AND Apache-2.0 | CayenChat's desktop application | `app`, `irc-core`, `media`, `model`, `panes`, `runtime`, `storage`, `translate`, `translate-cli`, `translate-ui`, `ui-common`, `upload`, `webui-server` |
+| `webui` | GPL-3.0-only | The browser (wasm) host of the shared chat screen | `app`, `model`, `panes`, `ui-common` |
+| `cayenslate-gui` | GPL-3.0-only | Cayenslate's window and settings | `cayenslate`, `model`, `storage`, `translate`, `translate-ui`, `ui-common` |
+
+Dependency direction:
+
+- `app` and `irc-core` do not depend on each other. `runtime` turns IRC events
+  into `app` events and applies them, and builds IRC connections from saved
+  settings; the hosts (`ui` and `headless`) drive it and also use `irc-core`
+  directly for what stays with them.
+- `ui-common` is the base of the GPUI crates. `panes` adds the chat screen and
+  `translate-ui` translation; neither depends on the other. `ui` is CayenChat,
+  `webui` its browser screen and `cayenslate-gui` is Cayenslate.
+- Cayenslate's crates have no `irc-core`, `app`, `runtime`, `upload`, `media`
+  or `ui`. The two products share the daemon and the model files, not code of
+  the chat.
+- Only `cayenslated` enables the llama.cpp engine (`translate`'s `llama`
+  feature, through its own feature of that name).
 
 ### License boundary (D042)
 
-The GPUI-free crates (`model`, `irc-core`, `storage`, `media`, `upload`, `translate`,
-`translate-cli`, `cayenslate`, `cayenslated`, `app`, `runtime`, `webui-server`, `headless`) are MPL-2.0; `ui`, `ui-common`, `panes`, `translate-ui`, `cayenslate-gui` and
-`webui` are GPL-3.0-only. Each
-crate states its own
-`license` in `Cargo.toml` and core crates carry a `LICENSE` notice in their
-directory. A core crate must not depend on `ui` or on GPL-only code, and
+The licenses are in the table above. Each crate states its own `license` in
+`Cargo.toml`, and the MPL-2.0 crates carry a `LICENSE` notice in their
+directory. An MPL-2.0 crate must not depend on `ui` or on GPL-only code, and
 code from other projects is not copied into one. Moving code out of `ui`
-into a core crate relicenses it under MPL-2.0 (allowed by
-`CONTRIBUTING.md`). A new GPUI-free crate meant for other front ends is
-MPL-2.0 as well.
+into an MPL-2.0 crate relicenses it (allowed by `CONTRIBUTING.md`). A new
+GPUI-free crate meant for other front ends is MPL-2.0 as well.
 
 Every `.rs` file under `crates/` (including `tests/` and `benches/`) starts
-with an SPDX identifier on line 1, before any `//!` module doc:
-`// SPDX-License-Identifier: MPL-2.0` in the core crates and
-`GPL-3.0-only` in `ui`, `ui-common`, `panes`, `translate-ui`, `cayenslate-gui` and `webui`.
+with an `SPDX-License-Identifier` comment on line 1, before any `//!` module
+doc: `MPL-2.0` in the MPL-2.0 crates and `GPL-3.0-only` in the others.
 `crates/ui-common/src/input/text_input.rs`,
 adapted from GPUI, keeps its Apache-2.0 provenance and license notice. `vendor/` keeps its upstream
 licenses and gets no identifier. `ui-common` contains reusable GPUI components
@@ -267,6 +291,11 @@ credential loading and log writer as the daemon. Each client owns its
 in-process host and one primary view. Set `default-features = false` on the
 headless dependency to omit the daemon, WebUI server and HTTP listener.
 The default `daemon` feature keeps the usual `cayenchatd` build.
+
+The [crate documentation](../crates/headless/src/lib.rs) says which types an
+embedding client may depend on, including how far into `app` and `runtime`,
+and which typed failure each operation returns. A failure a front end has to
+branch on gets a variant there, not only a message.
 
 For a GUI, keep the Tokio runtime running independently of the GUI loop and
 enter it for client calls. For example, enable Tokio's `rt-multi-thread`
@@ -583,7 +612,7 @@ desktop UI.
 
 ### Browser screen (#1386)
 
-Desktop `ChatWindow::render_chat` and `webui::WebSession::render` supply data,
+Desktop `ChatWindow::render_chat_screen` and `webui::WebSession::render` supply data,
 features and frames for host listeners and backgrounds to
 `panes::screen::ChatScreen`. It builds the conversation log, input, member
 list and tree, then lays out the columns,
@@ -1003,36 +1032,33 @@ Protocols with native media must not route through it.
 
 ### translate
 
-The [translation service design](translation-service.md) (D131) describes the
-planned move of engine settings to `cayenslated` and of the standalone panel
-and clipboard shortcuts to Cayenslate alone. The sections below describe the
-current implementation during that transition.
+The [translation service design](translation-service.md) (D131) sets the
+responsibilities: `cayenslated` keeps the engine settings, the models and the
+external server's settings and key, and the standalone panel and clipboard
+shortcuts are Cayenslate's alone.
 
 `openai::OpenAiBackend` sends requests to an OpenAI-compatible chat-completions
-server without GPUI. Its caller supplies the server root (or `/v1` root), model
-ID and optional bearer key; the existing local `Translator` remains the default
-path. It uses the API contract in D116, maps transport and response failures to
-fixed `Error` messages, and checks cancellation before and after the bounded
-HTTP operation. The server address is gated where it is used
+server without GPUI, and the daemon is what calls it: a client names the
+destination its product allows, and the daemon sends only if its own setting is
+that destination. It uses the API contract in D116, maps transport and response
+failures to fixed `Error` messages, and checks cancellation before and after
+the bounded HTTP operation. The server address is gated where it is used
 (`openai::check_server_url`, D117): `https`, or `http` to loopback IP
-literals only;
-any other address sends nothing. `Translator::external` puts the backend behind
-the same worker, queue, cancellation and result clean-up as the local model,
-so every use of the `ui` crate's one shared translator (received messages,
-translate and send, the translation window with the copy helper, and
-`cayenslate`) follows the backend the settings choose (#1390), and, for the
-local model, the device the settings choose (CPU, automatic or GPU; the
-settings also show the device the loaded model actually runs on, D122, #1468).
+literals only; any other address sends nothing.
 
 `cayenslated` (`crates/cayenslated`, MPL-2.0, feature `llama`) is the on-demand
 translation daemon of D125, one per user: a thin executable over `daemon`,
-which serves a `Translator` over the `ipc` transport at a destination of its
-own and holds the client that starts it when needed. The local model runs only
-there: the app and `cayenslate` use `Translator::daemon`, the same worker,
-queue and cancellation, whose backend sends each request with the chosen device
-(`ui`: `translate_daemon.rs` finds the executable beside its own and holds the
-one client). `ui` does not link llama.cpp. `cayenslate --panel` stays on the
-app's socket. When they quit, CayenChat and `cayenslate-gui` send `leave`
+which serves translations over the `ipc` transport at a destination of its
+own; `daemon` also holds the client that starts it when needed. The local model
+runs only there. CayenChat and Cayenslate use `Translator::daemon_defaults`
+(the daemon's model and device) or `Translator::daemon_server` (the external
+server), with the same worker, queue, cancellation and result clean-up as a
+model in the process, so every use of the `ui` crate's one shared translator
+follows the backend the settings choose (#1390; the settings also show the
+device the loaded model actually runs on, D122, #1468). Each program finds the
+executable beside its own (`ui`: `translate_daemon.rs`), and none but
+`cayenslated` links llama.cpp. When they quit, CayenChat and `cayenslate-gui`
+send `leave`
 (`Client::leave`) so the daemon exits once it has nothing left to do, without
 waiting for its idle time (D125, #1976).
 
@@ -1078,24 +1104,23 @@ snapshots, persistence and API-key access; the model files are the daemon's
 (`daemon::Client::models`, `fetch_model`, `cancel_model`, `remove_model`,
 reached through `translate-ui::models`), so no GUI downloads, checks or
 deletes one.
-`translate-cli` contains only argument parsing, bounded standard input/output,
-and terminal-safe output. It depends on `model` and `translate`; each host
-supplies language defaults, translation, help text and panel behavior, as well
-as settings and credentials. In particular it does not depend on `storage`,
-IRC, chat UI or upload.
+
+`translate-cli` is the command library of `cayenchat translate` and
+`cayenslate`: argument parsing, bounded standard input/output and
+terminal-safe output. It depends on `model` and `translate`; each host supplies
+language defaults, translation, help text and panel behavior, as well as
+settings and credentials. In particular it does not depend on `storage`, IRC,
+chat UI or upload, and it starts no GUI. CayenChat's `cli.rs` adapter answers
+`--panel` with how to run Cayenslate (D131); `cli_link.rs` makes the macOS
+`cayenslate` link.
+
 The `ipc` module is the local door for other programs of the same user (#1179,
 D102): a Unix socket or Windows named pipe reachable by the owner only, one
-request and one answer per connection, a `Handler` trait that the `ui` crate
-implements (`translate_ipc.rs`, which hands each command to the chat window
-and answers from the same `Translator`). `translate-cli` is the shared
-`cayenchat translate` / `cayenslate` command library. CayenChat's `cli.rs`
-adapter supplies its help, settings, translator and panel
-IPC operation; the library starts no GUI and depends on neither chat UI nor
-storage. It translates through the daemon or external server and delegates
-`--panel` to the host; `cli_link.rs` makes the
-macOS `cayenslate` link.
+request and one answer per connection. The daemon uses its transport, and
+`cayenslate-gui` implements its `Handler` trait for the `panel` socket that
+`cayenslate --panel` knocks on. CayenChat listens on no such socket.
 
-Cayenslate, the product that translates without CayenChat (#1586, D126), is
+Cayenslate, the product that translates without CayenChat (#1586, D139), is
 two crates on the same boundary: `cayenslate` (MPL-2.0; its settings file, the
 translator they choose through the shared daemon or an external server, the
 `panel` call that starts the window, and the executable `cayenslate`, the
@@ -1124,7 +1149,8 @@ Ctrl and C down, C let go between them), neither of which calls the system. With
 
 Application state and orchestration: conversations, per-view selection and unread state, commands, event routing, network lifecycle, and services.
 
-Must not contain rendering code.
+Must not contain rendering code, and depends on neither `irc-core` nor
+`storage`: `runtime` joins it to them.
 
 The state `AppState` publishes to the UI (connection status, conversations,
 logs, participants, selection) names no protocol stage or notation and no
@@ -1147,11 +1173,12 @@ What a backend reports changes that state through one entry,
 `AppState::apply(network, events::RoutedEvent, &EventContext) -> Vec<events::Effect>`
 (#1504). It runs nothing itself:
 
-- The adapter (`ui`'s `irc_events.rs` for IRC) translates each protocol
-  event: it reads protocol syntax (CTCP ACTION, formatting codes, what
-  mentions us) and writes the lines the user reads, in the user's language.
-  Events that change no conversation stay in the adapter (WHOIS replies, our
-  own avatar, `FILEHOST`, a rejected command).
+- The IRC adapter translates each protocol event. `runtime::events` reads
+  protocol syntax (CTCP ACTION, formatting codes, what mentions us) and builds
+  the events; each host supplies the wording in the user's language and keeps
+  what needs it (`ui`'s `irc_events.rs` on desktop). Events that change no
+  conversation stay in the host (WHOIS replies, our own avatar, `FILEHOST`, a
+  rejected command).
 - `apply` updates conversations, server logs, members, unread and highlight
   marks, and what one network's events depend on (`events::NetworkSession`:
   our nickname, user accounts, joins and sent messages waiting for an answer).
@@ -1239,18 +1266,35 @@ Making connections, preparing their configuration and reading stored
 credentials are `runtime`'s, not `app`'s; what each host keeps is listed under
 [Shared presentation state and host boundary](#shared-presentation-state-and-host-boundary-d126).
 
+### runtime
+
+The GPUI-free host layer between `app` and `irc-core` (D134): saved settings
+and credentials into connection configurations, sessions, IRC events into
+`app` events, sending, conversation logs. It draws nothing and owns no
+executor or wording; `ui` and `headless` supply those. Its operations are
+described under
+[Shared presentation state and host boundary](#shared-presentation-state-and-host-boundary-d126).
+
+### headless, webui-server, panes and webui
+
+See [Embedded interactive host](#embedded-interactive-host),
+[Headless host](#headless-host-1721),
+[Local read-only WebUI HTTP service](#local-read-only-webui-http-service-1570)
+and [Browser screen](#browser-screen-1386).
+
 ### ui-common
 
-Reusable GPUI presentation primitives shared by CayenChat and Cayenslate.
-It owns generic dialog frames and buttons, common theme tokens, locale catalog
-loading and placeholder formatting, list navigation, pane splitters, and the
-reusable `TextInput`, including text editing, selection, wrapping and GPUI IME
+Reusable GPUI presentation primitives shared by CayenChat and Cayenslate
+(D127). It owns generic dialog frames and buttons, common theme tokens, locale
+catalog loading and placeholder formatting, list navigation, the list of
+measured rows, pane splitters, the key recorder, the login registration (D136),
+and the reusable `TextInput`, including text editing, selection, wrapping and GPUI IME
 handling. Product adapters provide their own
 bundled English and Japanese catalogs, locale directories, and mapping from
 saved language preferences to `UiLanguage`. Locale directories are tried in
 order until both reading and JSON parsing succeed; missing keys fall back only
 to that product's bundled catalogs. The reverse lookup uses the same catalogs.
-crate depends on `model` only for protocol-independent Japanese phrase
+This crate depends on `model` only for protocol-independent Japanese phrase
 selection and has no dependency on `app`, `storage`, IRC, or upload.
 
 #### IME key handling (#1430, #1635)
@@ -1284,7 +1328,8 @@ once and leaves it in the draft.
 
 ### ui
 
-GPUI desktop interface.
+GPUI desktop interface, the CayenChat application. Chat panes shared with the
+browser are in `panes`, and translation views in `translate-ui`.
 
 Consumes application state and emits application commands. Protocol details should not leak into UI components unless they are genuinely user-visible IRC concepts.
 

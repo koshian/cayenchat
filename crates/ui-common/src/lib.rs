@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Reusable GPUI components shared by CayenChat and Cayenslate.
+//! Reusable GPUI components shared by CayenChat (desktop and WebUI) and
+//! Cayenslate, with no knowledge of chat or translation (D127).
 
 pub mod button_order;
 pub mod dialog;

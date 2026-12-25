@@ -858,7 +858,7 @@ impl tree::TreeSource for ChannelTree {
         }
         tree::sync(&mut self.list, &self.data.rows);
         self.reveal(window, cx);
-        // The background is the pane's own (see `ChatWindow::render_chat`),
+        // The background is the pane's own (see `ChatWindow::render_tree_frame`),
         // so the wallpaper behind this view shows.
         let frame = div()
             .when(!self.data.font.is_empty(), |d| {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Shared translation presentation and interaction state for GPUI front ends.
+//! Translation views, settings rows and their state for CayenChat and
+//! Cayenslate, and the copy helper that Cayenslate starts.
 
 pub mod copy_helper;
 pub mod dialog;
