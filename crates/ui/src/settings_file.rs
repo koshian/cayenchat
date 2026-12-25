@@ -3249,41 +3249,50 @@ mod tests {
     }
 
     /// The same double failure as below, and the record cannot be written
-    /// either (#2048): the report of the switch names what may remain.
+    /// either (#2048): the report of the switch names what may remain, and
+    /// not the copy recorded earlier, which the window still warns about.
     #[gpui::test]
     fn a_copy_that_cannot_be_recorded_is_reported_at_once(cx: &mut TestAppContext) {
         let settings = settings_with_channels("#a");
         let file = TestFile::with(&settings);
         let (form, cx) = open(&settings, cx);
         let before = super::load().unwrap().unwrap().credential_backend;
-        let first = SecretKey::uploader_token("imgbb");
+        let recorded = SecretKey::uploader_token("imgbb");
+        let new = SecretKey::uploader_token("gyazo");
         let second = SecretKey::channel_key("ircnet", "#a");
         let from = CredentialStore::with_backend(Arc::new(MemoryBackend::new(before)));
         let to = CredentialStore::with_backend(Arc::new(OneWrite(MemoryBackend::failing_deletes(
             CredentialBackendKind::LocalFile,
         ))));
-        for key in [&first, &second] {
+        for key in [&recorded, &new, &second] {
             from.set(key, &Secret::new("hunter2-secret")).unwrap();
         }
+        let mut record = super::load_leftovers().unwrap();
+        record.add(
+            CredentialBackendKind::LocalFile,
+            std::slice::from_ref(&recorded),
+        );
+        super::save_leftovers(&record).unwrap();
         super::break_leftovers(false, true);
         let moved = crate::account_settings::move_secrets(
             &from,
             &to,
             CredentialBackendKind::LocalFile,
             &settings,
-            vec![first.clone(), second],
+            vec![recorded.clone(), new.clone(), second],
             None,
         );
-        assert!(super::load_leftovers().unwrap().is_empty());
+        assert_eq!(super::load_leftovers().unwrap(), record);
 
         form.update(cx, |form, cx| {
             form.credential_backend_moved(CredentialBackendKind::LocalFile, to, moved, cx);
             let shown = form.status_message().expect("a report");
-            let location = form
-                .i18n
-                .credential_leftovers_where_file(&secrets::local_path_text());
+            // A long path is shown shortened.
+            let path = cayenchat_model::display::shown_line(&secrets::local_path_text(), Some(60));
+            let location = form.i18n.credential_leftovers_where_file(&path);
             assert!(shown.contains("refused"), "{shown}");
-            assert!(shown.contains(&first.name()), "{shown}");
+            assert!(shown.contains(&new.name()), "{shown}");
+            assert!(!shown.contains(&recorded.name()), "{shown}");
             assert!(shown.contains(&location), "{shown}");
             assert!(shown.contains("cannot write the record"), "{shown}");
             assert!(!shown.contains("hunter2"), "{shown}");

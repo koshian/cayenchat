@@ -111,17 +111,23 @@ pub(crate) fn move_secrets(
         Err(failed) => {
             // Copies that could not be removed again stay in a store that is
             // not in use: record them so that the window warns (#2040).
-            let mut record = before.clone();
-            record.add(to.kind(), &failed.left);
+            // Those recorded earlier are warned about whatever happens here.
+            let unrecorded: Vec<_> = failed
+                .left
+                .into_iter()
+                .filter(|key| !before.keys(to.kind()).contains(key))
+                .collect();
             // Nothing to write, or to report, if all are recorded already.
-            if !failed.left.is_empty()
-                && record != before
-                && let Err(error) = settings_file::save_leftovers(&record)
-            {
+            if unrecorded.is_empty() {
+                return Err(failed.error.into());
+            }
+            let mut record = before.clone();
+            record.add(to.kind(), &unrecorded);
+            if let Err(error) = settings_file::save_leftovers(&record) {
                 return Err(MoveError::UnrecordedCopies {
                     error: failed.error,
                     store: to.kind(),
-                    keys: failed.left,
+                    keys: unrecorded,
                     record_error: with_record_path(error),
                 });
             }
