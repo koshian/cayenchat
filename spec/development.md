@@ -575,7 +575,7 @@ shows. A manual run for an already published SHA is a no-op (re-publishing the
 same SHA is not supported). When GitHub has no runner for a job (macOS, mostly)
 and cancels it, `beta-retry.yml` runs the missing jobs again ten minutes later,
 up to three times (`scripts/release/retry-beta.sh`), unless the run was run
-again or a newer Beta Release started meanwhile; real failures are not
+again or a newer run of the same beta started meanwhile; real failures are not
 retried. A running run is never cancelled (`cancel-in-progress: false`); a
 run still waiting is replaced by a newer one, which is fine because only the
 latest `master` matters. The SHA is fixed in `prepare` for the packages and the
@@ -654,6 +654,14 @@ those of "Versioned releases", with `cayenslate-v*` for `v*`, and it is never
 the "latest" release. `scripts/test-release.sh` covers the artifact and
 version checks of both products and that each workflow lists only its own tag
 pattern.
+
+The rolling beta is `cayenslate-beta.yml`, once a day at 11:17 JST (cron
+`17 2 * * *`) and on `workflow_dispatch`. It follows the rules of CayenChat's
+beta above, with the `cayenslate-beta` tag and release (also created once by
+hand) in place of `beta`, and shares its scripts and `beta-retry.yml`. Any newer
+commit of `master` that passed CI counts, not only one that changes Cayenslate:
+the crates it is built from change almost daily anyway. The files are
+`cayenslate-<platform>.<deb|zip>`, without a version.
 
 A Test Build is `gh workflow run cayenslate-test-build.yml -f ref=<SHA> -f
 platform=<platform> [-f isolated=true]`; its files are

@@ -248,7 +248,7 @@ read -r attempt status conclusion <<<"$state"
 case "$*" in
   *'/runs/7/attempts/1/jobs '*) jq -r "$filter" <<<"$JOBS" ;;
   *'/actions/runs/7 '*) jq -rn "{run_attempt: $attempt, status: \"$status\", conclusion: \"$conclusion\"} | $filter" ;;
-  'run list '*) echo "$latest" ;;
+  'run list --workflow 5 '*) echo "$latest" ;;
   'run rerun 7 --failed') touch "$RERUN" ;;
   *) exit 1 ;;
 esac
@@ -261,7 +261,7 @@ retries() { # retries yes|no STATE_AFTER LATEST_AFTER JOB...
   rm -f "$WORK/waited" "$WORK/rerun"
   (IFS=, && JOBS="{\"jobs\":[$*]}" AFTER_STATE="$state" AFTER_LATEST="$latest" \
     WAITED="$WORK/waited" RERUN="$WORK/rerun" GH_REPO=o/r \
-    PATH="$WORK/retry-bin:$PATH" "$ROOT/retry-beta.sh" 7 1) || return 1
+    PATH="$WORK/retry-bin:$PATH" "$ROOT/retry-beta.sh" 5 7 1) || return 1
   [ ! -e "$WORK/rerun" ] || got=yes
   [ "$got" = "$want" ]
 }
@@ -275,6 +275,36 @@ expect pass "not while another attempt runs" retries no '2 in_progress null' 7 "
 expect pass "not after another attempt failed" retries no '2 completed failure' 7 "$none"
 expect pass "not after another attempt was cancelled" retries no '2 completed cancelled' 7 "$none"
 expect pass "not when a newer beta run started" retries no '1 completed failure' 8 "$none"
+
+# --- publishing a rolling beta: the tag moves last, and only when the release
+# exists and the upload worked
+PUB="$WORK/publish"
+mkdir "$PUB" "$PUB/bin" "$PUB/dist"
+touch "$PUB/dist/new.deb"
+git init -q --bare "$PUB/origin.git"
+git -C "$BETA_REPO" remote add origin "$PUB/origin.git"
+cat > "$PUB/bin/gh" <<'EOF_GH'
+#!/usr/bin/env bash
+echo "$*" >> "$CALLS"
+[ "$3" = cayenslate-beta ] || exit 1
+case "$2" in
+  view) [ "$FAIL" != view ] || exit 1; [[ "$*" != *--json* ]] || printf "new.deb\nold.deb\n" ;;
+  upload) [ "$FAIL" != upload ] ;;
+esac
+EOF_GH
+chmod +x "$PUB/bin/gh"
+publishes() { # publishes FAILING_STEP -> whether the tag is at C3 afterwards
+  : > "$PUB/calls"
+  git -C "$BETA_REPO" push -q --force origin "$C0:refs/tags/cayenslate-beta"
+  (cd "$BETA_REPO" && FAIL="$1" CALLS="$PUB/calls" PATH="$PUB/bin:$PATH" \
+    "$ROOT/publish-beta.sh" cayenslate-beta Cayenslate "$C3" "$PUB/dist") || true
+  [ "$(git -C "$PUB/origin.git" rev-parse refs/tags/cayenslate-beta)" = "$C3" ]
+}
+expect pass "a beta is published" publishes none
+expect pass "the old build's asset is deleted, and no other" \
+  test "$(grep delete-asset "$PUB/calls")" = "release delete-asset cayenslate-beta old.deb --yes"
+expect fail "a failed upload keeps the tag" publishes upload
+expect fail "a missing release keeps the tag" publishes view
 
 [ "$FAILED" = 0 ] && echo "release checks OK"
 exit "$FAILED"

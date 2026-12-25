@@ -13,7 +13,7 @@ name: Cayenslate Release
 # Run it manually with a branch or commit to rehearse after this workflow is
 # registered. Before merge, the existing `release.yml` has a Cayenslate
 # rehearsal option that builds these same artifacts without publishing.
-# There is no rolling beta of Cayenslate.
+# The rolling beta is separate (cayenslate-beta.yml).
 run-name: Cayenslate Release ${{ inputs.ref || github.ref_name }}
 
 on:
