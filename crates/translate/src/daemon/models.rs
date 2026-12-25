@@ -193,6 +193,10 @@ pub(crate) struct Source {
     pub(crate) fetch: Fetch,
     /// Longest wait for the engine to let go of a model before its removal.
     pub(crate) release_within: Duration,
+    /// How long a failed download still keeps the daemon from leaving, so that
+    /// the windows watching it are told why. [`Work::Failed`] is only in
+    /// memory, so that no later daemon shows an old failure.
+    pub(crate) failure_kept: Duration,
 }
 
 pub(crate) type Fetch = Arc<
@@ -207,6 +211,8 @@ impl Source {
             spec: ModelId::spec,
             fetch: Arc::new(download::download),
             release_within: Duration::from_secs(60),
+            // Watching windows look twice a second (`translate-ui`).
+            failure_kept: Duration::from_secs(5),
         }
     }
 }
@@ -372,7 +378,10 @@ impl Models {
         let spawned = thread::Builder::new()
             .name("translate-model".into())
             .spawn(move || {
-                this.run(model, id, &store, &cancel);
+                if this.run(model, id, &store, &cancel) {
+                    // The daemon may have been told to leave.
+                    thread::sleep(this.source.failure_kept);
+                }
                 drop(counted);
             });
         if spawned.is_err() {
@@ -400,7 +409,8 @@ impl Models {
         done
     }
 
-    fn run(&self, model: ModelId, id: u64, store: &ModelStore, cancel: &CancelToken) {
+    /// Returns whether there is a failure to tell.
+    fn run(&self, model: ModelId, id: u64, store: &ModelStore, cancel: &CancelToken) -> bool {
         let mut first = false;
         let result = (self.source.fetch)(store, cancel, &mut |progress| {
             if let Some(entry) = self.jobs().entries.get_mut(&model)
@@ -441,7 +451,7 @@ impl Models {
         }
         let mut jobs = self.jobs();
         if !jobs.is_current(model, id) {
-            return;
+            return false;
         }
         match result {
             // Told only now, with the default model saved.
@@ -462,8 +472,10 @@ impl Models {
                 if let Some(entry) = jobs.entries.get_mut(&model) {
                     entry.work = Work::Failed(failure);
                 }
+                return true;
             }
         }
+        false
     }
 
     /// Stops the download of `model`; what was fetched stays, to be continued
