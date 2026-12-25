@@ -3226,6 +3226,78 @@ mod tests {
         drop(file);
     }
 
+    /// The second copy and the removal of the first both fail (#2040): the
+    /// switch does not happen, and the copy left in the store not in use is
+    /// recorded, so a window opened again still warns about it.
+    #[gpui::test]
+    fn a_copy_left_by_a_failed_switch_is_recorded_and_warned_about(cx: &mut TestAppContext) {
+        use cayenchat_storage::{CredentialError, SecretKey, credentials::CredentialBackend};
+
+        /// Stores one secret, then refuses further writes and every delete.
+        struct OneWrite(MemoryBackend);
+        impl CredentialBackend for OneWrite {
+            fn kind(&self) -> CredentialBackendKind {
+                self.0.kind()
+            }
+            fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+                self.0.get(key)
+            }
+            fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
+                let channel = SecretKey::channel_key("ircnet", "#a");
+                if *key == channel {
+                    return Err(CredentialError::Access("refused".into()));
+                }
+                self.0.set(key, value)
+            }
+            fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
+                self.0.delete(key)
+            }
+        }
+
+        let settings = settings_with_channels("#a");
+        let file = TestFile::with(&settings);
+        let before = super::load().unwrap().unwrap().credential_backend;
+        assert_eq!(before, CredentialBackendKind::System);
+        let first = SecretKey::uploader_token("imgbb");
+        let second = SecretKey::channel_key("ircnet", "#a");
+        let from = CredentialStore::with_backend(Arc::new(MemoryBackend::new(before)));
+        let to = CredentialStore::with_backend(Arc::new(OneWrite(MemoryBackend::failing_deletes(
+            CredentialBackendKind::LocalFile,
+        ))));
+        // Copies are made in key order.
+        assert!(first < second);
+        for key in [&first, &second] {
+            from.set(key, &Secret::new("hunter2-secret")).unwrap();
+        }
+        let moved = crate::account_settings::move_secrets(
+            &from,
+            &to,
+            CredentialBackendKind::LocalFile,
+            &settings,
+            vec![first.clone(), second.clone()],
+            None,
+        );
+        assert!(moved.is_err());
+        assert!(from.contains(&first).unwrap() && from.contains(&second).unwrap());
+        assert_eq!(super::load().unwrap().unwrap().credential_backend, before);
+
+        let record = super::load_leftovers().unwrap();
+        assert_eq!(
+            record.keys(CredentialBackendKind::LocalFile),
+            std::slice::from_ref(&first)
+        );
+        assert!(!format!("{record:?}").contains("hunter2"));
+        let (form, cx) = open(&settings, cx);
+        form.update(cx, |form, _| {
+            assert!(
+                form.leftovers
+                    .as_ref()
+                    .is_ok_and(|record| record.has_pending(before))
+            );
+        });
+        drop(file);
+    }
+
     /// A record that cannot be read or written stops the switch before
     /// anything is committed: the originals stay in use and no copy remains.
     #[gpui::test]
