@@ -333,7 +333,7 @@ pub struct KeyStoreRows<V> {
     pub old_service: SharedString,
     /// That a copy of a moved key may remain somewhere.
     pub left: Option<SharedString>,
-    /// While the plain file is asked about: the warning, "use it", "cancel".
+    /// While a choice is asked about: the warning, "go on", "cancel".
     pub confirm: Option<[SharedString; 3]>,
     pub choose: fn(&mut V, CredentialBackendKind, &mut Context<V>),
     pub answer: fn(&mut V, bool, &mut Context<V>),

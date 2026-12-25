@@ -18,7 +18,7 @@ use cayenchat_translate::openai::{self, ServerUrlError};
 use cayenchat_translate_ui::copy_helper;
 use cayenchat_translate_ui::kit::{self, KeyControls, KeyStoreRows, ServerRows, ServerState};
 use cayenchat_translate_ui::models::{self, Follow, Operation};
-use cayenchat_translate_ui::service::{self, ServerView, Shared, StoreChoice};
+use cayenchat_translate_ui::service::{self, ServerView, Shared, StoreChoice, StoreMove};
 use cayenchat_translate_ui::settings::{
     ModelActionHandler, ModelEntry, ModelRowLabels, ModelState, ModelStatusTexts, ServerField,
     ServerKeyStatus, ServerSettings, model_row, model_status, size_text,
@@ -595,11 +595,24 @@ impl SettingsView {
             cx.notify();
             return;
         };
+        // A key goes with the revision this window shows, so that it is not
+        // saved where the screen does not say.
+        let shown = self.server.state().map(|state| state.server.key_revision);
+        if key.is_some() && shown.is_none() {
+            self.refresh_server(cx);
+            self.feedback = Some(i18n.text("translation_server_apply_failed"));
+            cx.notify();
+            return;
+        }
+        let key = key.zip(shown);
         let with_key = key.is_some();
         let (allowed_url, allowed_model) = (url.clone(), model.clone());
         service::server_request(
             client,
-            move |client| client.apply_server(&url, &model, key.as_deref()),
+            move |client| {
+                let key = key.as_ref().map(|(key, shown)| (key.as_str(), *shown));
+                client.apply_server(&url, &model, key)
+            },
             move |this: &mut Self, result, cx| {
                 let i18n = this.i18n(cx);
                 match result {
@@ -647,27 +660,27 @@ impl SettingsView {
     }
 
     fn choose_key_store(&mut self, to: CredentialBackendKind, cx: &mut Context<Self>) {
-        if let Some(revision) = self.store_choice.choose(self.server.state(), to) {
-            self.move_key(to, revision, cx);
+        if let Some(chosen) = self.store_choice.choose(self.server.state(), to) {
+            self.move_key(chosen, cx);
         }
         cx.notify();
     }
 
     fn answer_key_store(&mut self, yes: bool, cx: &mut Context<Self>) {
-        if let Some(revision) = self.store_choice.answer(yes) {
-            self.move_key(CredentialBackendKind::LocalFile, revision, cx);
+        if let Some(chosen) = self.store_choice.answer(yes) {
+            self.move_key(chosen, cx);
         }
         cx.notify();
     }
 
-    /// Asks the service to keep the key in `to` (#2016).
-    fn move_key(&mut self, to: CredentialBackendKind, revision: u64, cx: &mut Context<Self>) {
+    /// Asks the service to keep the key in another store (#2016).
+    fn move_key(&mut self, chosen: StoreMove, cx: &mut Context<Self>) {
         let Some((client, _)) = backend::daemon() else {
             return;
         };
         service::server_request(
             client,
-            move |client| client.move_server_key(to, revision),
+            move |client| client.move_server_key(chosen.to, chosen.revision, chosen.leave),
             |this: &mut Self, result, cx| {
                 let i18n = this.i18n(cx);
                 this.feedback = Some(i18n.text(match result {
@@ -716,11 +729,25 @@ impl SettingsView {
                     )
                     .into()
                 }),
-                confirm: self.store_choice.asking().then(|| {
+                confirm: self.store_choice.asking().map(|asked| {
+                    let unread = asked
+                        .leave
+                        .then(|| i18n.text("translation_server_key_store_unread"));
+                    let plain = (asked.to == CredentialBackendKind::LocalFile)
+                        .then(|| i18n.format("credential_local_detail", &[("path", &file)]));
+                    let yes = if asked.leave {
+                        "translation_server_key_store_unread_confirm"
+                    } else {
+                        "credential_switch_confirm"
+                    };
                     [
-                        i18n.format("credential_local_detail", &[("path", &file)])
+                        unread
+                            .into_iter()
+                            .chain(plain)
+                            .collect::<Vec<_>>()
+                            .join("\n")
                             .into(),
-                        i18n.text("credential_switch_confirm").into(),
+                        i18n.text(yes).into(),
                         i18n.text("cancel").into(),
                     ]
                 }),
@@ -750,7 +777,7 @@ impl SettingsView {
                     }
                     Err(_) => {
                         this.refresh_server(cx);
-                        "translation_server_apply_failed"
+                        "translation_server_key_delete_failed"
                     }
                 }));
                 cx.notify();

@@ -9,7 +9,7 @@ use std::net::{TcpListener, TcpStream};
 use std::fs;
 
 use cayenchat_storage::CredentialError;
-use cayenchat_storage::credentials::CredentialBackend;
+use cayenchat_storage::credentials::{CredentialBackend, EntryBackend, EntryStore, VaultBackend};
 use serde_json::{Value, json};
 
 use super::*;
@@ -115,7 +115,13 @@ const OTHER_KEY: &str = "dummy-key-Hc6Bd3Ny8Rt4";
 
 fn save(client: &Client, url: &str, key: &str) -> Result<ServerState, Error> {
     let model = client.server()?.server.model;
-    client.apply_server(url, &model, Some(key))
+    put(client, url, &model, key)
+}
+
+/// An apply with a key from a screen that was just read.
+fn put(client: &Client, url: &str, model: &str, key: &str) -> Result<ServerState, Error> {
+    let shown = client.server()?.server.key_revision;
+    client.apply_server(url, model, Some((key, shown)))
 }
 
 fn set(client: &Client, url: &str, model: &str) -> Result<ServerState, Error> {
@@ -456,7 +462,7 @@ fn run_with_two_stores() -> (Running, Arc<Flaky>, Arc<Flaky>) {
 
 fn store_to(client: &Client, to: CredentialBackendKind) -> Result<ServerState, Error> {
     let revision = client.server()?.server.key_revision;
-    client.move_server_key(to, revision)
+    client.move_server_key(to, revision, false)
 }
 
 fn noted_store(running: &Running) -> CredentialBackendKind {
@@ -475,7 +481,7 @@ fn keys_go_to_the_services_store_whichever_client_saves_them() {
     let url = "https://a.example/v1";
 
     // The operating system's store unless the user chose the file.
-    let state = client.apply_server(url, "m1", Some(KEY)).unwrap();
+    let state = put(&client, url, "m1", KEY).unwrap();
     assert_eq!((state.store, state.left), (Some(SYSTEM), None));
     assert!(system.key().is_some() && file.key().is_none());
 
@@ -503,8 +509,80 @@ fn keys_go_to_the_services_store_whichever_client_saves_them() {
     let state = client.delete_server_key(revision).unwrap();
     assert_eq!((state.store, state.key), (Some(FILE), KeyStatus::None));
     assert_eq!(noted_store(&running), FILE);
-    client.apply_server(url, "m1", Some(KEY)).unwrap();
+    put(&client, url, "m1", KEY).unwrap();
     assert!(system.key().is_none() && file.key().is_some());
+}
+
+#[test]
+fn a_key_from_an_out_of_date_screen_is_not_saved() {
+    let (running, system, file) = run_with_two_stores();
+    let client = running.client();
+    let url = "https://a.example/v1";
+    put(&client, url, "m1", KEY).unwrap();
+    let shown = client.server().unwrap().server.key_revision;
+    let refused = |shown| {
+        let before = (client.server().unwrap(), system.key(), file.key());
+        assert_eq!(
+            client.apply_server("https://b.example/v1", "m2", Some((OTHER_KEY, shown))),
+            Err(Error::Server)
+        );
+        assert_eq!((client.server().unwrap(), system.key(), file.key()), before);
+    };
+
+    // Moved to the plain file while the screen still says the system's store.
+    store_to(&client, FILE).unwrap();
+    refused(shown);
+    // Deleted since.
+    let shown = client.server().unwrap().server.key_revision;
+    client.delete_server_key(shown).unwrap();
+    refused(shown);
+    // A store chosen while there is no key.
+    let shown = client.server().unwrap().server.key_revision;
+    store_to(&client, SYSTEM).unwrap();
+    refused(shown);
+}
+
+/// An operating system store that reports success and keeps nothing.
+struct Keepless;
+
+impl EntryStore for Keepless {
+    fn read(&self, _: &str) -> Result<Option<String>, CredentialError> {
+        Ok(None)
+    }
+
+    fn write(&self, _: &str, _: &str) -> Result<(), CredentialError> {
+        Ok(())
+    }
+
+    fn remove(&self, _: &str) -> Result<(), CredentialError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_move_reads_the_key_back_from_the_store_itself() {
+    let backends: [Arc<dyn CredentialBackend>; 2] = [
+        Arc::new(EntryBackend::new(Arc::new(Keepless))),
+        Arc::new(VaultBackend::new(Arc::new(Keepless))),
+    ];
+    for system in backends {
+        let file = Flaky::new(CredentialBackendKind::LocalFile);
+        let two = file.clone();
+        let opener: OpenCredentials = Arc::new(move |kind| {
+            CredentialStore::with_backend(match kind {
+                CredentialBackendKind::System => system.clone(),
+                CredentialBackendKind::LocalFile => two.clone(),
+            })
+        });
+        let unused = Arc::new(MemoryBackend::new(CredentialBackendKind::System));
+        let running = run_with(upper(Arc::default()), KEPT, unused, opener);
+        let client = running.client();
+        store_to(&client, FILE).unwrap();
+        put(&client, "https://a.example/v1", "m1", KEY).unwrap();
+        assert_eq!(store_to(&client, SYSTEM), Err(Error::Server));
+        assert!(file.key().is_some());
+        assert_eq!(noted_store(&running), FILE);
+    }
 }
 
 #[test]
@@ -521,10 +599,10 @@ fn moving_the_key_keeps_it_usable_and_touches_nothing_else() {
     for key in &others {
         system.memory.set(key, &Secret::new("other")).unwrap();
     }
-    client.apply_server(&server.url, "m1", Some(KEY)).unwrap();
+    put(&client, &server.url, "m1", KEY).unwrap();
     let shown = client.server().unwrap().server.key_revision;
 
-    let state = client.move_server_key(FILE, shown).unwrap();
+    let state = client.move_server_key(FILE, shown, false).unwrap();
     assert_eq!(
         (state.store, state.left, state.key),
         (Some(FILE), None, KeyStatus::ForCurrentUrl)
@@ -540,7 +618,10 @@ fn moving_the_key_keeps_it_usable_and_touches_nothing_else() {
         assert_eq!(file.holds(key), None);
     }
     // A screen that was shown the key before the move changes nothing.
-    assert_eq!(client.move_server_key(SYSTEM, shown), Err(Error::Server));
+    assert_eq!(
+        client.move_server_key(SYSTEM, shown, false),
+        Err(Error::Server)
+    );
     assert_eq!(client.delete_server_key(shown), Err(Error::Server));
     assert!(file.key().is_some());
     // The answer with the stores holds no key either.
@@ -559,9 +640,7 @@ fn moving_the_key_keeps_it_usable_and_touches_nothing_else() {
 fn a_move_that_cannot_save_the_key_keeps_it_where_it_was() {
     let (running, system, file) = run_with_two_stores();
     let client = running.client();
-    client
-        .apply_server("https://a.example/v1", "m1", Some(KEY))
-        .unwrap();
+    put(&client, "https://a.example/v1", "m1", KEY).unwrap();
     let before = client.server().unwrap();
 
     file.refuses_set.store(true, Ordering::SeqCst);
@@ -585,9 +664,7 @@ fn a_move_that_cannot_save_the_key_keeps_it_where_it_was() {
 fn a_copy_that_cannot_be_deleted_is_said_until_it_is_gone() {
     let (running, system, file) = run_with_two_stores();
     let client = running.client();
-    client
-        .apply_server("https://a.example/v1", "m1", Some(KEY))
-        .unwrap();
+    put(&client, "https://a.example/v1", "m1", KEY).unwrap();
 
     system.refuses_delete.store(true, Ordering::SeqCst);
     let state = store_to(&client, FILE).unwrap();
@@ -595,9 +672,20 @@ fn a_copy_that_cannot_be_deleted_is_said_until_it_is_gone() {
     assert!(system.key().is_some() && file.key().is_some());
     assert_eq!(client.server().unwrap().left, Some(SYSTEM));
 
+    // While the copy cannot be deleted, deleting is not said to have
+    // worked, neither with the current key nor with the copy alone.
+    for _ in 0..2 {
+        let shown = client.server().unwrap().server.key_revision;
+        assert_eq!(client.delete_server_key(shown), Err(Error::Server));
+        let state = client.server().unwrap();
+        assert_eq!((state.left, state.key), (Some(SYSTEM), KeyStatus::None));
+        assert!(system.key().is_some() && file.key().is_none());
+    }
+
     // Deleting the key deletes the copy too, once its store lets it.
     system.refuses_delete.store(false, Ordering::SeqCst);
-    let state = client.delete_server_key(state.server.key_revision).unwrap();
+    let shown = client.server().unwrap().server.key_revision;
+    let state = client.delete_server_key(shown).unwrap();
     assert_eq!((state.left, state.key), (None, KeyStatus::None));
     assert!(system.key().is_none() && file.key().is_none());
 }
@@ -606,9 +694,7 @@ fn a_copy_that_cannot_be_deleted_is_said_until_it_is_gone() {
 fn a_copy_deleted_by_hand_is_no_longer_said() {
     let (running, system, _file) = run_with_two_stores();
     let client = running.client();
-    client
-        .apply_server("https://a.example/v1", "m1", Some(KEY))
-        .unwrap();
+    put(&client, "https://a.example/v1", "m1", KEY).unwrap();
     system.refuses_delete.store(true, Ordering::SeqCst);
     store_to(&client, FILE).unwrap();
     system
@@ -619,15 +705,18 @@ fn a_copy_deleted_by_hand_is_no_longer_said() {
 }
 
 #[test]
-fn a_store_that_is_gone_can_be_left() {
+fn a_key_that_cannot_be_read_is_left_only_when_chosen() {
     let (running, system, file) = run_with_two_stores();
     let client = running.client();
-    client
-        .apply_server("https://a.example/v1", "m1", Some(KEY))
-        .unwrap();
+    put(&client, "https://a.example/v1", "m1", KEY).unwrap();
+    let shown = client.server().unwrap().server.key_revision;
 
     system.gone.store(true, Ordering::SeqCst);
-    let state = store_to(&client, FILE).unwrap();
+    assert_eq!(store_to(&client, FILE), Err(Error::Server));
+    assert_eq!(noted_store(&running), SYSTEM);
+    assert_eq!(client.server().unwrap().key, KeyStatus::Unavailable);
+
+    let state = client.move_server_key(FILE, shown, true).unwrap();
     assert_eq!(
         (state.store, state.left, state.key),
         (Some(FILE), Some(SYSTEM), KeyStatus::None)
@@ -635,6 +724,17 @@ fn a_store_that_is_gone_can_be_left() {
     assert!(file.key().is_none());
     system.gone.store(false, Ordering::SeqCst);
     assert!(system.key().is_some(), "nothing was lost");
+}
+
+#[test]
+fn a_key_that_can_be_read_again_is_moved_although_leaving_it_was_chosen() {
+    let (running, system, file) = run_with_two_stores();
+    let client = running.client();
+    put(&client, "https://a.example/v1", "m1", KEY).unwrap();
+    let shown = client.server().unwrap().server.key_revision;
+    let state = client.move_server_key(FILE, shown, true).unwrap();
+    assert_eq!((state.left, state.key), (None, KeyStatus::ForCurrentUrl));
+    assert!(system.key().is_none() && file.key().is_some());
 }
 
 #[test]
@@ -668,9 +768,7 @@ fn a_key_saved_by_an_earlier_version_keeps_its_store() {
         .unwrap();
     let state = client.server().unwrap();
     assert_eq!(state.store, Some(FILE));
-    client
-        .apply_server("https://a.example/v1", "m1", Some(OTHER_KEY))
-        .unwrap();
+    put(&client, "https://a.example/v1", "m1", OTHER_KEY).unwrap();
     assert!(system.key().is_none() && file.key().is_some());
 }
 
@@ -849,7 +947,7 @@ fn a_key_that_cannot_be_stored_leaves_the_server_as_it_was() {
     set(&client, "https://a.example/v1", "m1").unwrap();
     let before = client.server().unwrap();
     assert_eq!(
-        client.apply_server("https://b.example/v1", "m2", Some(KEY)),
+        put(&client, "https://b.example/v1", "m2", KEY),
         Err(Error::Server)
     );
     assert_eq!(client.server().unwrap(), before);
@@ -869,7 +967,7 @@ fn settings_that_cannot_be_saved_leave_the_key_as_it_was() {
     let fails = || {
         let before = (client.server().unwrap(), saved_key(&running));
         assert!(matches!(
-            client.apply_server("https://b.example/v1", "m2", Some(OTHER_KEY)),
+            put(&client, "https://b.example/v1", "m2", OTHER_KEY),
             Err(Error::Engine(_))
         ));
         assert_eq!((client.server().unwrap(), saved_key(&running)), before);

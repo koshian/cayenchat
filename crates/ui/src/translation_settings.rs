@@ -48,7 +48,7 @@ const CONSENT_FADE_MS: u64 = 150;
 use cayenchat_translate_ui::kit::{
     KeyControls, KeyStoreRows, ServerRows, ServerState, key_controls, key_store_items, server_items,
 };
-use cayenchat_translate_ui::service::{self, ServerView, Shared, StoreChoice};
+use cayenchat_translate_ui::service::{self, ServerView, Shared, StoreChoice, StoreMove};
 use cayenchat_translate_ui::settings::{
     BackendChoice, ModelActionHandler, ModelRowLabels, ModelStatusTexts, ServerField,
     ServerKeyStatus, ServerSettings, model_status, size_text,
@@ -730,11 +730,25 @@ impl SettingsWindow {
                 left: state
                     .left
                     .map(|left| i18n.translation_server_key_store_left(&place(left)).into()),
-                confirm: self.translation.store_choice.asking().then(|| {
+                confirm: self.translation.store_choice.asking().map(|asked| {
+                    let unread = asked
+                        .leave
+                        .then(|| i18n.text(Key::TranslationServerKeyStoreUnread));
+                    let plain = (asked.to == CredentialBackendKind::LocalFile)
+                        .then(|| i18n.credential_local_detail(&secrets::local_path_text()));
+                    let yes = if asked.leave {
+                        Key::TranslationServerKeyStoreUnreadConfirm
+                    } else {
+                        Key::CredentialSwitchConfirm
+                    };
                     [
-                        i18n.credential_local_detail(&secrets::local_path_text())
+                        unread
+                            .into_iter()
+                            .chain(plain)
+                            .collect::<Vec<_>>()
+                            .join("\n")
                             .into(),
-                        i18n.text(Key::CredentialSwitchConfirm).into(),
+                        i18n.text(yes).into(),
                         i18n.text(Key::Cancel).into(),
                     ]
                 }),
@@ -747,31 +761,26 @@ impl SettingsWindow {
 
     pub(crate) fn choose_key_store(&mut self, to: CredentialBackendKind, cx: &mut Context<Self>) {
         let server = self.translation.server.state();
-        if let Some(revision) = self.translation.store_choice.choose(server, to) {
-            self.move_server_key(to, revision, cx);
+        if let Some(chosen) = self.translation.store_choice.choose(server, to) {
+            self.move_server_key(chosen, cx);
         }
         cx.notify();
     }
 
     pub(crate) fn answer_key_store(&mut self, yes: bool, cx: &mut Context<Self>) {
-        if let Some(revision) = self.translation.store_choice.answer(yes) {
-            self.move_server_key(CredentialBackendKind::LocalFile, revision, cx);
+        if let Some(chosen) = self.translation.store_choice.answer(yes) {
+            self.move_server_key(chosen, cx);
         }
         cx.notify();
     }
 
-    fn move_server_key(
-        &mut self,
-        to: CredentialBackendKind,
-        revision: u64,
-        cx: &mut Context<Self>,
-    ) {
+    fn move_server_key(&mut self, chosen: StoreMove, cx: &mut Context<Self>) {
         let Some((client, _)) = translate_daemon::daemon() else {
             return;
         };
         service::server_request(
             client,
-            move |client| client.move_server_key(to, revision),
+            move |client| client.move_server_key(chosen.to, chosen.revision, chosen.leave),
             |this, result, cx| {
                 let said = match result {
                     Ok(state) => {
@@ -904,6 +913,17 @@ impl SettingsWindow {
         let problem = url_problem(&url)
             .or_else(|| model.is_empty().then_some(Key::TranslationServerNotSetUp));
         let daemon = translate_daemon::daemon();
+        // A key goes with the revision this window shows, so that it is not
+        // saved where the screen does not say.
+        let shown = self.translation.server.state();
+        let shown = shown.map(|state| state.server.key_revision);
+        if key.is_some() && shown.is_none() {
+            self.refresh_translation_server(cx);
+            self.feedback = Some(self.i18n.text(Key::TranslationServerApplyFailed));
+            cx.notify();
+            return;
+        }
+        let key = key.zip(shown);
         let (None, Some((client, _))) = (problem, daemon) else {
             // Nothing is written: not the key, and not the address.
             self.feedback = Some(
@@ -917,7 +937,10 @@ impl SettingsWindow {
         let allowed = url.clone();
         service::server_request(
             client,
-            move |client| client.apply_server(&url, &model, key.as_deref()),
+            move |client| {
+                let key = key.as_ref().map(|(key, shown)| (key.as_str(), *shown));
+                client.apply_server(&url, &model, key)
+            },
             move |this: &mut Self, result, cx| {
                 let done = match result {
                     Ok(state) => {
@@ -988,7 +1011,7 @@ impl SettingsWindow {
                     }
                     Err(_) => {
                         this.refresh_translation_server(cx);
-                        Key::TranslationServerApplyFailed
+                        Key::TranslationServerKeyDeleteFailed
                     }
                 };
                 this.feedback = Some(this.i18n.text(said));

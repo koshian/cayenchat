@@ -204,30 +204,34 @@ key is in the credential store of the daemon under its own entry
 `other-url` or `unavailable` (the store cannot be read), never the key. Where
 keys are kept is the service's own setting (#2016): the operating system's
 store until the user chooses the plain local file, noted in the settings file
-and used whichever product saves a key or started the daemon (`server-apply
-keep`; a store an older client names is ignored). It is independent of
-CayenChat's credential choice, which moves only CayenChat's own secrets. With
-no key saved no store is opened. The daemon counts the keys it saves and moves
-(`revision` in the answers, kept in the settings file); `server-key delete` and
-a move name the one the client was shown and are refused once another has been
-saved or moved, so an old screen does not delete a newer key, while a change of
-the address or model alone refuses nothing. `server` reads the settings and the
-key state under the lock that `server-apply` holds, so it never answers half of
-a change.
+and used whichever product saves a key or started the daemon (a store an older
+client names in `server-apply` is ignored). It is independent of CayenChat's
+credential choice, which moves only CayenChat's own secrets. With no key saved
+no store is opened. The daemon counts the keys it saves, moves and deletes
+(`revision` in the answers, kept in the settings file); `server-apply` with a
+key, `server-key delete` and a move name the one the client was shown and are
+refused once it is out of date, so an old screen neither deletes a newer key nor
+saves one in a place it does not show, while a change of the address or model
+alone refuses nothing. `server` reads the settings and the key state under the
+lock that `server-apply` holds, so it never answers half of a change.
 
 `server-store` reads the same with `store` and `left`; `server-store
-<system|local-file> <revision>` moves the key. The key is saved in the new
-store and read back before the settings name it, and only then is the original
-deleted; a failure before that keeps the key where it was. An original that
-cannot be deleted, or a store that does not exist in this session
-(`CredentialError::Unavailable`, so nothing can be moved out of it and the
-user would otherwise be stuck with it), is noted as `left` in the same write
-and shown in both settings windows until the copy is gone or `server-key
-delete` removes it. A locked or refusing store is not moved from. The new verb
-leaves the earlier answers unchanged, because clients of an earlier version
-reject a line they do not know. A new client reads an earlier daemon through
-`server`, says that it cannot show the store, and cannot save a key with it
-(`keep` is `bad-input` there), rather than name a store of its own.
+<system|local-file> <revision> [leave]` moves the key. The key is saved in the
+new store and read back from the store itself, not from this process's cache
+(`CredentialStore::read_back`), before the settings name it, and only then is
+the original deleted; a failure before that keeps the key where it was. A key
+that cannot be read is not moved. So that the user is not stuck with a store
+that does not exist in this session, the settings window shows that the key will
+have to be typed again and, once answered, sends `leave`; a key that can be
+read by then is moved all the same. An original that cannot be deleted, or is
+left, is noted as `left` in the same write and shown in both settings windows
+until the copy is gone or `server-key delete` removes it; `server-key delete`
+fails while that copy cannot be deleted, even though the current key is gone.
+The new verb leaves the earlier answers unchanged, because clients of an
+earlier version reject a line they do not know. A new client reads an earlier
+daemon through `server`, says that it cannot show the store, and cannot save a
+key with it (a revision in place of a store is `bad-input` there), rather than
+name a store of its own.
 Both products write the address and model into their sentences through
 `cayenchat_model::display::shown_line` (`service::shown_server`).
 

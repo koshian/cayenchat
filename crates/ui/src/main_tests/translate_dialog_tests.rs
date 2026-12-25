@@ -640,7 +640,8 @@ fn start_server_service(cx: &mut TestAppContext, settings: &Settings, key: Optio
     let client = crate::translate_daemon::daemon().unwrap().0;
     let url = settings.experimental.translation_server_url.trim();
     let model = settings.experimental.translation_server_model.trim();
-    let applied = client.apply_server(url, model, key);
+    let shown = client.server().unwrap().server.key_revision;
+    let applied = client.apply_server(url, model, key.map(|key| (key, shown)));
     assert!(applied.is_ok() || key.is_none());
     cx.update(|cx| cx.set_global(Service(service)));
 }
@@ -821,6 +822,9 @@ fn open_server_settings(
     let settings = settings.clone();
     let form =
         cx.add_window(move |window, cx| crate::SettingsWindow::new(owner, settings, window, cx));
+    // Coming to the translation settings reads the service's server.
+    form.update(cx, |form, _, cx| form.sync_translation_models(cx))
+        .unwrap();
     cx.run_until_parked();
     form
 }

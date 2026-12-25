@@ -96,9 +96,9 @@ pub struct ServerSettings {
     pub(super) chosen_store: Option<CredentialBackendKind>,
     /// A store that may still hold a copy of a key that was moved out of it.
     pub(super) left_store: Option<CredentialBackendKind>,
-    /// Counts the keys saved and moved, so that a client can name the one it
-    /// was shown when it deletes or moves it. It says nothing about the key
-    /// itself.
+    /// Counts the keys saved, moved and deleted, so that a client can name
+    /// the one it was shown when it saves, deletes or moves one. It says
+    /// nothing about the key itself.
     pub key_revision: u64,
 }
 
@@ -390,6 +390,8 @@ impl Store {
         self.modify(|settings, mut server| {
             server.chosen_store = Some(server.store());
             server.key_store = None;
+            // An apply from a screen that still shows the key is out of date.
+            server.key_revision = server.key_revision.wrapping_add(1);
             (settings, server)
         })
         .map(drop)
