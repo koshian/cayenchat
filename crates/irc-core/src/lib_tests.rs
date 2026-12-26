@@ -171,6 +171,26 @@ fn both_paths(command: IrcCommand) -> String {
 }
 
 #[test]
+fn account_registration_secrets_stay_out_of_the_transcript() {
+    for (typed, shown) in [
+        (
+            "/register alice a@example.org dummypw",
+            "REGISTER [redacted]",
+        ),
+        ("/Verify alice dummycode", "VERIFY [redacted]"),
+        ("/quote REGISTER * * dummypw", "REGISTER [redacted]"),
+        ("/raw verify alice dummycode", "VERIFY [redacted]"),
+    ] {
+        let Outgoing::Raw(message) = parse_slash_command(typed, None).unwrap() else {
+            panic!("{typed} is not a raw line");
+        };
+        for full_tags in [false, true] {
+            assert_eq!(redacted_wire_line(&message, full_tags), shown, "{typed}");
+        }
+    }
+}
+
+#[test]
 fn credentials_to_other_networks_services_stay_out_of_the_transcript() {
     let line = both_paths;
     assert_eq!(
@@ -1314,8 +1334,30 @@ fn diagnostic_wire_preserves_messages_and_redacts_credentials() {
     );
     assert_eq!(
         line(IrcCommand::OPER("alice".into(), "oper-secret".into())),
-        "OPER alice [redacted]"
+        "OPER [redacted]"
     );
+    // Typed with a separator that is not a space, the password is part of
+    // another argument, with any number of arguments.
+    for typed in [
+        "OPER alice oper-secret",
+        "OPER alice\u{3000}oper-secret",
+        "OPER alice\toper-secret",
+        "OPER alice\u{a0}oper-secret",
+        "OPER alice\u{3000}oper-secret extra",
+        "oper alice oper-secret extra",
+        "OPER :alice oper-secret",
+    ] {
+        let Ok(Outgoing::Raw(message)) = checked_raw(typed) else {
+            panic!("not sent: {typed:?}");
+        };
+        for full_tags in [false, true] {
+            assert_eq!(
+                redacted_wire_line(&message, full_tags),
+                "OPER [redacted]",
+                "{typed:?}"
+            );
+        }
+    }
     assert_eq!(
         line(IrcCommand::JOIN(
             "#test".into(),
@@ -2157,6 +2199,34 @@ fn many_spaces_in_a_command_do_not_change_what_is_sent() {
             "{line}"
         );
     }
+}
+
+/// Such a line would be sent with the secret in its command name, which the
+/// transcript does not mask.
+#[test]
+fn a_command_name_ends_only_at_a_space() {
+    for space in ['\u{3000}', '\t', '\u{a0}'] {
+        for line in [
+            format!("/quote PASS{space}dummyPW"),
+            format!("/raw PASS{space}:dummyPW"),
+            format!("/pass{space}dummyPW"),
+            format!("/register{space}alice * dummyPW"),
+            format!("/raw verify{space}alice dummyCode"),
+            format!("/quote PRIVMSG{space}NickServ :IDENTIFY dummyPW"),
+        ] {
+            assert_eq!(
+                parse_slash_command(&line, Some("#test")).unwrap_err(),
+                "IRC command name must contain only letters.",
+                "{line:?}"
+            );
+        }
+    }
+    let Ok(Outgoing::Raw(message)) = parse_slash_command("/quote PASS dummy\u{3000}PW", None)
+    else {
+        panic!("a full-width space in a parameter is sent");
+    };
+    assert_eq!(message.to_string(), "PASS dummy\u{3000}PW\r\n");
+    assert_eq!(redacted_wire_line(&message, false), "PASS [redacted]");
 }
 
 #[test]
@@ -10875,6 +10945,28 @@ fn held_lines_for_a_user_who_left_are_not_sent_after_the_alive_check() {
     }
 }
 
+#[test]
+fn join_keys_behind_a_wrong_argument_boundary_stay_hidden() {
+    for (line, expected) in [
+        ("JOIN #chan", "JOIN #chan"),
+        ("JOIN #chan dummy", "JOIN #chan [redacted]"),
+        ("JOIN #a,#b dummy,dummy", "JOIN #a,#b [redacted]"),
+        ("JOIN #chan\u{3000}dummy", "JOIN [redacted]"),
+        ("JOIN #chan\tdummy", "JOIN [redacted]"),
+        ("JOIN #chan\u{a0}dummy", "JOIN [redacted]"),
+        ("join #a,#b\u{3000}dummy", "JOIN [redacted]"),
+        ("JOIN #a\u{3000}dummy other", "JOIN [redacted]"),
+        ("JOIN :#chan dummy", "JOIN [redacted]"),
+        (":me!u@h JOIN :#chan\u{3000}dummy", "JOIN [redacted]"),
+        ("JOIN #a, #b dummy, dummy", "JOIN [redacted]"),
+    ] {
+        let message: IrcMessage = line.parse().unwrap();
+        for full_tags in [false, true] {
+            assert_eq!(redacted_wire_line(&message, full_tags), expected, "{line}");
+        }
+    }
+}
+
 /// Past the parser's parameter limit the rest of a line stays in one
 /// parameter: the mode string, a nickname or even the channel then holds the
 /// later words.
@@ -10914,4 +11006,79 @@ fn channel_keys_among_many_spaces_stay_hidden() {
     // Without a key, spaces alone hide nothing.
     let message: IrcMessage = format!("MODE #c +ov{pad}kate bob").parse().unwrap();
     assert!(redacted_wire_line(&message, false).contains("kate bob"));
+}
+
+/// A separator other than a space joins a service's name to the words after it
+/// (or to the command), so the line is read as any whitespace splits it.
+#[test]
+fn joined_service_logins_stay_hidden() {
+    for separator in ["\u{3000}", "\t", "\u{a0}"] {
+        for (line, expected) in [
+            ("PRIVMSG NickServ_identify dummy", "PRIVMSG [redacted]"),
+            ("NOTICE NickServ_identify dummy", "NOTICE [redacted]"),
+            ("SQUERY NickServ_identify dummy", "SQUERY [redacted]"),
+            ("PRIVMSG _NickServ :identify dummy", "PRIVMSG [redacted]"),
+            ("PRIVMSG NickServ_identify_dummy", "PRIVMSG [redacted]"),
+            ("PRIVMSG_NickServ identify dummy", "PRIVMSG [redacted]"),
+            // The service is still recognised, with the password joined to it.
+            (
+                "PRIVMSG NickServ@services.example_REGISTER_dummy a@example.org",
+                "PRIVMSG [redacted]",
+            ),
+            (
+                "PRIVMSG NickServ,bob_REGISTER_dummy a@example.org",
+                "PRIVMSG [redacted]",
+            ),
+            (
+                "NOTICE NickServ@services.example_identify_dummy :",
+                "NOTICE [redacted]",
+            ),
+            // A `:` apart from the service's name, and a broken list.
+            ("PRIVMSG :_NickServ identify dummy", "PRIVMSG [redacted]"),
+            ("PRIVMSG : NickServ identify dummy", "PRIVMSG [redacted]"),
+            ("PRIVMSG bob,_NickServ identify dummy", "PRIVMSG [redacted]"),
+            ("NS_identify dummy", "NS [redacted]"),
+            ("IDENTIFY_dummy", "IDENTIFY [redacted]"),
+            ("PASS_dummy", "PASS [redacted]"),
+            ("AUTH_user dummy", "AUTH [redacted]"),
+            ("AUTHENTICATE_dummy", "AUTHENTICATE [redacted]"),
+            ("OPER_name dummy", "OPER [redacted]"),
+        ] {
+            let line = line.replace('_', separator);
+            let message: IrcMessage = line.parse().unwrap();
+            for full_tags in [false, true] {
+                assert_eq!(
+                    redacted_wire_line(&message, full_tags),
+                    expected,
+                    "{line:?}"
+                );
+            }
+        }
+    }
+    // The `:` left out, so the password is a parameter of its own.
+    let message: IrcMessage = "PRIVMSG NickServ identify dummy".parse().unwrap();
+    assert_eq!(redacted_wire_line(&message, false), "PRIVMSG [redacted]");
+    // Correctly written messages read as before.
+    for (line, expected) in [
+        (
+            "PRIVMSG NickServ :identify dummy",
+            "PRIVMSG NickServ :[redacted]",
+        ),
+        (
+            "NOTICE kate,ChanServ :identify dummy",
+            "NOTICE kate,ChanServ :[redacted]",
+        ),
+        (
+            "PRIVMSG NickServ@services.example :identify dummy",
+            "PRIVMSG NickServ@services.example :[redacted]",
+        ),
+        (
+            "PRIVMSG #chan :NickServ\u{3000}identify",
+            "PRIVMSG #chan NickServ\u{3000}identify",
+        ),
+        ("AUTHENTICATE PLAIN", "AUTHENTICATE PLAIN"),
+    ] {
+        let message: IrcMessage = line.parse().unwrap();
+        assert_eq!(redacted_wire_line(&message, false), expected, "{line:?}");
+    }
 }

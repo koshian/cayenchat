@@ -15,6 +15,7 @@
 //! carried as [`Secret`], whose `Debug` output is redacted.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fmt, fs,
     path::{Path, PathBuf},
@@ -407,11 +408,30 @@ impl Copied {
     }
 
     /// Deletes the copies from `to` after a switch was abandoned, so no secret
-    /// is left in a store that is not in use. Errors are ignored: the originals
-    /// are intact.
-    pub fn remove_copies(&self, to: &CredentialStore) {
-        for key in &self.keys {
-            let _ = to.delete(key);
+    /// is left in a store that is not in use, and returns the keys whose copy
+    /// could not be deleted. The originals are intact, but the caller has to
+    /// record what is left or tell the user (#2059).
+    #[must_use]
+    pub fn remove_copies(&self, to: &CredentialStore) -> Vec<SecretKey> {
+        // The same deletion as for the originals, on the copies.
+        self.remove_originals(to)
+    }
+}
+
+/// Why [`copy_secrets`] failed.
+#[derive(Debug)]
+pub struct CopyError {
+    pub error: CredentialError,
+    /// Keys whose copy could not be removed again, so they may still be in
+    /// the target. The caller has to keep a record of them (`leftovers`).
+    pub left: Vec<SecretKey>,
+}
+
+impl From<CredentialError> for CopyError {
+    fn from(error: CredentialError) -> Self {
+        Self {
+            error,
+            left: Vec::new(),
         }
     }
 }
@@ -419,12 +439,13 @@ impl Copied {
 /// Copies `keys` from `from` to `to` and leaves the originals in place, so the
 /// caller can commit the switch (save the settings) before removing them. An
 /// unusable source is reported rather than blocking a switch away from it. If
-/// a copy fails, the copies made so far are removed again.
+/// a copy fails, the copies made so far are removed again, including the
+/// failed one if it was stored anyway (see [`CopyError`]).
 pub fn copy_secrets(
     from: &CredentialStore,
     to: &CredentialStore,
     keys: &[SecretKey],
-) -> Result<Copied, CredentialError> {
+) -> Result<Copied, CopyError> {
     let mut found = Vec::new();
     for key in keys {
         match from.get(key) {
@@ -436,14 +457,31 @@ pub fn copy_secrets(
                     source_unavailable: true,
                 });
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
     }
     let mut copied = Copied::default();
     for (key, value) in &found {
         if let Err(error) = to.set(key, value) {
-            copied.remove_copies(to);
-            return Err(error);
+            // A failed write can still have stored the value (the local file
+            // is renamed into place before its directory is flushed, #2049),
+            // so it is deleted if it reads back. The read is under the write
+            // lock, so a later writer's secret is never the one deleted.
+            // What could not be deleted of the other copies is reported.
+            let mut left = copied.remove_copies(to);
+            let other_value = Cell::new(false);
+            let removed = to.delete_if(key, || {
+                to.get(key).is_ok_and(|stored| {
+                    let ours = stored.is_some_and(|stored| stored.expose() == value.expose());
+                    other_value.set(!ours);
+                    ours
+                })
+            });
+            // Unreadable or not deleted: it may still be there.
+            if removed.is_err() && !other_value.get() {
+                left.push((*key).clone());
+            }
+            return Err(CopyError { error, left });
         }
         copied.keys.push((*key).clone());
     }
@@ -1189,7 +1227,7 @@ mod tests {
         assert!(system.get(&key).unwrap().is_some());
         assert_eq!(local.get(&key).unwrap().unwrap().expose(), "k");
         // Abandoned: the copy goes, the original stays.
-        copied.remove_copies(&local);
+        assert!(copied.remove_copies(&local).is_empty());
         assert!(local.get(&key).unwrap().is_none());
         assert!(system.get(&key).unwrap().is_some());
         // Committed: the original goes, the copy stays.
@@ -1262,6 +1300,181 @@ mod tests {
             assert!(system.contains(key).unwrap(), "original of {key:?} kept");
             assert!(!to.contains(key).unwrap(), "copy of {key:?} removed");
         }
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_removed_again_is_reported() {
+        let system = memory(CredentialBackendKind::System);
+        let keys = [
+            SecretKey::sasl_password("ircnet"),
+            SecretKey::server_password("ircnet"),
+        ];
+        for key in &keys {
+            system.set(key, &Secret::new("v")).unwrap();
+        }
+        let to = CredentialStore::with_backend(Arc::new(FailingAfter {
+            inner: MemoryBackend::failing_deletes(CredentialBackendKind::LocalFile),
+            allowed: Mutex::new(1),
+        }));
+        let failed = copy_secrets(&system, &to, &keys).unwrap_err();
+        // Only the copy that was made, not the one that was never written.
+        assert_eq!(failed.left, &keys[..1]);
+        assert!(matches!(failed.error, CredentialError::Unavailable(_)));
+    }
+
+    /// A backend whose `set` returns an error, after storing the value when
+    /// `stores` is set, as a failed directory flush does (#2049).
+    struct FailingSet {
+        inner: MemoryBackend,
+        stores: bool,
+        unreadable: bool,
+    }
+
+    impl CredentialBackend for FailingSet {
+        fn kind(&self) -> CredentialBackendKind {
+            self.inner.kind()
+        }
+
+        fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+            if self.unreadable {
+                return Err(CredentialError::Io("read refused".into()));
+            }
+            self.inner.get(key)
+        }
+
+        fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
+            if self.stores {
+                self.inner.set(key, value)?;
+            }
+            Err(CredentialError::Io("flush failed".into()))
+        }
+
+        fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
+            self.inner.delete(key)
+        }
+    }
+
+    /// Copies `"new"` into a [`FailingSet`] that already holds `before`, and
+    /// returns what is reported as left and what the target then holds.
+    fn copy_into_failing(
+        inner: MemoryBackend,
+        before: Option<&str>,
+        stores: bool,
+        unreadable: bool,
+    ) -> (Vec<SecretKey>, Option<String>) {
+        let system = memory(CredentialBackendKind::System);
+        let key = SecretKey::sasl_password("ircnet");
+        system.set(&key, &Secret::new("new")).unwrap();
+        if let Some(before) = before {
+            inner.set(&key, &Secret::new(before)).unwrap();
+        }
+        let target = Arc::new(FailingSet {
+            inner,
+            stores,
+            unreadable,
+        });
+        let to = CredentialStore::with_backend(target.clone());
+        let failed = copy_secrets(&system, &to, std::slice::from_ref(&key)).unwrap_err();
+        assert!(system.contains(&key).unwrap());
+        let held = target.inner.get(&key).unwrap();
+        (failed.left, held.map(|value| value.expose().to_owned()))
+    }
+
+    #[test]
+    fn a_copy_stored_by_a_failed_write_is_removed_or_reported() {
+        let kind = CredentialBackendKind::LocalFile;
+        let key = SecretKey::sasl_password("ircnet");
+        let (left, held) = copy_into_failing(MemoryBackend::new(kind), None, true, false);
+        assert!(left.is_empty() && held.is_none());
+
+        let inner = MemoryBackend::failing_deletes(kind);
+        let (left, held) = copy_into_failing(inner, None, true, false);
+        assert_eq!(left, std::slice::from_ref(&key));
+        assert_eq!(held.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn a_failed_write_does_not_delete_another_value_in_the_target() {
+        let inner = MemoryBackend::new(CredentialBackendKind::LocalFile);
+        let (left, held) = copy_into_failing(inner, Some("earlier"), false, false);
+        assert!(left.is_empty());
+        assert_eq!(held.as_deref(), Some("earlier"));
+
+        // Unreadable: what is there cannot be told, so it is only reported.
+        let inner = MemoryBackend::new(CredentialBackendKind::LocalFile);
+        let (left, held) = copy_into_failing(inner, Some("earlier"), false, true);
+        assert_eq!(left, [SecretKey::sasl_password("ircnet")]);
+        assert_eq!(held.as_deref(), Some("earlier"));
+    }
+
+    /// A local file whose `set` fails after storing the value, and where
+    /// another program writes the key right after it is read back.
+    struct RacedReadBack {
+        inner: LocalFileBackend,
+        path: PathBuf,
+        writer: Mutex<Option<std::thread::JoinHandle<()>>>,
+    }
+
+    impl CredentialBackend for RacedReadBack {
+        fn kind(&self) -> CredentialBackendKind {
+            self.inner.kind()
+        }
+
+        fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+            let read = self.inner.get(key);
+            let other =
+                CredentialStore::with_backend(Arc::new(LocalFileBackend::new(self.path.clone())));
+            let key = key.clone();
+            let (done, finished) = std::sync::mpsc::channel();
+            *self.writer.lock().unwrap() = Some(std::thread::spawn(move || {
+                other.set(&key, &Secret::new("newer")).unwrap();
+                let _ = done.send(());
+            }));
+            // Long enough for the write to land if nothing holds it back.
+            let _ = finished.recv_timeout(std::time::Duration::from_millis(500));
+            read
+        }
+
+        fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
+            self.inner.set(key, value)?;
+            Err(CredentialError::Io("flush failed".into()))
+        }
+
+        fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
+            self.inner.delete(key)
+        }
+
+        fn write_lock_file(&self) -> Option<PathBuf> {
+            self.inner.write_lock_file()
+        }
+    }
+
+    #[test]
+    fn a_write_made_while_a_failed_copy_is_removed_is_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("credentials.json");
+        let system = memory(CredentialBackendKind::System);
+        let key = SecretKey::sasl_password("ircnet");
+        system.set(&key, &Secret::new("new")).unwrap();
+        let target = Arc::new(RacedReadBack {
+            inner: LocalFileBackend::new(path.clone()),
+            path,
+            writer: Mutex::new(None),
+        });
+        let to = CredentialStore::with_backend(target.clone());
+        let failed = copy_secrets(&system, &to, std::slice::from_ref(&key)).unwrap_err();
+        target
+            .writer
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(failed.left.is_empty());
+        let held = target.inner.get(&key).unwrap().unwrap();
+        assert_eq!(held.expose(), "newer");
+        assert_eq!(system.get(&key).unwrap().unwrap().expose(), "new");
     }
 
     #[test]
