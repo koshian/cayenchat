@@ -451,7 +451,7 @@ fn a_daemon_of_another_version_is_said_to_be_incompatible() {
 #[test]
 fn a_daemon_with_no_program_is_unavailable() {
     let directory = tempdir();
-    let client = Client::locating(directory.path().join("s.sock"), || None, "/nonexistent");
+    let client = Client::locating(endpoint(directory.path()), || None, "/nonexistent");
     assert_eq!(client.settings(), Err(Error::Unavailable));
     assert_eq!(client.settings(), Err(Error::Unavailable));
 }
