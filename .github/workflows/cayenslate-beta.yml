@@ -88,4 +88,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.prepare.outputs.sha }}
-        run: scripts/release/publish-beta.sh cayenslate-beta Cayenslate "$SHA" dist
+        run: >-
+          scripts/release/publish-beta.sh cayenslate-beta Cayenslate "$SHA" dist
+          "The FreeBSD packages' window has not been checked on a real FreeBSD.
+          Please report whether it shows and works in an
+          [issue](https://github.com/koshian/cayenchat/issues)."
