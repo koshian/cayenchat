@@ -20,4 +20,5 @@ clean() { tr -c 'A-Za-z0-9._:+/@,-' '_' <<<"$1" | sed 's/_\{2,\}/_/g;s/^_//;s/_$
   "cxx=$(clean "${CXX_VERSION:?}")" \
   "profile=${PROFILE:?}" \
   "build=binding-dynamic-backends" \
-  "ggml_flags=$(clean "${GGML_FLAGS:-none}")"
+  "ggml_flags=$(clean "${GGML_FLAGS:-none}")" \
+  ${VULKAN_VERSION:+"vulkan=$(clean "$VULKAN_VERSION")"}

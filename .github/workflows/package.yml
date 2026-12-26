@@ -179,10 +179,10 @@ jobs:
       # the optional ones come from a separate manual workflow.
       #
       # A Test Build may package a ref branched before this existed: without
-      # scripts/backends the key stays unset, and that ref is built and
-      # packaged statically linked, as it always was.
+      # scripts/backends/build-key.sh the key stays unset, and that ref is
+      # built and packaged statically linked.
       - name: Compute the backend key
-        if: hashFiles('scripts/backends/collect.sh') != ''
+        if: hashFiles('scripts/backends/build-key.sh') != ''
         env:
           GGML_SSE42: "OFF"
           GGML_AVX: "OFF"
@@ -192,14 +192,7 @@ jobs:
           GGML_F16C: "OFF"
         run: |
           set -euo pipefail
-          ./scripts/backends/llama-source.sh > llama-source.env
-          set -a; . ./llama-source.env; set +a
-          export TARGET="$(rustc -vV | sed -n 's/^host: //p')"
-          export IMAGE="$ImageOS-$ImageVersion"
-          export CXX_VERSION="$(c++ -dumpfullversion)"
-          export PROFILE="$BUILD_PROFILE"
-          export GGML_FLAGS="$(env | grep '^GGML_' | sort | tr '\n' ',')"
-          ./scripts/backends/package-key.sh > backend-key.txt
+          ./scripts/backends/build-key.sh > backend-key.txt
           cat backend-key.txt
           echo "CAYENCHAT_BACKEND_KEY=$(sed -n 1p backend-key.txt)" >> "$GITHUB_ENV"
 
@@ -229,9 +222,7 @@ jobs:
         if: env.CAYENCHAT_BACKEND_KEY != ''
         run: |
           set -euo pipefail
-          out=$(jq -rs '[.[] | select(.reason == "build-script-executed" and (.package_id | test("llama-cpp-sys-2"))) | .out_dir] | last // empty' build-messages.json)
-          [ -n "$out" ] || { echo "::error::no llama-cpp-sys-2 build output"; exit 1; }
-          ./scripts/backends/collect.sh "$out" "$CAYENCHAT_BACKEND_KEY" target/backend-package
+          ./scripts/backends/collect-build.sh build-messages.json "$CAYENCHAT_BACKEND_KEY" target/backend-package
           ls -l target/backend-package/lib target/backend-package/backends
           readelf -d "target/$BUILD_PROFILE/${DAEMON:-cayenchat}" | grep -E 'RPATH|RUNPATH|libllama'
 
@@ -463,21 +454,11 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Record the MSVC toolset version
-        shell: pwsh
-        run: |
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-          $vs = & $vswhere -latest -products '*' -property installationPath
-          if (-not $vs) { throw 'Visual Studio installation was not found' }
-          $toolset = Get-ChildItem (Join-Path $vs 'VC/Tools/MSVC') -Directory | Sort-Object Name -Descending | Select-Object -First 1
-          if (-not $toolset) { throw 'MSVC toolset was not found' }
-          "MSVC_VERSION=$($toolset.Name)" >> $env:GITHUB_ENV
-
       # The Windows x86_64 package uses the same dynamic-backend build as the
       # Linux package. Keep ARM64 on its static build: the pinned binding does
       # not support dynamic backends there (D121).
       - name: Compute the backend key
-        if: hashFiles('scripts/backends/collect-windows.ps1') != ''
+        if: hashFiles('scripts/backends/build-key.sh') != ''
         shell: bash
         env:
           GGML_SSE42: "OFF"
@@ -488,14 +469,7 @@ jobs:
           GGML_F16C: "OFF"
         run: |
           set -euo pipefail
-          ./scripts/backends/llama-source.sh > llama-source.env
-          set -a; . ./llama-source.env; set +a
-          export TARGET=x86_64-pc-windows-msvc
-          export IMAGE="${ImageOS:-windows}-$(echo "${ImageVersion:-windows-latest}" | tr -cd 'A-Za-z0-9._-')"
-          export CXX_VERSION="${MSVC_VERSION:?MSVC toolset version unavailable}"
-          export PROFILE="$BUILD_PROFILE"
-          export GGML_FLAGS="$(env | grep '^GGML_' | sort | tr '\n' ',')"
-          ./scripts/backends/package-key.sh > backend-key.txt
+          ./scripts/backends/build-key.sh > backend-key.txt
           cat backend-key.txt
           echo "CAYENCHAT_BACKEND_KEY=$(sed -n 1p backend-key.txt)" >> "$GITHUB_ENV"
 
@@ -515,12 +489,8 @@ jobs:
 
       - name: Collect and validate Windows backend DLLs
         if: env.CAYENCHAT_BACKEND_KEY != ''
-        shell: pwsh
-        run: |
-          $messages = Get-Content build-messages.json | ForEach-Object { $_ | ConvertFrom-Json }
-          $build = $messages | Where-Object { $_.reason -eq 'build-script-executed' -and $_.package_id -match 'llama-cpp-sys-2' } | Select-Object -Last 1
-          if (-not $build) { throw 'llama-cpp-sys-2 build output was not reported' }
-          ./scripts/backends/collect-windows.ps1 $build.out_dir $env:CAYENCHAT_BACKEND_KEY target/backend-package
+        shell: bash
+        run: ./scripts/backends/collect-build.sh build-messages.json "$CAYENCHAT_BACKEND_KEY" target/backend-package
 
       # Pinned like cargo-deb: the notices are distributed, so a new release
       # is taken only by changing this version on purpose.
@@ -776,21 +746,14 @@ jobs:
           toolchain: stable
 
       # The same dynamic-backend build as the Linux package (D121), with the
-      # CPU and Metal as modules of this very build. A ref without the macOS
-      # bundle check is built and bundled statically linked, as it was.
+      # CPU and Metal as modules of this very build. A ref without
+      # build-key.sh is built and bundled statically linked.
       - name: Compute the backend key
-        if: hashFiles('scripts/backends/verify-macos-bundle.sh') != ''
+        if: hashFiles('scripts/backends/build-key.sh') != ''
         shell: bash
         run: |
           set -euo pipefail
-          ./scripts/backends/llama-source.sh > llama-source.env
-          set -a; . ./llama-source.env; set +a
-          export TARGET="$(rustc -vV | sed -n 's/^host: //p')"
-          export IMAGE="$ImageOS-$ImageVersion"
-          export CXX_VERSION="$(c++ -dumpversion)"
-          export PROFILE="$BUILD_PROFILE"
-          export GGML_FLAGS="$(env | grep '^GGML_' | sort | tr '\n' ',')"
-          ./scripts/backends/package-key.sh > backend-key.txt
+          ./scripts/backends/build-key.sh > backend-key.txt
           cat backend-key.txt
           echo "CAYENCHAT_BACKEND_KEY=$(sed -n 1p backend-key.txt)" >> "$GITHUB_ENV"
 
@@ -814,9 +777,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          out=$(jq -rs '[.[] | select(.reason == "build-script-executed" and (.package_id | test("llama-cpp-sys-2"))) | .out_dir] | last // empty' build-messages.json)
-          [ -n "$out" ] || { echo "::error::no llama-cpp-sys-2 build output"; exit 1; }
-          ./scripts/backends/collect.sh "$out" "$CAYENCHAT_BACKEND_KEY" target/backend-package
+          ./scripts/backends/collect-build.sh build-messages.json "$CAYENCHAT_BACKEND_KEY" target/backend-package
           ls -l target/backend-package/lib target/backend-package/backends
 
       # Pinned like cargo-deb: the notices are distributed, so a new release

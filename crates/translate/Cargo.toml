@@ -20,7 +20,11 @@ license = "MPL-2.0"
 # `modules.rs`). Without the cfg `llama` stays statically linked, so the CPU
 # always translates. Windows ARM64 cannot build the modules: the cfg adds
 # nothing there (see the target table below).
-llama = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2", "dep:libloading"]
+#
+# `--cfg cayenchat_vulkan` on top of them builds the Vulkan module too, in the
+# same llama.cpp build; that needs the Vulkan headers, SPIRV-Headers and
+# `glslc`. Cayenslate's Linux and Windows x86_64 packages set both (D121).
+llama = ["dep:llama-cpp-2","dep:llama-cpp-sys-2", "dep:libloading"]
 
 [dependencies]
 hyper = { workspace = true, features = ["client"] }
@@ -56,8 +60,11 @@ llama-cpp-2 = { workspace = true, features = ["dynamic-backends"], optional = tr
 llama-cpp-sys-2 = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
 
+[target.'cfg(all(cayenchat_dynamic_backends, cayenchat_vulkan, not(all(windows, target_arch = "aarch64"))))'.dependencies]
+llama-cpp-2 = { workspace = true, features = ["vulkan"], optional = true }
+
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(cayenchat_dynamic_backends)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(cayenchat_dynamic_backends)", "cfg(cayenchat_vulkan)"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

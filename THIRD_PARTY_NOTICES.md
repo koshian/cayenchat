@@ -53,6 +53,14 @@ the `llama-cpp-2` and `llama-cpp-sys-2` crates, which compile it. llama.cpp is
 licensed under the MIT License, Copyright (c) 2023-2026 The ggml authors; its
 LICENSE is retained verbatim in `licenses/LLAMA-CPP-MIT.txt`.
 
+Cayenslate's Linux and Windows x86_64 packages also have llama.cpp's Vulkan
+backend as a module, built with
+[Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) and
+[SPIRV-Headers](https://github.com/KhronosGroup/SPIRV-Headers), Copyright The
+Khronos Group Inc., under the MIT License
+(`licenses/KHRONOS-VULKAN-MIT.txt`). No Vulkan loader or GPU driver is
+distributed.
+
 ## Dependency crates in distributed binaries
 
 The license texts and copyright notices of every Rust crate linked into a

@@ -12,16 +12,24 @@ description = "Cayenslate's translation window and settings"
 # the programs and the daemon `cayenslated` they start from their own directory
 # are in `/usr/lib/cayenslate`, and `postinst` links the two commands into
 # `/usr/bin` (D130). The notices are generated and not committed.
+# `target/backend-package` is what `scripts/backends/collect-build.sh` made of
+# the package build (D121): llama.cpp's libraries, beside the programs, and the
+# CPU and Vulkan modules with their manifest, so `cargo deb` needs that step
+# first. The Vulkan loader and the GPU driver are the system's; the module is
+# skipped without them, hence a recommendation and no dependency.
 [package.metadata.deb]
 name = "cayenslate"
 maintainer = "Sugano `Koshian' Yoshihisa(E) <koshian@foxking.org>"
 conflicts = "cayenslate-test"
+recommends = "libvulkan1"
 license-file = ["../../assets/linux/cayenslate-copyright", "0"]
 maintainer-scripts = "../../assets/linux/cayenslate/debian"
 assets = [
   ["target/release/cayenslate-gui", "usr/lib/cayenslate/", "755"],
   ["target/release/cayenslate", "usr/lib/cayenslate/", "755"],
   ["target/release/cayenslated", "usr/lib/cayenslate/", "755"],
+  ["../../target/backend-package/lib/*", "usr/lib/cayenslate/", "644"],
+  ["../../target/backend-package/backends/*", "usr/lib/cayenslate/backends/", "644"],
   ["../../assets/linux/cayenslate.desktop", "usr/share/applications/", "644"],
   ["../../assets/icons/cayenslate.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
   ["../../LICENSE", "usr/share/doc/cayenslate/", "644"],
@@ -38,6 +46,8 @@ assets = [
   ["target/release/cayenslate-gui", "usr/lib/cayenslate/", "755"],
   ["target/release/cayenslate", "usr/lib/cayenslate/", "755"],
   ["target/release/cayenslated", "usr/lib/cayenslate/", "755"],
+  ["../../target/backend-package/lib/*", "usr/lib/cayenslate/", "644"],
+  ["../../target/backend-package/backends/*", "usr/lib/cayenslate/backends/", "644"],
   ["../../assets/linux/cayenslate.desktop", "usr/share/applications/", "644"],
   ["../../assets/icons/cayenslate.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
   ["../../LICENSE", "usr/share/doc/cayenslate-test/", "644"],
