@@ -296,11 +296,11 @@ case "$2" in
 esac
 EOF_GH
 chmod +x "$PUB/bin/gh"
-publishes() { # publishes FAILING_STEP -> whether the tag is at C3 afterwards
+publishes() { # publishes FAILING_STEP [NOTE] -> whether the tag is at C3 afterwards
   : > "$PUB/calls"
   git -C "$BETA_REPO" push -q --force origin "$C0:refs/tags/cayenslate-beta"
   (cd "$BETA_REPO" && FAIL="$1" CALLS="$PUB/calls" PATH="$PUB/bin:$PATH" \
-    "$ROOT/publish-beta.sh" cayenslate-beta Cayenslate "$C3" "$PUB/dist") || true
+    "$ROOT/publish-beta.sh" cayenslate-beta Cayenslate "$C3" "$PUB/dist" "${@:2}") || true
   [ "$(git -C "$PUB/origin.git" rev-parse refs/tags/cayenslate-beta)" = "$C3" ]
 }
 expect pass "a beta is published" publishes none
@@ -308,6 +308,8 @@ expect pass "the old build's asset is deleted, and no other" \
   test "$(grep delete-asset "$PUB/calls")" = "release delete-asset cayenslate-beta old.deb --yes"
 expect fail "a failed upload keeps the tag" publishes upload
 expect fail "a missing release keeps the tag" publishes view
+expect pass "a beta with a note is published" publishes none "追記の案内"
+expect pass "the note is in the release notes" grep -qx "追記の案内" "$PUB/calls"
 
 [ "$FAILED" = 0 ] && echo "release checks OK"
 exit "$FAILED"
