@@ -7411,17 +7411,20 @@ Decided:
   the other product untouched.
 - **Backend modules are not shared; the GPU is Cayenslate's (#2065).** The
   dynamic backend modules (D121) are found relative to the executable of the
-  product that carries them, so one product never loads the other's. The Linux
-  and Windows x86_64 packages of Cayenslate carry every CPU variant and a
+  product that carries them, so one product never loads the other's. The Linux,
+  Windows and FreeBSD (#2071) x86_64 packages of Cayenslate carry every CPU
+  variant and a
   Vulkan module from the same build as the daemon (`cfg(cayenchat_vulkan)`,
   the pinned binding's `vulkan` feature; no second CMake build, so one key
   covers them all): users only need the GPU driver. No Vulkan loader or driver
   is packaged, and the `.deb` only recommends `libvulkan1`. Unlike the earlier
   plan (GPU modules in a manual workflow only), these regular packages build
   the module: a failure stops Cayenslate's distribution, not CayenChat's,
-  which has its own workflow and ships no GPU module. Windows ARM64 (no
-  modules with the pinned binding), macOS (Metal) and FreeBSD (CPU; Vulkan
-  is #2071) link statically. The
+  which has its own workflow and ships no GPU module. Vulkan is the only GPU
+  module, on FreeBSD too (no CUDA or ROCm); there the package depends on
+  `vulkan-loader`, which the window needs anyway, and the driver is the
+  system's. Windows ARM64 (no modules with the pinned binding) and macOS
+  (Metal) link statically. The
   default device stays the CPU (D122), and Vulkan is not initialised until a
   GPU is asked for (D121). A driver that fails there is skipped (llama.cpp
   catches it); one that crashes takes the daemon with it, and the next daemon
@@ -7431,8 +7434,8 @@ Decided:
   macOS ARM64 (`.zip`) and FreeBSD x86_64 (`.pkg` for 14 and 15), like
   CayenChat's. FreeBSD was left out at first and added in #2070, so that
   FreeBSD keeps translation when CayenChat stops shipping the daemon (#2066).
-  It is built and checked as D124's packages are, engine linked statically
-  (CPU), with the programs in `/usr/local/lib/cayenslate` and the two
+  It is built and checked as D124's packages are (the engine's modules since
+  #2071, above), with the programs in `/usr/local/lib/cayenslate` and the two
   commands linked into `/usr/local/bin`, as the `.deb` does. The packages have
   no scripts: CayenChat's FreeBSD package no longer has the `cayenslate` link,
   so the two share no path. A CayenChat package from before that still has it,

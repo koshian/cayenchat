@@ -23,7 +23,7 @@ license = "MPL-2.0"
 #
 # `--cfg cayenchat_vulkan` on top of them builds the Vulkan module too, in the
 # same llama.cpp build; that needs the Vulkan headers, SPIRV-Headers and
-# `glslc`. Cayenslate's Linux and Windows x86_64 packages set both (D121).
+# `glslc`. Cayenslate's Linux, Windows and FreeBSD x86_64 packages set both (D121).
 llama = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2", "dep:libloading"]
 
 [dependencies]

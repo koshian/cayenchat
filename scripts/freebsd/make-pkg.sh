@@ -45,7 +45,14 @@ for the system file chooser."
     for command in cayenslate cayenslate-gui; do
       ln -sfn "../lib/cayenslate/$command" "$root/usr/local/bin/$command"
     done
-    message="The window runs on X11 and needs a Vulkan driver. Translation uses the CPU.
+    # A ref from before the Vulkan module (#2071) has none.
+    if [ -f "$root/usr/local/lib/cayenslate/backends/libggml-vulkan.so" ]; then
+      translation="Translation uses the CPU; a GPU with a Vulkan driver can be chosen in the
+settings."
+    else
+      translation="Translation uses the CPU."
+    fi
+    message="The window runs on X11 and needs a Vulkan driver. $translation
 A CayenChat package from before Cayenslate had its own FreeBSD package also
 has /usr/local/bin/cayenslate: update CayenChat before installing this.
 The window and translation with a GPU have not been checked on a real FreeBSD."
