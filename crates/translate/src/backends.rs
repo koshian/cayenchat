@@ -19,9 +19,10 @@
 //!   {"backend": "vulkan", "path": "libggml-vulkan.so", "sha256": "<64 hex>"}]}
 //! ```
 //!
-//! The module list is loaded in a fixed order (`register_all`): the CPU first,
-//! and the GPU modules only once the CPU is registered and has a device, so a
-//! GPU library's code never runs in a process that cannot translate anyway.
+//! The module list is loaded in a fixed order: the CPU first (`register_cpu`),
+//! and the GPU modules (`register_gpus`) only once the CPU is registered and has
+//! a device and a GPU is asked for, so a GPU library's code never runs in a
+//! process that translates on the CPU or cannot translate at all.
 //!
 //! This is not a defence against someone who can write to the trusted
 //! directory between the check and the load: the directory belongs to the
@@ -228,7 +229,7 @@ fn file_sha256(path: &Path) -> std::io::Result<String> {
         .collect())
 }
 
-/// What `register_all` asks of the loader, so the order of its calls can be
+/// What the registration asks of the loader, so the order of its calls can be
 /// tested without a real library.
 pub(crate) trait Loader {
     /// The CPU module's `ggml_backend_score`, `None` where it has none
@@ -261,11 +262,10 @@ fn best_cpu<'a>(modules: &'a [Module], loader: &mut impl Loader) -> Option<&'a M
     })
 }
 
-/// Registers the verified `modules`: the best CPU variant first. If it cannot
-/// be loaded, or the registry has no CPU device afterwards, that is an error
-/// and no other module is touched. Then each GPU module is loaded on its own;
-/// one that fails is left out and the CPU translates.
-pub(crate) fn register_all(modules: &[Module], loader: &mut impl Loader) -> Result<(), String> {
+/// Registers the best CPU variant of the verified `modules`, and no GPU module
+/// (loading one initialises its driver; see [`register_gpus`]). An error when
+/// it cannot be loaded or the registry has no CPU device afterwards.
+pub(crate) fn register_cpu(modules: &[Module], loader: &mut impl Loader) -> Result<(), String> {
     let cpu = best_cpu(modules, loader).ok_or("no CPU module this processor can run")?;
     if !loader.register(cpu) {
         return Err(format!("CPU module {:?} could not be loaded", cpu.path));
@@ -276,12 +276,19 @@ pub(crate) fn register_all(modules: &[Module], loader: &mut impl Loader) -> Resu
             cpu.path
         ));
     }
+    Ok(())
+}
+
+/// Registers each GPU module on its own, once a GPU is asked for and after
+/// [`register_cpu`] succeeded; one that fails is left out and the CPU
+/// translates. Not before: a driver that crashes must not take down a process
+/// that was asked to translate on the CPU.
+pub(crate) fn register_gpus(modules: &[Module], loader: &mut impl Loader) {
     for module in modules.iter().filter(|m| m.backend != CPU) {
         if !loader.register(module) {
             log::warn!("backend module {:?} could not be loaded", module.path);
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -550,18 +557,22 @@ mod tests {
             device: true,
             ..Fake::default()
         };
-        register_all(&modules(), &mut fake).unwrap();
-        let registered: Vec<_> = fake
-            .calls
-            .iter()
-            .filter(|c| c.starts_with("register"))
-            .collect();
+        let registered = |fake: &Fake| -> Vec<String> {
+            fake.calls
+                .iter()
+                .filter(|c| c.starts_with("register"))
+                .cloned()
+                .collect()
+        };
+        register_cpu(&modules(), &mut fake).unwrap();
+        // The CPU alone does not open a GPU library, not even to score it.
+        assert_eq!(registered(&fake), ["register libggml-cpu-avx2.so"]);
+        assert!(!fake.calls.iter().any(|c| c.contains("vulkan")));
+        register_gpus(&modules(), &mut fake);
         assert_eq!(
-            registered,
+            registered(&fake),
             ["register libggml-cpu-avx2.so", "register libggml-vulkan.so"]
         );
-        // No GPU library is scored or opened to choose among variants.
-        assert!(!fake.calls.iter().any(|c| c == "score libggml-vulkan.so"));
     }
 
     #[test]
@@ -574,19 +585,19 @@ mod tests {
             device: true,
             ..Fake::default()
         };
-        register_all(&all, &mut fake).unwrap();
+        register_cpu(&all, &mut fake).unwrap();
         assert!(fake.calls.contains(&"register libggml-cpu.so".to_owned()));
         let mut none = Fake::default();
-        assert!(register_all(&[module("cpu", "libggml-cpu-a.so")], &mut none).is_err());
+        assert!(register_cpu(&[module("cpu", "libggml-cpu-a.so")], &mut none).is_err());
         assert!(!none.calls.iter().any(|c| c.starts_with("register")));
     }
 
     #[test]
-    fn no_gpu_module_is_touched_unless_the_cpu_is_registered_with_a_device() {
+    fn a_cpu_that_cannot_be_registered_is_an_error() {
         let scores = vec![("libggml-cpu-avx2.so", 9)];
         // No CPU module this processor can run.
         let mut unscored = Fake::default();
-        assert!(register_all(&modules(), &mut unscored).is_err());
+        assert!(register_cpu(&modules(), &mut unscored).is_err());
         // The CPU module is refused.
         let mut refused = Fake {
             scores: scores.clone(),
@@ -594,31 +605,30 @@ mod tests {
             device: true,
             ..Fake::default()
         };
-        assert!(register_all(&modules(), &mut refused).is_err());
+        assert!(register_cpu(&modules(), &mut refused).is_err());
         // The CPU registers but leaves no device.
         let mut no_device = Fake {
             scores,
             device: false,
             ..Fake::default()
         };
-        assert!(register_all(&modules(), &mut no_device).is_err());
-        for fake in [&unscored, &refused, &no_device] {
-            assert!(
-                !fake.calls.iter().any(|c| c.contains("vulkan")),
-                "{:?}",
-                fake.calls
-            );
-        }
+        assert!(register_cpu(&modules(), &mut no_device).is_err());
     }
 
     #[test]
-    fn a_gpu_module_that_fails_to_load_leaves_the_cpu_running() {
+    fn a_gpu_module_that_fails_to_load_does_not_stop_the_next() {
         let mut fake = Fake {
-            scores: vec![("libggml-cpu-avx2.so", 9)],
             fail: vec!["libggml-vulkan.so"],
-            device: true,
             ..Fake::default()
         };
-        assert!(register_all(&modules(), &mut fake).is_ok());
+        let gpus = [
+            module("vulkan", "libggml-vulkan.so"),
+            module("metal", "libggml-metal.so"),
+        ];
+        register_gpus(&gpus, &mut fake);
+        assert_eq!(
+            fake.calls,
+            ["register libggml-vulkan.so", "register libggml-metal.so"]
+        );
     }
 }
