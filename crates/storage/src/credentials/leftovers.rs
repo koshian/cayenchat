@@ -127,26 +127,20 @@ impl Leftovers {
         self.list_mut(kind).retain(|key| !keys.contains(key));
     }
 
-    /// Before a switch from `from` to `to`: refuses it while `to` holds a
-    /// recorded original whose secret cannot be found in `from`, the store in
-    /// use (deleted there, or `from` cannot be read). Switching might bring a
-    /// deleted secret back, and the record cannot tell the original from a
-    /// value saved there since, so nothing is deleted: a person removes it.
-    pub fn check_deleted(
+    /// Before a switch to `to`: refuses it while `to` holds a recorded
+    /// original that the switch does not overwrite (`copies` is false: the
+    /// secret is not among those it moves, was deleted, or the store in use
+    /// cannot be read). Switching would put that old value in use, and the
+    /// record cannot tell the original from a value saved there since, so
+    /// nothing is deleted: a person removes it.
+    pub(super) fn check_overwritten(
         &self,
-        from: &CredentialStore,
         to: &CredentialStore,
+        copies: impl Fn(&SecretKey) -> bool,
     ) -> Result<(), CredentialError> {
         for key in self.list(to.kind()) {
-            if to.get(key)?.is_none() {
-                continue;
-            }
-            match from.get(key) {
-                Ok(Some(_)) => {}
-                Ok(None) | Err(CredentialError::Unavailable(_)) => {
-                    return Err(CredentialError::StaleOriginals);
-                }
-                Err(error) => return Err(error),
+            if !copies(key) && to.get(key)?.is_some() {
+                return Err(CredentialError::StaleOriginals);
             }
         }
         Ok(())

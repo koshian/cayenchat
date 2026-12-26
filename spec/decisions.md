@@ -1958,7 +1958,11 @@ D021 that stored typed passwords with Save of the server.
   autosave never writes a password. A saved value is never shown again.
   The typed passwords of the other servers are kept per server like the
   fields. **Save** and **Delete** of a registered server act at once. A failed save or delete is reported, stops the
-  save, and leaves what was stored and what was typed. The store is
+  save, and leaves what was stored and what was typed. When the store took a
+  Save or Delete (also of a SASL key) but the settings file could not note it,
+  that is reported as a failure and the screen keeps what it showed before, so
+  doing the same again records it (#2014). The shown public key still follows
+  the store: a stored key shows its own, a deleted key shows none. The store is
   read and written on the UI thread at the moment of the action, like the
   upload tokens (a slow store can stall the UI as it does there; moving the
   store off the UI thread is one app-wide design, #640). A saved password
@@ -3818,7 +3822,8 @@ list). The account name is the same field as for the other mechanisms.
   reaches the handshake as the `password` of `SaslCredentials` (whose `Debug`
   already redacts it); the handshake clears it after signing. The settings
   file holds only `sasl_key_saved`, a note like D068's, and the store is read
-  only when the note is set or the user asks (show the public key, Connect).
+  only when the note is set or the user asks (show the public key, Generate,
+  Import, Connect).
   Removing the server deletes the key (`forget_removed_profiles`); a settings import
   clears the note. A stored value that is not a valid
   P-256 key counts as missing. Choosing another mechanism leaves the key; the
@@ -3828,8 +3833,12 @@ list). The account name is the same field as for the other mechanisms.
   Delete; the compressed public key (33 bytes, base64) is shown after making,
   importing or asking, with a Copy button that copies the public key only.
   Replacing a key (and Delete) asks first because the old key cannot be got
-  back; with the local file as the store the plaintext warning of D068 is
-  asked as for a password. The server must be saved first. Import reads at
+  back. Generate and Import ask without reading the store when the note is
+  set, as this process's copy of the store may be older (#2017). Without the
+  note they read the store, since the settings file may not have taken it
+  (#2014), and skip the question only when the store says there is no key.
+  With the local file as the store the plaintext warning of D068 is asked as
+  for a password. The server must be saved first. Import reads at
   most 16 KiB off the UI thread, accepts unencrypted PKCS#8 (`PRIVATE KEY`) and
   SEC1 (`EC PRIVATE KEY`, also after an `EC PARAMETERS` block) and refuses an
   encrypted key, an OpenSSH or RSA key, a public key or certificate and any
@@ -6700,12 +6709,24 @@ Credentials never go somewhere the user did not pick them for:
   nothing is derived from them; the settings say so, and the upload carries
   no authentication.
 - An announced endpoint is used only after approval. The approval records
-  the endpoint, the authentication and the Basic user name; a different
-  announcement, SASL mechanism or account asks again. The prompt that shows
+  the IRC host, the endpoint, the authentication and the Basic user name; a
+  different host, announcement, SASL mechanism or account asks again
+  (#2018). The prompt that shows
   the destination and whether credentials go with it belongs to the upload
   flow that uses FILEHOST (#1396); this decision fixes what it binds. The
   manual endpoint needs no approval, since the user entered it. An imported
   settings file carries no approval and no saved-credential notes (D059).
+- The approval holds on the IRC host it was given on (the host alone, spaces
+  and case aside; not the port or TLS choices). Reading the settings drops one
+  whose host is not the server's, so changing the host and back asks again,
+  after a restart or a merge with another client's write as well. An approval
+  saved before the host was recorded cannot be checked: it is dropped, and
+  the next upload asks once more. An announcement is used only while its
+  connection's host is the one the settings name. Just before an announced
+  upload is sent, the settings file is read again: nothing is sent when it
+  names another host by then, and a confirmation that relied on an earlier
+  approval is offered again when the file no longer holds it (the host was
+  changed and changed back, say) (#2018).
 
 HTTP certificate verification does not follow the IRC
 `verify_tls_certificates` setting: `upload::post_filehost` always verifies
@@ -6714,6 +6735,13 @@ same `is_filehost_endpoint` the upload applies; the settings show the same
 check as a warning. Changing the manual URL keeps the saved credentials,
 like changing the password itself: it is the user's own choice of
 destination, made in the settings.
+
+**No credential in the manual URL (2026-12-25, #2019).** A URL with a user
+name, password or token-like parameter is not only refused at upload but not
+kept: the settings do not take it over, and one already in a file is reduced
+to `https://removed@host/path` when loaded, so no save or export writes the
+secret again. Clearing the URL instead was rejected, since images would then
+go to the application-wide provider without the user choosing it.
 
 ## D120 — Explicit translation device selection and CPU fallback (#1392)
 
