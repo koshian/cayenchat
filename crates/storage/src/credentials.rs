@@ -237,6 +237,11 @@ pub trait CredentialBackend: Send + Sync {
         false
     }
     fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError>;
+    /// What the store itself holds now, past anything this process remembers
+    /// of it, such as what it has just written.
+    fn read_back(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+        self.get(key)
+    }
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError>;
     /// Removes the secret; a missing secret is not an error.
     fn delete(&self, key: &SecretKey) -> Result<(), CredentialError>;
@@ -338,6 +343,11 @@ impl CredentialStore {
 
     pub fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
         self.backend.get(key)
+    }
+
+    /// [`CredentialBackend::read_back`]: what to check a write by.
+    pub fn read_back(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+        self.backend.read_back(key)
     }
 
     pub fn contains(&self, key: &SecretKey) -> Result<bool, CredentialError> {
@@ -925,6 +935,13 @@ impl CredentialBackend for VaultBackend {
             self.clear_separate(&mut state, &name);
         }
         Ok(Some(Secret::new(value)))
+    }
+
+    fn read_back(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+        let mut state = self.lock();
+        let _programs = ProgramsLock::take(self.lock_path.as_deref())?;
+        let secrets = self.reload(&mut state)?;
+        Ok(secrets.get(&key.name()).cloned().map(Secret::new))
     }
 
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
