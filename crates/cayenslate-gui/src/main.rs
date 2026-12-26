@@ -207,11 +207,18 @@ mod tests {
     };
 
     fn open(cx: &mut TestAppContext) -> (Entity<Cayenslate>, AnyWindowHandle, AnyWindowHandle) {
+        open_with(Default::default(), cx)
+    }
+
+    fn open_with(
+        settings: cayenslate::Settings,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Cayenslate>, AnyWindowHandle, AnyWindowHandle) {
         cx.update(|cx| {
             gpui_component::init(cx);
             bind_keys(cx);
         });
-        let app = cx.new(|_| Cayenslate::for_test(Default::default()));
+        let app = cx.new(|_| Cayenslate::for_test(settings));
         let panel = cx.add_window(|_, cx| Panel::new(app.downgrade(), cx));
         let settings = cx.add_window(|window, cx| SettingsView::new(app.downgrade(), window, cx));
         cx.run_until_parked();
@@ -265,24 +272,27 @@ mod tests {
         assert_eq!(open_windows(cx).len(), 2);
     }
 
+    /// Escape closes the settings window, never the translation window.
     #[gpui::test]
-    fn escape_closes_only_the_window_in_front(cx: &mut TestAppContext) {
+    fn escape_closes_the_settings_window_only(cx: &mut TestAppContext) {
         let (_app, panel, settings) = open(cx);
+        press(panel, "escape", cx);
+        assert_eq!(open_windows(cx).len(), 2);
         press(settings, "escape", cx);
         assert_eq!(open_windows(cx), [panel]);
         press(panel, "escape", cx);
-        assert!(open_windows(cx).is_empty());
+        assert_eq!(open_windows(cx), [panel]);
     }
 
     /// The control that had the focus can leave the window (the license
-    /// question's buttons do): Escape still reaches the window.
+    /// question's buttons do): the window's keys still reach it.
     #[gpui::test]
-    fn escape_closes_a_window_that_lost_its_focus(cx: &mut TestAppContext) {
+    fn the_keys_reach_a_window_that_lost_its_focus(cx: &mut TestAppContext) {
         let (_app, panel, settings) = open(cx);
-        for window in [panel, settings] {
+        for (window, key) in [(panel, CLOSE), (settings, "escape")] {
             cx.update_window(window, |_, window, cx| window.blur(cx))
                 .unwrap();
-            press(window, "escape", cx);
+            press(window, key, cx);
         }
         assert!(open_windows(cx).is_empty());
     }
@@ -326,13 +336,11 @@ mod tests {
     /// An input method's Escape ends the composition and nothing else.
     #[gpui::test]
     fn escape_while_composing_keeps_the_window(cx: &mut TestAppContext) {
-        let (_app, panel, _settings) = open(cx);
-        let view = panel.downcast::<Panel<Cayenslate>>().unwrap();
-        let source = view
-            .read_with(cx, |panel, _| panel.pair.source.clone())
-            .unwrap();
-        cx.update_window(panel, |_, window, cx| {
-            source.update(cx, |input, cx| {
+        let (_app, _panel, settings) = open(cx);
+        let view = settings.downcast::<SettingsView>().unwrap();
+        let url = view.read_with(cx, |view, _| view.url.clone()).unwrap();
+        cx.update_window(settings, |_, window, cx| {
+            url.update(cx, |input, cx| {
                 gpui::EntityInputHandler::replace_and_mark_text_in_range(
                     input, None, "に", None, window, cx,
                 );
@@ -340,7 +348,7 @@ mod tests {
             });
         })
         .unwrap();
-        press(panel, "escape", cx);
+        press(settings, "escape", cx);
         assert_eq!(open_windows(cx).len(), 2);
     }
 
@@ -348,28 +356,38 @@ mod tests {
     /// field.
     #[gpui::test]
     fn escape_closes_an_edit_menu_before_the_window(cx: &mut TestAppContext) {
-        let (_app, panel, _settings) = open(cx);
-        let view = panel.downcast::<Panel<Cayenslate>>().unwrap();
-        let source = view
-            .read_with(cx, |panel, _| panel.pair.source.clone())
-            .unwrap();
+        let (_app, _panel, settings) = open_with(
+            cayenslate::Settings {
+                // The server's page has the window's own text fields.
+                backend: cayenchat_storage::TranslationBackend::External,
+                ..Default::default()
+            },
+            cx,
+        );
+        let view = settings.downcast::<SettingsView>().unwrap();
+        let url = view.read_with(cx, |view, _| view.url.clone()).unwrap();
         for tabbed in [false, true] {
-            let mut visual = gpui::VisualTestContext::from_window(panel, cx);
+            let mut visual = gpui::VisualTestContext::from_window(settings, cx);
             visual.update(|window, _| window.activate_window());
             visual.run_until_parked();
-            // Inside the original's field, below its language button.
-            visual.simulate_mouse_down(
-                point(px(100.), px(100.)),
-                MouseButton::Right,
-                Modifiers::none(),
-            );
-            visual.run_until_parked();
-            assert!(source.read_with(cx, |input, _| input.has_menu()));
-            if tabbed {
-                press(panel, "tab", cx);
+            // Down the page until the right click is in the address field.
+            let height = visual.update(|window, _| window.viewport_size().height);
+            let mut y = px(0.);
+            while !url.read_with(cx, |input, _| input.has_menu()) {
+                assert!(y < height, "the address field was not found");
+                visual.simulate_mouse_down(
+                    point(px(300.), y),
+                    MouseButton::Right,
+                    Modifiers::none(),
+                );
+                visual.run_until_parked();
+                y += px(8.);
             }
-            press(panel, "escape", cx);
-            assert!(!source.read_with(cx, |input, _| input.has_menu()));
+            if tabbed {
+                press(settings, "tab", cx);
+            }
+            press(settings, "escape", cx);
+            assert!(!url.read_with(cx, |input, _| input.has_menu()));
             assert_eq!(open_windows(cx).len(), 2);
         }
     }

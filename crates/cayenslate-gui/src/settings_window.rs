@@ -41,7 +41,7 @@ pub struct SettingsView {
     entries: [ModelEntry; 4],
     /// The model whose license is being asked about.
     pub(crate) consent: Option<ModelId>,
-    url: Entity<TextInput>,
+    pub(crate) url: Entity<TextInput>,
     server_model: Entity<TextInput>,
     key: Entity<TextInput>,
     feedback: Option<String>,
@@ -1198,13 +1198,22 @@ impl SettingsView {
 impl SettingsView {
     /// An Escape that nothing inside took (the key recording, the search
     /// field, a list or a menu) answers the license question with no, and
-    /// otherwise closes the window.
+    /// otherwise closes the window. One press does one thing: a repeat of a
+    /// held key is not a new Escape, an input method composing in a field keeps
+    /// it, and an edit menu left open (the focus can leave it by Tab) is closed
+    /// instead.
     fn escape(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let inputs = [&self.url, &self.server_model, &self.key];
-        if !cayenchat_translate_ui::panel::escape_left(event, &inputs, cx) {
+        if event.keystroke.key != "escape"
+            || event.keystroke.modifiers.modified()
+            || event.is_held
+            || inputs.iter().any(|input| input.read(cx).is_composing())
+        {
             return;
         }
-        if self.consent.take().is_some() {
+        if let Some(input) = inputs.into_iter().find(|input| input.read(cx).has_menu()) {
+            input.update(cx, |input, cx| input.close_menu(cx));
+        } else if self.consent.take().is_some() {
             cx.notify();
         } else {
             window.remove_window();
