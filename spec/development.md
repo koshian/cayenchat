@@ -656,7 +656,11 @@ runs the three programs as far as they go without a display or a model (the
 command reaches the daemon), updates and removes each product with the other
 left working, and checks that the regular and Test Build packages are never
 both installed. No model is read there, so translation on the CPU is not
-checked by the workflow, and the window is not checked at all.
+checked by the workflow, and the window is not checked at all. Both were
+looked at once by hand (#2070, a 14.4 VM emulated without a GPU, the
+package the workflow built): the command translated with the 2B model, and
+the window opened under Xvfb with software rendering. That is not a check on
+a real machine.
 
 To release: set the `version` of `cayenslate` and `cayenslate-gui` (the same
 number; `scripts/release/product-version.sh cayenslate` prints it) and merge;
