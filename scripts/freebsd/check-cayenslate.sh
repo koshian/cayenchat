@@ -108,7 +108,8 @@ answer=$(echo Hello | cayenslate --from en --to ja 2>&1) || status=$?
 echo "$answer"
 [ "$status" = 1 ] || fail "cayenslate without a model exited with $status"
 case $answer in
-  *"not found"*"cayenslated"* | *"could not start"*) fail "the daemon did not answer" ;;
+  *"the translation model is not downloaded"*) ;;
+  *) fail "the daemon did not answer" ;;
 esac
 
 # Updating or removing one leaves the other working.
