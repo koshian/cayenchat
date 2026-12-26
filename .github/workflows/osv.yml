@@ -6,7 +6,8 @@ name: OSV advisories
 # one for grid (#726). A new advisory can appear without any change here, so
 # this runs on a schedule and by hand. It is not a pull request check: a
 # finding in a transitive GPUI dependency would block unrelated changes.
-# Triage findings in spec/development.md, "Dependency advisories".
+# Triage findings in spec/development.md, "Dependency advisories"; accepted
+# ones are listed with their reasons in osv-scanner.toml.
 
 on:
   schedule:
@@ -33,6 +34,7 @@ jobs:
           # The scanner picks a parser by file name, so name it for the
           # scratch lock ("parse-as:path").
           scan-args: |-
+            --config=osv-scanner.toml
             --lockfile=Cargo.lock
             --lockfile=Cargo.lock:scripts/gpui-component-test.Cargo.lock
             --lockfile=Cargo.lock:scripts/zed-xim-test.Cargo.lock
