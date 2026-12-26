@@ -6797,6 +6797,11 @@ by `ggml_backend_load`:
   directory out of the search for a module's dependencies. Both Windows parts
   ran on a real x86_64 machine, from ASCII and Japanese folders (#1479).
 
+A GPU module may be part of the same build: `cfg(cayenchat_vulkan)` on top of
+the dynamic build adds the binding's `vulkan` feature. Cayenslate's Linux and
+Windows x86_64 packages do so and ship it (D130, #2065); CayenChat's packages
+have CPU (and Metal) modules only.
+
 The build is opt-in because the pinned binding's `build.rs` finds the cargo
 target directory from `OUT_DIR` by a fixed depth and fails with Cargo 1.100's
 new layout when it builds shared libraries, and because the CPU is a module
@@ -7370,12 +7375,22 @@ Decided:
   the model directory and the copy-twice watch lock, at run time. Nothing is
   shared on disk by the packages; removing one product leaves the models and
   the other product untouched.
-- **GPU backends are not shared and not shipped yet.** The dynamic backend
-  modules (D121) are found relative to the executable of the product that
-  carries them, so CayenChat's modules are never loaded by Cayenslate's
-  daemon, and Cayenslate's packages link the engine statically (CPU; Metal on
-  macOS) with no modules. The optional GPU modules (`gpu-modules.yml`) are
-  CayenChat's.
+- **Backend modules are not shared; the GPU is Cayenslate's (#2065).** The
+  dynamic backend modules (D121) are found relative to the executable of the
+  product that carries them, so one product never loads the other's. The Linux
+  and Windows x86_64 packages of Cayenslate carry every CPU variant and a
+  Vulkan module from the same build as the daemon (`cfg(cayenchat_vulkan)`,
+  the pinned binding's `vulkan` feature; no second CMake build, so one key
+  covers them all): users only need the GPU driver. No Vulkan loader or driver
+  is packaged, and the `.deb` only recommends `libvulkan1`. Unlike the earlier
+  plan (GPU modules in a manual workflow only), these regular packages build
+  the module: a failure stops Cayenslate's distribution, not CayenChat's,
+  which has its own workflow and ships no GPU module. Windows ARM64 (no
+  modules with the pinned binding) and macOS (Metal) link statically. The
+  default device stays the CPU (D122). Since the modules are registered when
+  the engine starts, a machine with the loader creates a Vulkan instance even
+  with the CPU chosen; a driver that fails there is skipped (llama.cpp catches
+  it), but one that crashes would take the daemon with it.
 - **Platforms.** Linux x86_64 (`.deb`), Windows x86_64 and ARM64 (`.zip`) and
   macOS ARM64 (`.zip`), like CayenChat's baseline. No FreeBSD package: D124's
   VM build and install checks are not repeated for a product that is new, and

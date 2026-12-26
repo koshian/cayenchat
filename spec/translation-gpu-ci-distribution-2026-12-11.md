@@ -2,6 +2,8 @@
 
 Issue #1439（親 #1428 の 3/3）の設計記録。根拠となる PoC と互換性・コスト調査は [`translation-dynamic-backends-poc-2026-12-11.md`](translation-dynamic-backends-poc-2026-12-11.md)（#1437）と [`translation-gpu-backend-matrix-2026-12-11.md`](translation-gpu-backend-matrix-2026-12-11.md)（#1438）を参照。本番 workflow、設定、配布物、コードはこの Issue では変更しない。
 
+**改訂（#2065）**: 下の方針のうち「通常の workflow は GPU SDK を導入せず GPU module をビルドしない」「GPU module は通常配布に含めない」は CayenChat のパッケージにだけ残る。Cayenslate の Linux・Windows x86_64 の通常パッケージは Vulkan module をビルドして同梱する（D130、下の「実装状況（#2065）」）。
+
 ## 方針
 
 - 通常の beta、Test Build、release workflow は GPU SDK を導入せず、GPU module をビルドしない。既定で全利用者に配るのは CPU backend を含む本体である。macOS の Metal は OS 標準 framework を使い、本体と同じ build の成果物として bundle に含める候補とする。Metal の実機動作は未検証であり、保証は別途実機確認後に行う。
@@ -86,3 +88,12 @@ manifest を検証してから module をロードする部分は、`cayenchat-t
 - **package の検証**（`scripts/backends/verify-macos-bundle.sh`）: zip から展開した bundle で、manifest の key・checksum・全 CPU variant と Metal の module・notice、manifest と module の一致、`codesign --verify`（bundle 全体と各 binary）、依存ライブラリと rpath が bundle の中か OS 標準の場所だけであること（`check-macho.sh`。許可した形以外の rpath と `otool` の失敗は拒否する）、本体が起動すること（`translate --help`。window は開かない）、ggml が bundle から CPU と Metal を登録できることを確かめ、失敗すれば package を失敗させる。
 - **未確認**: この workflow の macOS runner での実行は Test Build を待つ。実機での起動、CPU と Metal の翻訳（登録は確かめるが推論は確かめない）、静的構成との速度・メモリ比較は行っていない。
 - 検証スクリプトがない ref の Test Build は、従来どおり静的リンクで package する。
+
+## 実装状況（#2065）
+
+- **Cayenslate の Linux x86_64 `.deb` と Windows x86_64 `.zip`** は動的構成で、CPU module の全 variant と Vulkan module を同梱する（`cayenslate-package.yml`）。通常配布でビルドしてよい理由は D130。GPU module の失敗が止めるのは Cayenslate の配布だけで、CayenChat の通常 workflow には GPU SDK も GPU module もないままにする（`scripts/backends/test.sh`）。保管した module の再利用（#2033）は前提にしない。
+- **Vulkan module は本体と同じ build で作る。** `--cfg cayenchat_vulkan` が固定版 binding の `vulkan` feature を足し、CPU module と同じ CMake build から `libggml-vulkan.so` / `ggml-vulkan.dll` ができる。`gpu-modules.yml` の別の CMake build は使わない（設定が本体と違い、key を揃えられないため）。同 workflow からは導入するツール（`libvulkan-dev`、`glslc`、`spirv-headers`）を使う。Windows は版と SHA-256 を固定した LunarG SDK を `copy_only=1` で導入する（loader を System32 に置かない）。
+- **key** は `scripts/backends/build-key.sh`（`package-key.sh`）で、Vulkan の版を `vulkan=` として加える。収集は `collect-build.sh`（CayenChat の `package.yml` と共用）。
+- **配置**: library は実行ファイルの隣（`/usr/lib/cayenslate/`。DT_RPATH `$ORIGIN`）、module・manifest・notice はその下の `backends/`。CayenChat や Debian の ggml とは共有しない。Vulkan loader と driver は同梱せず、`.deb` は `libvulkan1` を `Recommends` にする。
+- **CI の確認**は `cayenslated --check-engine`（model を読まずに engine を起動し、device を表示する）。Linux は Vulkan のない clean container に `.deb` を入れて CPU だけが登録されること、loader と Mesa のソフトウェア driver を入れると Vulkan module が読み込まれることを確かめる。Windows は loader のない runner で展開した zip が CPU で起動することを確かめる。**model を使う翻訳は CI で行わない**（PLaMo Community License への同意が要る）。
+- **未確認**: 実 GPU での翻訳、CPU との速度比較、driver の異常で `cayenslated` が落ちた場合の動作。Windows ARM64 は固定版 binding が CPU の動的 build に対応せず、静的リンクのままとする。
