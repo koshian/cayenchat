@@ -1,0 +1,51 @@
+# Accepted findings of the weekly OSV scan (.github/workflows/osv.yml), which
+# passes this file for every lock it scans. Each entry is by advisory ID, so it
+# covers any version and lock; the reasons are for the crates and paths checked
+# when it was accepted (#2074). See spec/development.md, "Dependency
+# advisories". Remove an entry once the scanner reports it as unused.
+#
+# All of these say the crate is unmaintained; none reports a vulnerability.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "chrono: comes through gpui-base, gpui-component and native-theme-gpui; our crates use jiff (#1068)."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0384"
+reason = "instant: comes through gpui-base and gpui-component."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0436"
+reason = "paste: proc macro used by gpui-component and by image's AVIF/EXR dependencies; runs at build time."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0134"
+reason = "rustls-pemfile: comes only through gpui-pre-reqwest, the HTTP client of gpui-kit-assets."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0206"
+reason = "rustybuzz: comes through usvg (GPUI and gpui-component). It shapes SVG text with local fonts; remote SVG images are refused."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0192"
+reason = "ttf-parser: comes through fontdb and usvg (GPUI and gpui-component). It parses installed and embedded fonts, not network data."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0371"
+reason = "zbus_names: part of zbus 5, which accesskit_unix, ashpd and oo7 use; it goes when they move to zbus 6."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0370"
+reason = "zvariant: part of zbus 5, which accesskit_unix, ashpd and oo7 use; it goes when they move to zbus 6."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0372"
+reason = "zvariant_derive: part of zbus 5, which accesskit_unix, ashpd and oo7 use; it goes when they move to zbus 6."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0141"
+reason = "bincode: only in the gpui-component scratch test lock (through syntect); not in the application."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0449"
+reason = "unsafe-libyaml: only in the zed-xim test lock (through xim-gen's serde_yaml), a build-time generator reading its own files; not in the application."
