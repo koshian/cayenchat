@@ -171,10 +171,12 @@ jobs:
 
           cat > intro.md <<'EOF_NOTES'
           Downloads: the Linux x86_64 `.deb`, the Windows x86_64 and ARM64 `.zip`
-          files and the macOS ARM64 `.zip` (`Cayenslate.app`). `SHA256SUMS` lists
-          their SHA-256 checksums (`sha256sum -c SHA256SUMS`). Cayenslate is
-          separate from CayenChat and can be installed beside it. There is no
-          FreeBSD package.
+          files, the macOS ARM64 `.zip` (`Cayenslate.app`) and the FreeBSD x86_64
+          `.pkg` packages for FreeBSD 14 and 15 (not yet tried on a real FreeBSD;
+          install with `pkg install ./<file>.pkg`; update CayenChat first if you
+          have it). `SHA256SUMS` lists their SHA-256 checksums
+          (`sha256sum -c SHA256SUMS`). Cayenslate is separate from CayenChat and
+          can be installed beside it.
           EOF_NOTES
 
           gh release create "$TAG" "${ARGS[@]}" --notes-file intro.md dist/*
