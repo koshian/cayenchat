@@ -647,6 +647,10 @@ impl SettingsForm {
             _ if settings.servers.is_empty() => 6667,
             _ => return Err(i18n_error(settings.language, Key::PortInvalid)),
         };
+        let filehost_url = value(&self.filehost_url);
+        if cayenchat_model::uri::without_credentials(&filehost_url).is_some() {
+            return Err(i18n_error(settings.language, Key::FilehostUrlCredentials));
+        }
         if let Some(profile) = settings.selected_profile_mut() {
             profile.host = host;
             profile.port = port;
@@ -660,7 +664,7 @@ impl SettingsForm {
             profile.display_name = value(&self.display_name);
             profile.channels = value(&self.channels);
             profile.sasl_username = value(&self.sasl_username);
-            profile.filehost.url = value(&self.filehost_url);
+            profile.filehost.url = filehost_url;
             profile.filehost.username = value(&self.filehost_username);
             let avatar = value(&self.avatar_url);
             profile.stop_sharing_unless(&avatar);
@@ -2663,29 +2667,20 @@ impl SettingsWindow {
         if self.store_busy() {
             return;
         }
-        // Before any password is stored: one for a server that cannot be
-        // registered would be left behind (#1938).
-        if let Err(error) = self.load_file() {
-            self.feedback = Some(error);
-            cx.notify();
-            return;
-        }
         self.autosave = None;
-        // The passwords marked on a draft are written first, on the store
-        // thread; the settings follow when they are in. The shown server
-        // cannot change meanwhile (`switch_server`).
+        // Taken while the server is still a draft, and stored only once it is
+        // registered: nothing is left behind for one that never is (#2006).
         let marked = self.marked_passwords(cx);
-        self.write_marked_passwords(marked, cx, move |this, written, cx| {
-            match written.and_then(|()| this.save_settings(SaveMode::Explicit, cx)) {
-                Ok(()) => {
-                    this.autosave_error = None;
-                    this.field_error = None;
-                    this.feedback = None;
-                }
-                Err(error) => this.feedback = Some(error),
+        match self.save_settings(SaveMode::Explicit, cx) {
+            Ok(()) => {
+                self.autosave_error = None;
+                self.field_error = None;
+                self.feedback = None;
+                self.write_marked_passwords(marked, cx);
             }
-            cx.notify();
-        });
+            Err(error) => self.feedback = Some(error),
+        }
+        cx.notify();
     }
 
     /// Removes the drafts other than the shown server from `settings`: the
@@ -3336,27 +3331,33 @@ impl SettingsWindow {
             .collect()
     }
 
-    /// Writes `marked` on the store thread, in order, up to the first
-    /// failure. `then` gets the outcome, noted as `marked_passwords_written`.
+    /// Stores `marked` for the shown server, just registered, in order up to
+    /// the first failure. Each outcome is taken like that of the password's
+    /// Save button: a failed one keeps what was typed beside that button.
     fn write_marked_passwords(
         &mut self,
         marked: Vec<(Credential, Secret)>,
         cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
     ) {
         if marked.is_empty() {
-            then(self, Ok(()), cx);
             return;
         }
-        let shown = self.settings.values.selected_server.clone();
+        let Some(typed_for) = self
+            .saved
+            .profile(&self.settings.values.selected_server)
+            .cloned()
+        else {
+            return;
+        };
+        let id = typed_for.id.clone();
         self.store_wait(cx);
-        let keys: Vec<_> = marked.iter().map(|(which, _)| which.key(&shown)).collect();
         let writing = secrets::run(cx, move |store| {
             let mut written = Vec::new();
-            for ((which, secret), key) in marked.iter().zip(&keys) {
-                let result = store.set(key, secret);
+            for (which, secret) in marked {
+                let key = which.key(&typed_for.id);
+                let result = set_secret_for(store, &typed_for, &key, &secret, settings_file::load);
                 let failed = result.is_err();
-                written.push((*which, result));
+                written.push((which, result));
                 if failed {
                     break;
                 }
@@ -3367,37 +3368,17 @@ impl SettingsWindow {
             let written = writing.await;
             let _ = this.update(cx, |this, cx| {
                 this.store_done(cx);
-                let outcome = this.marked_passwords_written(&shown, written, cx);
-                then(this, outcome, cx);
+                let Some(written) = written else {
+                    let error = secrets::error_text(&this.i18n, &secrets::stopped());
+                    this.feedback = Some(this.i18n.credential_save_failed(&error));
+                    return;
+                };
+                for (which, result) in written {
+                    this.credential_done(which, &id, result, None, cx);
+                }
             });
         })
         .detach();
-    }
-
-    /// Notes the passwords the store thread wrote as saved. A failure stops
-    /// the save and keeps what was typed.
-    fn marked_passwords_written(
-        &mut self,
-        shown: &str,
-        written: Option<Vec<(Credential, Result<(), cayenchat_storage::CredentialError>)>>,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        let failed = |this: &Self, error: cayenchat_storage::CredentialError| {
-            this.i18n
-                .credential_save_failed(&secrets::error_text(&this.i18n, &error))
-        };
-        let written = written.ok_or_else(|| failed(self, secrets::stopped()))?;
-        for (which, result) in written {
-            result.map_err(|error| failed(self, error))?;
-            if let Some(profile) = self.settings.values.profile_mut(shown) {
-                which.note(profile, true);
-            }
-            // Only while the form still shows the server it was typed for.
-            if self.settings.values.selected_server == shown {
-                self.settings.set_saved(which, true, &self.i18n, cx);
-            }
-        }
-        Ok(())
     }
 
     /// Refuses to store `key` of the server `id` while the form shows it
@@ -5459,6 +5440,40 @@ mod server_settings_tests {
             text(&form.sasl_username, cx),
             text(&form.server_password, cx) + &text(&form.sasl_password, cx),
         ]
+    }
+
+    /// A manual FILEHOST URL with a credential is not taken over, and the
+    /// reason does not repeat it (#2019). A valid one then is, and what
+    /// loading left of an old one does not block saving.
+    #[gpui::test]
+    fn a_filehost_url_with_credentials_is_not_taken_over(cx: &mut TestAppContext) {
+        let mut form = form(configured_a(), cx);
+        type_into(
+            &form.filehost_url,
+            "https://alice:s3cret@files.example/up",
+            cx,
+        );
+        let error = cx.read(|cx| form.commit_server_text(true, cx)).unwrap_err();
+        assert!(!error.contains("s3cret") && !error.contains("alice"));
+        assert!(
+            form.values
+                .selected_profile()
+                .unwrap()
+                .filehost
+                .url
+                .is_empty()
+        );
+        assert!(!cayenchat_upload::is_filehost_endpoint(
+            cayenchat_model::uri::UNKNOWN_REMOVED_URL
+        ));
+        for url in [
+            "https://files.example/up",
+            "https://removed@files.example/up",
+        ] {
+            type_into(&form.filehost_url, url, cx);
+            cx.read(|cx| form.commit_server_text(true, cx)).unwrap();
+            assert_eq!(form.values.selected_profile().unwrap().filehost.url, url);
+        }
     }
 
     /// The FILEHOST endpoint, user name and credential notes belong to the

@@ -395,9 +395,10 @@ mod tests {
     use crate::localization::Key;
     use std::sync::Arc;
 
-    use cayenchat_storage::credentials::MemoryBackend;
+    use cayenchat_storage::credentials::{CredentialBackend, MemoryBackend};
     use cayenchat_storage::{
-        Appearance, CredentialBackendKind, CredentialStore, Secret, Settings, ThemeMode,
+        Appearance, CredentialBackendKind, CredentialError, CredentialStore, Secret, SecretKey,
+        Settings, ThemeMode,
     };
     use gpui::{Focusable, TestAppContext};
 
@@ -1483,27 +1484,6 @@ mod tests {
         });
         assert!(!store.contains(&sasl_key).unwrap());
 
-        // A failing store stops the save and keeps what was typed.
-        let working = store.clone();
-        cx.update(|_, cx| {
-            cx.set_global(secrets::Credentials(CredentialStore::with_backend(
-                Arc::new(MemoryBackend::unavailable(CredentialBackendKind::System)),
-            )));
-        });
-        form.update(cx, |form, cx| form.save_servers(cx));
-        cx.run_until_parked();
-        form.update(cx, |form, cx| {
-            assert!(form.feedback.is_some());
-            assert!(!form.saved.profile(&id).is_some());
-            assert_eq!(
-                form.settings
-                    .credential_field(Credential::Sasl)
-                    .read(cx)
-                    .text(),
-                "typed"
-            );
-        });
-        cx.update(|_, cx| cx.set_global(secrets::Credentials(working.clone())));
         form.update(cx, |form, cx| form.save_servers(cx));
         cx.run_until_parked();
         form.update(cx, |form, cx| {
@@ -1515,11 +1495,95 @@ mod tests {
             );
             assert_eq!(form.settings.server_password.read(cx).text(), "typed");
         });
-        assert_eq!(working.get(&sasl_key).unwrap().unwrap().expose(), "typed");
-        assert!(!working.contains(&key).unwrap());
+        assert_eq!(store.get(&sasl_key).unwrap().unwrap().expose(), "typed");
+        assert!(!store.contains(&key).unwrap());
         let file_settings = super::load().unwrap().unwrap();
         assert!(file_settings.profile(&id).unwrap().sasl_password_saved());
         assert!(!file_settings.profile(&id).unwrap().server_password_saved());
+        drop(file);
+    }
+
+    /// Nothing is stored for a new server that is refused, whether by its
+    /// input or by the write of the file, and the store keeps what it had.
+    #[gpui::test]
+    fn a_new_server_that_cannot_be_registered_leaves_no_password(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let other = settings.selected_profile().unwrap().server_password_key();
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let store = cx.update(|_, cx| secrets::store(cx));
+        store.set(&other, &Secret::new("kept")).unwrap();
+        let add = |form: &mut SettingsWindow, cx: &mut gpui::Context<SettingsWindow>| {
+            form.add_server("irc.example.net", cx);
+            form.settings
+                .server_password
+                .update(cx, |field, cx| field.set_text("secret", cx));
+            form.settings.set_remember(Credential::Server, true);
+            form.new_server().unwrap().server_password_key()
+        };
+
+        for invalid_port in [true, false] {
+            let key = form.update(cx, |form, cx| {
+                let key = add(form, cx);
+                if invalid_port {
+                    form.settings
+                        .port
+                        .update(cx, |field, cx| field.set_text("0", cx));
+                } else {
+                    super::fail_saves(true);
+                }
+                form.save_servers(cx);
+                key
+            });
+            cx.run_until_parked();
+            form.update(cx, |form, cx| {
+                assert!(form.feedback.is_some());
+                assert!(form.new_server().is_some());
+                assert_eq!(form.settings.server_password.read(cx).text(), "secret");
+                form.cancel_new_server(cx);
+                assert!(form.new_server().is_none());
+            });
+            super::fail_saves(false);
+            assert!(!store.contains(&key).unwrap());
+            assert_eq!(store.get(&other).unwrap().unwrap().expose(), "kept");
+        }
+        drop(file);
+    }
+
+    /// The store is written only once the server is registered, so a failure
+    /// there leaves a registered server whose password can be saved again.
+    #[gpui::test]
+    fn a_new_server_whose_password_cannot_be_stored_keeps_it_typed(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        cx.update(|_, cx| {
+            cx.set_global(secrets::Credentials(CredentialStore::with_backend(
+                Arc::new(MemoryBackend::unavailable(CredentialBackendKind::System)),
+            )));
+        });
+        let id = form.update(cx, |form, cx| {
+            form.add_server("irc.example.net", cx);
+            form.settings
+                .server_password
+                .update(cx, |field, cx| field.set_text("secret", cx));
+            form.settings.set_remember(Credential::Server, true);
+            let id = form.new_server().unwrap().id.clone();
+            form.save_servers(cx);
+            id
+        });
+        cx.run_until_parked();
+        form.update(cx, |form, cx| {
+            assert!(form.feedback.is_some());
+            assert!(form.shown_server_registered());
+            assert_eq!(
+                form.settings.credential_state(Credential::Server),
+                (false, false)
+            );
+            assert_eq!(form.settings.server_password.read(cx).text(), "secret");
+        });
+        let saved = super::load().unwrap().unwrap();
+        assert!(!saved.profile(&id).unwrap().server_password_saved());
         drop(file);
     }
 
@@ -2361,42 +2425,39 @@ mod tests {
     }
 
     #[gpui::test]
-    fn closing_cannot_drop_a_draft_whose_save_waits_for_the_store(cx: &mut TestAppContext) {
+    fn closing_waits_for_the_password_of_a_new_server_to_be_stored(cx: &mut TestAppContext) {
         let settings = connectable("#a");
         let a_id = settings.selected_server.clone();
         let file = TestFile::with(&settings);
         let release = cx.update(|cx| Gated::install(true, cx).0);
         let (form, cx) = open(&settings, cx);
-        let draft_id = form.update(cx, |form, cx| {
+        let new_id = form.update(cx, |form, cx| {
             form.add_server("irc.example.net", cx);
             form.settings
                 .server_password
                 .update(cx, |field, cx| field.set_text("secret", cx));
             form.settings.set_remember(Credential::Server, true);
             form.save_servers(cx);
+            // Registered at once; the password is still on its way.
             assert!(form.store_busy());
-            form.new_server().unwrap().id.clone()
+            assert!(form.shown_server_registered());
+            form.settings.values.selected_server.clone()
         });
-        // The real close path: refused without a prompt, nothing dropped.
+        assert_ne!(new_id, a_id);
+        // Refused without a prompt, so the outcome reaches the window.
         form.update_in(cx, |form, window, cx| {
-            assert!(!form.draft_allows_leaving(window, cx));
-            form.cancel_new_server(cx);
-            assert_eq!(
-                form.new_server().map(|p| p.id.clone()),
-                Some(draft_id.clone())
-            );
+            assert!(!form.save_or_discard(false, window, cx));
         });
         assert!(!cx.has_pending_prompt());
 
         release.send(()).unwrap();
         wait_for_store(&form, cx);
         form.update(cx, |form, _| {
-            assert!(form.shown_server_registered());
-            assert_ne!(form.settings.values.selected_server, a_id);
+            assert!(form.settings.saved_server_password);
         });
         let saved = super::load().unwrap().unwrap();
         assert_eq!(saved.servers.len(), 2);
-        assert!(saved.profile(&draft_id).is_some());
+        assert!(saved.profile(&new_id).unwrap().server_password_saved());
         drop(file);
     }
 
@@ -3209,6 +3270,203 @@ mod tests {
         assert!(super::load_leftovers().unwrap().is_empty());
         assert_eq!(a.get(&key).unwrap().unwrap().expose(), "v");
         assert_eq!(b.get(&key).unwrap(), None);
+        drop(file);
+    }
+
+    /// Stores one secret, then refuses the channel key and every delete.
+    struct OneWrite(MemoryBackend);
+
+    impl CredentialBackend for OneWrite {
+        fn kind(&self) -> CredentialBackendKind {
+            self.0.kind()
+        }
+        fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+            self.0.get(key)
+        }
+        fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
+            if *key == SecretKey::channel_key("ircnet", "#a") {
+                return Err(CredentialError::Access("refused".into()));
+            }
+            self.0.set(key, value)
+        }
+        fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
+            self.0.delete(key)
+        }
+    }
+
+    /// The same double failure as below, and the record cannot be written
+    /// either (#2048): the report of the switch names what may remain, and
+    /// not the copy recorded earlier, which the window still warns about.
+    #[gpui::test]
+    fn a_copy_that_cannot_be_recorded_is_reported_at_once(cx: &mut TestAppContext) {
+        let settings = settings_with_channels("#a");
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let before = super::load().unwrap().unwrap().credential_backend;
+        let recorded = SecretKey::uploader_token("imgbb");
+        let new = SecretKey::uploader_token("gyazo");
+        let second = SecretKey::channel_key("ircnet", "#a");
+        let from = CredentialStore::with_backend(Arc::new(MemoryBackend::new(before)));
+        let to = CredentialStore::with_backend(Arc::new(OneWrite(MemoryBackend::failing_deletes(
+            CredentialBackendKind::LocalFile,
+        ))));
+        for key in [&recorded, &new, &second] {
+            from.set(key, &Secret::new("hunter2-secret")).unwrap();
+        }
+        let mut record = super::load_leftovers().unwrap();
+        record.add(
+            CredentialBackendKind::LocalFile,
+            std::slice::from_ref(&recorded),
+        );
+        super::save_leftovers(&record).unwrap();
+        super::break_leftovers(false, true);
+        let moved = crate::account_settings::move_secrets(
+            &from,
+            &to,
+            CredentialBackendKind::LocalFile,
+            &settings,
+            vec![recorded.clone(), new.clone(), second],
+            None,
+        );
+        assert_eq!(super::load_leftovers().unwrap(), record);
+
+        form.update(cx, |form, cx| {
+            form.credential_backend_moved(CredentialBackendKind::LocalFile, to, moved, cx);
+            let shown = form.status_message().expect("a report");
+            // A long path is shown shortened.
+            let path = cayenchat_model::display::shown_line(&secrets::local_path_text(), Some(60));
+            let location = form.i18n.credential_leftovers_where_file(&path);
+            assert!(shown.contains("refused"), "{shown}");
+            assert!(shown.contains(&new.name()), "{shown}");
+            assert!(!shown.contains(&recorded.name()), "{shown}");
+            assert!(shown.contains(&location), "{shown}");
+            assert!(shown.contains("cannot write the record"), "{shown}");
+            assert!(!shown.contains("hunter2"), "{shown}");
+        });
+        drop(file);
+    }
+
+    /// The second copy and the removal of the first both fail (#2040): the
+    /// switch does not happen, and the copy left in the store not in use is
+    /// recorded, so a window opened again still warns about it.
+    #[gpui::test]
+    fn a_copy_left_by_a_failed_switch_is_recorded_and_warned_about(cx: &mut TestAppContext) {
+        let settings = settings_with_channels("#a");
+        let file = TestFile::with(&settings);
+        let before = super::load().unwrap().unwrap().credential_backend;
+        assert_eq!(before, CredentialBackendKind::System);
+        let first = SecretKey::uploader_token("imgbb");
+        let second = SecretKey::channel_key("ircnet", "#a");
+        let from = CredentialStore::with_backend(Arc::new(MemoryBackend::new(before)));
+        let to = CredentialStore::with_backend(Arc::new(OneWrite(MemoryBackend::failing_deletes(
+            CredentialBackendKind::LocalFile,
+        ))));
+        // Copies are made in key order.
+        assert!(first < second);
+        for key in [&first, &second] {
+            from.set(key, &Secret::new("hunter2-secret")).unwrap();
+        }
+        let moved = crate::account_settings::move_secrets(
+            &from,
+            &to,
+            CredentialBackendKind::LocalFile,
+            &settings,
+            vec![first.clone(), second.clone()],
+            None,
+        );
+        assert!(moved.is_err());
+        assert!(from.contains(&first).unwrap() && from.contains(&second).unwrap());
+        assert_eq!(super::load().unwrap().unwrap().credential_backend, before);
+
+        let record = super::load_leftovers().unwrap();
+        assert_eq!(
+            record.keys(CredentialBackendKind::LocalFile),
+            std::slice::from_ref(&first)
+        );
+        assert!(!format!("{record:?}").contains("hunter2"));
+        let (form, cx) = open(&settings, cx);
+        form.update(cx, |form, _| {
+            assert!(
+                form.leftovers
+                    .as_ref()
+                    .is_ok_and(|record| record.has_pending(before))
+            );
+        });
+        drop(file);
+    }
+
+    /// The switch is abandoned after the copies and they cannot be removed
+    /// (#2059): the record write failed, so the report names them.
+    #[gpui::test]
+    fn copies_left_by_an_unwritable_record_are_reported(cx: &mut TestAppContext) {
+        let settings = settings_with_channels("#a");
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let before = super::load().unwrap().unwrap().credential_backend;
+        let key = cayenchat_storage::SecretKey::uploader_token("imgbb");
+        let from = CredentialStore::with_backend(Arc::new(MemoryBackend::new(before)));
+        let to = CredentialStore::with_backend(Arc::new(MemoryBackend::failing_deletes(
+            CredentialBackendKind::LocalFile,
+        )));
+        from.set(&key, &Secret::new("hunter2-secret")).unwrap();
+        super::break_leftovers(false, true);
+        let moved = crate::account_settings::move_secrets(
+            &from,
+            &to,
+            CredentialBackendKind::LocalFile,
+            &settings,
+            vec![key.clone()],
+            None,
+        );
+        assert!(to.contains(&key).unwrap(), "the copy could not be removed");
+        assert_eq!(super::load().unwrap().unwrap().credential_backend, before);
+
+        form.update(cx, |form, cx| {
+            form.credential_backend_moved(CredentialBackendKind::LocalFile, to, moved, cx);
+            let shown = form.status_message().expect("a report");
+            // A long path is shown shortened.
+            let path = cayenchat_model::display::shown_line(&secrets::local_path_text(), Some(60));
+            let location = form.i18n.credential_leftovers_where_file(&path);
+            assert!(shown.contains(&key.name()), "{shown}");
+            assert!(shown.contains(&location), "{shown}");
+            assert!(shown.contains("cannot write the record"), "{shown}");
+            assert!(!shown.contains("hunter2"), "{shown}");
+        });
+        drop(file);
+    }
+
+    /// The settings file cannot be written after the copies and they cannot
+    /// be removed (#2059): they are recorded, and the originals, still in
+    /// use, are not.
+    #[gpui::test]
+    fn copies_left_by_an_unsaved_choice_are_recorded(cx: &mut TestAppContext) {
+        let settings = settings_with_channels("#a");
+        let file = TestFile::with(&settings);
+        let (_form, _cx) = open(&settings, cx);
+        let before = super::load().unwrap().unwrap().credential_backend;
+        let key = cayenchat_storage::SecretKey::uploader_token("imgbb");
+        let from = CredentialStore::with_backend(Arc::new(MemoryBackend::new(before)));
+        let to = CredentialStore::with_backend(Arc::new(MemoryBackend::failing_deletes(
+            CredentialBackendKind::LocalFile,
+        )));
+        from.set(&key, &Secret::new("v")).unwrap();
+        super::fail_saves(true);
+        let moved = crate::account_settings::move_secrets(
+            &from,
+            &to,
+            CredentialBackendKind::LocalFile,
+            &settings,
+            vec![key.clone()],
+            None,
+        );
+        super::fail_saves(false);
+        assert!(moved.is_err());
+        let record = super::load_leftovers().unwrap();
+        assert_eq!(
+            record.keys(CredentialBackendKind::LocalFile),
+            std::slice::from_ref(&key)
+        );
+        assert!(record.keys(before).is_empty());
         drop(file);
     }
 

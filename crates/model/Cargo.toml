@@ -8,3 +8,4 @@ license = "MPL-2.0"
 
 [dependencies]
 serde_json.workspace = true
+url.workspace = true

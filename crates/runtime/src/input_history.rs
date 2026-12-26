@@ -26,7 +26,7 @@ struct Browsing {
 /// Whether `text` carries a credential and must not be kept where an Up key
 /// (or a shared screen) could show it again: commands to the services that
 /// take passwords (`cayenchat_irc_core::is_credential_service`), `/oper`,
-/// `/pass`, `/auth`, a `/join` or `/mode` with a channel key, and `/raw`
+/// `/pass`, `/auth`, `/register`, `/verify`, a `/join` or `/mode` with a channel key, and `/raw`
 /// forms of those, or anything typed in a private conversation with such a
 /// service (`private_peer`). Mirrors what
 /// the core hides from the transcript, but wider: any message to those
@@ -47,6 +47,7 @@ pub fn is_sensitive(text: &str, private_peer: Option<&str>) -> bool {
         // Server-side aliases for service logins; unknown slash commands are
         // sent as raw lines, so these also go out as typed.
         "IDENTIFY" | "ID" | "LOGIN" | "REGAIN" => true,
+        _ if cayenchat_irc_core::is_account_registration_command(&verb) => true,
         // `/join #channel key`: the second word is a channel key.
         "JOIN" => words.nth(1).is_some(),
         // Without a channel the sender puts the selected one first; an empty
@@ -61,7 +62,7 @@ pub fn is_sensitive(text: &str, private_peer: Option<&str>) -> bool {
         {
             true
         }
-        "MSG" | "PRIVMSG" | "NOTICE" | "SQUERY" => {
+        "MSG" | "PRIVMSG" | "NOTICE" => {
             // `/msg :text` and `/msg text` leave out the target: the
             // conversation's peer.
             let omitted = rest.starts_with(':') || rest.split_whitespace().count() == 1;
@@ -73,16 +74,28 @@ pub fn is_sensitive(text: &str, private_peer: Option<&str>) -> bool {
         }
         // `/me` and `/msg :text` in a service conversation go to the service.
         _ if private_peer.is_some_and(is_credential_service) => true,
-        // A raw line goes out as typed: no channel is filled in.
-        "RAW" | "QUOTE" => {
-            let (raw_verb, args) = split_word(rest);
-            if raw_verb.eq_ignore_ascii_case("MODE") {
-                may_carry_channel_key(irc_params(args))
-            } else {
-                is_sensitive(&format!("/{rest}"), None)
-            }
-        }
+        // Not a command of the sender's: it goes out as a raw line.
+        "SQUERY" => is_sensitive_raw(command),
+        "RAW" | "QUOTE" => is_sensitive_raw(rest),
         _ => false,
+    }
+}
+
+/// [`is_sensitive`] for a line that goes out as typed: no target or channel
+/// is filled in.
+fn is_sensitive_raw(line: &str) -> bool {
+    let (verb, args) = split_word(line);
+    match verb.to_ascii_uppercase().as_str() {
+        "MODE" => may_carry_channel_key(irc_params(args)),
+        // The first parameter names the recipient even after a `:`, which
+        // makes the rest of the line part of it. A full-width space before
+        // the name does not hide the password either.
+        "MSG" | "PRIVMSG" | "NOTICE" | "SQUERY" => args
+            .trim_start_matches(|ch: char| ch == ':' || ch.is_whitespace())
+            .split_whitespace()
+            .next()
+            .is_some_and(cayenchat_irc_core::is_credential_target),
+        _ => is_sensitive(&format!("/{line}"), None),
     }
 }
 
@@ -308,6 +321,15 @@ mod tests {
             "/raw MODE #k-dev +o bob t+k dummykey",
             "/msg NickServ,bob regain me pw",
             "/squery NickServ identify pw",
+            "/squery :NickServ identify pw",
+            "/quote PRIVMSG :NickServ identify dummyHistory",
+            "/quote PRIVMSG :\u{3000}NickServ identify dummyColon",
+            "/raw privmsg ::NickServ identify pw",
+            "/raw NOTICE : NickServ identify pw",
+            "/quote SQUERY :NickServ identify pw",
+            "/quote msg :NickServ identify pw",
+            "/quote PRIVMSG :alice,NickServ identify pw",
+            "/quote RAW PRIVMSG :NickServ identify pw",
             "/quote IDENTIFY pw",
             "/raw regain me pw",
             "/identify pw",
@@ -317,6 +339,10 @@ mod tests {
             "/raw id pw",
             "/quote LOGIN alice pw",
             "/ identify pw",
+            "/register alice a@example.org pw",
+            "/VERIFY alice code",
+            "/raw Register * * pw",
+            "/quote verify alice code",
         ];
         let mut history = InputHistory::default();
         for line in secret {
@@ -344,6 +370,11 @@ mod tests {
             "NickServ identify is how you log in",
             "/msg alice identify yourself",
             "/ msg alice identify yourself",
+            // The target left out: the conversation's peer, not a service.
+            "/msg :NickServ identify is how you log in",
+            "/notice hello",
+            "/quote PRIVMSG alice :NickServ identify",
+            "/raw PRIVMSG :alice NickServ",
             "/join #nickserv",
             "/join #a,#b",
             "/mode",

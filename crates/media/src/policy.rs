@@ -87,28 +87,6 @@ pub enum PublishProblem {
     Blocked,
 }
 
-/// Query or fragment parameters that usually carry a credential. Compared
-/// case-insensitively, with `-` treated as `_`.
-const SECRET_PARAMETERS: [&str; 17] = [
-    "access_token",
-    "api_key",
-    "apikey",
-    "auth",
-    "code",
-    "jwt",
-    "key",
-    "pass",
-    "passwd",
-    "password",
-    "secret",
-    "session",
-    "sid",
-    "sig",
-    "signature",
-    "token",
-    "x_amz_credential",
-];
-
 /// Checks a URL the user wants to publish as their avatar (for IRC, the
 /// value of the `avatar` metadata key, which may contain `{size}`): the
 /// template is expanded, then checked by [`publishable_url`].
@@ -132,22 +110,7 @@ pub fn publishable_url(text: &str) -> Result<(), PublishProblem> {
         return Err(PublishProblem::Invalid);
     }
     let parsed = Url::parse(text).map_err(|_| PublishProblem::Invalid)?;
-    let secret = |name: &str| {
-        let name = name.to_ascii_lowercase().replace('-', "_");
-        SECRET_PARAMETERS.contains(&name.as_str())
-    };
-    let fragment_pairs = parsed
-        .fragment()
-        .map(|fragment| url::form_urlencoded::parse(fragment.as_bytes()))
-        .into_iter()
-        .flatten();
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed
-            .query_pairs()
-            .chain(fragment_pairs)
-            .any(|(name, _)| secret(&name))
-    {
+    if cayenchat_model::uri::url_has_credentials(&parsed) {
         return Err(PublishProblem::Credentials);
     }
     check_request(&parsed, None, Rules::default()).map_err(|_| PublishProblem::Blocked)
