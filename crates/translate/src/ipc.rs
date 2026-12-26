@@ -445,7 +445,9 @@ impl Reason {
         match self {
             Reason::Disabled => "the experimental translation is switched off in CayenChat",
             Reason::NoModel => "the translation model is not downloaded",
-            Reason::Unavailable => "this CayenChat build has no translation engine",
+            Reason::Unavailable => {
+                "no translation engine was found: install Cayenslate and start it once"
+            }
             Reason::Busy => "too many translations are waiting",
             Reason::RateLimited => "requests came too fast; wait a moment and try again",
             Reason::BadInput => "the text is empty or too long to translate",
@@ -474,7 +476,7 @@ impl From<&Error> for Reason {
             Error::Busy => Reason::Busy,
             Error::BadInput => Reason::BadInput,
             Error::Cancelled => Reason::Cancelled,
-            Error::Engine(_) | Error::NotResponding => Reason::Engine,
+            Error::Engine(_) | Error::NotResponding | Error::Incompatible => Reason::Engine,
             Error::GpuContextInit(_) => Reason::Engine,
             Error::ModelMismatch => Reason::Server,
             Error::ModelDamaged => Reason::ModelDamaged,

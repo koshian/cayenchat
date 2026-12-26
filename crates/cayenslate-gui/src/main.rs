@@ -32,6 +32,8 @@ opens as well. The cayenslate command (--panel) opens the window with a text.
 ";
 
 fn main() {
+    // So that CayenChat finds this install's daemon (#2066).
+    cayenslate::backend::record_daemon();
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     // The copy-twice helper is this program run again (shared with CayenChat).
     if arguments

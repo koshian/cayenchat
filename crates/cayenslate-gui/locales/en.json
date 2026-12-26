@@ -27,5 +27,6 @@
   "translation_model_hint": "PLaMo 3 Translate (Q4_K_M) from Preferred Networks, in four sizes. They are not part of Cayenslate and are loaded only while used, one at a time. The sizes shown are those of the files to download, not the memory a model needs when it runs: larger models need much more memory and are slower.",
   "translation_device_hint": "Where the model on this computer runs. Automatic and GPU use a GPU only when the translation daemon has a GPU module and the computer has a usable GPU; otherwise the CPU runs. A change applies to the next translation.",
   "translation_error_unavailable": "The translation daemon (cayenslated) was not found beside Cayenslate, so the local model cannot be used. An external server still can.",
-  "translation_license_intro": "The translation model {model} ({size}) is downloaded from {source} on Hugging Face. It is provided by Preferred Networks under the PLaMo Community License Agreement and is not part of Cayenslate. By downloading it you agree to that license. In short:"
+  "translation_error_incompatible": "The translation daemon (cayenslated) is of another version. Update Cayenslate and CayenChat to their latest releases.",
+  "translation_license_intro":"The translation model {model} ({size}) is downloaded from {source} on Hugging Face. It is provided by Preferred Networks under the PLaMo Community License Agreement and is not part of Cayenslate. By downloading it you agree to that license. In short:"
 }

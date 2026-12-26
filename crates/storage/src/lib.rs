@@ -2845,6 +2845,29 @@ pub fn translation_model_directory() -> Result<PathBuf, String> {
     }
 }
 
+/// Whether this is a test build.
+pub const TEST_BUILD: bool = cfg!(feature = "test-build");
+
+/// Where Cayenslate notes the path of its `cayenslated` for both products:
+/// `<data directory>/cayenchat-shared/cayenslated-path`. Test builds note
+/// theirs apart, under `CayenChat Test Build` (the directory
+/// `CAYENCHAT_TEST_DIR` names, when it is set): their own directory is new at
+/// every launch, so the other product could not find a note in it. Nothing is
+/// created here.
+pub fn translation_daemon_record_path() -> Result<PathBuf, String> {
+    #[cfg(feature = "test-build")]
+    if std::env::var_os("CAYENCHAT_TEST_DIR").is_some_and(|value| !value.is_empty()) {
+        return Ok(test_build_directory()?.join("cayenslated-path"));
+    }
+    let directory = if TEST_BUILD {
+        "CayenChat Test Build"
+    } else {
+        "cayenchat-shared"
+    };
+    let base = dirs::data_dir().ok_or("Could not find the user data directory.")?;
+    Ok(base.join(directory).join("cayenslated-path"))
+}
+
 /// Where the user's translation daemon `cayenslated` listens (D125): a socket
 /// (`<runtime directory>`, else `<data directory>`,
 /// `/cayenslate/daemon-v2.sock`; a test build's directory instead) or, on

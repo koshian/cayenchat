@@ -34,6 +34,7 @@ pub enum Failure {
     ModelDamaged,
     Server,
     NotResponding,
+    Incompatible,
 }
 
 impl Failure {
@@ -49,6 +50,7 @@ impl Failure {
             Error::ModelMismatch | Error::Server => Some(Self::Server),
             Error::ModelDamaged => Some(Self::ModelDamaged),
             Error::NotResponding => Some(Self::NotResponding),
+            Error::Incompatible => Some(Self::Incompatible),
         }
     }
 
@@ -62,6 +64,7 @@ impl Failure {
             Self::ModelDamaged => "translation_error_model_damaged",
             Self::Server => "translation_error_server",
             Self::NotResponding => "translation_error_not_responding",
+            Self::Incompatible => "translation_error_incompatible",
         })
     }
 }

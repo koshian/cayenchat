@@ -90,7 +90,7 @@ fn translate_by(settings: &Settings, request: Request) -> Result<String, String>
     if server.as_ref().is_some_and(|server| !server.is_set_up()) {
         return Err("the translation server is not set up in CayenChat's settings".into());
     }
-    if server.is_none() && !translate_daemon::available() {
+    if !translate_daemon::available() {
         return Err(Error::Unavailable.to_string());
     }
     let translator = translation::backend_translator(server.as_ref())

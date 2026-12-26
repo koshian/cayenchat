@@ -1328,6 +1328,9 @@ mod tests {
                 Key::TranslationErrorEngine,
                 Key::TranslationErrorModelDamaged,
                 Key::TranslationErrorNotResponding,
+                Key::TranslationErrorIncompatible,
+                Key::TranslationNoEngine,
+                Key::TranslationGetEngine,
             ] {
                 assert_ne!(i18n.text(key), key.as_str(), "{key} is not translated");
             }

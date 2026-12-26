@@ -231,12 +231,21 @@ pub enum Error {
     /// The daemon took the connection but did not answer (#1736). Its
     /// settings and models are files: ending its process loses neither.
     NotResponding,
+    /// The daemon speaks another version of the protocol: the two products
+    /// are not of matching releases.
+    Incompatible,
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Unavailable => f.write_str("this build has no translation engine"),
+            Error::Unavailable => {
+                f.write_str("no translation engine was found: install Cayenslate and start it once")
+            }
+            Error::Incompatible => f.write_str(
+                "the translation service (cayenslated) is of another version; update \
+                 CayenChat and Cayenslate to their latest releases",
+            ),
             Error::NoModel => f.write_str("the translation model is not downloaded"),
             Error::Busy => f.write_str("too many translations are waiting"),
             Error::BadInput => f.write_str("the text is empty or too long to translate"),

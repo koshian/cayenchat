@@ -252,7 +252,10 @@ fn a_translation_is_refused_as_the_settings_say() {
     server.experimental.translation_backend = TranslationBackend::External;
     refused(&server, "not set up");
     translate_daemon::set_available(false);
-    refused(&switched_on(), "no translation engine");
+    refused(&switched_on(), "install Cayenslate");
+    // The server is asked through the daemon too.
+    server.experimental.translation_server_allowed_url = "http://127.0.0.1:8080".into();
+    refused(&server, "install Cayenslate");
 }
 
 #[test]

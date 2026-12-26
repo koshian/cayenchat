@@ -163,6 +163,8 @@ pub(crate) struct Translations {
     /// The model files that are there. Whether this install has the daemon is
     /// not part of it ([`translate_daemon::available`]).
     installed: HashSet<ModelId>,
+    /// Whether there was a daemon when `installed` was last read.
+    daemon_there: bool,
     /// The model of received messages, and of the uses that name none.
     model: ModelId,
     send_model: Option<ModelId>,
@@ -188,6 +190,7 @@ impl Translations {
         Self {
             enabled: false,
             installed: HashSet::new(),
+            daemon_there: false,
             model: ModelId::default(),
             send_model: None,
             target: Language::Japanese,
@@ -221,7 +224,8 @@ impl Translations {
     pub(crate) fn usable(&self, model: Option<ModelId>) -> bool {
         self.enabled
             && match (&self.server, model) {
-                (Some(server), _) => server.is_set_up(),
+                // The daemon asks the server too.
+                (Some(server), _) => server.is_set_up() && translate_daemon::available(),
                 (None, Some(model)) => self.installed.contains(&model),
                 (None, None) => translate_daemon::available(),
             }
@@ -529,6 +533,11 @@ impl ChatWindow {
     /// asks for. Only while a local translation is on, since the read starts
     /// the daemon.
     pub(crate) fn follow_translation_service(&mut self, cx: &mut Context<Self>) {
+        // Cayenslate may have been installed or removed meanwhile (#2066):
+        // which models count, and what rows offer, follow it.
+        if translate_daemon::available() != self.translation.daemon_there {
+            self.translation_model_changed(cx);
+        }
         let local = self.saved.experimental.translation_backend == TranslationBackend::Local;
         if !(local && self.translation.enabled() && translate_daemon::available()) {
             return;
@@ -585,7 +594,8 @@ impl ChatWindow {
 
     fn refresh_translation_model(&mut self) -> Vec<ModelId> {
         // Without the daemon no model counts as there.
-        let installed = if translate_daemon::available() {
+        self.translation.daemon_there = translate_daemon::available();
+        let installed = if self.translation.daemon_there {
             models_on_disk()
         } else {
             HashSet::new()
