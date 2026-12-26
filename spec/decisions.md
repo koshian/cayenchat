@@ -577,8 +577,9 @@ Tests install an in-memory store, and while it is installed, switching
 backends opens another in-memory store and the system store probe succeeds
 without asking the operating system (2026-10-02, #115).
 
-On macOS the system backend keeps every secret in one Keychain item and every
-backend value is cached for the process (2026-09-27). Separate items made the
+On macOS the system backend keeps every secret in one Keychain item and keeps
+it in memory until a program writes it (2026-09-27, 2026-12-25 #2017); the
+other backends keep nothing and ask each time. Separate items made the
 legacy Keychain ask for the login password once per secret on each connect and
 again on opening settings, since ad hoc signed builds drop off each item's
 access list on every update. The data protection Keychain would avoid the
@@ -4831,8 +4832,7 @@ otherwise be sent the old host's passwords.
   desktop asks `channel_keys::still_names` before and after reading the keys,
   and sends none unless both answers are yes; a file that is missing or
   unreadable counts as changed. The JOIN itself is sent without a key. A change
-  made and undone within one read is not noticed, nor is a value the credential
-  backend cached earlier.
+  made and undone within one read is not noticed.
 - **Accepted limitation.** If some of the entries were deleted before another
   one failed, the notes are not changed; the entries that are gone are
   reported missing at the next connection, as after any outside change.

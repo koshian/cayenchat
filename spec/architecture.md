@@ -3740,7 +3740,7 @@ ui::secrets (GPUI global holding the one CredentialStore)
         v
 storage::credentials::CredentialStore
         |
-        +-- SystemBackend::shared() (one per process, cached)
+        +-- SystemBackend::shared() (one per process)
         |     macOS: VaultBackend, every secret in one Keychain item `secrets`
         |     else:  EntryBackend, one Credential Manager / Secret Service
         |            entry per secret
@@ -3974,17 +3974,28 @@ keys the file notes for the profiles being removed, and a channel key whose
 save finishes after its profile was removed is deleted when the save is taken
 in (`key_store_written`).
 
-The system backend reads each store entry at most once per process and keeps
-the values in memory, so reconnecting or opening settings does not touch the
-store again; unchanged values are not written back, and failed reads are not
-cached so a refused prompt can be retried. On macOS the legacy Keychain asks
+**What another program changed (#2017).** CayenChat, Cayenslate and the
+translation service share the stores, so a remembered value or absence would
+bring back a deleted secret or skip a delete. The local file and, outside
+macOS, the system backend (`EntryBackend`) keep nothing and ask each time.
+The macOS vault is kept in memory to spare password prompts and read again for
+every write and whenever `credentials.stamp` beside the credential file has
+changed; a writer replaces the stamp with a new random value before writing
+the item, and both writing and reading the item hold the programs' lock, so
+no reader keeps what a write under way is about to replace, also when the
+writer dies. A stamp that cannot be read, or a lock that cannot be taken, is
+an error, not "not saved". A change made by other means (Keychain Access, an
+older version that writes no stamp) is seen after a restart. On macOS the
+legacy Keychain asks
 for the login password per item whenever the app's signature is not on the
 item's access list, which for the ad hoc signed builds means after every
 update, so `VaultBackend` keeps all secrets as one JSON map (same layout as the
-local file) in the item `secrets`: one prompt per launch at most. Secrets that
-earlier versions stored as separate items move into it the first time they are
-read (a missing item is looked up without a prompt), and setting or deleting a
-secret also removes its separate item. Other platforms keep one entry per
+local file) in the item `secrets`: one prompt per launch, and one after another
+program writes it. Secrets that earlier versions stored as separate items move
+into it the first time they are read (a missing item is looked up without a
+prompt; the programs' lock is held from that read to the move, so a delete
+cannot be undone), and setting or deleting a secret also removes its separate
+item. Other platforms keep one entry per
 secret, because Credential Manager limits entry size and Secret Service
 unlocks a whole collection at once.
 
@@ -4001,12 +4012,37 @@ when it is unavailable; switching requires confirmation for the local file and
 moves known secrets, channel keys included (D052): `copy_secrets` copies all,
 the new choice is saved, and only then are the originals deleted, so a failed
 copy or settings save leaves every secret in the store still in use (the
-copies are removed again). Once the choice is saved the switch stands: if the
-old store refuses to delete some originals (`Copied::remove_originals` returns
-the count), nothing is rolled back and the new copies stay, but the settings
-window shows a distinct warning that credentials may remain in the previous
-location (plaintext for the local file), without the secret or the error
-detail (CREDN-1).
+copies are removed again). A source whose first read says it is unavailable is
+switched away from with nothing moved; one that answered and then fails stops
+the switch. A copy that cannot be removed again is recorded (below). Once the
+choice is saved the switch stands: if the old store refuses to delete some
+originals (`Copied::remove_originals` returns their keys), nothing is rolled
+back and the new copies stay, but the settings window shows a distinct warning
+that credentials may remain in the previous location (plaintext for the local
+file), without the secret or the error detail (CREDN-1).
+
+**Switches and other programs (#2017).** A switch holds the stores' write lock
+(`CredentialStore::lock_for_switch`) from its first read to the last deletion,
+so no other program writes, deletes or switches between two of its steps; what
+it asks for waits, also while the copy waits for a permission dialog. Under
+the lock:
+
+- If the settings file already names the target, another program switched
+  first. Nothing is copied or deleted; this program only takes up the target.
+- The switch stops while the target holds a recorded original (below) that the
+  copy would not overwrite (`Leftovers::check_overwritten`): the secret is not
+  among those moved (a key no longer in the settings), was deleted, or the
+  source cannot be read. The record cannot tell the original from a value saved
+  there since, so a person removes it rather than have it deleted or an old
+  secret back in use. `copy_secrets` decides this from the same read of each
+  source secret as the copy, so the source cannot go away between the two.
+- A retry of the recorded deletions takes the same lock and treats the store
+  the settings file names as the one in use.
+
+Another running program keeps the store it opened until it restarts; what it
+saves or deletes in the old store after the switch does not reach the new one.
+Changes made without this lock (Keychain Access and the like) are not held
+back.
 
 **Originals left behind (#1208).** The warning above is not only a message:
 before the choice is saved, the switch writes the keys it copied to
@@ -4019,7 +4055,9 @@ Only the store thread writes it. If it cannot be read (an error, never "empty")
 or written, the switch stops before anything is committed and removes its
 copies. After the deletion, what was deleted is dropped from the record and the
 store now in use is forgotten (what it holds is live); a crash in between
-leaves a superset, which a retry trims. When a copy fails midway and a copy
+leaves a superset, which a retry trims. A switch back to a store with a
+recorded original that it would not overwrite stops until that entry is gone
+(below, "Switches and other programs"). When a copy fails midway and a copy
 already made cannot be removed again, its key is recorded for the target store
 (`CopyError::left`, #2040). A write that returns an error may still have stored
 its value (the local file is renamed before its directory is flushed), so the

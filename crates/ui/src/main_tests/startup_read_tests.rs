@@ -401,6 +401,7 @@ fn a_write_queued_during_a_move_lands_in_the_new_store(cx: &mut TestAppContext) 
                 from,
                 &to,
                 std::slice::from_ref(&moved),
+                &Default::default(),
             );
             let _ = copied.unwrap().remove_originals(from);
             ((), Some(to))

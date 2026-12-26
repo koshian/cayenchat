@@ -3546,8 +3546,8 @@ mod tests {
             CredentialBackendKind::System,
         )));
         from.set(&key, &Secret::new("hunter2")).unwrap();
-        let copied =
-            credentials::copy_secrets(&from, &to, &settings.connection_secret_keys()).unwrap();
+        let keys = settings.connection_secret_keys();
+        let copied = credentials::copy_secrets(&from, &to, &keys, &Default::default()).unwrap();
         assert!(copied.remove_originals(&from).is_empty());
         assert_eq!(copied.count(), 1);
         assert!(from.get(&key).unwrap().is_none());

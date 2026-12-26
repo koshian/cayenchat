@@ -3073,11 +3073,18 @@ mod tests {
         drop(file);
     }
 
+    /// A settings file that names the local file, for a switch away from it.
+    fn settings_in_the_local_file() -> Settings {
+        let mut settings = settings_with_channels("#a");
+        settings.credential_backend = CredentialBackendKind::LocalFile;
+        settings
+    }
+
     /// The warning about originals the old store kept survives the form's
     /// refresh (CREDN-1), and the switch stands.
     #[gpui::test]
     fn a_switch_that_left_originals_behind_shows_the_warning(cx: &mut TestAppContext) {
-        let settings = settings_with_channels("#a");
+        let settings = settings_in_the_local_file();
         let file = TestFile::with(&settings);
         let (form, cx) = open(&settings, cx);
         let key = cayenchat_storage::SecretKey::uploader_token("imgbb");
@@ -3119,7 +3126,7 @@ mod tests {
     /// store in use holds the same value, and the live secret is never lost.
     #[gpui::test]
     fn originals_left_behind_are_recorded_and_a_retry_removes_them(cx: &mut TestAppContext) {
-        let settings = settings_with_channels("#a");
+        let settings = settings_in_the_local_file();
         let file = TestFile::with(&settings);
         let (form, cx) = open(&settings, cx);
         let key = cayenchat_storage::SecretKey::uploader_token("imgbb");
@@ -3188,7 +3195,7 @@ mod tests {
     /// updated or removed after the switch) is kept and stays reported.
     #[gpui::test]
     fn a_retry_keeps_an_original_the_live_store_no_longer_matches(cx: &mut TestAppContext) {
-        let settings = settings_with_channels("#a");
+        let settings = settings_in_the_local_file();
         let file = TestFile::with(&settings);
         let (_form, _cx) = open(&settings, cx);
         let (updated, removed) = (
@@ -3240,7 +3247,7 @@ mod tests {
     /// live secrets: the record about them is dropped, nothing is deleted.
     #[gpui::test]
     fn switching_back_to_the_old_store_clears_its_record(cx: &mut TestAppContext) {
-        let settings = settings_with_channels("#a");
+        let settings = settings_in_the_local_file();
         let file = TestFile::with(&settings);
         let (_form, _cx) = open(&settings, cx);
         let key = cayenchat_storage::SecretKey::uploader_token("imgbb");
@@ -3270,6 +3277,339 @@ mod tests {
         assert!(super::load_leftovers().unwrap().is_empty());
         assert_eq!(a.get(&key).unwrap().unwrap().expose(), "v");
         assert_eq!(b.get(&key).unwrap(), None);
+        drop(file);
+    }
+
+    /// Answers each key once, up to `answers` reads in all, then is
+    /// unavailable: a store that goes away in the middle of a switch.
+    struct GoesAway {
+        inner: MemoryBackend,
+        answers: usize,
+        read: std::sync::Mutex<Vec<SecretKey>>,
+    }
+
+    impl CredentialBackend for GoesAway {
+        fn kind(&self) -> CredentialBackendKind {
+            self.inner.kind()
+        }
+        fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+            let mut read = self.read.lock().unwrap();
+            if read.contains(key) || read.len() >= self.answers {
+                return Err(CredentialError::Unavailable("gone".into()));
+            }
+            read.push(key.clone());
+            self.inner.get(key)
+        }
+        fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
+            self.inner.delete(key)
+        }
+    }
+
+    /// A store in use and a target holding an older value of `key`, recorded
+    /// as left behind there by an earlier switch.
+    fn recorded_old_value(key: &SecretKey, answers: usize) -> (CredentialStore, CredentialStore) {
+        let from = MemoryBackend::new(CredentialBackendKind::System);
+        from.set(key, &Secret::new("new")).unwrap();
+        let from = CredentialStore::with_backend(Arc::new(GoesAway {
+            inner: from,
+            answers,
+            read: Default::default(),
+        }));
+        let to = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
+            CredentialBackendKind::LocalFile,
+        )));
+        to.set(key, &Secret::new("old")).unwrap();
+        let mut record = super::load_leftovers().unwrap();
+        record.add(to.kind(), std::slice::from_ref(key));
+        super::save_leftovers(&record).unwrap();
+        (from, to)
+    }
+
+    /// The store in use is read once for both the check of the recorded
+    /// originals and the copy, so its going away in between cannot put the
+    /// old value back in use (#2017).
+    #[test]
+    fn a_source_read_once_replaces_the_recorded_old_value() {
+        let settings = settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        let key = SecretKey::uploader_token("imgbb");
+        let (from, to) = recorded_old_value(&key, usize::MAX);
+        let moved = crate::account_settings::move_secrets(
+            &from,
+            &to,
+            CredentialBackendKind::LocalFile,
+            &settings,
+            Vec::new(),
+            None,
+        )
+        .ok()
+        .expect("moved");
+        assert!(!moved.source_unavailable);
+        assert_eq!(to.get(&key).unwrap().unwrap().expose(), "new");
+        assert!(super::load_leftovers().unwrap().is_empty());
+    }
+
+    /// A source that answered and then fails is not taken for one that was
+    /// unavailable from the start: nothing is switched.
+    #[test]
+    fn a_source_that_fails_after_answering_stops_the_switch() {
+        let settings = settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        let key = SecretKey::uploader_token("imgbb");
+        let (from, to) = recorded_old_value(&key, 1);
+        let record = super::load_leftovers().unwrap();
+        let moved = crate::account_settings::move_secrets(
+            &from,
+            &to,
+            CredentialBackendKind::LocalFile,
+            &settings,
+            Vec::new(),
+            None,
+        );
+        assert!(moved.is_err());
+        assert_eq!(
+            super::load().unwrap().unwrap().credential_backend,
+            CredentialBackendKind::System
+        );
+        assert_eq!(super::load_leftovers().unwrap(), record);
+    }
+
+    /// A recorded original of a key the settings no longer have would be put
+    /// in use beside a newer value that is not moved: the switch stops.
+    #[test]
+    fn a_recorded_key_not_in_the_settings_stops_the_switch() {
+        let settings = settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        let key = SecretKey::channel_key("gone", "#a");
+        let (from, to) = recorded_old_value(&key, usize::MAX);
+        let record = super::load_leftovers().unwrap();
+        let moved = crate::account_settings::move_secrets(
+            &from,
+            &to,
+            CredentialBackendKind::LocalFile,
+            &settings,
+            Vec::new(),
+            None,
+        );
+        assert!(matches!(
+            moved,
+            Err(crate::account_settings::MoveError::Store(
+                CredentialError::StaleOriginals
+            ))
+        ));
+        assert_eq!(
+            super::load().unwrap().unwrap().credential_backend,
+            CredentialBackendKind::System
+        );
+        assert_eq!(from.get(&key).unwrap().unwrap().expose(), "new");
+        assert_eq!(super::load_leftovers().unwrap(), record);
+    }
+
+    type Step = Box<dyn FnOnce(&MemoryBackend) + Send>;
+
+    /// A store that runs a step of the test right after its first write, as
+    /// another program acting in the middle of a switch.
+    struct AfterSet {
+        inner: MemoryBackend,
+        then: std::sync::Mutex<Option<Step>>,
+        lock: Option<std::path::PathBuf>,
+    }
+
+    impl cayenchat_storage::credentials::CredentialBackend for AfterSet {
+        fn kind(&self) -> CredentialBackendKind {
+            self.inner.kind()
+        }
+
+        fn write_lock_file(&self) -> Option<std::path::PathBuf> {
+            self.lock.clone()
+        }
+
+        fn get(
+            &self,
+            key: &cayenchat_storage::SecretKey,
+        ) -> Result<Option<Secret>, cayenchat_storage::CredentialError> {
+            self.inner.get(key)
+        }
+
+        fn set(
+            &self,
+            key: &cayenchat_storage::SecretKey,
+            value: &Secret,
+        ) -> Result<(), cayenchat_storage::CredentialError> {
+            self.inner.set(key, value)?;
+            if let Some(then) = self.then.lock().unwrap().take() {
+                then(&self.inner);
+            }
+            Ok(())
+        }
+
+        fn delete(
+            &self,
+            key: &cayenchat_storage::SecretKey,
+        ) -> Result<(), cayenchat_storage::CredentialError> {
+            self.inner.delete(key)
+        }
+    }
+
+    #[test]
+    fn a_settings_file_unreadable_after_the_copy_leaves_no_copy() {
+        let settings = settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        let key = cayenchat_storage::SecretKey::uploader_token("imgbb");
+        let from = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
+            CredentialBackendKind::System,
+        )));
+        from.set(&key, &Secret::new("v")).unwrap();
+        let to = CredentialStore::with_backend(Arc::new(AfterSet {
+            inner: MemoryBackend::new(CredentialBackendKind::LocalFile),
+            then: std::sync::Mutex::new(Some(Box::new(|_| super::fail_loads(true)))),
+            lock: None,
+        }));
+        let kind = CredentialBackendKind::LocalFile;
+        let moved =
+            crate::account_settings::move_secrets(&from, &to, kind, &settings, Vec::new(), None);
+        super::fail_loads(false);
+        assert!(moved.is_err());
+        assert!(from.contains(&key).unwrap());
+        assert!(!to.contains(&key).unwrap(), "no copy is left");
+        assert!(super::load_leftovers().unwrap().is_empty());
+    }
+
+    /// Other programs cannot write, delete or switch from the copy to the
+    /// end of a switch: the stores' lock file is held (#2017).
+    #[test]
+    fn a_switch_holds_the_write_lock_while_it_copies() {
+        let settings = settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        let directory = tempfile::tempdir().unwrap();
+        let lock = directory.path().join("write.lock");
+        let key = cayenchat_storage::SecretKey::uploader_token("imgbb");
+        let from = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
+            CredentialBackendKind::System,
+        )));
+        from.set(&key, &Secret::new("v")).unwrap();
+        let (held, seen) = (lock.clone(), Arc::new(std::sync::Mutex::new(None)));
+        let found = seen.clone();
+        let to = CredentialStore::with_backend(Arc::new(AfterSet {
+            inner: MemoryBackend::new(CredentialBackendKind::LocalFile),
+            then: std::sync::Mutex::new(Some(Box::new(move |_| {
+                let other = std::fs::File::open(held).unwrap();
+                *found.lock().unwrap() = Some(other.try_lock().is_err());
+            }))),
+            lock: Some(lock),
+        }));
+        let kind = CredentialBackendKind::LocalFile;
+        let moved =
+            crate::account_settings::move_secrets(&from, &to, kind, &settings, Vec::new(), None);
+        assert!(moved.is_ok());
+        assert_eq!(*seen.lock().unwrap(), Some(true));
+    }
+
+    /// A program that still has the old store open, switching after another
+    /// one did, copies and deletes nothing: the new store holds what is in
+    /// use, also where an original stayed behind.
+    #[test]
+    fn a_switch_another_program_made_already_moves_nothing() {
+        let settings = settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        let key = cayenchat_storage::SecretKey::uploader_token("imgbb");
+        let from = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
+            CredentialBackendKind::System,
+        )));
+        let to = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
+            CredentialBackendKind::LocalFile,
+        )));
+        let kind = CredentialBackendKind::LocalFile;
+        super::set_credential_backend(kind, Ok(&settings)).unwrap();
+        from.set(&key, &Secret::new("original")).unwrap();
+        to.set(&key, &Secret::new("in use")).unwrap();
+        let moved =
+            crate::account_settings::move_secrets(&from, &to, kind, &settings, Vec::new(), None)
+                .ok()
+                .expect("the store is adopted");
+        assert_eq!(moved.count, 0);
+        assert_eq!(to.get(&key).unwrap().unwrap().expose(), "in use");
+        assert!(from.contains(&key).unwrap());
+    }
+
+    /// A retry asked by a program that still has the old store open does not
+    /// take the store another program switched to for a leftover (#2017).
+    #[test]
+    fn a_retry_after_another_programs_switch_keeps_what_is_in_use() {
+        let settings = settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        let key = cayenchat_storage::SecretKey::uploader_token("imgbb");
+        let stores = [
+            CredentialBackendKind::System,
+            CredentialBackendKind::LocalFile,
+        ]
+        .map(|kind| CredentialStore::with_backend(Arc::new(MemoryBackend::new(kind))));
+        for store in &stores {
+            store.set(&key, &Secret::new("v")).unwrap();
+        }
+        let [stale, chosen] = &stores;
+        super::set_credential_backend(chosen.kind(), Ok(&settings)).unwrap();
+        let mut record = super::load_leftovers().unwrap();
+        record.add(chosen.kind(), std::slice::from_ref(&key));
+        super::save_leftovers(&record).unwrap();
+
+        assert_eq!(
+            crate::account_settings::retry_originals(&stores, stale),
+            Ok((0, 0))
+        );
+        assert!(chosen.contains(&key).unwrap());
+    }
+
+    /// A secret deleted after a switch does not come back from the original
+    /// that switch left behind, and a value saved over that original is not
+    /// deleted (#2017).
+    #[gpui::test]
+    fn switching_back_does_not_bring_back_a_deleted_secret(cx: &mut TestAppContext) {
+        let settings = settings_in_the_local_file();
+        let file = TestFile::with(&settings);
+        let (_form, _cx) = open(&settings, cx);
+        let key = cayenchat_storage::SecretKey::uploader_token("imgbb");
+        let old_backend = Arc::new(MemoryBackend::failing_deletes(
+            CredentialBackendKind::LocalFile,
+        ));
+        let a = CredentialStore::with_backend(old_backend.clone());
+        let b = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
+            CredentialBackendKind::System,
+        )));
+        a.set(&key, &Secret::new("v")).unwrap();
+        let go = |from: &CredentialStore, to: &CredentialStore, kind| {
+            crate::account_settings::move_secrets(from, to, kind, &settings, Vec::new(), None)
+        };
+        assert!(go(&a, &b, CredentialBackendKind::System).is_ok());
+        b.delete(&key).unwrap();
+
+        // Another program has since saved over the original that stayed:
+        // neither that value nor the original is deleted, and the switch
+        // back stops while it is there.
+        old_backend.set_failing_deletes(false);
+        a.set(&key, &Secret::new("newer")).unwrap();
+        assert!(go(&b, &a, CredentialBackendKind::LocalFile).is_err());
+        assert_eq!(a.get(&key).unwrap().unwrap().expose(), "newer");
+        assert_eq!(
+            super::load().unwrap().unwrap().credential_backend,
+            CredentialBackendKind::System
+        );
+
+        // Nor does a store in use that cannot be read allow it.
+        let broken = CredentialStore::with_backend(Arc::new(MemoryBackend::unavailable(
+            CredentialBackendKind::System,
+        )));
+        assert!(go(&broken, &a, CredentialBackendKind::LocalFile).is_err());
+        assert!(!super::load_leftovers().unwrap().is_empty());
+
+        // Removed by the user, the switch goes through.
+        a.delete(&key).unwrap();
+        assert!(go(&b, &a, CredentialBackendKind::LocalFile).is_ok());
+        assert_eq!(a.get(&key).unwrap(), None);
+        assert!(super::load_leftovers().unwrap().is_empty());
         drop(file);
     }
 
