@@ -230,6 +230,11 @@ pub trait CredentialBackend: Send + Sync {
         false
     }
     fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError>;
+    /// What the store itself holds now, past anything this process remembers
+    /// of it, such as what it has just written.
+    fn read_back(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+        self.get(key)
+    }
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError>;
     /// Removes the secret; a missing secret is not an error.
     fn delete(&self, key: &SecretKey) -> Result<(), CredentialError>;
@@ -301,6 +306,11 @@ impl CredentialStore {
 
     pub fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
         self.backend.get(key)
+    }
+
+    /// [`CredentialBackend::read_back`]: what to check a write by.
+    pub fn read_back(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+        self.backend.read_back(key)
     }
 
     pub fn contains(&self, key: &SecretKey) -> Result<bool, CredentialError> {
@@ -653,6 +663,15 @@ impl CredentialBackend for EntryBackend {
         Ok(value.map(Secret::new))
     }
 
+    fn read_back(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+        let name = key.name();
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.remove(&name);
+        let value = self.entries.read(&name)?;
+        cache.insert(name, value.clone());
+        Ok(value.map(Secret::new))
+    }
+
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
         let name = key.name();
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -842,6 +861,12 @@ impl CredentialBackend for VaultBackend {
             }
         }
         Ok(Some(Secret::new(value)))
+    }
+
+    fn read_back(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+        let mut state = self.lock();
+        let secrets = self.reload(&mut state)?;
+        Ok(secrets.get(&key.name()).cloned().map(Secret::new))
     }
 
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {

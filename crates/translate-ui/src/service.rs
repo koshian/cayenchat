@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use cayenchat_model::display::shown_line;
+use cayenchat_storage::CredentialBackendKind;
 use cayenchat_translate::daemon::{Client, DeviceChoice, KeyStatus, ServerState, Settings, Update};
 use cayenchat_translate::{Error, ModelId};
 use gpui::{App, AppContext as _, Context, SharedString};
@@ -31,6 +32,58 @@ pub fn server_request<V: 'static>(
         let _ = weak.update(cx, |this, cx| done(this, result, cx));
     })
     .detach();
+}
+
+/// A change of the key's store that a settings window is to ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreMove {
+    pub to: CredentialBackendKind,
+    /// The key revision the window showed when the store was picked, so
+    /// that an out of date choice changes nothing.
+    pub revision: u64,
+    /// The saved key cannot be read: it is left, to be typed again.
+    pub leave: bool,
+}
+
+/// The choice of the key's store as one settings window asks for it. The
+/// plain file is moved to, and a key that cannot be read is left behind, only
+/// once the user has said so.
+#[derive(Debug, Default)]
+pub struct StoreChoice {
+    asked: Option<StoreMove>,
+}
+
+impl StoreChoice {
+    /// Takes in the store picked on a window that shows `state`; returns the
+    /// move when it needs no question.
+    pub fn choose(
+        &mut self,
+        state: Option<&ServerState>,
+        to: CredentialBackendKind,
+    ) -> Option<StoreMove> {
+        self.asked = None;
+        let state = state.filter(|state| state.store.is_some_and(|store| store != to))?;
+        let chosen = StoreMove {
+            to,
+            revision: state.server.key_revision,
+            leave: state.key == KeyStatus::Unavailable,
+        };
+        if chosen.leave || to == CredentialBackendKind::LocalFile {
+            self.asked = Some(chosen);
+            return None;
+        }
+        Some(chosen)
+    }
+
+    /// Takes in the answer to the question; returns the move on a yes.
+    pub fn answer(&mut self, yes: bool) -> Option<StoreMove> {
+        self.asked.take().filter(|_| yes)
+    }
+
+    /// The move being asked about.
+    pub fn asking(&self) -> Option<StoreMove> {
+        self.asked
+    }
 }
 
 /// The service's address and model as a sentence shows them; `None` when no
@@ -58,6 +111,15 @@ impl ServerView {
             ServerView::Read(state) => Some(state),
             ServerView::Reading | ServerView::Failed => None,
         }
+    }
+
+    /// The revision a typed key is saved with. None while the window cannot
+    /// say where the key is kept: a daemon of an earlier version has a
+    /// revision too, and a newer one may take its place before the save.
+    pub fn key_save_revision(&self) -> Option<u64> {
+        self.state()
+            .filter(|state| state.store.is_some())
+            .map(|state| state.server.key_revision)
     }
 
     /// Takes in an answer; a failed request keeps what an earlier one said.
@@ -326,6 +388,32 @@ mod tests {
             model: None,
             device: Some(device),
         }
+    }
+
+    #[test]
+    fn the_plain_file_and_leaving_an_unread_key_are_asked_about() {
+        use CredentialBackendKind::{LocalFile, System};
+        let mut state = ServerState {
+            store: Some(System),
+            key: KeyStatus::ForCurrentUrl,
+            ..ServerState::default()
+        };
+        let mut choice = StoreChoice::default();
+        assert_eq!(choice.choose(Some(&state), System), None);
+        assert_eq!(choice.choose(Some(&state), LocalFile), None);
+        assert!(choice.asking().is_some_and(|asked| !asked.leave));
+        assert_eq!(choice.answer(false), None);
+        assert_eq!(choice.answer(true), None);
+
+        state.store = Some(LocalFile);
+        assert!(
+            choice
+                .choose(Some(&state), System)
+                .is_some_and(|chosen| !chosen.leave)
+        );
+        state.key = KeyStatus::Unavailable;
+        assert_eq!(choice.choose(Some(&state), System), None);
+        assert!(choice.answer(true).is_some_and(|chosen| chosen.leave));
     }
 
     #[test]

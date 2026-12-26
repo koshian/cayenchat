@@ -22,7 +22,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::translation::{DeviceStatus, device_setting};
-use cayenchat_storage::TranslationBackend;
+use cayenchat_storage::{CredentialBackendKind, TranslationBackend};
 use cayenchat_translate::ModelId;
 use cayenchat_translate::daemon::{Failure, ModelError, ModelStatus, Update};
 use cayenchat_translate::download::{Phase, Progress};
@@ -35,6 +35,7 @@ use gpui_component::setting::SettingItem;
 use crate::{
     SettingsWindow,
     localization::Key,
+    secrets,
     settings_kit::{EnglishSearch as _, element_item, field_item},
     settings_theme::{self, switch_field},
     translate_daemon,
@@ -45,9 +46,9 @@ use crate::{
 const CONSENT_FADE_MS: u64 = 150;
 
 use cayenchat_translate_ui::kit::{
-    KeyControls, ServerRows, ServerState, key_controls, server_items,
+    KeyControls, KeyStoreRows, ServerRows, ServerState, key_controls, key_store_items, server_items,
 };
-use cayenchat_translate_ui::service::{self, ServerView, Shared};
+use cayenchat_translate_ui::service::{self, ServerView, Shared, StoreChoice, StoreMove};
 use cayenchat_translate_ui::settings::{
     BackendChoice, ModelActionHandler, ModelRowLabels, ModelStatusTexts, ServerField,
     ServerKeyStatus, ServerSettings, model_status, size_text,
@@ -73,6 +74,8 @@ pub(crate) struct TranslationSettings {
     service: Shared,
     /// The service's server and whether a key is saved for it.
     server: ServerView,
+    /// Where the service keeps the key, while this window asks about it.
+    store_choice: StoreChoice,
     /// How this window looks at the daemon's models.
     following: Follow,
     /// Models this window asked the daemon to get, with the number of the
@@ -101,6 +104,7 @@ impl TranslationSettings {
             command_failed: false,
             service: Shared::default(),
             server: ServerView::default(),
+            store_choice: StoreChoice::default(),
             following: Follow::default(),
             asked: HashMap::new(),
         }
@@ -697,7 +701,102 @@ impl SettingsWindow {
                 )
                 .into_any_element()
         }));
+        items.extend(self.key_store_rows(this));
         items
+    }
+
+    /// Where the service keeps the key (#2016): its setting, not this app's
+    /// credential store.
+    fn key_store_rows(&self, this: &WeakEntity<Self>) -> Vec<SettingItem> {
+        let i18n = &self.i18n;
+        let Some(state) = self.translation.server.state() else {
+            return Vec::new();
+        };
+        let place = |kind| {
+            i18n.text(match kind {
+                CredentialBackendKind::System => Key::CredentialSystem,
+                CredentialBackendKind::LocalFile => Key::CredentialLocal,
+            })
+        };
+        key_store_items(
+            this,
+            KeyStoreRows {
+                title: i18n.text(Key::TranslationServerKeyStore).into(),
+                hint: i18n.text(Key::TranslationServerKeyStoreHint).into(),
+                system: place(CredentialBackendKind::System).into(),
+                local: place(CredentialBackendKind::LocalFile).into(),
+                current: state.store,
+                old_service: i18n.text(Key::TranslationServerKeyStoreOldService).into(),
+                left: state
+                    .left
+                    .map(|left| i18n.translation_server_key_store_left(&place(left)).into()),
+                confirm: self.translation.store_choice.asking().map(|asked| {
+                    let unread = asked
+                        .leave
+                        .then(|| i18n.text(Key::TranslationServerKeyStoreUnread));
+                    let plain = (asked.to == CredentialBackendKind::LocalFile)
+                        .then(|| i18n.credential_local_detail(&secrets::local_path_text()));
+                    let yes = if asked.leave {
+                        Key::TranslationServerKeyStoreUnreadConfirm
+                    } else {
+                        Key::CredentialSwitchConfirm
+                    };
+                    [
+                        unread
+                            .into_iter()
+                            .chain(plain)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                            .into(),
+                        i18n.text(yes).into(),
+                        i18n.text(Key::Cancel).into(),
+                    ]
+                }),
+                choose: Self::choose_key_store,
+                answer: Self::answer_key_store,
+                button: settings_model_button,
+            },
+        )
+    }
+
+    pub(crate) fn choose_key_store(&mut self, to: CredentialBackendKind, cx: &mut Context<Self>) {
+        let server = self.translation.server.state();
+        if let Some(chosen) = self.translation.store_choice.choose(server, to) {
+            self.move_server_key(chosen, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn answer_key_store(&mut self, yes: bool, cx: &mut Context<Self>) {
+        if let Some(chosen) = self.translation.store_choice.answer(yes) {
+            self.move_server_key(chosen, cx);
+        }
+        cx.notify();
+    }
+
+    fn move_server_key(&mut self, chosen: StoreMove, cx: &mut Context<Self>) {
+        let Some((client, _)) = translate_daemon::daemon() else {
+            return;
+        };
+        service::server_request(
+            client,
+            move |client| client.move_server_key(chosen.to, chosen.revision, chosen.leave),
+            |this, result, cx| {
+                let said = match result {
+                    Ok(state) => {
+                        this.translation.server = ServerView::Read(state);
+                        Key::TranslationServerKeyStoreMoved
+                    }
+                    Err(_) => {
+                        this.refresh_translation_server(cx);
+                        Key::TranslationServerKeyStoreFailed
+                    }
+                };
+                this.feedback = Some(this.i18n.text(said));
+                cx.notify();
+            },
+            cx,
+        );
     }
 
     /// The address, the model and the key of the server: the rows both
@@ -775,10 +874,15 @@ impl SettingsWindow {
         let i18n = &self.i18n;
         // Showing the row never reads the store (#642); the safe snapshot
         // of the shared server rows says whether a key is saved.
+        // A copy left behind is deleted the same way.
         let has_saved = matches!(
             settings.key_status(),
             ServerKeyStatus::ForCurrentUrl | ServerKeyStatus::ForOtherUrl
-        );
+        ) || self
+            .translation
+            .server
+            .state()
+            .is_some_and(|state| state.left.is_some());
         key_controls(
             KeyControls {
                 input: self.translation_key.clone(),
@@ -809,6 +913,16 @@ impl SettingsWindow {
         let problem = url_problem(&url)
             .or_else(|| model.is_empty().then_some(Key::TranslationServerNotSetUp));
         let daemon = translate_daemon::daemon();
+        // A key goes with the revision this window shows, so that it is not
+        // saved where the screen does not say.
+        let shown = self.translation.server.key_save_revision();
+        if key.is_some() && shown.is_none() {
+            self.refresh_translation_server(cx);
+            self.feedback = Some(self.i18n.text(Key::TranslationServerApplyFailed));
+            cx.notify();
+            return;
+        }
+        let key = key.zip(shown);
         let (None, Some((client, _))) = (problem, daemon) else {
             // Nothing is written: not the key, and not the address.
             self.feedback = Some(
@@ -818,13 +932,12 @@ impl SettingsWindow {
             cx.notify();
             return;
         };
-        let store = self.saved.credential_backend;
         let with_key = key.is_some();
         let allowed = url.clone();
         service::server_request(
             client,
             move |client| {
-                let key = key.as_deref().map(|key| (key, store));
+                let key = key.as_ref().map(|(key, shown)| (key.as_str(), *shown));
                 client.apply_server(&url, &model, key)
             },
             move |this: &mut Self, result, cx| {
@@ -860,7 +973,7 @@ impl SettingsWindow {
     }
 
     /// Applies the fields and saves the typed key in the service, which keeps
-    /// it in the credential store of this app's choice.
+    /// it in its own store.
     pub(crate) fn save_server_key(&mut self, cx: &mut Context<Self>) {
         let key = self.translation_key.read(cx).text().trim().to_owned();
         if key.is_empty() {
@@ -897,7 +1010,7 @@ impl SettingsWindow {
                     }
                     Err(_) => {
                         this.refresh_translation_server(cx);
-                        Key::TranslationServerApplyFailed
+                        Key::TranslationServerKeyDeleteFailed
                     }
                 };
                 this.feedback = Some(this.i18n.text(said));
@@ -2200,6 +2313,54 @@ mod tests {
             let state = form.translation.server.state().expect("the server is read");
             assert_eq!(state.server.url, "https://translate.example/v1");
         });
+        drop(service);
+    }
+
+    /// A daemon of an earlier version answers with a revision and no store.
+    /// A newer daemon that took its place before the save gets no key until
+    /// the window has shown where it keeps it.
+    #[gpui::test]
+    fn a_key_is_not_saved_from_a_screen_that_cannot_say_where(cx: &mut TestAppContext) {
+        use cayenchat_storage::{CredentialBackendKind, CredentialStore, credentials};
+        use cayenchat_translate::daemon::{KeyStatus, ServerState};
+        use cayenchat_translate_ui::service::ServerView;
+        let store = Arc::new(credentials::MemoryBackend::new(
+            CredentialBackendKind::System,
+        ));
+        let service = crate::support::daemon_with_credentials(
+            |_, _| Err(cayenchat_translate::Error::NoModel),
+            Arc::new(move |_| CredentialStore::with_backend(store.clone())),
+        );
+        let client = crate::translate_daemon::daemon().unwrap().0;
+        let url = "https://translate.example/v1";
+        let current = client.apply_server(url, "m", None).unwrap();
+        let (form, cx) = open(cx, M::Plamo0_8b, None, true);
+        cx.executor().allow_parking();
+        form.update(cx, |form, cx| {
+            form.translation.server = ServerView::Read(ServerState {
+                store: None,
+                ..current
+            });
+            for (id, text) in [
+                ("translation-server-url", url),
+                ("translation-server-model", "m"),
+            ] {
+                let field = form.settings.item_field(id).unwrap();
+                field.update(cx, |field, cx| field.set_text(text, cx));
+            }
+            form.translation_key
+                .update(cx, |field, cx| field.set_text("secret", cx));
+            form.save_server_key(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(client.server().unwrap().key, KeyStatus::None);
+        form.update(cx, |form, cx| {
+            let shown = form.translation.server.state().expect("read again");
+            assert!(shown.store.is_some());
+            form.save_server_key(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(client.server().unwrap().key, KeyStatus::ForCurrentUrl);
         drop(service);
     }
 
