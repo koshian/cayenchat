@@ -7029,8 +7029,9 @@ Decided while moving the app and the command to the daemon (#1527):
   beside the client's executable, links resolved (development builds and the
   packages that still carry it); at the path Cayenslate noted; at the system
   package's place (`/usr/lib/cayenslate/` on Linux,
-  `/Applications/Cayenslate.app` on macOS; none on Windows or FreeBSD, and
-  never in a test build, whose daemon must be a test build). Cayenslate (the
+  `/Applications/Cayenslate.app` on macOS, `/usr/local/lib/cayenslate/` on
+  FreeBSD; none on Windows, and never in a test build, whose daemon must be a
+  test build). Cayenslate (the
   window, its helper and the command) writes the absolute path of the daemon
   beside it to `<data directory>/cayenchat-shared/cayenslated-path` when it
   starts, by rename; test builds use a place of their own

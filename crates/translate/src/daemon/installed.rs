@@ -62,6 +62,8 @@ fn standard_program() -> Option<PathBuf> {
         "/usr/lib/cayenslate"
     } else if cfg!(target_os = "macos") {
         "/Applications/Cayenslate.app/Contents/MacOS"
+    } else if cfg!(target_os = "freebsd") {
+        "/usr/local/lib/cayenslate"
     } else {
         return None;
     };
