@@ -1793,6 +1793,52 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_password_whose_note_could_not_be_written_can_be_saved_again(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let profile = settings.selected_profile().unwrap();
+        let (id, key) = (profile.id.clone(), profile.server_password_key());
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let store = cx.update(|_, cx| secrets::store(cx));
+        form.update_in(cx, |form, window, cx| {
+            form.settings
+                .server_password
+                .update(cx, |field, cx| field.set_text("pw", cx));
+            super::lock_elsewhere(true);
+            form.save_credential(Credential::Server, window, cx);
+        });
+        cx.run_until_parked();
+        form.read_with(cx, |form, cx| {
+            // Not shown as saved, with the typed password still there.
+            assert_eq!(
+                form.settings.credential_state(Credential::Server),
+                (false, false)
+            );
+            assert_eq!(form.settings.server_password.read(cx).text(), "pw");
+            let shown = form.feedback.as_deref().unwrap();
+            let failed = form.i18n.text(Key::CredentialNoteFailed);
+            assert!(shown.starts_with(failed.split('{').next().unwrap()));
+        });
+        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "pw");
+        assert_eq!(super::load().unwrap().unwrap(), settings);
+
+        super::lock_elsewhere(false);
+        form.update_in(cx, |form, window, cx| {
+            form.save_credential(Credential::Server, window, cx);
+        });
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
+            assert_eq!(
+                form.settings.credential_state(Credential::Server),
+                (true, false)
+            );
+        });
+        let written = super::load().unwrap().unwrap();
+        assert!(written.profile(&id).unwrap().server_password_saved());
+        drop(file);
+    }
+
+    #[gpui::test]
     fn a_delete_result_keeps_the_file_locked_from_its_read_to_its_write(cx: &mut TestAppContext) {
         let mut settings = connectable("#a");
         let profile = settings.selected_profile_mut().unwrap();
