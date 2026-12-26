@@ -442,6 +442,7 @@ fn a_daemon_of_another_version_is_said_to_be_incompatible() {
     let client = Client::new(&path, "/nonexistent/cayenslated", "/nonexistent");
     assert_eq!(client.settings(), Err(Error::Incompatible));
     assert_eq!(client.models(), Err(Error::Incompatible));
+    assert_eq!(client.server(), Err(Error::Incompatible));
     assert_eq!(ask(&client, "a"), Err(Error::Incompatible));
 }
 

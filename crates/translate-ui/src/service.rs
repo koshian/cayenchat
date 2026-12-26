@@ -106,6 +106,12 @@ impl Shared {
         self.value
     }
 
+    /// Whether the daemon of the last answer is of another version. Each host
+    /// says so apart from the rows, which are not always there.
+    pub fn incompatible(&self) -> bool {
+        self.problem == Some(Failure::Incompatible)
+    }
+
     /// Whether every request has been answered.
     pub fn idle(&self) -> bool {
         !self.in_flight && self.queued.is_none()
@@ -188,8 +194,6 @@ pub struct Labels {
     pub shared_note: String,
     /// Shown under the note while the daemon does not answer.
     pub not_responding: String,
-    /// Shown there while the daemon is of another version.
-    pub incompatible: String,
     pub model_title: String,
     pub model_hint: String,
     pub device_title: String,
@@ -224,7 +228,6 @@ pub fn items<V: 'static>(
     let Labels {
         shared_note,
         not_responding,
-        incompatible,
         model_title,
         model_hint,
         device_title,
@@ -235,13 +238,8 @@ pub fn items<V: 'static>(
     let note = kit::element_item(this, move |this, _, cx| {
         use gpui::{IntoElement as _, ParentElement as _, Styled as _, div};
         use gpui_component::ActiveTheme as _;
-        let problem = (host.shared)(this).problem.map(|failure| {
-            if failure == Failure::Incompatible {
-                incompatible.clone()
-            } else {
-                not_responding.clone()
-            }
-        });
+        let problem = ((host.shared)(this).problem == Some(Failure::NotResponding))
+            .then(|| not_responding.clone());
         div()
             .text_color(cx.theme().muted_foreground)
             .child(shared_note.clone())

@@ -1046,10 +1046,7 @@ impl Client {
     fn ask_now(&self, message: &str) -> Result<ipc::Received, Error> {
         let cancel = CancelToken::new();
         self.exchange_within(self.answer_within, message.as_bytes(), &cancel, None)
-            .map_err(|called| match called {
-                Called::Refused(Reason::BadInput) => Error::Incompatible,
-                other => other.into_error(),
-            })
+            .map_err(Called::into_fixed_error)
     }
 
     /// [`Client::exchange`] that waits at most `within` and says which
@@ -1123,7 +1120,14 @@ impl Client {
     /// The external server the service holds, and whether a key is saved for
     /// its address (never the key). Starts the daemon when there is none.
     pub fn server(&self) -> Result<ServerState, Error> {
-        self.server_exchange(format!("{PROTOCOL} server\n").as_bytes())
+        // Fixed like `ask_now`'s, but the key's store may wait for the user
+        // to unlock it, so it keeps the long deadline.
+        let message = format!("{PROTOCOL} server\n");
+        let cancel = CancelToken::new();
+        let received = self
+            .exchange_within(CALL_DEADLINE, message.as_bytes(), &cancel, None)
+            .map_err(Called::into_fixed_error)?;
+        server_state(&received)
     }
 
     /// What a product's "apply" of its server form does: the address and
@@ -1160,10 +1164,7 @@ impl Client {
     }
 
     fn server_exchange(&self, message: &[u8]) -> Result<ServerState, Error> {
-        let received = self.exchange(message, &CancelToken::new(), None)?;
-        ServerState::from_text(&received.text).ok_or_else(|| {
-            Error::Engine("the translation daemon's server settings were not understood".into())
-        })
+        server_state(&self.exchange(message, &CancelToken::new(), None)?)
     }
 
     /// Translates `request` with the external server, for a product that
@@ -1549,6 +1550,15 @@ impl Called {
         }
     }
 
+    /// For a request that carries only codes of this program: a daemon that
+    /// does not take it speaks another version.
+    fn into_fixed_error(self) -> Error {
+        match self {
+            Called::Refused(Reason::BadInput) => Error::Incompatible,
+            other => other.into_error(),
+        }
+    }
+
     /// For a request about a model's files.
     fn into_model_error(self) -> ModelError {
         match self {
@@ -1557,6 +1567,12 @@ impl Called {
             other => ModelError::Daemon(other.into_error()),
         }
     }
+}
+
+fn server_state(received: &ipc::Received) -> Result<ServerState, Error> {
+    ServerState::from_text(&received.text).ok_or_else(|| {
+        Error::Engine("the translation daemon's server settings were not understood".into())
+    })
 }
 
 fn refusal(reason: Reason) -> Error {

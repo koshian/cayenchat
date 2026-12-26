@@ -254,10 +254,10 @@ impl SettingsWindow {
     /// outside this window (in Cayenslate). The answer comes later.
     pub(crate) fn sync_translation_models(&mut self, cx: &mut Context<Self>) {
         // The default model, the device and the server may have been changed
-        // in Cayenslate since.
-        if self.settings.values.experimental.translation_backend == TranslationBackend::Local {
-            self.ask_service(Update::default(), cx);
-        } else {
+        // in Cayenslate since. The settings are read for both backends: their
+        // answer is also what tells that the daemon is of another version.
+        self.ask_service(Update::default(), cx);
+        if self.settings.values.experimental.translation_backend == TranslationBackend::External {
             self.refresh_translation_server(cx);
         }
         if let Some(service) = translate_daemon::models() {
@@ -524,6 +524,19 @@ impl SettingsWindow {
             }));
             return items;
         }
+        // Whatever the backend and whether a model is there.
+        if self.translation.service.incompatible() {
+            items.push(
+                element_item(this, |this, _, cx| {
+                    div()
+                        .debug_selector(|| "translation-incompatible".into())
+                        .text_color(settings_theme::palette(cx).warning)
+                        .child(this.i18n.text(Key::TranslationErrorIncompatible))
+                        .into_any_element()
+                })
+                .keywords([i18n.text(Key::TranslationSwitch)]),
+            );
+        }
         if backend == BackendChoice::External {
             items.extend(self.translation_server_items(this));
             items.extend(self.use_items(this, false));
@@ -607,7 +620,6 @@ impl SettingsWindow {
             service::Labels {
                 shared_note: i18n.text(Key::TranslationSharedNote),
                 not_responding: i18n.text(Key::TranslationErrorNotResponding),
-                incompatible: i18n.text(Key::TranslationErrorIncompatible),
                 model_title: i18n.text(Key::TranslationDefaultModel),
                 model_hint: i18n.text(Key::TranslationDefaultModelHint),
                 device_title: i18n.text(Key::TranslationDevice),
@@ -2220,6 +2232,58 @@ mod tests {
             assert_eq!(state.server.url, "https://translate.example/v1");
         });
         drop(service);
+    }
+
+    /// A daemon of another version refuses every request. Both products are
+    /// to be updated, which is said with no model yet and with the external
+    /// server, where the rows of the daemon's settings are not shown.
+    #[cfg(unix)]
+    fn another_version_is_said(cx: &mut TestAppContext, external: bool) {
+        use std::io::{Read as _, Write as _};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("s.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 256]);
+                let _ = stream.write_all(b"err bad-input 0\n");
+            }
+        });
+        let client = cayenchat_translate::daemon::Client::new(
+            &path,
+            "/nonexistent/cayenslated",
+            "/nonexistent",
+        );
+        crate::translate_daemon::set_daemon(Some((
+            std::sync::Arc::new(client),
+            directory.path().to_owned(),
+        )));
+        let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
+        cx.executor().allow_parking();
+        form.update(cx, |form, cx| {
+            if external {
+                form.settings.values.experimental.translation_backend =
+                    cayenchat_storage::TranslationBackend::External;
+            }
+            form.show_tab(crate::settings_window::SettingsTab::Experimental, cx);
+        });
+        cx.run_until_parked();
+        crate::support::scroll_settings_to(cx, "translation-incompatible");
+        assert!(cx.debug_bounds("translation-incompatible").is_some());
+        crate::translate_daemon::set_daemon(None);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn another_version_is_said_with_no_model(cx: &mut TestAppContext) {
+        another_version_is_said(cx, false);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn another_version_is_said_with_the_external_server(cx: &mut TestAppContext) {
+        another_version_is_said(cx, true);
     }
 
     #[test]

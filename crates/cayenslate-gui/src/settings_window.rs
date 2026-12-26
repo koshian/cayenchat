@@ -757,6 +757,13 @@ impl SettingsView {
                 true,
             ));
         }
+        if self.service.incompatible() {
+            intro.push(Self::note(
+                this,
+                i18n.text("translation_error_incompatible"),
+                true,
+            ));
+        }
         intro.push(Self::choice_row(
             this,
             i18n.text("translation_backend"),
@@ -820,7 +827,6 @@ impl SettingsView {
                 service::Labels {
                     shared_note: i18n.text("translation_shared_note"),
                     not_responding: i18n.text("translation_error_not_responding"),
-                    incompatible: i18n.text("translation_error_incompatible"),
                     model_title: i18n.text("cayenslate_model_default"),
                     model_hint: i18n.text("cayenslate_model_default_hint"),
                     device_title: i18n.text("translation_device"),
