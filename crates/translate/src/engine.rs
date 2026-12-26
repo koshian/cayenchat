@@ -37,10 +37,10 @@ fn backend() -> Result<&'static LlamaBackend, Error> {
     static BACKEND: OnceLock<Result<LlamaBackend, String>> = OnceLock::new();
     BACKEND
         .get_or_init(|| {
-            // The dynamic build loads its modules first (#1467, D121); the
+            // The dynamic build loads its CPU module first (#1467, D121); the
             // static one has its backends built in.
             #[cfg(all(cayenchat_dynamic_backends, not(all(windows, target_arch = "aarch64"))))]
-            crate::modules::load().map_err(|error| error.to_string())?;
+            crate::modules::load_cpu().map_err(|error| error.to_string())?;
             // llama.cpp prints a lot to stderr; the app has its own diagnostics.
             llama_cpp_2::send_logs_to_tracing(LogOptions::default().with_logs_enabled(false));
             LlamaBackend::init().map_err(|error| error.to_string())
@@ -55,6 +55,29 @@ struct Engine {
     specials: [LlamaToken; Special::ALL.len()],
     threads: i32,
     gpu: bool,
+}
+
+/// The backend with what a load on `device` needs registered: the GPU modules
+/// of a dynamic build only when a GPU is asked for.
+fn backend_for(device: Device) -> Result<&'static LlamaBackend, Error> {
+    let backend = backend()?;
+    #[cfg(all(cayenchat_dynamic_backends, not(all(windows, target_arch = "aarch64"))))]
+    if device == Device::Gpu {
+        crate::modules::load_gpus()?;
+    }
+    #[cfg(not(all(cayenchat_dynamic_backends, not(all(windows, target_arch = "aarch64")))))]
+    let _ = device;
+    Ok(backend)
+}
+
+/// Starts the backends as a model load on `device` does and names the devices
+/// they registered, as `backend: description`.
+pub(crate) fn devices(device: Device) -> Result<Vec<String>, Error> {
+    backend_for(device)?;
+    Ok(list_llama_ggml_backend_devices()
+        .into_iter()
+        .map(|device| format!("{}: {}", device.backend, device.description))
+        .collect())
 }
 
 /// The GPUs (discrete or integrated) of the backends this build has. Empty in
@@ -84,7 +107,7 @@ fn gpu_devices_for_binding(mut devices: Vec<usize>) -> Vec<usize> {
 /// machine, the driver refuses, too little memory for the weights or the
 /// context) is an `Error::Engine`, so the worker can fall back to the CPU.
 pub(crate) fn load(path: &Path, device: Device) -> Result<Box<dyn Backend>, Error> {
-    let backend = backend()?;
+    let backend = backend_for(device)?;
     let params = match device {
         // No devices at all, so no GPU is touched even where the build has a
         // GPU backend (Metal on Apple silicon).
