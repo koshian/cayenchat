@@ -179,10 +179,12 @@ jobs:
       # the optional ones come from a separate manual workflow.
       #
       # A Test Build may package a ref branched before this existed: without
-      # scripts/backends/build-key.sh the key stays unset, and that ref is
-      # built and packaged statically linked.
+      # scripts/backends the key stays unset, and that ref is built and
+      # packaged statically linked, as it always was. A ref with the modules
+      # but from before build-key.sh and collect-build.sh (a release or beta of
+      # an earlier commit) takes those two from this workflow's commit.
       - name: Compute the backend key
-        if: hashFiles('scripts/backends/build-key.sh') != ''
+        if: hashFiles('scripts/backends/collect.sh') != ''
         env:
           GGML_SSE42: "OFF"
           GGML_AVX: "OFF"
@@ -192,6 +194,10 @@ jobs:
           GGML_F16C: "OFF"
         run: |
           set -euo pipefail
+          if [ ! -f scripts/backends/build-key.sh ]; then
+            git fetch --depth=1 origin "$GITHUB_WORKFLOW_SHA"
+            git checkout FETCH_HEAD -- scripts/backends/build-key.sh scripts/backends/collect-build.sh
+          fi
           ./scripts/backends/build-key.sh > backend-key.txt
           cat backend-key.txt
           echo "CAYENCHAT_BACKEND_KEY=$(sed -n 1p backend-key.txt)" >> "$GITHUB_ENV"
@@ -458,7 +464,7 @@ jobs:
       # Linux package. Keep ARM64 on its static build: the pinned binding does
       # not support dynamic backends there (D121).
       - name: Compute the backend key
-        if: hashFiles('scripts/backends/build-key.sh') != ''
+        if: hashFiles('scripts/backends/collect-windows.ps1') != ''
         shell: bash
         env:
           GGML_SSE42: "OFF"
@@ -469,6 +475,11 @@ jobs:
           GGML_F16C: "OFF"
         run: |
           set -euo pipefail
+          # See the Linux job.
+          if [ ! -f scripts/backends/build-key.sh ]; then
+            git fetch --depth=1 origin "$GITHUB_WORKFLOW_SHA"
+            git checkout FETCH_HEAD -- scripts/backends/build-key.sh scripts/backends/collect-build.sh
+          fi
           ./scripts/backends/build-key.sh > backend-key.txt
           cat backend-key.txt
           echo "CAYENCHAT_BACKEND_KEY=$(sed -n 1p backend-key.txt)" >> "$GITHUB_ENV"
@@ -746,13 +757,18 @@ jobs:
           toolchain: stable
 
       # The same dynamic-backend build as the Linux package (D121), with the
-      # CPU and Metal as modules of this very build. A ref without
-      # build-key.sh is built and bundled statically linked.
+      # CPU and Metal as modules of this very build. A ref without the macOS
+      # bundle check is built and bundled statically linked, as it was.
       - name: Compute the backend key
-        if: hashFiles('scripts/backends/build-key.sh') != ''
+        if: hashFiles('scripts/backends/verify-macos-bundle.sh') != ''
         shell: bash
         run: |
           set -euo pipefail
+          # See the Linux job.
+          if [ ! -f scripts/backends/build-key.sh ]; then
+            git fetch --depth=1 origin "$GITHUB_WORKFLOW_SHA"
+            git checkout FETCH_HEAD -- scripts/backends/build-key.sh scripts/backends/collect-build.sh
+          fi
           ./scripts/backends/build-key.sh > backend-key.txt
           cat backend-key.txt
           echo "CAYENCHAT_BACKEND_KEY=$(sed -n 1p backend-key.txt)" >> "$GITHUB_ENV"
