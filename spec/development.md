@@ -528,9 +528,9 @@ install message names them, and the job checks that `libheif`,
 `scripts/freebsd/make-pkg.sh` writes the manifest and runs `pkg create`;
 `scripts/freebsd/pkg-version.sh` gives the version. Both are checked out from
 the workflow's commit, not the ref, so that older refs can be packaged. The
-package installs below `/usr/local`: `bin/cayenchat`, `bin/cayenslated`, the
-link `bin/cayenslate`, `share/cayenchat/locales/`, the `.deb`'s desktop file and SVG
-icon, and the license files in `share/doc/<package>/`. It has no scripts, so
+package installs below `/usr/local`: `bin/cayenchat`, `bin/cayenslated`,
+`share/cayenchat/locales/`, the `.deb`'s desktop file and SVG
+icon (no `bin/cayenslate`, which is Cayenslate's, #2070), and the license files in `share/doc/<package>/`. It has no scripts, so
 removing or upgrading it never touches the settings or logs in users' homes.
 
 Versions follow `pkg version` ordering. A release is the Cargo version, with
@@ -547,7 +547,7 @@ two VMs on one runner the same SSH alias, so the second would reach the
 first). Each checks the VM's version, runs `pkg install` on the file for its
 series (making the 15 one first), and checks the package's ABI, its files and
 dependencies, that the binary's SHA-256 is the one the build job packaged,
-`ldd`, `cayenchat translate --help`, `cayenslate --help` and `pkg delete`. A
+`ldd`, `cayenchat translate --help` and `pkg delete`. A
 failure there fails the workflow, so the beta and releases do not publish.
 CI's `freebsd-check` uses the same 14.4 build baseline.
 
@@ -638,18 +638,35 @@ Cayenslate (D139, D130) is packaged by `cayenslate-package.yml`, with its own
 release (`cayenslate-release.yml`) and Test Build (`cayenslate-test-build.yml`)
 beside CayenChat's; `package.yml`, `release.yml` and `beta-release.yml` build
 and publish CayenChat alone. Targets: Linux x86_64 `.deb`, Windows x86_64 and
-ARM64 `.zip`, macOS ARM64 `.zip`. Each package holds `cayenslate` (the
-command), `cayenslate-gui` (the window) and `cayenslated` (the daemon), built
-with `cayenslated/llama` and no dynamic backend modules.
+ARM64 `.zip`, macOS ARM64 `.zip`, FreeBSD x86_64 `.pkg` for 14 and 15. Each
+package holds `cayenslate` (the command), `cayenslate-gui` (the window) and
+`cayenslated` (the daemon), built with `cayenslated/llama` and no dynamic
+backend modules.
+
+The FreeBSD packages (platform `freebsd-x86_64`, #2070) follow CayenChat's
+above: built on 14.4, `LINKED_PKGS` checked, made by the same
+`scripts/freebsd/make-pkg.sh` and `pkg-version.sh` (with Cayenslate's
+version). The package is `cayenslate`, a Test Build's `cayenslate-test` with
+the same files. The three programs are in `/usr/local/lib/cayenslate`, linked
+as `/usr/local/bin/cayenslate` and `cayenslate-gui`, with no scripts.
+`scripts/freebsd/check-cayenslate.sh` runs on clean 14.4 and 15.1 VMs: it
+installs the package beside stand-in CayenChat packages made by the same
+script (one updated from a package that still had the `cayenslate` link),
+runs the three programs as far as they go without a display or a model (the
+command reaches the daemon), updates and removes each product with the other
+left working, and checks that the regular and Test Build packages are never
+both installed. No model is read there, so translation on the CPU is not
+checked by the workflow, and the window is not checked at all.
 
 To release: set the `version` of `cayenslate` and `cayenslate-gui` (the same
 number; `scripts/release/product-version.sh cayenslate` prints it) and merge;
 rehearse with `gh workflow run cayenslate-release.yml -f ref=<branch or SHA>`
-(it checks the version and builds the four packages, publishes nothing); then
+(it checks the version and builds the packages, publishes nothing); then
 `git tag -a cayenslate-v0.1.0 -m "Cayenslate 0.1.0"` and
 `git push origin cayenslate-v0.1.0`. The checks of the tag, the artifact names
 (`cayenslate-<version>-linux-x86_64.deb`, `-macos-arm64.zip`,
-`-windows-arm64.zip`, `-windows-x86_64.zip`, `SHA256SUMS`) and the release are
+`-windows-arm64.zip`, `-windows-x86_64.zip`, `-freebsd14-x86_64.pkg`,
+`-freebsd15-x86_64.pkg`, `SHA256SUMS`) and the release are
 those of "Versioned releases", with `cayenslate-v*` for `v*`, and it is never
 the "latest" release. `scripts/test-release.sh` covers the artifact and
 version checks of both products and that each workflow lists only its own tag
@@ -661,11 +678,11 @@ beta above, with the `cayenslate-beta` tag and release (also created once by
 hand) in place of `beta`, and shares its scripts and `beta-retry.yml`. Any newer
 commit of `master` that passed CI counts, not only one that changes Cayenslate:
 the crates it is built from change almost daily anyway. The files are
-`cayenslate-<platform>.<deb|zip>`, without a version.
+`cayenslate-<platform>.<deb|zip|pkg>`, without a version.
 
 A Test Build is `gh workflow run cayenslate-test-build.yml -f ref=<SHA> -f
 platform=<platform> [-f isolated=true]`; its files are
-`cayenslate-test-<short SHA>-<platform>[-isolated].<deb|zip>` (the Debian
+`cayenslate-test-<short SHA>-<platform>[-isolated].<deb|zip|pkg>` (the Debian
 package `cayenslate-test` conflicts with `cayenslate`; the macOS app is
 `Cayenslate Test.app`). Before the Cayenslate-only workflow is registered on
 the default branch, use the already registered Test Build workflow from this
@@ -1879,7 +1896,8 @@ in its place). When the translation is off, the model is missing or, for
 with 1 (2 for a wrong command line, an unknown model included).
 
 - **Linux:** the Debian package makes `/usr/bin/cayenslate`. With another
-  package, `ln -s cayenchat /usr/local/bin/cayenslate`. A shortcut for the
+  package, `ln -s cayenchat /usr/local/bin/cayenslate` (not on FreeBSD, where
+  that path is Cayenslate's package's, #2070). A shortcut for the
   selection is up to the user's desktop: on X11 `xclip -o | cayenslate --panel`,
   on Wayland `wl-paste --primary | cayenslate --panel` (no helper watches other
   applications' clipboards on Linux).
