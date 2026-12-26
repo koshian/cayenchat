@@ -9,12 +9,41 @@ use std::sync::Arc;
 
 use cayenchat_model::display::shown_line;
 use cayenchat_translate::daemon::{Client, DeviceChoice, KeyStatus, ServerState, Settings, Update};
-use cayenchat_translate::{Error, ModelId};
+use cayenchat_translate::{Device, Error, ModelId};
 use gpui::{App, AppContext as _, Context, SharedString};
 use gpui_component::setting::SettingItem;
 
 use crate::kit;
 use crate::settings::ServerKeyStatus;
+
+/// Where the local model runs, for the settings (#1468): the choice and the
+/// device the loaded model actually uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceStatus {
+    /// No model is loaded: nothing has run yet, or it was released.
+    NotLoaded,
+    Cpu,
+    Gpu,
+    /// A GPU was asked for, was tried and could not be used: the CPU runs.
+    FellBack,
+    /// The GPU was chosen while the CPU runs: the next translation tries it.
+    GpuNext,
+}
+
+impl DeviceStatus {
+    /// `gpu_chosen`: the choice is "GPU"; with "auto", running on the CPU is
+    /// ordinary and never a fallback. `in_use` is
+    /// [`cayenchat_translate::Translator::device_in_use`].
+    pub fn of(gpu_chosen: bool, in_use: Option<(Device, bool)>) -> Self {
+        match in_use {
+            None => Self::NotLoaded,
+            Some((Device::Gpu, _)) => Self::Gpu,
+            Some((Device::Cpu, _)) if !gpu_chosen => Self::Cpu,
+            Some((Device::Cpu, true)) => Self::FellBack,
+            Some((Device::Cpu, false)) => Self::GpuNext,
+        }
+    }
+}
 
 /// Runs one server operation away from the UI thread and applies its answer
 /// to the window that requested it.
@@ -326,6 +355,22 @@ mod tests {
             model: None,
             device: Some(device),
         }
+    }
+
+    #[test]
+    fn the_device_status_names_what_runs_and_a_fallback() {
+        use DeviceStatus::*;
+        let cpu = |fell_back| Some((Device::Cpu, fell_back));
+        assert_eq!(DeviceStatus::of(true, None), NotLoaded);
+        assert_eq!(DeviceStatus::of(false, cpu(false)), Cpu);
+        assert_eq!(DeviceStatus::of(true, Some((Device::Gpu, false))), Gpu);
+        assert_eq!(DeviceStatus::of(false, Some((Device::Gpu, false))), Gpu);
+        // A GPU was asked for and failed: the CPU runs and it is said.
+        assert_eq!(DeviceStatus::of(true, cpu(true)), FellBack);
+        // Chosen while the CPU runs, not tried yet: no fallback is claimed.
+        assert_eq!(DeviceStatus::of(true, cpu(false)), GpuNext);
+        // "Auto" on the CPU is ordinary, with or without a failed GPU.
+        assert_eq!(DeviceStatus::of(false, cpu(true)), Cpu);
     }
 
     #[test]

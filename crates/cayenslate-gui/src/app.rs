@@ -9,11 +9,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use cayenchat_storage::TranslationDevice;
 use cayenchat_translate::daemon::{Settings as DaemonSettings, Update};
 use cayenchat_translate::ipc::{Command, Listening, Reason};
 use cayenchat_translate::model::ModelStore;
 use cayenchat_translate::{CancelToken, ModelId, Request, Translator};
-use cayenchat_translate_ui::service::{self, Shared};
+use cayenchat_translate_ui::service::{self, DeviceStatus, Shared};
 use cayenchat_translate_ui::{PanelHost, TextCatalog, TextKey, copy_helper, panel::Panel};
 use cayenchat_ui_common::key_recorder;
 use cayenchat_ui_common::login_item::Status;
@@ -446,6 +447,12 @@ impl Cayenslate {
         Server::of(&self.settings)
     }
 
+    /// Where the last translation of this program ran, for the settings.
+    pub fn device_status(&self) -> DeviceStatus {
+        let in_use = self.translator.as_ref().and_then(|t| t.device_in_use());
+        DeviceStatus::of(self.settings.device == TranslationDevice::Gpu, in_use)
+    }
+
     // ----- windows -----
 
     /// Reads the daemon's default model and device, which CayenChat may have
@@ -633,10 +640,26 @@ fn open_panel_window(app: WeakEntity<Cayenslate>, text: Option<Request>, cx: &mu
 }
 
 impl PanelHost for Cayenslate {
-    fn translator(&mut self, _cx: &mut Context<Self>) -> Option<Arc<Translator>> {
+    fn translator(&mut self, cx: &mut Context<Self>) -> Option<Arc<Translator>> {
         if self.translator.is_none() {
             match backend::translator(&self.settings) {
-                Ok(translator) => self.translator = Some(Arc::new(translator)),
+                Ok(translator) => {
+                    // The settings window observes this entity, and shows
+                    // where each translation ran.
+                    let (sender, mut changes) = futures_channel::mpsc::unbounded();
+                    translator.on_device_change(move || {
+                        let _ = sender.unbounded_send(());
+                    });
+                    cx.spawn(async move |this, cx| {
+                        while changes.next().await.is_some() {
+                            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                    self.translator = Some(Arc::new(translator));
+                }
                 Err(error) => log::info!("no translator: {error}"),
             }
         }

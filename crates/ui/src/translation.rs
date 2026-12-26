@@ -34,6 +34,7 @@ use crate::theme::Theme;
 use crate::tooltip::TextTooltip;
 use crate::translate_daemon;
 use cayenchat_translate_ui::ReceivedTranslations;
+pub(crate) use cayenchat_translate_ui::service::DeviceStatus;
 use cayenchat_translate_ui::service::{self, Shared};
 pub(crate) use cayenchat_translate_ui::{Key, Pressed, View};
 
@@ -261,12 +262,8 @@ impl Translations {
 
     /// What the settings show about where the local model runs.
     pub(crate) fn device_status(&self) -> DeviceStatus {
-        let Some(translator) = &self.translator else {
-            return DeviceStatus::NotLoaded;
-        };
-        let in_use = translator.device_in_use();
-        let fell_back = in_use.is_some_and(|(_, fell_back)| fell_back);
-        DeviceStatus::of(self.device, in_use.map(|(device, _)| device), fell_back)
+        let in_use = self.translator.as_ref().and_then(|t| t.device_in_use());
+        DeviceStatus::of(self.device == TranslationDevice::Gpu, in_use)
     }
 
     /// The model the "translate and send" setting names, if any.
@@ -403,34 +400,6 @@ pub(crate) fn engine_device(choice: TranslationDevice) -> Device {
     match choice {
         TranslationDevice::Cpu => Device::Cpu,
         TranslationDevice::Auto | TranslationDevice::Gpu => Device::Gpu,
-    }
-}
-
-/// Where the local model runs, for the settings (#1468): the choice and the
-/// device the loaded model actually uses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DeviceStatus {
-    /// No model is loaded: nothing has run yet, or it was released.
-    NotLoaded,
-    Cpu,
-    Gpu,
-    /// A GPU was asked for, was tried and could not be used: the CPU runs.
-    FellBack,
-    /// The GPU was chosen while the CPU runs: the next translation tries it.
-    GpuNext,
-}
-
-impl DeviceStatus {
-    /// `fell_back`: the worker saw the GPU load fail (not merely a CPU run).
-    /// With "auto", running on the CPU is ordinary and never a fallback.
-    fn of(choice: TranslationDevice, running: Option<Device>, fell_back: bool) -> Self {
-        match running {
-            None => Self::NotLoaded,
-            Some(Device::Gpu) => Self::Gpu,
-            Some(Device::Cpu) if choice != TranslationDevice::Gpu => Self::Cpu,
-            Some(Device::Cpu) if fell_back => Self::FellBack,
-            Some(Device::Cpu) => Self::GpuNext,
-        }
     }
 }
 
@@ -942,7 +911,7 @@ mod tests {
 
 #[cfg(test)]
 mod device_tests {
-    use super::{DeviceStatus, Translations, engine_device};
+    use super::{Translations, engine_device};
     use cayenchat_storage::TranslationDevice;
     use cayenchat_translate::{Device, Translator};
 
@@ -951,27 +920,6 @@ mod device_tests {
         assert_eq!(engine_device(TranslationDevice::Cpu), Device::Cpu);
         assert_eq!(engine_device(TranslationDevice::Auto), Device::Gpu);
         assert_eq!(engine_device(TranslationDevice::Gpu), Device::Gpu);
-    }
-
-    #[test]
-    fn the_status_names_what_runs_and_a_fallback() {
-        use DeviceStatus::*;
-        use TranslationDevice as Choice;
-        let cpu = Some(Device::Cpu);
-        assert_eq!(DeviceStatus::of(Choice::Gpu, None, false), NotLoaded);
-        assert_eq!(DeviceStatus::of(Choice::Cpu, cpu, false), Cpu);
-        assert_eq!(DeviceStatus::of(Choice::Gpu, Some(Device::Gpu), false), Gpu);
-        assert_eq!(
-            DeviceStatus::of(Choice::Auto, Some(Device::Gpu), false),
-            Gpu
-        );
-        // A GPU was asked for and failed: the CPU runs and it is said.
-        assert_eq!(DeviceStatus::of(Choice::Gpu, cpu, true), FellBack);
-        // Chosen while the CPU runs, not tried yet: no fallback is claimed.
-        assert_eq!(DeviceStatus::of(Choice::Gpu, cpu, false), GpuNext);
-        // "Auto" on the CPU is ordinary, with or without a failed GPU.
-        assert_eq!(DeviceStatus::of(Choice::Auto, cpu, true), Cpu);
-        assert_eq!(DeviceStatus::of(Choice::Auto, cpu, false), Cpu);
     }
 
     #[test]

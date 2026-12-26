@@ -17,7 +17,7 @@ use cayenchat_translate::openai::{self, ServerUrlError};
 use cayenchat_translate_ui::copy_helper;
 use cayenchat_translate_ui::kit::{self, KeyControls, ServerRows, ServerState};
 use cayenchat_translate_ui::models::{self, Follow, Operation};
-use cayenchat_translate_ui::service::{self, ServerView, Shared};
+use cayenchat_translate_ui::service::{self, DeviceStatus, ServerView, Shared};
 use cayenchat_translate_ui::settings::{
     ModelActionHandler, ModelEntry, ModelRowLabels, ModelState, ModelStatusTexts, ServerField,
     ServerKeyStatus, ServerSettings, model_row, model_status, size_text,
@@ -802,6 +802,32 @@ impl SettingsView {
         kit::page(i18n.text("cayenslate_page_translation"), groups, cx)
     }
 
+    /// Where the last translation ran (D122): the device in use, which may
+    /// not be the one chosen.
+    fn device_in_use(&self, cx: &App) -> AnyElement {
+        let status = self
+            .app
+            .read_with(cx, |app, _| app.device_status())
+            .unwrap_or(DeviceStatus::NotLoaded);
+        let text = self.i18n(cx).text(match status {
+            DeviceStatus::NotLoaded => "translation_device_not_loaded",
+            DeviceStatus::Cpu => "translation_device_in_use_cpu",
+            DeviceStatus::Gpu => "translation_device_in_use_gpu",
+            DeviceStatus::FellBack => "translation_device_in_use_fell_back",
+            DeviceStatus::GpuNext => "translation_device_in_use_gpu_next",
+        });
+        let color = if status == DeviceStatus::FellBack {
+            cx.theme().warning
+        } else {
+            cx.theme().muted_foreground
+        };
+        div()
+            .debug_selector(move || format!("translation-device-in-use-{status:?}"))
+            .text_color(color)
+            .child(text)
+            .into_any_element()
+    }
+
     /// The default model, the device and the models to download.
     fn model_group(&mut self, this: &WeakEntity<Self>, i18n: &Text) -> SettingGroup {
         let mut items = Vec::new();
@@ -834,6 +860,16 @@ impl SettingsView {
                     ],
                 },
             ));
+            items.push(
+                // The status is a sentence: under the name, not beside it.
+                kit::wide_field_item(
+                    this,
+                    i18n.text("translation_device_in_use"),
+                    i18n.text("cayenslate_device_in_use_hint"),
+                    |this, _, cx| this.device_in_use(cx),
+                )
+                .keywords([i18n.text("translation_device")]),
+            );
         }
         items.push(Self::note(this, i18n.text("translation_model_hint"), false));
         for model in ModelId::ALL {
