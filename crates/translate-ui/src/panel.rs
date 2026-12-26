@@ -458,6 +458,14 @@ impl<H: PanelHost> Render for Panel<H> {
         if std::mem::take(&mut self.focus_source) {
             let source = self.pair.source.focus_handle(cx);
             window.focus(&source, cx);
+            // A control that had the focus may leave the window (the model
+            // button, with an external server): the window's keys would then
+            // reach nothing.
+            cx.on_focus_lost(window, |this, window, cx| {
+                let source = this.pair.source.focus_handle(cx);
+                window.focus(&source, cx);
+            })
+            .detach();
         }
         self.show_question(window, cx);
         let theme = self.theme(cx);
