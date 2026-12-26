@@ -388,10 +388,14 @@ impl Cayenslate {
         change: impl FnOnce(&mut Settings),
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        let device = self.settings.device;
         change(&mut self.settings);
         if rebuild {
             self.translator = None;
-        } else if let Some(translator) = &self.translator {
+        } else if let Some(translator) = &self.translator
+            && self.settings.device != device
+        {
+            // Only for a new choice: it forgets that the GPU failed (D122).
             translator.set_device(backend::engine_device(self.settings.device));
         }
         cx.notify();
@@ -735,7 +739,47 @@ impl PanelHost for Cayenslate {
 
 #[cfg(test)]
 mod tests {
-    use super::{usable_saved_key, window_icon};
+    use std::sync::Arc;
+
+    use cayenchat_storage::TranslationDevice;
+    use cayenchat_translate::{Device, ModelId, Translator};
+    use cayenslate::Settings;
+    use gpui::AppContext as _;
+
+    use super::{Cayenslate, usable_saved_key, window_icon};
+
+    /// Choosing the device clears the translator's GPU fallback, which the
+    /// settings show, so other settings must leave the translator alone.
+    #[gpui::test]
+    fn only_a_new_device_choice_reaches_the_translator(cx: &mut gpui::TestAppContext) {
+        let translator = Arc::new(Translator::from_fn(|_, _| Ok(String::new())));
+        let app = cx.new(|_| {
+            let settings = Settings {
+                device: TranslationDevice::Gpu,
+                ..Settings::default()
+            };
+            let mut app = Cayenslate::for_test(settings);
+            app.translator = Some(translator.clone());
+            app
+        });
+        // The translator starts on the CPU, so any call would show.
+        app.update(cx, |app, cx| {
+            let other = ModelId::ALL
+                .into_iter()
+                .find(|model| *model != app.settings.model());
+            let _ = app.change_settings(false, |s| s.set_model(other.unwrap()), cx);
+        });
+        assert_eq!(translator.device(), Device::Cpu);
+        for (choice, wanted) in [
+            (TranslationDevice::Auto, Device::Gpu),
+            (TranslationDevice::Cpu, Device::Cpu),
+        ] {
+            app.update(cx, |app, cx| {
+                let _ = app.change_settings(false, |s| s.device = choice, cx);
+            });
+            assert_eq!(translator.device(), wanted);
+        }
+    }
 
     #[test]
     fn the_window_icon_decodes() {
