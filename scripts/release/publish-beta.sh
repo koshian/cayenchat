@@ -2,11 +2,12 @@
 # Replaces the rolling beta of a product with the packages in DIR, built from
 # SHA. Run it in a clone that has SHA and may push tags (needs GH_TOKEN).
 #
-# usage: publish-beta.sh TAG NAME SHA DIR
+# usage: publish-beta.sh TAG NAME SHA DIR [NOTE]
 #   e.g. publish-beta.sh cayenslate-beta Cayenslate "$SHA" dist
+# NOTE is appended to the release notes.
 set -euo pipefail
 
-tag=$1 name=$2 sha=$3 dir=$4
+tag=$1 name=$2 sha=$3 dir=$4 note=${5:-}
 
 # The release must already exist: creating it here would create the tag before
 # the upload, and a failed upload would then look published.
@@ -19,7 +20,9 @@ gh release edit "$tag" \
   --target "$sha" \
   --prerelease \
   --latest=false \
-  --notes "Rolling beta build of ${name} from master (${sha})."
+  --notes "Rolling beta build of ${name} from master (${sha}).${note:+
+
+$note}"
 
 # Upload first so a failed upload never leaves the release empty, then drop
 # assets from older builds whose names no longer exist.

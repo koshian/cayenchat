@@ -711,7 +711,9 @@ struct MacWindowState {
     pre_fullscreen_traffic_light_frames: Option<TrafficLightFrames>,
     transparent_titlebar: bool,
     previous_modifiers_changed_event: Option<PlatformInput>,
-    keystroke_for_do_command: Option<Keystroke>,
+    /// The key offered to the input method, and whether it is a repeat
+    /// (CayenChat #2035).
+    keystroke_for_do_command: Option<(Keystroke, bool)>,
     do_command_handled: Option<bool>,
     // CayenChat patch (#1274): set while a control key that GPUI already ran is
     // offered to the IME; the IME's commands are not run again and its text
@@ -2957,7 +2959,8 @@ extern "C" fn handle_key_event(
             {
                 {
                     let mut lock = window_state.as_ref().lock();
-                    lock.keystroke_for_do_command = Some(key_down_event.keystroke.clone());
+                    lock.keystroke_for_do_command =
+                        Some((key_down_event.keystroke.clone(), key_down_event.is_held));
                     lock.do_command_handled.take();
                     drop(lock);
                 }
@@ -3835,10 +3838,10 @@ extern "C" fn do_command_by_selector(this: &AnyObject, _: Sel, _: Sel) {
     let mut event_callback = lock.event_callback.take();
     drop(lock);
 
-    if let Some((keystroke, callback)) = keystroke.zip(event_callback.as_mut()) {
+    if let Some(((keystroke, is_held), callback)) = keystroke.zip(event_callback.as_mut()) {
         let handled = (callback)(PlatformInput::KeyDown(KeyDownEvent {
             keystroke,
-            is_held: false,
+            is_held,
             prefer_character_input: false,
         }));
         state.as_ref().lock().do_command_handled = Some(!handled.propagate);

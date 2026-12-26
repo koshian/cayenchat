@@ -7391,7 +7391,8 @@ Decided:
   `cayenslate` and `cayenslate-gui` into `/usr/bin`. CayenChat's package still
   makes the `cayenslate` -> `cayenchat` link of #1179 when nothing is there;
   Cayenslate's `postinst` replaces that link (and no other file) and its
-  `postrm` gives it back when CayenChat is installed. Windows is a folder
+  `postrm` gives it back when CayenChat is installed (Linux only; FreeBSD's
+  is under "Platforms"). Windows is a folder
   (`cayenslate-<version>-windows-<arch>.zip`) and macOS is `Cayenslate.app`
   (`com.cayenchat.cayenslate`; the Test Build another name and identifier),
   each with the window, the command and the daemon beside each other.
@@ -7405,10 +7406,17 @@ Decided:
   daemon, and Cayenslate's packages link the engine statically (CPU; Metal on
   macOS) with no modules. The optional GPU modules (`gpu-modules.yml`) are
   CayenChat's.
-- **Platforms.** Linux x86_64 (`.deb`), Windows x86_64 and ARM64 (`.zip`) and
-  macOS ARM64 (`.zip`), like CayenChat's baseline. No FreeBSD package: D124's
-  VM build and install checks are not repeated for a product that is new, and
-  the issue's baseline does not include it.
+- **Platforms.** Linux x86_64 (`.deb`), Windows x86_64 and ARM64 (`.zip`),
+  macOS ARM64 (`.zip`) and FreeBSD x86_64 (`.pkg` for 14 and 15), like
+  CayenChat's. FreeBSD was left out at first and added in #2070, so that
+  FreeBSD keeps translation when CayenChat stops shipping the daemon (#2066).
+  It is built and checked as D124's packages are, engine linked statically
+  (CPU), with the programs in `/usr/local/lib/cayenslate` and the two
+  commands linked into `/usr/local/bin`, as the `.deb` does. The packages have
+  no scripts: CayenChat's FreeBSD package no longer has the `cayenslate` link,
+  so the two share no path. A CayenChat package from before that still has it,
+  so CayenChat is updated before Cayenslate is installed (documented, not
+  worked around in a script).
 - **Update and removal.** Neither product checks for updates itself, so
   "updating" is installing a newer package (the `.deb` upgrades in place; a
   zip or app is replaced as a whole). WinGet, `scripts/winget` and the

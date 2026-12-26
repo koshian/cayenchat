@@ -1302,7 +1302,11 @@ jobs:
               exit 1
             fi
             "$BIN" translate --help
-            /usr/local/bin/cayenslate --help
+            # The `cayenslate` command is Cayenslate's package's alone (#2070).
+            if [ -e /usr/local/bin/cayenslate ] || [ -L /usr/local/bin/cayenslate ]; then
+              echo '::error::the package has /usr/local/bin/cayenslate'
+              exit 1
+            fi
             # Run without its arguments, the daemon loads and prints its usage.
             if [ -n "${DAEMON:-}" ]; then
               status=0

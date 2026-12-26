@@ -518,6 +518,8 @@ impl X11WindowState {
                     | xproto::EventMask::FOCUS_CHANGE
                     | xproto::EventMask::KEY_PRESS
                     | xproto::EventMask::KEY_RELEASE
+                    // `KeymapNotify` after `FocusIn`, for `KeyRepeats`.
+                    | xproto::EventMask::KEYMAP_STATE
                     | xproto::EventMask::PROPERTY_CHANGE
                     | xproto::EventMask::VISIBILITY_CHANGE,
             );

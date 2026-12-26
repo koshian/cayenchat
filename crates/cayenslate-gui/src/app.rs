@@ -706,7 +706,11 @@ impl PanelHost for Cayenslate {
         _window: &mut Window,
         _cx: &App,
     ) -> AnyElement {
-        content
+        div()
+            .size_full()
+            .on_key_down(crate::close_window_on_key)
+            .child(content)
+            .into_any_element()
     }
 }
 
