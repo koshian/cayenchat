@@ -254,10 +254,10 @@ impl SettingsWindow {
     /// outside this window (in Cayenslate). The answer comes later.
     pub(crate) fn sync_translation_models(&mut self, cx: &mut Context<Self>) {
         // The default model, the device and the server may have been changed
-        // in Cayenslate since. The settings are read for both backends: their
-        // answer is also what tells that the daemon is of another version.
-        self.ask_service(Update::default(), cx);
-        if self.settings.values.experimental.translation_backend == TranslationBackend::External {
+        // in Cayenslate since.
+        if self.settings.values.experimental.translation_backend == TranslationBackend::Local {
+            self.ask_service(Update::default(), cx);
+        } else {
             self.refresh_translation_server(cx);
         }
         if let Some(service) = translate_daemon::models() {
@@ -525,7 +525,11 @@ impl SettingsWindow {
             return items;
         }
         // Whatever the backend and whether a model is there.
-        if self.translation.service.incompatible() {
+        if service::incompatible(
+            backend == BackendChoice::External,
+            &self.translation.service,
+            &self.translation.server,
+        ) {
             items.push(
                 element_item(this, |this, _, cx| {
                     div()
@@ -698,7 +702,9 @@ impl SettingsWindow {
         items.push(element_item(this, move |this, _, cx| {
             let text = match &server {
                 ServerView::Reading => this.i18n.text(Key::TranslationServerReading),
-                ServerView::Failed => this.i18n.text(Key::TranslationServerUnreadable),
+                ServerView::Failed | ServerView::Incompatible => {
+                    this.i18n.text(Key::TranslationServerUnreadable)
+                }
                 ServerView::Read(state) => match service::shown_server(state) {
                     Some([url, model]) => this.i18n.format(
                         Key::TranslationServerSharedStatus,
@@ -768,7 +774,9 @@ impl SettingsWindow {
                 key_unavailable: i18n
                     .text(match self.translation.server {
                         ServerView::Reading => Key::TranslationServerReading,
-                        ServerView::Failed => Key::TranslationServerUnreadable,
+                        ServerView::Failed | ServerView::Incompatible => {
+                            Key::TranslationServerUnreadable
+                        }
                         ServerView::Read(_) => Key::TranslationServerKeyUnavailable,
                     })
                     .into(),
@@ -2234,11 +2242,11 @@ mod tests {
         drop(service);
     }
 
-    /// A daemon of another version refuses every request. Both products are
-    /// to be updated, which is said with no model yet and with the external
-    /// server, where the rows of the daemon's settings are not shown.
+    /// A daemon of another version refuses the requests starting with
+    /// `refused`. Both products are to be updated, which is said with no model
+    /// yet and with the external server, where the rows are not shown.
     #[cfg(unix)]
-    fn another_version_is_said(cx: &mut TestAppContext, external: bool) {
+    fn another_version_is_said(cx: &mut TestAppContext, external: bool, refused: &'static str) {
         use std::io::{Read as _, Write as _};
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("s.sock");
@@ -2246,8 +2254,14 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
-                let _ = stream.read(&mut [0; 256]);
-                let _ = stream.write_all(b"err bad-input 0\n");
+                let mut request = [0; 256];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let answer: &[u8] = if request[..read].starts_with(refused.as_bytes()) {
+                    b"err bad-input 0\n"
+                } else {
+                    b"ok 0\n"
+                };
+                let _ = stream.write_all(answer);
             }
         });
         let client = cayenchat_translate::daemon::Client::new(
@@ -2277,13 +2291,21 @@ mod tests {
     #[cfg(unix)]
     #[gpui::test]
     fn another_version_is_said_with_no_model(cx: &mut TestAppContext) {
-        another_version_is_said(cx, false);
+        another_version_is_said(cx, false, "");
     }
 
     #[cfg(unix)]
     #[gpui::test]
     fn another_version_is_said_with_the_external_server(cx: &mut TestAppContext) {
-        another_version_is_said(cx, true);
+        another_version_is_said(cx, true, "");
+    }
+
+    /// An older daemon of the same protocol takes the settings and the models
+    /// but not the external server.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn another_version_is_said_when_only_the_server_is_refused(cx: &mut TestAppContext) {
+        another_version_is_said(cx, true, "cayenslated/2 server");
     }
 
     #[test]

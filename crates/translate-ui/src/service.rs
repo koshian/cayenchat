@@ -50,6 +50,9 @@ pub enum ServerView {
     #[default]
     Reading,
     Failed,
+    /// The daemon does not take the request: it is of another version, which
+    /// one that still answers for its settings can be.
+    Incompatible,
     Read(ServerState),
 }
 
@@ -57,7 +60,7 @@ impl ServerView {
     pub fn state(&self) -> Option<&ServerState> {
         match self {
             ServerView::Read(state) => Some(state),
-            ServerView::Reading | ServerView::Failed => None,
+            ServerView::Reading | ServerView::Failed | ServerView::Incompatible => None,
         }
     }
 
@@ -67,7 +70,9 @@ impl ServerView {
             Ok(state) => *self = ServerView::Read(state),
             Err(error) => {
                 log::warn!("translation daemon: {error}");
-                if self.state().is_none() {
+                if error == Error::Incompatible {
+                    *self = ServerView::Incompatible;
+                } else if *self == ServerView::Reading {
                     *self = ServerView::Failed;
                 }
             }
@@ -82,6 +87,17 @@ impl ServerView {
             Some(KeyStatus::ForOtherUrl) => ServerKeyStatus::ForOtherUrl,
             Some(KeyStatus::Unavailable) | None => ServerKeyStatus::Unavailable,
         }
+    }
+}
+
+/// Whether a window is to say that the daemon is of another version, as told
+/// by the request the rows of its backend are read with. Each host says so
+/// apart from those rows, which are not always there.
+pub fn incompatible(external: bool, shared: &Shared, server: &ServerView) -> bool {
+    if external {
+        *server == ServerView::Incompatible
+    } else {
+        shared.problem == Some(Failure::Incompatible)
     }
 }
 
@@ -104,12 +120,6 @@ impl Shared {
     /// The settings as the last answer gave them; `None` before one.
     pub fn value(&self) -> Option<Settings> {
         self.value
-    }
-
-    /// Whether the daemon of the last answer is of another version. Each host
-    /// says so apart from the rows, which are not always there.
-    pub fn incompatible(&self) -> bool {
-        self.problem == Some(Failure::Incompatible)
     }
 
     /// Whether every request has been answered.
@@ -376,6 +386,20 @@ mod tests {
         assert_eq!(shared.settle(Err(Error::Unavailable)), (None, None));
         assert_eq!(shared.value(), Some(gpu()));
         assert!(shared.idle());
+    }
+
+    #[test]
+    fn a_refused_server_is_said_until_it_is_read_again() {
+        let shared = Shared::default();
+        let mut server = ServerView::default();
+        server.answered(Ok(ServerState::default()));
+        server.answered(Err(Error::Incompatible));
+        assert!(incompatible(true, &shared, &server));
+        assert!(!incompatible(false, &shared, &server));
+        server.answered(Err(Error::Unavailable));
+        assert!(incompatible(true, &shared, &server));
+        server.answered(Ok(ServerState::default()));
+        assert!(!incompatible(true, &shared, &server));
     }
 
     #[test]
