@@ -1095,7 +1095,7 @@
   "group_exp_webui": "WebUI",
   "webui_group_hint": "このコンピューターのブラウザで会話を閲覧できます。発言はできません。IPv4 と IPv6 のループバックだけで待ち受けます。",
   "webui_enabled": "ローカル WebUI を有効にする",
-  "webui_local_warning": "認証はありません。同じコンピューター上でこのポートに接続できる人は、会話を閲覧できます。",
+  "webui_local_warning": "認証はありません。同じコンピューター上でこのポートに接続できる人は、会話を閲覧できます。待ち受けはループバックだけですが、リバースプロキシやトンネルで外部に公開すると、そこに接続できる人も会話を閲覧できます。公開する場合は、公開側で HTTPS と認証を必ず設けてください。",
   "webui_status_disabled": "ローカル WebUI は停止中です。",
   "webui_status_starting": "ローカル WebUI を起動中です。",
   "webui_open": "ブラウザで開く",
