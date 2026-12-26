@@ -697,8 +697,9 @@ The Linux job installs the `.deb` on its runner with CayenChat's
 removes it again (the link comes back). Before that it installs the `.deb` in a
 clean container without Vulkan and runs `cayenslated --check-engine` (the CPU
 only), then with the loader and Mesa's software driver (the Vulkan module
-loads). The Windows x86_64 job does the first check on the unpacked zip; its
-runner has no loader. Neither translates, since no model is downloaded in CI,
+loads). The Windows x86_64 job runs it from the unpacked zip with the runner's
+loader and no GPU driver, then with the loader renamed away (the CPU both
+times). Neither translates, since no model is downloaded in CI,
 and no real GPU is involved. The Windows jobs also check that the window
 has the GUI subsystem and run the unpacked zip from a path with a space; the
 macOS job signs (ad hoc), verifies and runs the command of the unzipped app.

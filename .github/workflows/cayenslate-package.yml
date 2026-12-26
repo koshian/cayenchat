@@ -330,10 +330,9 @@ jobs:
         with:
           toolchain: stable
 
-      # Headers, import library and glslc to build the module. `copy_only`
-      # leaves the loader (vulkan-1.dll) out of System32, so the package is
-      # checked below where there is no Vulkan. A new version is taken only by
-      # changing it and its checksum here on purpose.
+      # Headers, import library and glslc to build the module; `copy_only`
+      # installs no loader and changes nothing else on the runner. A new
+      # version is taken only by changing it and its checksum here on purpose.
       - name: Install the Vulkan SDK
         if: env.MODULES == 'true'
         shell: pwsh
@@ -488,16 +487,28 @@ jobs:
           }
           & "$dir\cayenslate.exe" --help
           if ($LASTEXITCODE -ne 0) { throw "cayenslate --help exited with $LASTEXITCODE" }
-          # The engine from the unpacked modules, where there is no Vulkan
-          # loader: it must start, with the CPU alone. No model is read.
+          # The engine from the unpacked modules: it must start with the CPU,
+          # with the runner's Vulkan loader (and no GPU driver) and then
+          # without one. No model is read.
           if ($env:MODULES) {
             if (-not (Test-Path "$dir\backends\ggml-vulkan.dll")) { throw 'the package has no Vulkan module' }
-            if (Test-Path "$env:SystemRoot\System32\vulkan-1.dll") { throw 'this runner has a Vulkan loader: the check would prove nothing' }
-            $devices = & "$dir\cayenslated.exe" --check-engine
-            if ($LASTEXITCODE -ne 0) { throw "cayenslated --check-engine exited with $LASTEXITCODE" }
-            $devices
-            if (-not ($devices -match '^CPU: ')) { throw 'the engine has no CPU device' }
-            if ($devices -match '^Vulkan: ') { throw 'a Vulkan device appeared without a loader' }
+            function Get-Devices {
+              $devices = & "$dir\cayenslated.exe" --check-engine
+              if ($LASTEXITCODE -ne 0) { throw "cayenslated --check-engine exited with $LASTEXITCODE" }
+              $devices | Out-Host
+              if (-not ($devices -match '^CPU: ')) { throw 'the engine has no CPU device' }
+              $devices
+            }
+            $null = Get-Devices
+            # The image has a loader of its own; this throwaway runner can
+            # rename it away.
+            $loader = "$env:SystemRoot\System32\vulkan-1.dll"
+            if (Test-Path $loader) {
+              takeown /f $loader | Out-Null
+              icacls $loader /grant 'Administrators:F' | Out-Null
+              Rename-Item $loader 'vulkan-1.dll.hidden'
+            }
+            if ((Get-Devices) -match '^Vulkan: ') { throw 'a Vulkan device appeared without a loader' }
           }
 
       - name: Upload package
