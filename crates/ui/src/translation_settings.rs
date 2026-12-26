@@ -44,6 +44,9 @@ use crate::{
 /// How long the question takes to fade in and to fold away.
 const CONSENT_FADE_MS: u64 = 150;
 
+/// Where Cayenslate, which has the translation daemon, is downloaded.
+const ENGINE_URL: &str = "https://github.com/koshian/cayenchat/releases?q=cayenslate";
+
 use cayenchat_translate_ui::kit::{
     KeyControls, ServerRows, ServerState, key_controls, server_items,
 };
@@ -487,8 +490,8 @@ impl SettingsWindow {
     /// The rows of the translation group, in order.
     pub(crate) fn translation_items(&self, this: &WeakEntity<Self>) -> Vec<SettingItem> {
         let i18n = &self.i18n;
-        // What translates comes first: an external server needs no model and
-        // no engine in this build (#1390).
+        // What translates comes first: an external server needs no model
+        // (#1390).
         let backend = match self.settings.values.experimental.translation_backend {
             TranslationBackend::Local => BackendChoice::Local,
             TranslationBackend::External => BackendChoice::External,
@@ -497,20 +500,35 @@ impl SettingsWindow {
             crate::settings_items::EXPERIMENTAL_TRANSLATION_BACKEND,
             this,
         );
+        // Both go through the daemon, which is Cayenslate's (#2066). Without
+        // it only the way to get one; the saved choices and models stay.
+        if !translate_daemon::available() {
+            items.push(element_item(this, |this, _, cx| {
+                div()
+                    .debug_selector(|| "translation-no-engine".into())
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_color(settings_theme::palette(cx).text_secondary)
+                            .child(this.i18n.text(Key::TranslationNoEngine)),
+                    )
+                    .child(
+                        settings_theme::button("translation-get-engine", false, cx)
+                            .child(this.i18n.text(Key::TranslationGetEngine))
+                            .on_click(|_, _, cx| cx.open_url(ENGINE_URL)),
+                    )
+                    .into_any_element()
+            }));
+            return items;
+        }
         if backend == BackendChoice::External {
             items.extend(self.translation_server_items(this));
             items.extend(self.use_items(this, false));
             #[cfg(target_os = "macos")]
             items.push(self.command_item(this));
-            return items;
-        }
-        if !translate_daemon::available() {
-            items.push(element_item(this, |this, _, cx| {
-                div()
-                    .text_color(settings_theme::palette(cx).text_secondary)
-                    .child(this.i18n.text(Key::TranslationNoEngine))
-                    .into_any_element()
-            }));
             return items;
         }
         // With no model, only the list and what to do with it (#1232).
@@ -589,6 +607,7 @@ impl SettingsWindow {
             service::Labels {
                 shared_note: i18n.text(Key::TranslationSharedNote),
                 not_responding: i18n.text(Key::TranslationErrorNotResponding),
+                incompatible: i18n.text(Key::TranslationErrorIncompatible),
                 model_title: i18n.text(Key::TranslationDefaultModel),
                 model_hint: i18n.text(Key::TranslationDefaultModelHint),
                 device_title: i18n.text(Key::TranslationDevice),

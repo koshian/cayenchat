@@ -10,7 +10,9 @@ use cayenchat_translate::{Device, Error, Translator};
 
 use crate::settings::Settings;
 
-pub use cayenchat_translate::daemon::installed::{Daemon, available, daemon};
+pub use cayenchat_translate::daemon::installed::{
+    Daemon, available, daemon, record as record_daemon,
+};
 
 /// Tells the daemon that this program is quitting, so that one with nothing
 /// else to do exits now (`Client::leave`: it starts none and returns

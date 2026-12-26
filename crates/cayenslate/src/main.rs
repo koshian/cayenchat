@@ -70,6 +70,8 @@ fn translate_by(settings: &Settings, request: Request) -> Result<String, String>
 }
 
 fn main() -> ExitCode {
+    // So that CayenChat finds this install's daemon (#2066).
+    backend::record_daemon();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Read once, so language defaults and the backend use the same settings.
     let settings = std::cell::LazyCell::new(settings::load);

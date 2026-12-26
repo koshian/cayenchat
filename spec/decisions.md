@@ -7015,9 +7015,29 @@ Decided while moving the app and the command to the daemon (#1527):
   `cayenslate` build it the same way (`ui`: `translate_daemon.rs`,
   `translation::backend_translator`). The daemon's answers are already cleaned
   (#1175), so the client does not decode them again.
-- **The daemon's executable** is `cayenslated` beside the client's own, links
-  resolved. Without it the local model is shown as not available, as a build
-  without the engine was; an external server still works.
+- **The daemon's executable** is Cayenslate's `cayenslated` (#2066; it used to
+  be only the one beside the client's own). It is looked for, in this order:
+  beside the client's executable, links resolved (development builds and the
+  packages that still carry it); at the path Cayenslate noted; at the system
+  package's place (`/usr/lib/cayenslate/` on Linux,
+  `/Applications/Cayenslate.app` on macOS; none on Windows or FreeBSD, and
+  never in a test build, whose daemon must be a test build). Cayenslate (the
+  window, its helper and the command) writes the absolute path of the daemon
+  beside it to `<data directory>/cayenchat-shared/cayenslated-path` when it
+  starts, by rename; test builds use a place of their own
+  (`storage::translation_daemon_record_path`). The record counts only when it
+  is an absolute path of an existing file named `cayenslated`
+  (`.exe` on Windows). On Windows, where the zip can be anywhere, starting
+  Cayenslate once is enough; the registry and the disk are not searched.
+  Programs of the same user that rewrite the record are not guarded against:
+  they can run anything already. Nothing found or missing is kept for good:
+  the look is repeated at most every two seconds when a view asks, and the
+  client asks for the path each time it starts a daemon. Without a daemon
+  neither the local model nor an external server translates (both go through
+  it): the settings then say that Cayenslate is needed, where to get it and to
+  start it once, and the saved choices and model files are left alone. A
+  daemon of another protocol version refuses the settings request, which is
+  reported as a request to update both products (`Error::Incompatible`).
 - **The switch.** `cayenslate` reads the settings and refuses when the
   translation is off (D102's promise). It translates with the settings'
   model, device and backend, so for an external server it reads the saved API

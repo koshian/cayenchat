@@ -13,6 +13,7 @@ use cayenchat_translate::{Error, ModelId};
 use gpui::{App, AppContext as _, Context, SharedString};
 use gpui_component::setting::SettingItem;
 
+use crate::Failure;
 use crate::kit;
 use crate::settings::ServerKeyStatus;
 
@@ -94,8 +95,9 @@ pub struct Shared {
     in_flight: bool,
     /// What was asked meanwhile, as one request: a later item wins.
     queued: Option<Update>,
-    /// The daemon did not answer the last request (#1736): the rows say so.
-    not_responding: bool,
+    /// Why the last request failed, when the rows have something to say of
+    /// it: the daemon did not answer (#1736) or is of another version.
+    problem: Option<Failure>,
 }
 
 impl Shared {
@@ -124,7 +126,11 @@ impl Shared {
     /// Takes in the answer of the request in flight; returns the settings it
     /// gave and the request to send next, if one was asked meanwhile.
     fn settle(&mut self, result: Result<Settings, Error>) -> (Option<Settings>, Option<Update>) {
-        self.not_responding = matches!(result, Err(Error::NotResponding));
+        self.problem = result
+            .as_ref()
+            .err()
+            .and_then(Failure::of)
+            .filter(|failure| matches!(failure, Failure::NotResponding | Failure::Incompatible));
         let settings = result.ok().map(|settings| *self.value.insert(settings));
         self.in_flight = self.queued.is_some();
         (settings, self.queued.take())
@@ -182,6 +188,8 @@ pub struct Labels {
     pub shared_note: String,
     /// Shown under the note while the daemon does not answer.
     pub not_responding: String,
+    /// Shown there while the daemon is of another version.
+    pub incompatible: String,
     pub model_title: String,
     pub model_hint: String,
     pub device_title: String,
@@ -216,6 +224,7 @@ pub fn items<V: 'static>(
     let Labels {
         shared_note,
         not_responding,
+        incompatible,
         model_title,
         model_hint,
         device_title,
@@ -226,15 +235,17 @@ pub fn items<V: 'static>(
     let note = kit::element_item(this, move |this, _, cx| {
         use gpui::{IntoElement as _, ParentElement as _, Styled as _, div};
         use gpui_component::ActiveTheme as _;
-        let silent = (host.shared)(this).not_responding;
+        let problem = (host.shared)(this).problem.map(|failure| {
+            if failure == Failure::Incompatible {
+                incompatible.clone()
+            } else {
+                not_responding.clone()
+            }
+        });
         div()
             .text_color(cx.theme().muted_foreground)
             .child(shared_note.clone())
-            .children(silent.then(|| {
-                div()
-                    .text_color(cx.theme().warning)
-                    .child(not_responding.clone())
-            }))
+            .children(problem.map(|text| div().text_color(cx.theme().warning).child(text)))
             .into_any_element()
     });
     let model = row(

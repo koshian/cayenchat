@@ -918,7 +918,8 @@ pub struct Translation {
 /// failed starts. Its calls block; make them off the UI thread.
 pub struct Client {
     endpoint: PathBuf,
-    program: PathBuf,
+    /// The executable to start, asked for each time one is needed.
+    program: Box<dyn Fn() -> Option<PathBuf> + Send + Sync>,
     models: PathBuf,
     idle: Duration,
     starts: Mutex<Starts>,
@@ -936,9 +937,21 @@ impl Client {
         program: impl Into<PathBuf>,
         models: impl Into<PathBuf>,
     ) -> Self {
+        let program = program.into();
+        Self::locating(endpoint, move || Some(program.clone()), models)
+    }
+
+    /// [`Client::new`] for a program that can come, move and go while this
+    /// client lives: `program` is asked when a daemon is to be started, and
+    /// `None` is [`Error::Unavailable`].
+    pub fn locating(
+        endpoint: impl Into<PathBuf>,
+        program: impl Fn() -> Option<PathBuf> + Send + Sync + 'static,
+        models: impl Into<PathBuf>,
+    ) -> Self {
         Self {
             endpoint: endpoint.into(),
-            program: program.into(),
+            program: Box::new(program),
             models: models.into(),
             idle: IDLE_EXIT,
             starts: Mutex::default(),
@@ -1027,11 +1040,16 @@ impl Client {
             .map_err(Called::into_error)
     }
 
-    /// [`Client::exchange`] for a request that needs no inference.
+    /// [`Client::exchange`] for a request that needs no inference. It carries
+    /// only codes of this program, so a daemon that does not take it speaks
+    /// another version.
     fn ask_now(&self, message: &str) -> Result<ipc::Received, Error> {
         let cancel = CancelToken::new();
         self.exchange_within(self.answer_within, message.as_bytes(), &cancel, None)
-            .map_err(Called::into_error)
+            .map_err(|called| match called {
+                Called::Refused(Reason::BadInput) => Error::Incompatible,
+                other => other.into_error(),
+            })
     }
 
     /// [`Client::exchange`] that waits at most `within` and says which
@@ -1059,8 +1077,9 @@ impl Client {
 
     /// Fails when the daemon does not answer even for its settings, so a
     /// translation, which may rightly take minutes, does not wait that long
-    /// for a daemon that is stuck (#1736). Any other failure is left to the
-    /// request itself, which counts it.
+    /// for a daemon that is stuck (#1736), or when it does not take that
+    /// request, which only one of another version refuses. Any other failure
+    /// is left to the request itself, which counts it.
     fn check_answers(&self, cancel: &CancelToken) -> Result<(), Error> {
         let epoch = self.starts().epoch;
         let mut stream = self.open(epoch, cancel)?;
@@ -1069,11 +1088,13 @@ impl Client {
         let watchdog = Watchdog::start_cancellable(stream.as_ref(), deadline, Some(cancel.clone()))
             .map_err(|error| unreachable_daemon(&error))?;
         let message = format!("{PROTOCOL} settings - -\n");
-        let answered = ipc::send(stream.as_mut(), message.as_bytes()).is_ok();
+        let answer = ipc::send(stream.as_mut(), message.as_bytes());
         if cancel.is_cancelled() {
             Err(Error::Cancelled)
-        } else if !answered && watchdog.fired() {
+        } else if answer.is_err() && watchdog.fired() {
             Err(Error::NotResponding)
+        } else if matches!(answer, Err(ClientError::Refused(Reason::BadInput))) {
+            Err(Error::Incompatible)
         } else {
             Ok(())
         }
@@ -1372,7 +1393,11 @@ impl Client {
                 && Instant::now() >= start_at
                 && !platform::is_held(&self.endpoint).map_err(|e| unreachable_daemon(&e))?
             {
-                match self.spawn() {
+                // Not a failed start: the next request may find one.
+                let Some(program) = (self.program)() else {
+                    break Err(Error::Unavailable);
+                };
+                match self.spawn(&program) {
                     Ok(started) => child = Some(started),
                     Err(error) => {
                         return failed(Error::Engine(format!(
@@ -1410,8 +1435,8 @@ impl Client {
         result
     }
 
-    fn spawn(&self) -> io::Result<Child> {
-        let mut command = Command::new(&self.program);
+    fn spawn(&self, program: &Path) -> io::Result<Child> {
+        let mut command = Command::new(program);
         command
             .arg("--endpoint")
             .arg(&self.endpoint)
@@ -1423,7 +1448,7 @@ impl Client {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         // Not this process's directory, which it would keep busy.
-        if let Some(directory) = self.program.parent()
+        if let Some(directory) = program.parent()
             && directory.is_absolute()
         {
             command.current_dir(directory);

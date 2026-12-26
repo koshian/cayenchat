@@ -423,6 +423,38 @@ fn a_daemon_that_answers_nothing_is_said_to_be_not_responding() {
     );
 }
 
+/// A daemon of another protocol version refuses every request line, and is
+/// reported as that rather than as a text too long to translate.
+#[cfg(unix)]
+#[test]
+fn a_daemon_of_another_version_is_said_to_be_incompatible() {
+    let directory = tempdir();
+    let path = directory.path().join("s.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = [0; 256];
+            let _ = io::Read::read(&mut stream, &mut request);
+            let _ = io::Write::write_all(&mut stream, b"err bad-input 0\n");
+        }
+    });
+    let client = Client::new(&path, "/nonexistent/cayenslated", "/nonexistent");
+    assert_eq!(client.settings(), Err(Error::Incompatible));
+    assert_eq!(client.models(), Err(Error::Incompatible));
+    assert_eq!(ask(&client, "a"), Err(Error::Incompatible));
+}
+
+/// Without an executable to start there is no engine, which is not a failed
+/// start.
+#[test]
+fn a_daemon_with_no_program_is_unavailable() {
+    let directory = tempdir();
+    let client = Client::locating(directory.path().join("s.sock"), || None, "/nonexistent");
+    assert_eq!(client.settings(), Err(Error::Unavailable));
+    assert_eq!(client.settings(), Err(Error::Unavailable));
+}
+
 /// A translation that takes longer than the wait for the settings is not
 /// taken for a daemon that answers nothing.
 #[test]
