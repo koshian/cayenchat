@@ -44,6 +44,9 @@ use crate::{
 /// How long the question takes to fade in and to fold away.
 const CONSENT_FADE_MS: u64 = 150;
 
+/// Where Cayenslate, which has the translation daemon, is downloaded.
+const ENGINE_URL: &str = "https://github.com/koshian/cayenchat/releases?q=cayenslate";
+
 use cayenchat_translate_ui::kit::{
     KeyControls, ServerRows, ServerState, key_controls, server_items,
 };
@@ -487,8 +490,8 @@ impl SettingsWindow {
     /// The rows of the translation group, in order.
     pub(crate) fn translation_items(&self, this: &WeakEntity<Self>) -> Vec<SettingItem> {
         let i18n = &self.i18n;
-        // What translates comes first: an external server needs no model and
-        // no engine in this build (#1390).
+        // What translates comes first: an external server needs no model
+        // (#1390).
         let backend = match self.settings.values.experimental.translation_backend {
             TranslationBackend::Local => BackendChoice::Local,
             TranslationBackend::External => BackendChoice::External,
@@ -497,20 +500,52 @@ impl SettingsWindow {
             crate::settings_items::EXPERIMENTAL_TRANSLATION_BACKEND,
             this,
         );
+        // Both go through the daemon, which is Cayenslate's (#2066). Without
+        // it only the way to get one; the saved choices and models stay.
+        if !translate_daemon::available() {
+            items.push(element_item(this, |this, _, cx| {
+                div()
+                    .debug_selector(|| "translation-no-engine".into())
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_color(settings_theme::palette(cx).text_secondary)
+                            .child(this.i18n.text(Key::TranslationNoEngine)),
+                    )
+                    .child(
+                        settings_theme::button("translation-get-engine", false, cx)
+                            .child(this.i18n.text(Key::TranslationGetEngine))
+                            .on_click(|_, _, cx| cx.open_url(ENGINE_URL)),
+                    )
+                    .into_any_element()
+            }));
+            return items;
+        }
+        // Whatever the backend and whether a model is there.
+        if service::incompatible(
+            backend == BackendChoice::External,
+            &self.translation.service,
+            &self.translation.server,
+        ) {
+            items.push(
+                element_item(this, |this, _, cx| {
+                    div()
+                        .debug_selector(|| "translation-incompatible".into())
+                        .text_color(settings_theme::palette(cx).warning)
+                        .child(this.i18n.text(Key::TranslationErrorIncompatible))
+                        .into_any_element()
+                })
+                .keywords([i18n.text(Key::TranslationSwitch)]),
+            );
+        }
         if backend == BackendChoice::External {
             items.extend(self.translation_server_items(this));
             items.extend(self.use_items(this, false));
             #[cfg(target_os = "macos")]
             items.push(self.command_item(this));
-            return items;
-        }
-        if !translate_daemon::available() {
-            items.push(element_item(this, |this, _, cx| {
-                div()
-                    .text_color(settings_theme::palette(cx).text_secondary)
-                    .child(this.i18n.text(Key::TranslationNoEngine))
-                    .into_any_element()
-            }));
             return items;
         }
         // With no model, only the list and what to do with it (#1232).
@@ -667,7 +702,9 @@ impl SettingsWindow {
         items.push(element_item(this, move |this, _, cx| {
             let text = match &server {
                 ServerView::Reading => this.i18n.text(Key::TranslationServerReading),
-                ServerView::Failed => this.i18n.text(Key::TranslationServerUnreadable),
+                ServerView::Failed | ServerView::Incompatible => {
+                    this.i18n.text(Key::TranslationServerUnreadable)
+                }
                 ServerView::Read(state) => match service::shown_server(state) {
                     Some([url, model]) => this.i18n.format(
                         Key::TranslationServerSharedStatus,
@@ -737,7 +774,9 @@ impl SettingsWindow {
                 key_unavailable: i18n
                     .text(match self.translation.server {
                         ServerView::Reading => Key::TranslationServerReading,
-                        ServerView::Failed => Key::TranslationServerUnreadable,
+                        ServerView::Failed | ServerView::Incompatible => {
+                            Key::TranslationServerUnreadable
+                        }
                         ServerView::Read(_) => Key::TranslationServerKeyUnavailable,
                     })
                     .into(),
@@ -2201,6 +2240,72 @@ mod tests {
             assert_eq!(state.server.url, "https://translate.example/v1");
         });
         drop(service);
+    }
+
+    /// A daemon of another version refuses the requests starting with
+    /// `refused`. Both products are to be updated, which is said with no model
+    /// yet and with the external server, where the rows are not shown.
+    #[cfg(unix)]
+    fn another_version_is_said(cx: &mut TestAppContext, external: bool, refused: &'static str) {
+        use std::io::{Read as _, Write as _};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("s.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = [0; 256];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let answer: &[u8] = if request[..read].starts_with(refused.as_bytes()) {
+                    b"err bad-input 0\n"
+                } else {
+                    b"ok 0\n"
+                };
+                let _ = stream.write_all(answer);
+            }
+        });
+        let client = cayenchat_translate::daemon::Client::new(
+            &path,
+            "/nonexistent/cayenslated",
+            "/nonexistent",
+        );
+        crate::translate_daemon::set_daemon(Some((
+            std::sync::Arc::new(client),
+            directory.path().to_owned(),
+        )));
+        let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
+        cx.executor().allow_parking();
+        form.update(cx, |form, cx| {
+            if external {
+                form.settings.values.experimental.translation_backend =
+                    cayenchat_storage::TranslationBackend::External;
+            }
+            form.show_tab(crate::settings_window::SettingsTab::Experimental, cx);
+        });
+        cx.run_until_parked();
+        crate::support::scroll_settings_to(cx, "translation-incompatible");
+        assert!(cx.debug_bounds("translation-incompatible").is_some());
+        crate::translate_daemon::set_daemon(None);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn another_version_is_said_with_no_model(cx: &mut TestAppContext) {
+        another_version_is_said(cx, false, "");
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn another_version_is_said_with_the_external_server(cx: &mut TestAppContext) {
+        another_version_is_said(cx, true, "");
+    }
+
+    /// An older daemon of the same protocol takes the settings and the models
+    /// but not the external server.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn another_version_is_said_when_only_the_server_is_refused(cx: &mut TestAppContext) {
+        another_version_is_said(cx, true, "cayenslated/2 server");
     }
 
     #[test]

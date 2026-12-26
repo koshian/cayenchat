@@ -761,6 +761,17 @@ impl SettingsView {
                 true,
             ));
         }
+        if service::incompatible(
+            settings.backend == TranslationBackend::External,
+            &self.service,
+            &self.server,
+        ) {
+            intro.push(Self::note(
+                this,
+                i18n.text("translation_error_incompatible"),
+                true,
+            ));
+        }
         intro.push(Self::choice_row(
             this,
             i18n.text("translation_backend"),
@@ -915,7 +926,9 @@ impl SettingsView {
         )];
         let shared_status = match &self.server {
             ServerView::Reading => i18n.text("translation_server_reading"),
-            ServerView::Failed => i18n.text("translation_server_unreadable"),
+            ServerView::Failed | ServerView::Incompatible => {
+                i18n.text("translation_server_unreadable")
+            }
             ServerView::Read(state) => match service::shown_server(state) {
                 Some([url, model]) => i18n.format(
                     "translation_server_shared_status",
@@ -927,7 +940,7 @@ impl SettingsView {
         // Said of the key only once the service has answered.
         let key_unavailable = i18n.text(match self.server {
             ServerView::Reading => "translation_server_reading",
-            ServerView::Failed => "translation_server_unreadable",
+            ServerView::Failed | ServerView::Incompatible => "translation_server_unreadable",
             ServerView::Read(_) => "translation_server_key_unavailable",
         });
         items.push(Self::note(this, shared_status, false));
