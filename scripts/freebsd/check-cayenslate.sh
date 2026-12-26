@@ -63,8 +63,13 @@ chat_works() {
   [ "$(cayenchat)" = "cayenchat $1" ] || fail "CayenChat $1 does not run"
 }
 
-# CayenChat from before, updated first, as the README says.
+# Beside CayenChat from before, pkg refuses Cayenslate and keeps CayenChat;
+# with CayenChat updated first, as the README says, it installs.
 pkg install -y ./chat-old.pkg
+if pkg install -y "./$PACKAGE.pkg"; then
+  fail "installed over CayenChat's cayenslate link"
+fi
+chat_works 0.0.1
 pkg install -y ./chat.pkg
 gone /usr/local/bin/cayenslate
 
