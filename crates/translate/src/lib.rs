@@ -59,13 +59,17 @@ pub use model::ModelId;
 pub use worker::Translator;
 
 /// The devices the engine of this build sees, after loading its backends as a
-/// translation would (no model is read). `cayenslated --check-engine` prints
-/// them, so that a package can be checked without a model.
-pub fn engine_devices() -> Result<Vec<String>, Error> {
+/// translation on `device` would (no model is read). `cayenslated
+/// --check-engine` prints them, so that a package can be checked without a
+/// model.
+pub fn engine_devices(device: Device) -> Result<Vec<String>, Error> {
     #[cfg(feature = "llama")]
-    return engine::devices();
+    return engine::devices(device);
     #[cfg(not(feature = "llama"))]
-    Err(Error::Unavailable)
+    {
+        let _ = device;
+        Err(Error::Unavailable)
+    }
 }
 
 /// Longest text one request may translate, in bytes. An IRC line is at most a

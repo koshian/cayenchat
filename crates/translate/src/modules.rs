@@ -4,33 +4,58 @@
 //! the native libraries, so it holds no policy beyond the order.
 
 use std::ffi::CString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::Error;
 use crate::backends::{self, Loader, Module};
 
-/// Registers the modules before llama.cpp is initialised. When no backend is
-/// registered yet, `llama_backend_init` would load whatever modules it finds
+/// Registers the CPU module before llama.cpp is initialised. When no backend
+/// is registered yet, `llama_backend_init` would load whatever modules it finds
 /// in its embedded build path, the executable's directory and the current
-/// directory; so this loads the files of the trusted directory that match its
-/// manifest, one by one: the CPU first, the GPUs only after the CPU is
-/// registered. Without a key, a manifest and a CPU module that works, nothing
-/// is loaded and the engine does not start.
-pub(crate) fn load() -> Result<(), Error> {
+/// directory; so this loads a file of the trusted directory that matches its
+/// manifest. Without a key, a manifest and a CPU module that works, nothing is
+/// loaded and the engine does not start.
+pub(crate) fn load_cpu() -> Result<(), Error> {
     // SAFETY: plain query of ggml's registry.
     if unsafe { llama_cpp_sys_2::ggml_backend_reg_count() } > 0 {
         return Ok(());
     }
-    let unavailable = |why: String| Error::Engine(format!("no backend modules: {why}"));
-    let key =
-        backends::expected_key().ok_or_else(|| unavailable("this build has no key".into()))?;
-    let directory = backends::directory().map_err(unavailable)?;
-    let modules = backends::verify(&directory, key).map_err(unavailable)?;
+    let (directory, modules) = verified()?;
     // Before any module is opened: without the restriction a module's
     // dependent DLLs may come from the current directory, so stop here.
     #[cfg(windows)]
     restrict_dll_search(&directory).map_err(unavailable)?;
-    backends::register_all(&modules, &mut Ggml).map_err(unavailable)
+    #[cfg(not(windows))]
+    let _ = directory;
+    backends::register_cpu(&modules, &mut Ggml).map_err(unavailable)
+}
+
+/// Registers the GPU modules, once, when a GPU is first asked for: loading one
+/// initialises its driver, which may crash, so a process that only translates
+/// on the CPU never does. Call after [`load_cpu`] succeeded. The files are
+/// checked again, now that they are about to be loaded.
+pub(crate) fn load_gpus() -> Result<(), Error> {
+    static GPUS: OnceLock<Result<(), Error>> = OnceLock::new();
+    GPUS.get_or_init(|| {
+        let (_, modules) = verified()?;
+        backends::register_gpus(&modules, &mut Ggml);
+        Ok(())
+    })
+    .clone()
+}
+
+fn unavailable(why: String) -> Error {
+    Error::Engine(format!("no backend modules: {why}"))
+}
+
+/// The trusted directory and its modules that match the manifest.
+fn verified() -> Result<(PathBuf, Vec<Module>), Error> {
+    let key =
+        backends::expected_key().ok_or_else(|| unavailable("this build has no key".into()))?;
+    let directory = backends::directory().map_err(unavailable)?;
+    let modules = backends::verify(&directory, key).map_err(unavailable)?;
+    Ok((directory, modules))
 }
 
 struct Ggml;

@@ -213,9 +213,10 @@ jobs:
           fi
 
       # The installed package where there is no Vulkan: the engine starts from
-      # the modules beside the daemon, with the CPU alone. No model is read
-      # (that needs the user's consent to its license). Then with the loader
-      # and Mesa's software driver, to see that the Vulkan module loads; this
+      # the modules beside the daemon, with the CPU alone, also when a GPU is
+      # asked for. No model is read (that needs the user's consent to its
+      # license). Then with the loader and Mesa's software driver: the CPU
+      # still leaves Vulkan alone, and asking for a GPU loads the module; this
       # is not a test of a GPU.
       - name: Start the engine without and with Vulkan
         if: env.MODULES == 'true'
@@ -227,14 +228,20 @@ jobs:
             apt-get install -qq -y --no-install-recommends /tmp/cayenslate.deb >/dev/null
             if ldconfig -p | grep libvulkan; then echo "::error::the image has Vulkan"; exit 1; fi
             cayenslate --help >/dev/null
-            devices=$(/usr/lib/cayenslate/cayenslated --check-engine)
-            echo "$devices"
-            grep -q "^CPU: " <<<"$devices"
-            ! grep -q "^Vulkan: " <<<"$devices"
+            # check [gpu]: the devices of the engine, which always has the CPU.
+            check() {
+              devices=$(GGML_VK_VISIBLE_DEVICES=0 /usr/lib/cayenslate/cayenslated --check-engine "$@")
+              echo "$devices"
+              grep -q "^CPU: " <<<"$devices"
+            }
+            no_vulkan() {
+              if grep "^Vulkan: " <<<"$devices"; then echo "::error::unexpected Vulkan device"; exit 1; fi
+            }
+            check; no_vulkan
+            check gpu; no_vulkan
             apt-get install -qq -y --no-install-recommends libvulkan1 mesa-vulkan-drivers >/dev/null
-            devices=$(GGML_VK_VISIBLE_DEVICES=0 /usr/lib/cayenslate/cayenslated --check-engine)
-            echo "$devices"
-            grep -q "^CPU: " <<<"$devices"
+            check; no_vulkan
+            check gpu
             grep -q "^Vulkan: " <<<"$devices"
           '
 
@@ -488,18 +495,19 @@ jobs:
           & "$dir\cayenslate.exe" --help
           if ($LASTEXITCODE -ne 0) { throw "cayenslate --help exited with $LASTEXITCODE" }
           # The engine from the unpacked modules: it must start with the CPU,
-          # with the runner's Vulkan loader (and no GPU driver) and then
-          # without one. No model is read.
+          # also when a GPU is asked for, with the runner's Vulkan loader (and
+          # no GPU driver) and then without one. No model is read.
           if ($env:MODULES) {
             if (-not (Test-Path "$dir\backends\ggml-vulkan.dll")) { throw 'the package has no Vulkan module' }
-            function Get-Devices {
-              $devices = & "$dir\cayenslated.exe" --check-engine
+            function Get-Devices([string[]] $gpu) {
+              $devices = & "$dir\cayenslated.exe" --check-engine @gpu
               if ($LASTEXITCODE -ne 0) { throw "cayenslated --check-engine exited with $LASTEXITCODE" }
               $devices | Out-Host
               if (-not ($devices -match '^CPU: ')) { throw 'the engine has no CPU device' }
               $devices
             }
-            $null = Get-Devices
+            if ((Get-Devices) -match '^Vulkan: ') { throw 'the CPU engine loaded Vulkan' }
+            $null = Get-Devices gpu
             # The image has a loader of its own; this throwaway runner can
             # rename it away.
             $loader = "$env:SystemRoot\System32\vulkan-1.dll"
@@ -508,7 +516,7 @@ jobs:
               icacls $loader /grant 'Administrators:F' | Out-Null
               Rename-Item $loader 'vulkan-1.dll.hidden'
             }
-            if ((Get-Devices) -match '^Vulkan: ') { throw 'a Vulkan device appeared without a loader' }
+            if ((Get-Devices gpu) -match '^Vulkan: ') { throw 'a Vulkan device appeared without a loader' }
           }
 
       - name: Upload package

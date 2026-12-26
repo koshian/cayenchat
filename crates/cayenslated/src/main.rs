@@ -6,15 +6,21 @@
 
 use std::process::ExitCode;
 
-use cayenchat_translate::Translator;
 use cayenchat_translate::daemon::{self, Arguments};
+use cayenchat_translate::{Device, Translator};
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    // For package checks and bug reports: starts the engine, names its devices
-    // and exits, without listening or reading a model.
-    if arguments == ["--check-engine"] {
-        return match cayenchat_translate::engine_devices() {
+    // For package checks and bug reports: starts the engine as a translation on
+    // the CPU (or with `gpu`, on the GPU) does, names its devices and exits,
+    // without listening or reading a model.
+    let check = match arguments.as_slice() {
+        [first] if first == "--check-engine" => Some(Device::Cpu),
+        [first, second] if first == "--check-engine" && second == "gpu" => Some(Device::Gpu),
+        _ => None,
+    };
+    if let Some(device) = check {
+        return match cayenchat_translate::engine_devices(device) {
             Ok(devices) => {
                 devices.iter().for_each(|device| println!("{device}"));
                 ExitCode::SUCCESS
@@ -29,7 +35,7 @@ fn main() -> ExitCode {
         eprintln!(
             "usage: cayenslated --endpoint <path> --models <absolute directory> [--idle-ms <n>]"
         );
-        eprintln!("       cayenslated --check-engine");
+        eprintln!("       cayenslated --check-engine [gpu]");
         return ExitCode::from(2);
     };
     // A panic's message can quote the text being translated: say only where.

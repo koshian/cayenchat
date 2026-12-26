@@ -6792,9 +6792,12 @@ by `ggml_backend_load`:
   that does not match is skipped.
 - Order: the best-scoring CPU variant (`ggml_backend_score`, as llama.cpp's own
   search; only one is registered) is loaded first, and the registry must then
-  have a CPU device. Only after that is any GPU module loaded, each on its own;
-  one that fails to load is skipped and the CPU translates (D120). No GPU
-  library is opened before the CPU is known to work.
+  have a CPU device. A GPU module is loaded only after that, and only once a
+  translation asks for a GPU (#2065), each on its own; one that fails to load
+  is skipped and the CPU translates (D120). No GPU library is opened before the
+  CPU is known to work, nor by a process that translates on the CPU, so a
+  driver that crashed the daemon is not touched again after the user chooses
+  the CPU.
 - Paths go to `ggml_backend_load` as bytes, so a non-UTF-8 path does not panic
   as `load_backends_from_path` would. On Windows the loader converts the
   `const char *` through the ANSI code page, which cannot spell every folder.
@@ -7396,10 +7399,11 @@ Decided:
   the module: a failure stops Cayenslate's distribution, not CayenChat's,
   which has its own workflow and ships no GPU module. Windows ARM64 (no
   modules with the pinned binding) and macOS (Metal) link statically. The
-  default device stays the CPU (D122). Since the modules are registered when
-  the engine starts, a machine with the loader creates a Vulkan instance even
-  with the CPU chosen; a driver that fails there is skipped (llama.cpp catches
-  it), but one that crashes would take the daemon with it.
+  default device stays the CPU (D122), and Vulkan is not initialised until a
+  GPU is asked for (D121). A driver that fails there is skipped (llama.cpp
+  catches it); one that crashes takes the daemon with it, and the next daemon
+  translates on the CPU once the user chooses it. The settings window shows
+  the device the last translation of its program ran on, as D122 describes.
 - **Platforms.** Linux x86_64 (`.deb`), Windows x86_64 and ARM64 (`.zip`) and
   macOS ARM64 (`.zip`), like CayenChat's baseline. No FreeBSD package: D124's
   VM build and install checks are not repeated for a product that is new, and
@@ -7415,8 +7419,9 @@ Decided:
   and set on the window on X11.
 - **Accepted limitations.** Cayenslate has no About window and no version
   display yet (D139). The licenses are only in the package (`LICENSE`,
-  `THIRD_PARTY_*`, `licenses/`). Linux and Windows use the CPU, macOS uses
-  Metal, and separate GPU backend modules are not shipped. The
+  `THIRD_PARTY_*`, `licenses/`). The GPU is used through Vulkan on Linux and
+  Windows x86_64 (not yet verified on a real GPU) and through Metal on macOS;
+  Windows ARM64 has the CPU only, and there are no CUDA or ROCm modules. The
   shared engine still sends `User-Agent: CayenChat/<version>` to an external
   server (D125 shares the implementation). GitHub's generated notes of a
   Cayenslate release list all pull requests between its tags, CayenChat's
