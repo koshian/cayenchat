@@ -3704,8 +3704,9 @@ impl SettingsWindow {
     /// not the one shown now (see [`Self::key_target`]). Replacing a key asks
     /// first (the old one cannot be got back, and its public key is
     /// registered with the network); so does the local file as storage, as
-    /// for a password. Whether there is a key to replace is read from the
-    /// store: the note can be missing after a failed write (#2014).
+    /// for a password. A saved note is enough to ask: this process's copy of
+    /// the store may be older than the note (#2017). Without one the store
+    /// is read, as a failed write leaves a stored key unnoted (#2014).
     fn offer_key(
         &mut self,
         typed_for: ServerProfile,
@@ -3713,15 +3714,25 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.key_target(&typed_for, cx).is_none() {
+        let Some(noted) = self
+            .key_target(&typed_for, cx)
+            .map(|now| now.sasl_key_saved)
+        else {
+            return;
+        };
+        if noted {
+            self.confirm_key(typed_for, secret, true, window, cx);
             return;
         }
         let key = SecretKey::sasl_key(&typed_for.id);
         let reading = secrets::run(cx, move |store| store.get(&key));
         cx.spawn_in(window, async move |this, cx| {
             // A store that cannot tell may hold a key, so that asks too.
-            let replaces = !matches!(reading.await, Some(Ok(None)));
+            let absent = matches!(reading.await, Some(Ok(None)));
             let _ = this.update_in(cx, |this, window, cx| {
+                // The note may have arrived while the store was read.
+                let now = this.saved.profile(&typed_for.id);
+                let replaces = !absent || now.is_some_and(|now| now.sasl_key_saved);
                 this.confirm_key(typed_for, secret, replaces, window, cx)
             });
         })
@@ -6132,7 +6143,8 @@ mod escape_tests {
 
         cx.update(|window, cx| form.update(cx, |form, cx| form.generate_key(window, cx)));
         cx.run_until_parked();
-        assert!(cx.has_pending_prompt());
+        let title = form.read_with(cx, |form, _| form.i18n.text(Key::SaslKeyReplaceTitle));
+        assert_eq!(cx.pending_prompt().unwrap().0, title);
         let cancel = form.read_with(cx, |form, _| form.i18n.text(Key::Cancel));
         cx.simulate_prompt_answer(&cancel);
         cx.run_until_parked();
@@ -6140,6 +6152,52 @@ mod escape_tests {
         form.read_with(cx, |form, _| {
             assert_eq!(form.settings.sasl_public_key, public);
         });
+    }
+
+    /// The store says there is no key, as an out of date copy of it may
+    /// (#2017), or cannot say: neither is replaced without asking. A new key
+    /// for a server with none is stored without a question.
+    #[gpui::test]
+    fn a_noted_or_unreadable_key_is_asked_about_before_replacing(cx: &mut TestAppContext) {
+        use cayenchat_storage::{CredentialStore, credentials::MemoryBackend};
+
+        let mut settings = crate::settings_with_channels("#a");
+        let id = settings.selected_server.clone();
+        settings.profile_mut(&id).unwrap().sasl_key_saved = true;
+        let _file = crate::settings_file::TestFile::with(&settings);
+        let (form, cx, _app) = open(cx, settings);
+        let store = cx.update(|_, cx| crate::secrets::store(cx));
+        let key = SecretKey::sasl_key(&id);
+        let title = form.read_with(cx, |form, _| form.i18n.text(Key::SaslKeyReplaceTitle));
+        let cancel = form.read_with(cx, |form, _| form.i18n.text(Key::Cancel));
+
+        cx.update(|window, cx| form.update(cx, |form, cx| form.generate_key(window, cx)));
+        cx.run_until_parked();
+        assert_eq!(cx.pending_prompt().unwrap().0, title);
+        cx.simulate_prompt_answer(&cancel);
+        cx.run_until_parked();
+        assert!(store.get(&key).unwrap().is_none());
+
+        form.update(cx, |form, _| {
+            form.saved.profile_mut(&id).unwrap().sasl_key_saved = false;
+        });
+        cx.update(|window, cx| form.update(cx, |form, cx| form.generate_key(window, cx)));
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert!(store.get(&key).unwrap().is_some());
+
+        cx.update(|_, cx| {
+            let backend = MemoryBackend::unavailable(store.kind());
+            cx.set_global(crate::secrets::Credentials(CredentialStore::with_backend(
+                std::sync::Arc::new(backend),
+            )));
+        });
+        form.update(cx, |form, _| {
+            form.saved.profile_mut(&id).unwrap().sasl_key_saved = false;
+        });
+        cx.update(|window, cx| form.update(cx, |form, cx| form.generate_key(window, cx)));
+        cx.run_until_parked();
+        assert_eq!(cx.pending_prompt().unwrap().0, title);
     }
 
     #[gpui::test]

@@ -3830,10 +3830,12 @@ list). The account name is the same field as for the other mechanisms.
   Delete; the compressed public key (33 bytes, base64) is shown after making,
   importing or asking, with a Copy button that copies the public key only.
   Replacing a key (and Delete) asks first because the old key cannot be got
-  back; Generate and Import decide this by reading the store, not the note,
-  which is missing when the settings file could not take it (#2014), and ask
-  too when the store cannot be read. With the local file as the store the plaintext warning of D068 is
-  asked as for a password. The server must be saved first. Import reads at
+  back. Generate and Import ask without reading the store when the note is
+  set, as this process's copy of the store may be older (#2017). Without the
+  note they read the store, since the settings file may not have taken it
+  (#2014), and skip the question only when the store says there is no key.
+  With the local file as the store the plaintext warning of D068 is asked as
+  for a password. The server must be saved first. Import reads at
   most 16 KiB off the UI thread, accepts unencrypted PKCS#8 (`PRIVATE KEY`) and
   SEC1 (`EC PRIVATE KEY`, also after an `EC PARAMETERS` block) and refuses an
   encrypted key, an OpenSSH or RSA key, a public key or certificate and any
