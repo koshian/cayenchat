@@ -44,6 +44,9 @@ expect fail "no key without the llama.cpp revision" env -u LLAMA_CPP_REV ./linux
 ./cmake-args.sh | grep -qx -- '-DLLAMA_BUILD_APP=OFF' || { echo "FAIL: llama app is not off"; FAILED=1; }
 ./cmake-args.sh | grep -qx -- '-DGGML_BACKEND_DL=ON' || { echo "FAIL: backends are not modules"; FAILED=1; }
 expect pass "the package key assembles" env PROFILE=release GGML_FLAGS=GGML_AVX=OFF, ./package-key.sh
+PKEY=$(env -u VULKAN_VERSION PROFILE=release ./package-key.sh | sed -n 1p)
+VKEY=$(env PROFILE=release VULKAN_VERSION=1.4.370.0 ./package-key.sh | sed -n 1p)
+[ "$VKEY" = "$PKEY;vulkan=1.4.370.0" ] || { echo "FAIL: package key with the Vulkan version"; FAILED=1; }
 
 # --- stage.sh and select.sh
 mkdir "$WORK/in"
@@ -257,6 +260,18 @@ macho @rpath/libllama.1.dylib
 rm "$FAKE/module.so.L"
 expect fail "otool -L failing" check_macho
 
+# --- the dpkg-shlibdeps stand-in keeps the Vulkan loader of the Vulkan module,
+# and of nothing else, out of the dependencies.
+cat > "$WORK/shlibdeps" <<'EOF'
+#!/bin/sh
+echo "shlibs:Depends=libvulkan1 (>= 1.2), libc6 (>= 2.38), libvulkan1, libstdc++6 (>= 14)"
+EOF
+chmod +x "$WORK/shlibdeps"
+shim() { CAYENCHAT_PRIVATE_LIBS="$WORK" CAYENCHAT_REAL_SHLIBDEPS="$WORK/shlibdeps" shlibdeps/dpkg-shlibdeps -O "$1"; }
+[ "$(shim /x/libggml-vulkan.so)" = "shlibs:Depends=libc6 (>= 2.38), libstdc++6 (>= 14)" ] \
+  || { echo "FAIL: the Vulkan loader stays a dependency"; FAILED=1; }
+case $(shim /x/cayenslated) in *libvulkan1*) ;; *) echo "FAIL: a program's dependencies were changed"; FAILED=1 ;; esac
+
 # --- the regular workflows build no GPU module and set up no GPU SDK
 # The FreeBSD package names the Vulkan loader and driver the app's drawing
 # (wgpu) needs at run time; those words alone are not a GPU backend.
@@ -270,7 +285,14 @@ for workflow in package beta-release test-build release; do
 done
 
 # The regular package carries the CPU modules of its own build and is given the key.
-grep -q 'collect.sh' ../../.github/workflows/package.yml || { echo "FAIL: package.yml does not collect the modules"; FAILED=1; }
+grep -q 'collect-build.sh' ../../.github/workflows/package.yml || { echo "FAIL: package.yml does not collect the modules"; FAILED=1; }
+# Cayenslate's package also has the Vulkan module, which its dependencies only
+# recommend.
+cayenslate=../../.github/workflows/cayenslate-package.yml
+grep -q 'collect-build.sh' "$cayenslate" && grep -q 'target/backend-package/backends vulkan' "$cayenslate" \
+  || { echo "FAIL: cayenslate-package.yml does not collect the Vulkan module"; FAILED=1; }
+grep -qx 'recommends = "libvulkan1"' ../../crates/cayenslate-gui/Cargo.toml \
+  || { echo "FAIL: Cayenslate's .deb does not recommend the Vulkan loader"; FAILED=1; }
 grep -q 'verify-macos-bundle.sh "' ../../.github/workflows/package.yml || { echo "FAIL: package.yml does not check the macOS bundle"; FAILED=1; }
 grep -q 'CAYENCHAT_BACKEND_KEY' ../../.github/workflows/package.yml || { echo "FAIL: package.yml does not pass the key"; FAILED=1; }
 grep -q 'backends/shlibdeps' ../../.github/workflows/package.yml && [ -x shlibdeps/dpkg-shlibdeps ] \

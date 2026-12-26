@@ -9,11 +9,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use cayenchat_storage::TranslationDevice;
 use cayenchat_translate::daemon::{Settings as DaemonSettings, Update};
 use cayenchat_translate::ipc::{Command, Listening, Reason};
 use cayenchat_translate::model::ModelStore;
 use cayenchat_translate::{CancelToken, ModelId, Request, Translator};
-use cayenchat_translate_ui::service::{self, Shared};
+use cayenchat_translate_ui::service::{self, DeviceStatus, Shared};
 use cayenchat_translate_ui::{PanelHost, TextCatalog, TextKey, copy_helper, panel::Panel};
 use cayenchat_ui_common::key_recorder;
 use cayenchat_ui_common::login_item::Status;
@@ -387,10 +388,14 @@ impl Cayenslate {
         change: impl FnOnce(&mut Settings),
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        let device = self.settings.device;
         change(&mut self.settings);
         if rebuild {
             self.translator = None;
-        } else if let Some(translator) = &self.translator {
+        } else if let Some(translator) = &self.translator
+            && self.settings.device != device
+        {
+            // Only for a new choice: it forgets that the GPU failed (D122).
             translator.set_device(backend::engine_device(self.settings.device));
         }
         cx.notify();
@@ -444,6 +449,12 @@ impl Cayenslate {
 
     pub fn server(&self) -> Option<Server> {
         Server::of(&self.settings)
+    }
+
+    /// Where the last translation of this program ran, for the settings.
+    pub fn device_status(&self) -> DeviceStatus {
+        let in_use = self.translator.as_ref().and_then(|t| t.device_in_use());
+        DeviceStatus::of(self.settings.device == TranslationDevice::Gpu, in_use)
     }
 
     // ----- windows -----
@@ -633,10 +644,26 @@ fn open_panel_window(app: WeakEntity<Cayenslate>, text: Option<Request>, cx: &mu
 }
 
 impl PanelHost for Cayenslate {
-    fn translator(&mut self, _cx: &mut Context<Self>) -> Option<Arc<Translator>> {
+    fn translator(&mut self, cx: &mut Context<Self>) -> Option<Arc<Translator>> {
         if self.translator.is_none() {
             match backend::translator(&self.settings) {
-                Ok(translator) => self.translator = Some(Arc::new(translator)),
+                Ok(translator) => {
+                    // The settings window observes this entity, and shows
+                    // where each translation ran.
+                    let (sender, mut changes) = futures_channel::mpsc::unbounded();
+                    translator.on_device_change(move || {
+                        let _ = sender.unbounded_send(());
+                    });
+                    cx.spawn(async move |this, cx| {
+                        while changes.next().await.is_some() {
+                            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                    self.translator = Some(Arc::new(translator));
+                }
                 Err(error) => log::info!("no translator: {error}"),
             }
         }
@@ -716,7 +743,47 @@ impl PanelHost for Cayenslate {
 
 #[cfg(test)]
 mod tests {
-    use super::{usable_saved_key, window_icon};
+    use std::sync::Arc;
+
+    use cayenchat_storage::TranslationDevice;
+    use cayenchat_translate::{Device, ModelId, Translator};
+    use cayenslate::Settings;
+    use gpui::AppContext as _;
+
+    use super::{Cayenslate, usable_saved_key, window_icon};
+
+    /// Choosing the device clears the translator's GPU fallback, which the
+    /// settings show, so other settings must leave the translator alone.
+    #[gpui::test]
+    fn only_a_new_device_choice_reaches_the_translator(cx: &mut gpui::TestAppContext) {
+        let translator = Arc::new(Translator::from_fn(|_, _| Ok(String::new())));
+        let app = cx.new(|_| {
+            let settings = Settings {
+                device: TranslationDevice::Gpu,
+                ..Settings::default()
+            };
+            let mut app = Cayenslate::for_test(settings);
+            app.translator = Some(translator.clone());
+            app
+        });
+        // The translator starts on the CPU, so any call would show.
+        app.update(cx, |app, cx| {
+            let other = ModelId::ALL
+                .into_iter()
+                .find(|model| *model != app.settings.model());
+            let _ = app.change_settings(false, |s| s.set_model(other.unwrap()), cx);
+        });
+        assert_eq!(translator.device(), Device::Cpu);
+        for (choice, wanted) in [
+            (TranslationDevice::Auto, Device::Gpu),
+            (TranslationDevice::Cpu, Device::Cpu),
+        ] {
+            app.update(cx, |app, cx| {
+                let _ = app.change_settings(false, |s| s.device = choice, cx);
+            });
+            assert_eq!(translator.device(), wanted);
+        }
+    }
 
     #[test]
     fn the_window_icon_decodes() {

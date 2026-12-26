@@ -640,8 +640,22 @@ beside CayenChat's; `package.yml`, `release.yml` and `beta-release.yml` build
 and publish CayenChat alone. Targets: Linux x86_64 `.deb`, Windows x86_64 and
 ARM64 `.zip`, macOS ARM64 `.zip`, FreeBSD x86_64 `.pkg` for 14 and 15. Each
 package holds `cayenslate` (the command), `cayenslate-gui` (the window) and
-`cayenslated` (the daemon), built with `cayenslated/llama` and no dynamic
-backend modules.
+`cayenslated` (the daemon), built with `cayenslated/llama`.
+
+The Linux and Windows x86_64 packages have llama.cpp's backends as modules
+(D121, `scripts/backends/`): every CPU variant and Vulkan, from the same build
+as the daemon (`--cfg cayenchat_dynamic_backends --cfg cayenchat_vulkan`, with
+the key and manifest of `build-key.sh` and `collect-build.sh`). The libraries
+are beside the programs and the modules in `backends/` below them
+(`/usr/lib/cayenslate/` in the `.deb`, which only recommends `libvulkan1`).
+Building Vulkan needs its headers, SPIRV-Headers and `glslc`
+(`libvulkan-dev glslc spirv-headers` on Ubuntu; the pinned LunarG SDK on
+Windows), so `cargo deb -p cayenslate-gui` needs `target/backend-package` made
+first. A local `cargo build` without the two cfgs stays statically linked and
+needs none of this. `cayenslated --check-engine` starts the engine without a
+model as a CPU translation does and prints the devices it sees (with `gpu`
+appended, as a GPU translation does, which loads Vulkan), which also helps a
+bug report. Windows ARM64, macOS and FreeBSD have no modules.
 
 The FreeBSD packages (platform `freebsd-x86_64`, #2070) follow CayenChat's
 above: built on 14.4, `LINKED_PKGS` checked, made by the same
@@ -704,7 +718,14 @@ local reusable workflow definitions; `ref` selects the source commit to build.
 
 The Linux job installs the `.deb` on its runner with CayenChat's
 `cayenslate` link in place, runs `cayenslate --help`, checks the libraries and
-removes it again (the link comes back); the Windows jobs check that the window
+removes it again (the link comes back). Before that it installs the `.deb` in a
+clean container without Vulkan and runs `cayenslated --check-engine`, with and
+without `gpu` (the CPU only), then with the loader and Mesa's software driver
+(Vulkan loads only with `gpu`). The Windows x86_64 job does the same from the
+unpacked zip with the runner's loader and no GPU driver, then, with `gpu` only,
+with the loader renamed away. Neither translates, since no model is downloaded
+in CI, and no real GPU is involved; translating from the packages is checked on
+real machines (#2065). The Windows jobs also check that the window
 has the GUI subsystem and run the unpacked zip from a path with a space; the
 macOS job signs (ad hoc), verifies and runs the command of the unzipped app.
 `assets/linux/cayenslate/debian/{postinst,postrm}` were also run against a
