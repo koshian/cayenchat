@@ -10,10 +10,26 @@ use cayenchat_translate::Translator;
 use cayenchat_translate::daemon::{self, Arguments};
 
 fn main() -> ExitCode {
-    let Some(arguments) = Arguments::parse(std::env::args_os().skip(1)) else {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    // For package checks and bug reports: starts the engine, names its devices
+    // and exits, without listening or reading a model.
+    if arguments == ["--check-engine"] {
+        return match cayenchat_translate::engine_devices() {
+            Ok(devices) => {
+                devices.iter().for_each(|device| println!("{device}"));
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("cayenslated: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let Some(arguments) = Arguments::parse(arguments) else {
         eprintln!(
             "usage: cayenslated --endpoint <path> --models <absolute directory> [--idle-ms <n>]"
         );
+        eprintln!("       cayenslated --check-engine");
         return ExitCode::from(2);
     };
     // A panic's message can quote the text being translated: say only where.

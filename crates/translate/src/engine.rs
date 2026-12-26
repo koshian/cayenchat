@@ -57,6 +57,16 @@ struct Engine {
     gpu: bool,
 }
 
+/// Starts the backends as a model load does and names the devices they
+/// registered, as `backend: description`.
+pub(crate) fn devices() -> Result<Vec<String>, Error> {
+    backend()?;
+    Ok(list_llama_ggml_backend_devices()
+        .into_iter()
+        .map(|device| format!("{}: {}", device.backend, device.description))
+        .collect())
+}
+
 /// The GPUs (discrete or integrated) of the backends this build has. Empty in
 /// a build without a GPU backend or on a machine without a usable GPU.
 fn gpus() -> Vec<usize> {
