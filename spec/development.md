@@ -699,9 +699,10 @@ removes it again (the link comes back). Before that it installs the `.deb` in a
 clean container without Vulkan and runs `cayenslated --check-engine`, with and
 without `gpu` (the CPU only), then with the loader and Mesa's software driver
 (Vulkan loads only with `gpu`). The Windows x86_64 job does the same from the
-unpacked zip with the runner's loader and no GPU driver, then with the loader
-renamed away. Neither translates, since no model is downloaded in CI,
-and no real GPU is involved. The Windows jobs also check that the window
+unpacked zip with the runner's loader and no GPU driver, then, with `gpu` only,
+with the loader renamed away. Neither translates, since no model is downloaded
+in CI, and no real GPU is involved; translating from the packages is checked on
+real machines (#2065). The Windows jobs also check that the window
 has the GUI subsystem and run the unpacked zip from a path with a space; the
 macOS job signs (ad hoc), verifies and runs the command of the unzipped app.
 `assets/linux/cayenslate/debian/{postinst,postrm}` were also run against a
