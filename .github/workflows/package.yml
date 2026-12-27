@@ -57,6 +57,10 @@ env:
   # packaged against ENGINE_FILES. `isolated` builds with test-build.
   FEATURES: ${{ inputs.isolated && 'cayenchat-ui/test-build' || '' }}
   ENGINE_FILES: '(^|/)(cayenslated(\.exe)?$|(lib)?(llama|ggml)[^/]*\.(so|dylib|dll)|backends/)'
+  # What THIRD_PARTY_LICENSES.html must not have either: the crate that
+  # compiles llama.cpp, or llama.cpp's own notice. Each job takes the notice
+  # template from the workflow's commit (scripts/release/cayenchat-notices.sh).
+  ENGINE_NOTICES: 'llama-cpp-sys-2 [0-9]|id="llama-cpp"'
   SUFFIX: ${{ inputs.isolated && '-isolated' || '' }}
   TEST: ${{ inputs.test && 'true' || 'false' }}
   PREFIX: ${{ inputs.prefix }}
@@ -113,6 +117,22 @@ jobs:
           name: webui-assets
           path: target/webui
 
+      # The packaging's notices, so that refs branched before the translation
+      # engine left the package are packaged with ones that match.
+      - name: Check out the packaging's notices
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: packaging
+          sparse-checkout: |
+            scripts/release
+            assets/linux
+          persist-credentials: false
+
+      - name: Apply the packaging's notices
+        shell: bash
+        run: packaging/scripts/release/cayenchat-notices.sh
+
       - name: Name the package
         shell: bash
         run: |
@@ -152,7 +172,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo about generate --locked --workspace --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
-          if grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html; then echo "::error::the notices list llama.cpp, which is not packaged"; exit 1; fi
+          if grep -qE "$ENGINE_NOTICES" THIRD_PARTY_LICENSES.html; then echo "::error::the notices list llama.cpp, which is not packaged"; exit 1; fi
           if [ -f scripts/webui/package.sh ]; then
             grep -q 'gpui-pre-web [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list the WebUI's crates"; exit 1; }
           fi
@@ -261,6 +281,22 @@ jobs:
           name: webui-assets
           path: target/webui
 
+      # The packaging's notices, so that refs branched before the translation
+      # engine left the package are packaged with ones that match.
+      - name: Check out the packaging's notices
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: packaging
+          sparse-checkout: |
+            scripts/release
+            assets/linux
+          persist-credentials: false
+
+      - name: Apply the packaging's notices
+        shell: bash
+        run: packaging/scripts/release/cayenchat-notices.sh
+
       # A Test Build may package a ref from before the daemon: nothing to do.
       - name: Name the package
         shell: bash
@@ -297,6 +333,7 @@ jobs:
           set -euo pipefail
           scripts/headless/package.sh "target/headless/$PACKAGE" "$BUILD_PROFILE" target/webui
           cargo about generate --locked --workspace about.hbs -o "target/headless/$PACKAGE/THIRD_PARTY_LICENSES.html"
+          if grep -qE "$ENGINE_NOTICES" "target/headless/$PACKAGE/THIRD_PARTY_LICENSES.html"; then echo "::error::the notices list llama.cpp, which is not packaged"; exit 1; fi
           if [ -f scripts/webui/package.sh ]; then
             grep -q 'gpui-pre-web [0-9]' "target/headless/$PACKAGE/THIRD_PARTY_LICENSES.html" || { echo "::error::the notices do not list the WebUI's crates"; exit 1; }
           fi
@@ -342,6 +379,22 @@ jobs:
           name: webui-assets
           path: target/webui
 
+      # The packaging's notices, so that refs branched before the translation
+      # engine left the package are packaged with ones that match.
+      - name: Check out the packaging's notices
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: packaging
+          sparse-checkout: |
+            scripts/release
+            assets/linux
+          persist-credentials: false
+
+      - name: Apply the packaging's notices
+        shell: bash
+        run: packaging/scripts/release/cayenchat-notices.sh
+
       # The git dependency's llama.cpp submodule has paths over 260 characters
       # (D098); cargo fetches it even for a build without the translation.
       - name: Allow long paths in git
@@ -377,7 +430,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo about generate --locked --workspace --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
-          if grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html; then echo "::error::the notices list llama.cpp, which is not packaged"; exit 1; fi
+          if grep -qE "$ENGINE_NOTICES" THIRD_PARTY_LICENSES.html; then echo "::error::the notices list llama.cpp, which is not packaged"; exit 1; fi
           if [ -f scripts/webui/package.sh ]; then
             grep -q 'gpui-pre-web [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list the WebUI's crates"; exit 1; }
           fi
@@ -439,6 +492,22 @@ jobs:
           name: webui-assets
           path: target/webui
 
+      # The packaging's notices, so that refs branched before the translation
+      # engine left the package are packaged with ones that match.
+      - name: Check out the packaging's notices
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: packaging
+          sparse-checkout: |
+            scripts/release
+            assets/linux
+          persist-credentials: false
+
+      - name: Apply the packaging's notices
+        shell: bash
+        run: packaging/scripts/release/cayenchat-notices.sh
+
       # The git dependency's llama.cpp submodule has paths over 260 characters
       # (D098); cargo fetches it even for a build without the translation.
       - name: Allow long paths in git
@@ -474,7 +543,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo about generate --locked --workspace --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
-          if grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html; then echo "::error::the notices list llama.cpp, which is not packaged"; exit 1; fi
+          if grep -qE "$ENGINE_NOTICES" THIRD_PARTY_LICENSES.html; then echo "::error::the notices list llama.cpp, which is not packaged"; exit 1; fi
           if [ -f scripts/webui/package.sh ]; then
             grep -q 'gpui-pre-web [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list the WebUI's crates"; exit 1; }
           fi
@@ -538,6 +607,22 @@ jobs:
           name: webui-assets
           path: target/webui
 
+      # The packaging's notices, so that refs branched before the translation
+      # engine left the package are packaged with ones that match.
+      - name: Check out the packaging's notices
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: packaging
+          sparse-checkout: |
+            scripts/release
+            assets/linux
+          persist-credentials: false
+
+      - name: Apply the packaging's notices
+        shell: bash
+        run: packaging/scripts/release/cayenchat-notices.sh
+
       - name: Name the package
         shell: bash
         run: |
@@ -566,7 +651,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo about generate --locked --workspace --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
-          if grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html; then echo "::error::the notices list llama.cpp, which is not packaged"; exit 1; fi
+          if grep -qE "$ENGINE_NOTICES" THIRD_PARTY_LICENSES.html; then echo "::error::the notices list llama.cpp, which is not packaged"; exit 1; fi
           if [ -f scripts/webui/package.sh ]; then
             grep -q 'gpui-pre-web [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list the WebUI's crates"; exit 1; }
           fi
@@ -709,15 +794,23 @@ jobs:
           name: webui-assets
           path: target/webui
 
-      # The packaging scripts are those of the workflow, not of the ref, so
-      # that refs branched before they existed can be packaged too.
-      - name: Check out the packaging scripts
+      # The packaging scripts and notices are those of the workflow, not of the
+      # ref, so that refs branched before they existed or before the translation
+      # engine left the package can be packaged too.
+      - name: Check out the packaging's notices
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           path: packaging
-          sparse-checkout: scripts/freebsd
+          sparse-checkout: |
+            scripts/release
+            assets/linux
+            scripts/freebsd
           persist-credentials: false
+
+      - name: Apply the packaging's notices
+        shell: bash
+        run: packaging/scripts/release/cayenchat-notices.sh
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
@@ -773,7 +866,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo about generate --locked --workspace --target x86_64-unknown-freebsd --target wasm32-unknown-unknown --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
-          if grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html; then echo "::error::the notices list llama.cpp, which is not packaged"; exit 1; fi
+          if grep -qE "$ENGINE_NOTICES" THIRD_PARTY_LICENSES.html; then echo "::error::the notices list llama.cpp, which is not packaged"; exit 1; fi
           if [ -f scripts/webui/package.sh ]; then
             grep -q 'gpui-pre-web [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list the WebUI's crates"; exit 1; }
           fi

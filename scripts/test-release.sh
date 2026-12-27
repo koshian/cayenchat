@@ -149,6 +149,46 @@ for path in ./usr/bin/cayenchat cayenchat.exe licenses/LLAMA-CPP-MIT.txt \
   expect fail "other file $path" engine_file "$path"
 done
 
+# A ref from before the engine left the package is packaged with the
+# workflow's notices (cayenchat-notices.sh), which every package job applies.
+jobs_using="$(grep -c 'run: packaging/scripts/release/cayenchat-notices.sh' "$PACKAGE_YML")"
+jobs_generating="$(grep -c 'cargo about generate' "$PACKAGE_YML")"
+jobs_checking="$(grep -c 'grep -qE "\$ENGINE_NOTICES"' "$PACKAGE_YML")"
+if [ "$jobs_using" != "$jobs_generating" ] || [ "$jobs_checking" != "$jobs_generating" ]; then
+  echo "FAIL: each package job must apply the notices and check the licenses it generates"
+  FAILED=1
+fi
+ENGINE_NOTICES="$(sed -n "s/^  ENGINE_NOTICES: '\(.*\)'$/\1/p" "$PACKAGE_YML")"
+engine_notice() { [ -n "$ENGINE_NOTICES" ] && grep -qE "$ENGINE_NOTICES" <<<"$1"; }
+expect pass "llama.cpp crate in the notices" engine_notice '<li>llama-cpp-sys-2 0.1.0</li>'
+expect pass "llama.cpp notice" engine_notice '<h2 id="llama-cpp">llama.cpp (MIT License)</h2>'
+expect fail "another crate" engine_notice '<li>gpui-pre-web 0.3.12</li>'
+# llama.cpp's notice is printed once, where its crate is listed: Cayenslate's.
+if [ "$(grep -c 'id="llama-cpp"' "$ROOT/../../about.hbs")" != 1 ] ||
+    ! sed -n '/{{#if (eq crate.name "llama-cpp-sys-2")}}/,/{{\/if}}/p' "$ROOT/../../about.hbs" |
+      grep -q 'id="llama-cpp"'; then
+  echo "FAIL: about.hbs must print llama.cpp's notice for llama-cpp-sys-2 only"
+  FAILED=1
+fi
+
+OLD="$WORK/old-ref"
+mkdir -p "$OLD/assets/linux"
+echo '<h2 id="llama-cpp">llama.cpp</h2>' > "$OLD/about.hbs"
+echo 'Files: usr/bin/cayenslated' > "$OLD/assets/linux/copyright"
+echo 'The experimental translation (in every package) links llama.cpp.' > "$OLD/THIRD_PARTY_NOTICES.md"
+(cd "$OLD" && "$ROOT/cayenchat-notices.sh")
+old_ref_ok() {
+  cmp "$OLD/about.hbs" "$ROOT/../../about.hbs" &&
+    cmp "$OLD/assets/linux/copyright" "$ROOT/../../assets/linux/copyright" &&
+    grep -q 'in every package' "$OLD/THIRD_PARTY_NOTICES.md" &&
+    grep -q 'packages contain neither the daemon nor llama.cpp' "$OLD/THIRD_PARTY_NOTICES.md"
+}
+expect pass "an old ref gets the packaging's notices" old_ref_ok
+cp "$ROOT/../../THIRD_PARTY_NOTICES.md" "$OLD/THIRD_PARTY_NOTICES.md"
+(cd "$OLD" && "$ROOT/cayenchat-notices.sh")
+expect pass "current notices are left as they are" \
+  cmp "$OLD/THIRD_PARTY_NOTICES.md" "$ROOT/../../THIRD_PARTY_NOTICES.md"
+
 PKG_VERSION="$ROOT/../freebsd/pkg-version.sh"
 pkg_version() { # pkg_version EXPECTED ARGS...
   [ "$("$PKG_VERSION" "${@:2}")" = "$1" ]
