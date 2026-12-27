@@ -452,7 +452,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          files=$(unzip -Z1 "$PACKAGE.zip" | tr -d '\r')
+          # Windows' own tar reads zip files; Git Bash here has no unzip.
+          files=$("$SYSTEMROOT/System32/tar.exe" -tf "$PACKAGE.zip" | tr -d '\r')
           if grep -E "$ENGINE_FILES" <<<"$files"; then echo "::error::the package has the translation engine"; exit 1; fi
 
       - name: Upload package
@@ -565,7 +566,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          files=$(unzip -Z1 "$PACKAGE.zip" | tr -d '\r')
+          # Windows' own tar reads zip files; Git Bash here has no unzip.
+          files=$("$SYSTEMROOT/System32/tar.exe" -tf "$PACKAGE.zip" | tr -d '\r')
           if grep -E "$ENGINE_FILES" <<<"$files"; then echo "::error::the package has the translation engine"; exit 1; fi
 
       - name: Upload package
