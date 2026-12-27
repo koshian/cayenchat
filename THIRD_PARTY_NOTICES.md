@@ -54,8 +54,8 @@ licensed under the MIT License, Copyright (c) 2023-2026 The ggml authors; its
 LICENSE is retained verbatim in `licenses/LLAMA-CPP-MIT.txt`. CayenChat's
 packages contain neither the daemon nor llama.cpp.
 
-Cayenslate's Linux and Windows x86_64 packages also have llama.cpp's Vulkan
-backend as a module, built with
+Cayenslate's Linux, Windows and FreeBSD x86_64 packages also have llama.cpp's
+Vulkan backend as a module, built with
 [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) and
 [SPIRV-Headers](https://github.com/KhronosGroup/SPIRV-Headers), Copyright The
 Khronos Group Inc., under the MIT License
