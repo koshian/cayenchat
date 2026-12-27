@@ -28,7 +28,7 @@ echo '{}' >"$tmp/themes/aurora.json"
 echo '{}' >"$tmp/../themes/aurora.json"
 {
   printf '\n[workspace]\n\n[patch.crates-io]\n'
-  for crate in gpui-pre gpui-pre-windows gpui-pre-macos gpui-pre-linux zed-xim; do
+  for crate in gpui-pre gpui-pre-windows gpui-pre-macos gpui-pre-linux zed-xim zbus; do
     printf '%s = { path = "%s/vendor/%s" }\n' "$crate" "$root" "$crate"
   done
 } >>"$tmp/gpui-component/Cargo.toml"

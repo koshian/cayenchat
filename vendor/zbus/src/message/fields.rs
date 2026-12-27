@@ -1,6 +1,6 @@
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
-    de::{Error, SeqAccess, Visitor},
+    de::{Error, SeqAccess, Visitor, value::U8Deserializer},
     ser::{SerializeSeq, SerializeStruct},
 };
 use std::{borrow::Cow, num::NonZeroU32};
@@ -118,7 +118,14 @@ impl<'de> Visitor<'de> for FieldsVisitor {
         V: SeqAccess<'de>,
     {
         let mut fields = Fields::new();
-        while let Some((code, value)) = visitor.next_element::<(FieldCode, Value<'de>)>()? {
+        while let Some((code, value)) = visitor.next_element::<(u8, Value<'de>)>()? {
+            // Local patch (RUSTSEC-2026-0724, see PATCHES.md): the specification
+            // requires unknown fields to be ignored, and 0 to stay an error.
+            let code = match code {
+                0 => return Err(V::Error::custom("invalid header field code 0")),
+                1..=9 => FieldCode::deserialize(U8Deserializer::<V::Error>::new(code))?,
+                _ => continue,
+            };
             match code {
                 FieldCode::Path => {
                     fields.path = Some(ObjectPath::try_from(value).map_err(V::Error::custom)?)
