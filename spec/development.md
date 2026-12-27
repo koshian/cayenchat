@@ -654,6 +654,17 @@ a real machine. The maintainer left that check to reports from beta users
 say the window and translation on a GPU are unchecked and ask for reports, and
 reported problems are handled one by one.
 
+CPU translation with the modules was also checked by hand (#2071, commit
+a5892137, the packages of release rehearsal run 52036032907, 14.4 and 15.1 VMs
+emulated without a GPU, the 0.8B model). With the device setting `gpu` and
+`libggml-vulkan.so` moved out of `backends/`, `cayenslate --from en --to ja`
+translated, a `cayenslated/2 translate … gpu` request on the daemon's socket was
+answered `ok … cpu-fallback` with the translation, and `procstat -v` showed
+only a CPU module loaded. To repeat it: put the model in
+`~/.local/share/CayenChat/models`, write `{"device":"gpu","model":"0.8b"}` to
+`translation-service-v2.json` there, and send the request with `nc -U` (not
+`-N`, which cancels it).
+
 To release: set the `version` of `cayenslate` and `cayenslate-gui` (the same
 number; `scripts/release/product-version.sh cayenslate` prints it) and merge;
 rehearse with `gh workflow run cayenslate-release.yml -f ref=<branch or SHA>`

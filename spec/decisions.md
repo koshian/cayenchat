@@ -6810,9 +6810,9 @@ by `ggml_backend_load`:
   ran on a real x86_64 machine, from ASCII and Japanese folders (#1479).
 
 A GPU module may be part of the same build: `cfg(cayenchat_vulkan)` on top of
-the dynamic build adds the binding's `vulkan` feature. Cayenslate's Linux and
-Windows x86_64 packages do so and ship it (D130, #2065); CayenChat's packages
-have CPU (and Metal) modules only.
+the dynamic build adds the binding's `vulkan` feature. Cayenslate's Linux,
+Windows and FreeBSD x86_64 packages do so and ship it (D130, #2065, #2071);
+CayenChat's packages have CPU (and Metal) modules only.
 
 The build is opt-in because the pinned binding's `build.rs` finds the cargo
 target directory from `OUT_DIR` by a fixed depth and fails with Cargo 1.100's
@@ -7452,11 +7452,10 @@ Decided:
   and set on the window on X11.
 - **Accepted limitations.** Cayenslate has no About window and no version
   display yet (D139). The licenses are only in the package (`LICENSE`,
-  `THIRD_PARTY_*`, `licenses/`). The GPU is used through Vulkan on Linux and
-  Windows x86_64 (not yet verified on a real GPU) and through Metal on macOS;
-  Windows ARM64 and FreeBSD have the CPU only, and there are no CUDA or ROCm
-  modules. The
-  shared engine still sends `User-Agent: CayenChat/<version>` to an external
+  `THIRD_PARTY_*`, `licenses/`). The GPU is used through Vulkan on Linux,
+  Windows and FreeBSD x86_64 (not yet verified on a real GPU) and through Metal
+  on macOS; Windows ARM64 has the CPU only, and there are no CUDA or ROCm
+  modules. The shared engine still sends `User-Agent: CayenChat/<version>` to an external
   server (D125 shares the implementation). GitHub's generated notes of a
   Cayenslate release list all pull requests between its tags, CayenChat's
   too; edit the body.
