@@ -4003,7 +4003,10 @@ once, however many secrets move (#2083; three saved one by one cost three of
 each). Out of the vault: one read to show or copy the secrets (none when
 already read), then one read and one write to remove the originals. Into it:
 one read and one write to save. A batched save follows the same rule as a
-single one: an empty value deletes the secret. A refused save stored nothing,
+single one: an empty value deletes the secret, and if its separate item cannot
+be removed the save fails before the vault is written (the old value would come
+back after a restart; a failed removal is tried again next time). A refused save
+stored nothing,
 so nothing is removed afterwards (what the vault already held stays, and the
 store is not asked again); a refused removal reports every key still there.
 These are accesses to the Keychain item, counted with a fake store, not

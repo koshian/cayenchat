@@ -869,11 +869,15 @@ impl VaultBackend {
         Ok(())
     }
 
-    /// Removes a separate entry an earlier version may have left, once.
-    fn clear_separate(&self, state: &mut VaultState, name: &str) {
-        if state.separate_checked.insert(name.to_owned()) {
-            let _ = self.entries.remove(name);
+    /// Removes a separate entry an earlier version may have left. It is not
+    /// asked for again once gone; a failed removal is tried again next time,
+    /// since the entry would bring its secret back after a restart.
+    fn remove_separate(&self, state: &mut VaultState, name: &str) -> Result<(), CredentialError> {
+        if !state.separate_checked.contains(name) {
+            self.entries.remove(name)?;
+            state.separate_checked.insert(name.to_owned());
         }
+        Ok(())
     }
 
     /// Removes `keys` with one read and at most one write of the vault, and
@@ -913,9 +917,7 @@ impl VaultBackend {
                     .is_some_and(|held| held.contains_key(&name))
             {
                 failed.push((key.clone(), error.clone()));
-            } else if state.separate_checked.insert(name.clone())
-                && let Err(error) = self.entries.remove(&name)
-            {
+            } else if let Err(error) = self.remove_separate(&mut state, &name) {
                 failed.push((key.clone(), error));
             }
         }
@@ -948,7 +950,8 @@ impl CredentialBackend for VaultBackend {
             let mut secrets = self.reload(&mut state)?.clone();
             secrets.insert(name.clone(), value.clone());
             if self.store(&mut state, secrets).is_ok() {
-                self.clear_separate(&mut state, &name);
+                // The vault has the value now, so a leftover does no harm.
+                let _ = self.remove_separate(&mut state, &name);
             }
         }
         Ok(Some(Secret::new(value)))
@@ -974,19 +977,26 @@ impl CredentialBackend for VaultBackend {
         let nothing_stored = |error| (0..0, error);
         let mut state = self.lock();
         let _programs = ProgramsLock::take(self.lock_path.as_deref()).map_err(nothing_stored)?;
-        let held = self.reload(&mut state).map_err(nothing_stored)?;
-        let mut next = held.clone();
+        let mut next = self.reload(&mut state).map_err(nothing_stored)?.clone();
         for (key, value) in secrets {
+            let name = key.name();
             match value {
-                Some(value) => _ = next.insert(key.name(), value.expose().to_owned()),
-                None => _ = next.remove(&key.name()),
+                Some(value) => _ = next.insert(name, value.expose().to_owned()),
+                // A deletion that leaves the old entry has not happened, so
+                // it fails before anything is written.
+                None => {
+                    next.remove(&name);
+                    self.remove_separate(&mut state, &name)
+                        .map_err(nothing_stored)?;
+                }
             }
         }
-        if next != *held {
+        if state.secrets.as_ref() != Some(&next) {
             self.store(&mut state, next).map_err(nothing_stored)?;
         }
         for (key, _) in secrets {
-            self.clear_separate(&mut state, &key.name());
+            // The vault has the value now, so a leftover does no harm.
+            let _ = self.remove_separate(&mut state, &key.name());
         }
         Ok(())
     }
@@ -1700,6 +1710,8 @@ mod tests {
         /// How many of the next writes are refused.
         refuse_writes: Mutex<usize>,
         refused_writes: Mutex<usize>,
+        /// An entry whose removal is refused.
+        refuse_remove: Mutex<Option<String>>,
     }
 
     impl FakeEntries {
@@ -1741,6 +1753,9 @@ mod tests {
         }
 
         fn remove(&self, name: &str) -> Result<(), CredentialError> {
+            if self.refuse_remove.lock().unwrap().as_deref() == Some(name) {
+                return Err(CredentialError::Access("test removal refusal".into()));
+            }
             self.entries.lock().unwrap().remove(name);
             Ok(())
         }
@@ -1957,6 +1972,45 @@ mod tests {
             assert!(entries.writes() - writes <= 1);
         }
         assert!(!vault(&entries).contains(&empty).unwrap());
+    }
+
+    /// An empty value whose old separate entry cannot be removed fails the
+    /// copy, or the old password would come back after a restart.
+    #[test]
+    fn copying_an_empty_value_fails_while_the_old_entry_cannot_be_removed() {
+        let empty = SecretKey::server_password("ircnet");
+        let filled = SecretKey::sasl_password("ircnet");
+        let other = SecretKey::uploader_token("imgbb");
+        let source = MemoryBackend::new(CredentialBackendKind::LocalFile);
+        source.set(&empty, &Secret::default()).unwrap();
+        source.set(&filled, &Secret::new("sasl")).unwrap();
+        let source = CredentialStore::with_backend(Arc::new(source));
+        let entries = Arc::new(FakeEntries::default());
+        vault(&entries).set(&other, &Secret::new("kept")).unwrap();
+        entries.write(&empty.name(), "old").unwrap();
+        *entries.refuse_remove.lock().unwrap() = Some(empty.name());
+        let target = vault(&entries);
+        let keys = [empty.clone(), filled.clone()];
+        let writes = entries.writes();
+
+        // Trying again in the same run fails again.
+        for _ in 0..2 {
+            let failed = copy_secrets(&source, &target, &keys).unwrap_err();
+            assert!(failed.left.is_empty());
+        }
+
+        assert_eq!(entries.writes(), writes);
+        assert!(source.contains(&filled).unwrap());
+        assert_eq!(
+            vault(&entries).get(&other).unwrap().unwrap().expose(),
+            "kept"
+        );
+
+        *entries.refuse_remove.lock().unwrap() = None;
+        copy_secrets(&source, &target, &keys).unwrap();
+        let reopened = vault(&entries);
+        assert!(!reopened.contains(&empty).unwrap());
+        assert_eq!(reopened.get(&filled).unwrap().unwrap().expose(), "sasl");
     }
 
     /// The batched write and delete keep the originals and report every key
