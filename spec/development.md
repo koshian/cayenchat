@@ -325,6 +325,9 @@ temporary directory (printed to stderr, `$TMPDIR/cayenchat-test-*`) for
 `settings.json` and the local credential file, files system-store secrets
 under the service `CayenChat Test Build`, and shows `[test build]` in the
 window title. Settings made in one launch are gone at the next.
+A `cayenslated` that the build starts is given the same directory, so its
+settings and the external server's key outlast a restart of the daemon
+within that launch (#2016).
 
 Image previews fetch from the network in normal builds. To check them
 without contacting any host, build with the `preview-fixture` feature and

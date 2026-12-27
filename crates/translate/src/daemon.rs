@@ -1633,6 +1633,9 @@ impl Client {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        // A test build's daemon keeps its settings and the server's key with
+        // the program that started it.
+        cayenchat_storage::share_test_build_directory(&mut command);
         // Not this process's directory, which it would keep busy.
         if let Some(directory) = program.parent()
             && directory.is_absolute()
