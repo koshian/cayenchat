@@ -317,7 +317,7 @@ jobs:
       - name: Install, run and remove the package
         run: |
           set -euxo pipefail
-          if ! grep -q 'rm -f /usr/bin/cayenslate' assets/linux/debian/postinst; then
+          if grep -q 'ln -s cayenchat /usr/bin/cayenslate' assets/linux/debian/postinst; then
             exit 0
           fi
           sudo ln -s cayenchat /usr/bin/cayenslate
