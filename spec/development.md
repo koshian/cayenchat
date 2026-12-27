@@ -415,7 +415,7 @@ runs `scripts/release/cayenchat-notices.sh` from the workflow's commit on the
 ref before packaging: `about.hbs` and the `.deb`'s `copyright` are the
 workflow's, and the ref's `THIRD_PARTY_NOTICES.md` is kept, with a note
 appended when it does not say that the packages contain neither the daemon nor
-llama.cpp.
+llama.cpp. The `heic_test` job of `test-build.yml` runs it too.
 It only has a read-only token and publishes nothing, so the beta is
 unaffected. Link the run and the commit SHA in the PR or issue; downloading
 an artifact needs a signed-in GitHub account. It,
