@@ -128,6 +128,27 @@ is_pre() { [[ "$1" == *-* ]]; }
 expect pass "Cayenslate RC is a pre-release" is_pre 0.1.0-rc.1
 expect fail "Cayenslate final release is not a pre-release" is_pre 0.1.0
 
+# CayenChat's packages have no translation service or engine (#2079): the
+# definitions neither build nor list them, and the pattern package.yml checks
+# the finished packages against finds them.
+PACKAGE_YML="$ROOT/../../.github/workflows/package.yml"
+if grep -nE 'cayenslated/llama|-p cayenslated|collect-build|CAYENCHAT_BACKEND_KEY' "$PACKAGE_YML" ||
+    grep -nE 'cayenslated|backend-package' "$ROOT/../../crates/ui/Cargo.toml"; then
+  echo "FAIL: CayenChat's package definitions must not have the translation engine"
+  FAILED=1
+fi
+ENGINE_FILES="$(sed -n "s/^  ENGINE_FILES: '\(.*\)'$/\1/p" "$PACKAGE_YML")"
+engine_file() { [ -n "$ENGINE_FILES" ] && grep -qE "$ENGINE_FILES" <<<"$1"; }
+for path in ./usr/bin/cayenslated cayenslated.exe 'CayenChat.app/Contents/MacOS/cayenslated' \
+  /usr/local/bin/cayenslated ./usr/lib/cayenchat/libllama.so.0 ggml-base.dll \
+  CayenChat.app/Contents/Frameworks/libggml.dylib backends/manifest.json; do
+  expect pass "engine file $path" engine_file "$path"
+done
+for path in ./usr/bin/cayenchat cayenchat.exe licenses/LLAMA-CPP-MIT.txt \
+  ./usr/share/cayenchat/locales/en.json; do
+  expect fail "other file $path" engine_file "$path"
+done
+
 PKG_VERSION="$ROOT/../freebsd/pkg-version.sh"
 pkg_version() { # pkg_version EXPECTED ARGS...
   [ "$("$PKG_VERSION" "${@:2}")" = "$1" ]
