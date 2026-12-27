@@ -665,12 +665,21 @@ only a CPU module loaded. To repeat it: put the model in
 `translation-service-v2.json` there, and send the request with `nc -U` (not
 `-N`, which cancels it).
 
-To release: set the `version` of `cayenslate` and `cayenslate-gui` (the same
-number; `scripts/release/product-version.sh cayenslate` prints it) and merge;
-rehearse with `gh workflow run cayenslate-release.yml -f ref=<branch or SHA>`
-(it checks the version and builds the packages, publishes nothing); then
-`git tag -a cayenslate-v0.1.0 -m "Cayenslate 0.1.0"` and
-`git push origin cayenslate-v0.1.0`. The checks of the tag, the artifact names
+Set `version` to the same value in `cayenslate` and `cayenslate-gui` and merge.
+Check it with `scripts/release/product-version.sh cayenslate`. Rehearse with
+`gh workflow run cayenslate-release.yml -f ref=<branch or SHA>` to build the
+packages without publishing them.
+
+Ship Cayenslate 1.0.0 and CayenChat 1.3.0 together. Rehearse both releases
+from the same candidate commit and use those packages for the installation
+and translation checks in #1706 and #2066. Once both are ready, publish
+Cayenslate first so people updating CayenChat can download the translator.
+On the tested commit of `master`, run
+`git tag -a cayenslate-v1.0.0 -m "Cayenslate 1.0.0"` and
+`git push origin cayenslate-v1.0.0`. Verify the downloads before pushing
+`v1.3.0` for the same commit. Link to Cayenslate in the CayenChat release notes.
+
+The checks of the tag, the artifact names
 (`cayenslate-<version>-linux-x86_64.deb`, `-macos-arm64.zip`,
 `-windows-arm64.zip`, `-windows-x86_64.zip`, `-freebsd14-x86_64.pkg`,
 `-freebsd15-x86_64.pkg`, `SHA256SUMS`) and the release are
