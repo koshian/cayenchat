@@ -97,6 +97,22 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
+      # As in package.yml: this zip has no translation engine either, whatever
+      # the ref's license texts say.
+      - name: Check out the packaging's notices
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: packaging
+          sparse-checkout: |
+            scripts/release
+            assets/linux
+          persist-credentials: false
+
+      - name: Apply the packaging's notices
+        shell: bash
+        run: packaging/scripts/release/cayenchat-notices.sh
+
       # See the same step in package.yml.
       - name: Allow long paths in git
         shell: pwsh
