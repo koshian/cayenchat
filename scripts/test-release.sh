@@ -158,6 +158,11 @@ if [ "$jobs_using" != "$jobs_generating" ] || [ "$jobs_checking" != "$jobs_gener
   echo "FAIL: each package job must apply the notices and check the licenses it generates"
   FAILED=1
 fi
+# Test Build's HEIC test zip has licenses of its own to generate.
+if ! grep -q 'run: packaging/scripts/release/cayenchat-notices.sh' "$ROOT/../../.github/workflows/test-build.yml"; then
+  echo "FAIL: test-build.yml's HEIC test must apply the notices"
+  FAILED=1
+fi
 ENGINE_NOTICES="$(sed -n "s/^  ENGINE_NOTICES: '\(.*\)'$/\1/p" "$PACKAGE_YML")"
 engine_notice() { [ -n "$ENGINE_NOTICES" ] && grep -qE "$ENGINE_NOTICES" <<<"$1"; }
 expect pass "llama.cpp crate in the notices" engine_notice '<li>llama-cpp-sys-2 0.1.0</li>'
