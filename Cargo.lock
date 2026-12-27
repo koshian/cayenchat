@@ -1218,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "cayenslate"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cayenchat-model",
  "cayenchat-storage",
@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "cayenslate-gui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cayenchat-model",
  "cayenchat-storage",

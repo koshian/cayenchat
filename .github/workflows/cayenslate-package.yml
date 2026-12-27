@@ -126,10 +126,10 @@ jobs:
           cargo about generate --locked --workspace --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
           grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list llama.cpp"; exit 1; }
 
-      # The translation is built as in CayenChat's package (D121, see
-      # package.yml), with the Vulkan module of the same build beside the CPU
-      # modules: the app is given the key the manifest of exactly these files
-      # repeats.
+      # The translation is built with llama.cpp's dynamic backends (D121): the
+      # CPU is a module too, and the Vulkan module of the same build is beside
+      # the CPU modules. The app is given the key the manifest of exactly these
+      # files repeats.
       - name: Compute the backend key
         if: env.MODULES == 'true'
         env:
@@ -149,8 +149,7 @@ jobs:
       # ggml turns on AVX, AVX2, BMI2, FMA and F16C by default even without
       # GGML_NATIVE, so the translation would stop with SIGILL on a CPU
       # without them. They are turned off to keep the x86-64 baseline of the
-      # rest of the binary, as in CayenChat's package (the build script
-      # forwards GGML_* variables). The programs find llama.cpp's libraries
+      # rest of the binary (the build script forwards GGML_* variables). The programs find llama.cpp's libraries
       # beside themselves (a DT_RPATH, which the libraries inherit);
       # `build/deps` is for the binding's build script (D121).
       - name: Build release binaries
@@ -411,9 +410,11 @@ jobs:
 
       # The pinned llama.cpp requires GGML_NATIVE on MSVC ARM, and its build
       # script turns that on only when the first target-cpu in RUSTFLAGS is
-      # native. The CPU probes are answered in advance (a baseline ARMv8.0
-      # CPU) and the second target-cpu makes the Rust code generic; see the
-      # same step in package.yml.
+      # native. GGML_NATIVE makes CMake probe the runner's CPU (dotprod, i8mm,
+      # SVE, SME) and compile for what it finds, so the probes are answered in
+      # advance (a baseline ARMv8.0 CPU; FMA is mandatory in ARMv8-A). The
+      # second target-cpu overrides the first for rustc (the last wins), so
+      # the Rust code is generic too.
       - name: Build release binaries (ARM64)
         if: matrix.arch == 'arm64'
         shell: bash
