@@ -88,4 +88,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.prepare.outputs.sha }}
-        run: scripts/release/publish-beta.sh cayenslate-beta Cayenslate "$SHA" dist
+        run: >-
+          scripts/release/publish-beta.sh cayenslate-beta Cayenslate "$SHA" dist
+          "FreeBSD 版パッケージの画面表示と GPU（Vulkan）での翻訳は、FreeBSD の実機では未確認です。表示、操作、翻訳ができたかどうかを [Issue](https://github.com/koshian/cayenchat/issues) でお知らせください。"

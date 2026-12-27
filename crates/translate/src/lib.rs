@@ -58,6 +58,20 @@ use std::time::Duration;
 pub use model::ModelId;
 pub use worker::Translator;
 
+/// The devices the engine of this build sees, after loading its backends as a
+/// translation on `device` would (no model is read). `cayenslated
+/// --check-engine` prints them, so that a package can be checked without a
+/// model.
+pub fn engine_devices(device: Device) -> Result<Vec<String>, Error> {
+    #[cfg(feature = "llama")]
+    return engine::devices(device);
+    #[cfg(not(feature = "llama"))]
+    {
+        let _ = device;
+        Err(Error::Unavailable)
+    }
+}
+
 /// Longest text one request may translate, in bytes. An IRC line is at most a
 /// few hundred bytes; this leaves room for a decoded character reference or a
 /// pasted paragraph and keeps the prompt far below the context window.
@@ -231,12 +245,21 @@ pub enum Error {
     /// The daemon took the connection but did not answer (#1736). Its
     /// settings and models are files: ending its process loses neither.
     NotResponding,
+    /// The daemon speaks another version of the protocol: the two products
+    /// are not of matching releases.
+    Incompatible,
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Unavailable => f.write_str("this build has no translation engine"),
+            Error::Unavailable => {
+                f.write_str("no translation engine was found: install Cayenslate and start it once")
+            }
+            Error::Incompatible => f.write_str(
+                "the translation service (cayenslated) is of another version; update \
+                 CayenChat and Cayenslate to their latest releases",
+            ),
             Error::NoModel => f.write_str("the translation model is not downloaded"),
             Error::Busy => f.write_str("too many translations are waiting"),
             Error::BadInput => f.write_str("the text is empty or too long to translate"),

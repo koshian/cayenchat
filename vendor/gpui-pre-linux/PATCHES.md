@@ -196,3 +196,24 @@ parent's size. The window is created at that position without the upstream
 get `position` as `ProgramSpecified` and `win_gravity` `STATIC`, so the window
 manager keeps the position, relative to the client origin. Without a parent, or
 if the query fails, the default placement applies unchanged.
+
+## Held keys on X11 (CayenChat #2035)
+
+Upstream reports every X11 `KeyDownEvent` with `is_held: false`, so a held
+Escape or Ctrl+W went on acting, also on the window that got the focus after
+the first one closed. `X11Client::new` sets the XKB per-client flag
+`DETECTABLE_AUTO_REPEAT`, and `KeyRepeats` (`linux/x11/key_repeat.rs`) follows
+the held keys in the order of the X events: a press of a key not released is a
+repeat. It is told before XIM gets the key, and remembers the last 64 repeats
+by keycode and time for those an input method returns later. Windows select
+`KeymapStateMask`, so the `KeymapNotify` after `FocusIn` forgets keys released
+while another program had the focus.
+
+`HeldRelease` (same file) holds back the latest `KeyRelease` of a batch of
+events. Upstream overwrote it when another release followed, so of two keys
+let go together one stayed down here; now the earlier one is queued first. With
+the XKB flag no release is dropped. Without it, the releases between repeats
+are dropped only when they arrive with their press, as upstream does, and a
+repeat split from its release is taken as a new press. Unit tests are in
+`key_repeat.rs`; with `xdotool keydown` longer than the repeat delay (660 ms
+on Xvfb), a held Escape or Ctrl+W acts once.

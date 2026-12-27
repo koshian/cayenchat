@@ -6792,9 +6792,12 @@ by `ggml_backend_load`:
   that does not match is skipped.
 - Order: the best-scoring CPU variant (`ggml_backend_score`, as llama.cpp's own
   search; only one is registered) is loaded first, and the registry must then
-  have a CPU device. Only after that is any GPU module loaded, each on its own;
-  one that fails to load is skipped and the CPU translates (D120). No GPU
-  library is opened before the CPU is known to work.
+  have a CPU device. A GPU module is loaded only after that, and only once a
+  translation asks for a GPU (#2065), each on its own; one that fails to load
+  is skipped and the CPU translates (D120). No GPU library is opened before the
+  CPU is known to work, nor by a process that translates on the CPU, so a
+  driver that crashed the daemon is not touched again after the user chooses
+  the CPU.
 - Paths go to `ggml_backend_load` as bytes, so a non-UTF-8 path does not panic
   as `load_backends_from_path` would. On Windows the loader converts the
   `const char *` through the ANSI code page, which cannot spell every folder.
@@ -6805,6 +6808,11 @@ by `ggml_backend_load`:
   (`SetDefaultDllDirectories`, `AddDllDirectory`), which keeps the current
   directory out of the search for a module's dependencies. Both Windows parts
   ran on a real x86_64 machine, from ASCII and Japanese folders (#1479).
+
+A GPU module may be part of the same build: `cfg(cayenchat_vulkan)` on top of
+the dynamic build adds the binding's `vulkan` feature. Cayenslate's Linux,
+Windows and FreeBSD x86_64 packages do so and ship it (D130, #2065, #2071);
+CayenChat's packages have CPU (and Metal) modules only.
 
 The build is opt-in because the pinned binding's `build.rs` finds the cargo
 target directory from `OUT_DIR` by a fixed depth and fails with Cargo 1.100's
@@ -7024,9 +7032,30 @@ Decided while moving the app and the command to the daemon (#1527):
   `cayenslate` build it the same way (`ui`: `translate_daemon.rs`,
   `translation::backend_translator`). The daemon's answers are already cleaned
   (#1175), so the client does not decode them again.
-- **The daemon's executable** is `cayenslated` beside the client's own, links
-  resolved. Without it the local model is shown as not available, as a build
-  without the engine was; an external server still works.
+- **The daemon's executable** is Cayenslate's `cayenslated` (#2066; it used to
+  be only the one beside the client's own). It is looked for, in this order:
+  beside the client's executable, links resolved (development builds and the
+  packages that still carry it); at the path Cayenslate noted; at the system
+  package's place (`/usr/lib/cayenslate/` on Linux,
+  `/Applications/Cayenslate.app` on macOS, `/usr/local/lib/cayenslate/` on
+  FreeBSD; none on Windows, and never in a test build, whose daemon must be a
+  test build). Cayenslate (the
+  window, its helper and the command) writes the absolute path of the daemon
+  beside it to `<data directory>/cayenchat-shared/cayenslated-path` when it
+  starts, by rename; test builds use a place of their own
+  (`storage::translation_daemon_record_path`). The record counts only when it
+  is an absolute path of an existing file named `cayenslated`
+  (`.exe` on Windows). On Windows, where the zip can be anywhere, starting
+  Cayenslate once is enough; the registry and the disk are not searched.
+  Programs of the same user that rewrite the record are not guarded against:
+  they can run anything already. Nothing found or missing is kept for good:
+  the look is repeated at most every two seconds when a view asks, and the
+  client asks for the path each time it starts a daemon. Without a daemon
+  neither the local model nor an external server translates (both go through
+  it): the settings then say that Cayenslate is needed, where to get it and to
+  start it once, and the saved choices and model files are left alone. A
+  daemon of another protocol version refuses the settings request, which is
+  reported as a request to update both products (`Error::Incompatible`).
 - **The switch.** `cayenslate` reads the settings and refuses when the
   translation is off (D102's promise). It translates with the settings'
   model, device and backend, so for an external server it reads the saved API
@@ -7371,7 +7400,8 @@ Decided:
   `cayenslate` and `cayenslate-gui` into `/usr/bin`. CayenChat's package still
   makes the `cayenslate` -> `cayenchat` link of #1179 when nothing is there;
   Cayenslate's `postinst` replaces that link (and no other file) and its
-  `postrm` gives it back when CayenChat is installed. Windows is a folder
+  `postrm` gives it back when CayenChat is installed (Linux only; FreeBSD's
+  is under "Platforms"). Windows is a folder
   (`cayenslate-<version>-windows-<arch>.zip`) and macOS is `Cayenslate.app`
   (`com.cayenchat.cayenslate`; the Test Build another name and identifier),
   each with the window, the command and the daemon beside each other.
@@ -7379,16 +7409,38 @@ Decided:
   the model directory and the copy-twice watch lock, at run time. Nothing is
   shared on disk by the packages; removing one product leaves the models and
   the other product untouched.
-- **GPU backends are not shared and not shipped yet.** The dynamic backend
-  modules (D121) are found relative to the executable of the product that
-  carries them, so CayenChat's modules are never loaded by Cayenslate's
-  daemon, and Cayenslate's packages link the engine statically (CPU; Metal on
-  macOS) with no modules. The optional GPU modules (`gpu-modules.yml`) are
-  CayenChat's.
-- **Platforms.** Linux x86_64 (`.deb`), Windows x86_64 and ARM64 (`.zip`) and
-  macOS ARM64 (`.zip`), like CayenChat's baseline. No FreeBSD package: D124's
-  VM build and install checks are not repeated for a product that is new, and
-  the issue's baseline does not include it.
+- **Backend modules are not shared; the GPU is Cayenslate's (#2065).** The
+  dynamic backend modules (D121) are found relative to the executable of the
+  product that carries them, so one product never loads the other's. The Linux,
+  Windows and FreeBSD (#2071) x86_64 packages of Cayenslate carry every CPU
+  variant and a
+  Vulkan module from the same build as the daemon (`cfg(cayenchat_vulkan)`,
+  the pinned binding's `vulkan` feature; no second CMake build, so one key
+  covers them all): users only need the GPU driver. No Vulkan loader or driver
+  is packaged, and the `.deb` only recommends `libvulkan1`. Unlike the earlier
+  plan (GPU modules in a manual workflow only), these regular packages build
+  the module: a failure stops Cayenslate's distribution, not CayenChat's,
+  which has its own workflow and ships no GPU module. Vulkan is the only GPU
+  module, on FreeBSD too (no CUDA or ROCm); there the package depends on
+  `vulkan-loader`, which the window needs anyway, and the driver is the
+  system's. Windows ARM64 (no modules with the pinned binding) and macOS
+  (Metal) link statically. The
+  default device stays the CPU (D122), and Vulkan is not initialised until a
+  GPU is asked for (D121). A driver that fails there is skipped (llama.cpp
+  catches it); one that crashes takes the daemon with it, and the next daemon
+  translates on the CPU once the user chooses it. The settings window shows
+  the device the last translation of its program ran on, as D122 describes.
+- **Platforms.** Linux x86_64 (`.deb`), Windows x86_64 and ARM64 (`.zip`),
+  macOS ARM64 (`.zip`) and FreeBSD x86_64 (`.pkg` for 14 and 15), like
+  CayenChat's. FreeBSD was left out at first and added in #2070, so that
+  FreeBSD keeps translation when CayenChat stops shipping the daemon (#2066).
+  It is built and checked as D124's packages are (the engine's modules since
+  #2071, above), with the programs in `/usr/local/lib/cayenslate` and the two
+  commands linked into `/usr/local/bin`, as the `.deb` does. The packages have
+  no scripts: CayenChat's FreeBSD package no longer has the `cayenslate` link,
+  so the two share no path. A CayenChat package from before that still has it,
+  so CayenChat is updated before Cayenslate is installed (documented, not
+  worked around in a script).
 - **Update and removal.** Neither product checks for updates itself, so
   "updating" is installing a newer package (the `.deb` upgrades in place; a
   zip or app is replaced as a whole). WinGet, `scripts/winget` and the
@@ -7400,9 +7452,10 @@ Decided:
   and set on the window on X11.
 - **Accepted limitations.** Cayenslate has no About window and no version
   display yet (D139). The licenses are only in the package (`LICENSE`,
-  `THIRD_PARTY_*`, `licenses/`). Linux and Windows use the CPU, macOS uses
-  Metal, and separate GPU backend modules are not shipped. The
-  shared engine still sends `User-Agent: CayenChat/<version>` to an external
+  `THIRD_PARTY_*`, `licenses/`). The GPU is used through Vulkan on Linux,
+  Windows and FreeBSD x86_64 (not yet verified on a real GPU) and through Metal
+  on macOS; Windows ARM64 has the CPU only, and there are no CUDA or ROCm
+  modules. The shared engine still sends `User-Agent: CayenChat/<version>` to an external
   server (D125 shares the implementation). GitHub's generated notes of a
   Cayenslate release list all pull requests between its tags, CayenChat's
   too; edit the body.

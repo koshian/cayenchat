@@ -183,7 +183,10 @@ against OSV, which includes GHSA (it also scanned a separate GPUI 0.2.2
 workspace lock file until `vendor/gpui` was removed, #1144). It is not a pull request check, so a
 finding in a transitive GPUI dependency does not block unrelated changes. When
 it fails, decide whether the crate is reachable from our code: update it, or
-record the finding and why it is accepted in the issue. Nothing detects an
+accept it by adding its ID with the reason to `osv-scanner.toml`, so the run
+passes again and the next failure is a new finding. An entry is by ID, so it
+also covers a later version or another lock; remove it once the scanner
+reports it as unused. Nothing detects an
 advisory in the vendored crates (`gpui-pre*`, `irc`, `irc-proto`, `zed-xim`,
 `rav1d`), which are path dependencies outside any database; when the
 OSV job runs, also check their upstreams' releases and security advisories and
@@ -205,46 +208,8 @@ tests (such as `x11-dl`), run on the CI runner; its crates shared with the
 workspace always have `Cargo.lock`'s versions, so update the workspace first
 when needed, then run `UPDATE_LOCK=1 scripts/test-zed-xim.sh`, which
 re-resolves the test-only crates to their newest compatible release, and
-commit the new lock. If no update can remove it, record the finding and why it is accepted in the issue.
-
-OSV triage of 2026-11-18 (#1062; run on the lock files of #1059, 36 packages,
-39 reports: 22 in `Cargo.lock` and 17 in `vendor/gpui/Cargo.lock`, the GPUI
-one with a few patch versions newer). Only the root lock reports `quinn-proto`
-(both reports), `quinn-udp`, `rustix` and `unsafe-libyaml`; every other report
-below appears in both. Nothing was found exploitable from the app in this
-dependency configuration and at these versions, so the accepted reports are
-not fixed now (the fixable ones are updated in #1064). The acceptance holds
-only for this configuration. Re-evaluate it when a dependency path, enabled
-feature or version changes (HTTP/3 turned on, a CSS-grid layout, an xattr
-call, a new `git2` use) or when an advisory's text changes, and triage new
-reports as usual:
-
-- Fix exists but the code is not built: `quinn-proto` (RUSTSEC-2026-0523,
-  0524) and `quinn-udp` (0538) are only an optional HTTP/3 dependency of
-  `zed-reqwest` that no enabled feature turns on (`cargo tree` does not list
-  them); they sit in the lock file only. `git2` (0183, 0184) comes through
-  `gpui_util` for its test support alone and the app never calls `Remote::list`
-  or `blame_buffer`. Both versions are in both locks; updating needs `git2`
-  0.21 from `gpui_util`.
-- Fix exists, reachable only through a dependency we cannot change:
-  `grid` 0.18 (GHSA-38c5-483c-4qqp, integer overflow in `Grid::expand_rows`)
-  is pinned by `taffy` 0.9, which GPUI pins. CayenChat's UI uses no CSS-grid
-  layout and its sizes are small and fixed, so the overflow cannot be
-  triggered; it needs a GPUI/taffy update. `rustix` 1.1.5 (0486, xattr
-  functions with a zero-length buffer) is used by `tempfile`, `polling`,
-  `async-io`, `zbus` and the Wayland/X11 crates, none of which call the xattr
-  functions; the update to 1.1.6 (like `quinn-proto` and `quinn-udp`) is in
-  #1064.
-- Unmaintained, no fix: `async-std`, `pin-utils`, `instant`, `paste`,
-  `proc-macro-error2`, `rustls-pemfile`, `rustybuzz` (two versions),
-  `ttf-parser` (three versions), `unsafe-libyaml`, `zbus_names`, `zvariant`,
-  `zvariant_derive`. They are not vulnerabilities, only notices, and they
-  arrive through GPUI, `gpui-component` (`rust-i18n` brings
-  `unsafe-libyaml`, and `gpui-kit-assets`' HTTP client brings
-  `rustls-pemfile`) and `ashpd`/`oo7`. Nothing
-  here can replace them; they are accepted until GPUI or the upstream crate
-  moves. `rustybuzz` and `ttf-parser` parse font files, which are the user's
-  installed fonts and embedded fonts, not network data.
+commit the new lock. If no update can remove it, accept it in
+`osv-scanner.toml` as above.
 
 On pull requests, CI runs only the Linux jobs the changed paths can affect
 (`scripts/ci-jobs.sh`): documentation (`*.md`, `spec/`, `.claude/`,
@@ -528,9 +493,9 @@ install message names them, and the job checks that `libheif`,
 `scripts/freebsd/make-pkg.sh` writes the manifest and runs `pkg create`;
 `scripts/freebsd/pkg-version.sh` gives the version. Both are checked out from
 the workflow's commit, not the ref, so that older refs can be packaged. The
-package installs below `/usr/local`: `bin/cayenchat`, `bin/cayenslated`, the
-link `bin/cayenslate`, `share/cayenchat/locales/`, the `.deb`'s desktop file and SVG
-icon, and the license files in `share/doc/<package>/`. It has no scripts, so
+package installs below `/usr/local`: `bin/cayenchat`, `bin/cayenslated`,
+`share/cayenchat/locales/`, the `.deb`'s desktop file and SVG
+icon (no `bin/cayenslate`, which is Cayenslate's, #2070), and the license files in `share/doc/<package>/`. It has no scripts, so
 removing or upgrading it never touches the settings or logs in users' homes.
 
 Versions follow `pkg version` ordering. A release is the Cargo version, with
@@ -547,7 +512,7 @@ two VMs on one runner the same SSH alias, so the second would reach the
 first). Each checks the VM's version, runs `pkg install` on the file for its
 series (making the 15 one first), and checks the package's ABI, its files and
 dependencies, that the binary's SHA-256 is the one the build job packaged,
-`ldd`, `cayenchat translate --help`, `cayenslate --help` and `pkg delete`. A
+`ldd`, `cayenchat translate --help` and `pkg delete`. A
 failure there fails the workflow, so the beta and releases do not publish.
 CI's `freebsd-check` uses the same 14.4 build baseline.
 
@@ -638,18 +603,77 @@ Cayenslate (D139, D130) is packaged by `cayenslate-package.yml`, with its own
 release (`cayenslate-release.yml`) and Test Build (`cayenslate-test-build.yml`)
 beside CayenChat's; `package.yml`, `release.yml` and `beta-release.yml` build
 and publish CayenChat alone. Targets: Linux x86_64 `.deb`, Windows x86_64 and
-ARM64 `.zip`, macOS ARM64 `.zip`. Each package holds `cayenslate` (the
-command), `cayenslate-gui` (the window) and `cayenslated` (the daemon), built
-with `cayenslated/llama` and no dynamic backend modules.
+ARM64 `.zip`, macOS ARM64 `.zip`, FreeBSD x86_64 `.pkg` for 14 and 15. Each
+package holds `cayenslate` (the command), `cayenslate-gui` (the window) and
+`cayenslated` (the daemon), built with `cayenslated/llama`.
+
+The Linux, Windows and FreeBSD x86_64 packages have llama.cpp's backends as modules
+(D121, `scripts/backends/`): every CPU variant and Vulkan, from the same build
+as the daemon (`--cfg cayenchat_dynamic_backends --cfg cayenchat_vulkan`, with
+the key and manifest of `build-key.sh` and `collect-build.sh`). The libraries
+are beside the programs and the modules in `backends/` below them
+(`/usr/lib/cayenslate/` in the `.deb`, which only recommends `libvulkan1`).
+Building Vulkan needs its headers, SPIRV-Headers and `glslc`
+(`libvulkan-dev glslc spirv-headers` on Ubuntu; the pinned LunarG SDK on
+Windows), so `cargo deb -p cayenslate-gui` needs `target/backend-package` made
+first. A local `cargo build` without the two cfgs stays statically linked and
+needs none of this. `cayenslated --check-engine` starts the engine without a
+model as a CPU translation does and prints the devices it sees (with `gpu`
+appended, as a GPU translation does, which loads Vulkan), which also helps a
+bug report. Windows ARM64 and macOS have no modules.
+
+The FreeBSD packages (platform `freebsd-x86_64`, #2070) follow CayenChat's
+above: built on 14.4, `LINKED_PKGS` checked, made by the same
+`scripts/freebsd/make-pkg.sh` and `pkg-version.sh` (with Cayenslate's
+version). The package is `cayenslate`, a Test Build's `cayenslate-test` with
+the same files. The three programs are in `/usr/local/lib/cayenslate`, linked
+as `/usr/local/bin/cayenslate` and `cayenslate-gui`, with no scripts.
+
+The libraries and `backends/` are in that directory too (#2071). The VM build
+installs `vulkan-headers spirv-headers shaderc` (and `bash git jq` for the
+scripts), sets `VULKAN_SDK=/usr/local` so the linker finds the loader, links
+with `-z origin` for the `$ORIGIN` rpath, and runs the same key, collect and
+verify scripts as Linux. The `ldd` check covers the libraries and modules too;
+the package depends on `vulkan-loader` and on no driver.
+`scripts/freebsd/check-cayenslate.sh` runs on clean 14.4 and 15.1 VMs: it
+installs the package beside stand-in CayenChat packages made by the same
+script (one updated from a package that still had the `cayenslate` link),
+runs the three programs as far as they go without a display or a model (the
+command reaches the daemon), updates and removes each product with the other
+left working, and checks that the regular and Test Build packages are never
+both installed. It also runs `cayenslated --check-engine` without a driver and
+with Mesa's software driver (`mesa-dri`), each with and without the Vulkan
+module: the CPU is always there, and Vulkan appears only with the driver, the
+module and `gpu`. No model is read there, so translation on the CPU is not
+checked by the workflow, and the window is not checked at all. Both were
+looked at once by hand (#2070, a 14.4 VM emulated without a GPU, the
+package the workflow built): the command translated with the 2B model, and
+the window opened under Xvfb with software rendering. That is not a check on
+a real machine. The maintainer left that check to reports from beta users
+(#2070), not a condition of merging: the README and the beta and release notes
+say the window and translation on a GPU are unchecked and ask for reports, and
+reported problems are handled one by one.
+
+CPU translation with the modules was also checked by hand (#2071, commit
+a5892137, the packages of release rehearsal run 52036032907, 14.4 and 15.1 VMs
+emulated without a GPU, the 0.8B model). With the device setting `gpu` and
+`libggml-vulkan.so` moved out of `backends/`, `cayenslate --from en --to ja`
+translated, a `cayenslated/2 translate … gpu` request on the daemon's socket was
+answered `ok … cpu-fallback` with the translation, and `procstat -v` showed
+only a CPU module loaded. To repeat it: put the model in
+`~/.local/share/CayenChat/models`, write `{"device":"gpu","model":"0.8b"}` to
+`translation-service-v2.json` there, and send the request with `nc -U` (not
+`-N`, which cancels it).
 
 To release: set the `version` of `cayenslate` and `cayenslate-gui` (the same
 number; `scripts/release/product-version.sh cayenslate` prints it) and merge;
 rehearse with `gh workflow run cayenslate-release.yml -f ref=<branch or SHA>`
-(it checks the version and builds the four packages, publishes nothing); then
+(it checks the version and builds the packages, publishes nothing); then
 `git tag -a cayenslate-v0.1.0 -m "Cayenslate 0.1.0"` and
 `git push origin cayenslate-v0.1.0`. The checks of the tag, the artifact names
 (`cayenslate-<version>-linux-x86_64.deb`, `-macos-arm64.zip`,
-`-windows-arm64.zip`, `-windows-x86_64.zip`, `SHA256SUMS`) and the release are
+`-windows-arm64.zip`, `-windows-x86_64.zip`, `-freebsd14-x86_64.pkg`,
+`-freebsd15-x86_64.pkg`, `SHA256SUMS`) and the release are
 those of "Versioned releases", with `cayenslate-v*` for `v*`, and it is never
 the "latest" release. `scripts/test-release.sh` covers the artifact and
 version checks of both products and that each workflow lists only its own tag
@@ -661,11 +685,11 @@ beta above, with the `cayenslate-beta` tag and release (also created once by
 hand) in place of `beta`, and shares its scripts and `beta-retry.yml`. Any newer
 commit of `master` that passed CI counts, not only one that changes Cayenslate:
 the crates it is built from change almost daily anyway. The files are
-`cayenslate-<platform>.<deb|zip>`, without a version.
+`cayenslate-<platform>.<deb|zip|pkg>`, without a version.
 
 A Test Build is `gh workflow run cayenslate-test-build.yml -f ref=<SHA> -f
 platform=<platform> [-f isolated=true]`; its files are
-`cayenslate-test-<short SHA>-<platform>[-isolated].<deb|zip>` (the Debian
+`cayenslate-test-<short SHA>-<platform>[-isolated].<deb|zip|pkg>` (the Debian
 package `cayenslate-test` conflicts with `cayenslate`; the macOS app is
 `Cayenslate Test.app`). Before the Cayenslate-only workflow is registered on
 the default branch, use the already registered Test Build workflow from this
@@ -680,7 +704,14 @@ local reusable workflow definitions; `ref` selects the source commit to build.
 
 The Linux job installs the `.deb` on its runner with CayenChat's
 `cayenslate` link in place, runs `cayenslate --help`, checks the libraries and
-removes it again (the link comes back); the Windows jobs check that the window
+removes it again (the link comes back). Before that it installs the `.deb` in a
+clean container without Vulkan and runs `cayenslated --check-engine`, with and
+without `gpu` (the CPU only), then with the loader and Mesa's software driver
+(Vulkan loads only with `gpu`). The Windows x86_64 job does the same from the
+unpacked zip with the runner's loader and no GPU driver, then, with `gpu` only,
+with the loader renamed away. Neither translates, since no model is downloaded
+in CI, and no real GPU is involved; translating from the packages is checked on
+real machines (#2065). The Windows jobs also check that the window
 has the GUI subsystem and run the unpacked zip from a path with a space; the
 macOS job signs (ad hoc), verifies and runs the command of the unzipped app.
 `assets/linux/cayenslate/debian/{postinst,postrm}` were also run against a
@@ -1879,7 +1910,8 @@ in its place). When the translation is off, the model is missing or, for
 with 1 (2 for a wrong command line, an unknown model included).
 
 - **Linux:** the Debian package makes `/usr/bin/cayenslate`. With another
-  package, `ln -s cayenchat /usr/local/bin/cayenslate`. A shortcut for the
+  package, `ln -s cayenchat /usr/local/bin/cayenslate` (not on FreeBSD, where
+  that path is Cayenslate's package's, #2070). A shortcut for the
   selection is up to the user's desktop: on X11 `xclip -o | cayenslate --panel`,
   on Wayland `wl-paste --primary | cayenslate --panel` (no helper watches other
   applications' clipboards on Linux).
