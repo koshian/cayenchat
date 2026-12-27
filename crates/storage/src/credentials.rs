@@ -18,6 +18,7 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fmt, fs,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -233,6 +234,26 @@ pub trait CredentialBackend: Send + Sync {
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError>;
     /// Removes the secret; a missing secret is not an error.
     fn delete(&self, key: &SecretKey) -> Result<(), CredentialError>;
+    /// Stores several secrets. An error comes with the range of the writes in
+    /// doubt: those before it are stored, those after it were not tried. A
+    /// backend that keeps them together writes them at once (#2083).
+    fn set_all(
+        &self,
+        secrets: &[(&SecretKey, &Secret)],
+    ) -> Result<(), (Range<usize>, CredentialError)> {
+        for (index, (key, value)) in secrets.iter().enumerate() {
+            self.set(key, value)
+                .map_err(|error| (index..index + 1, error))?;
+        }
+        Ok(())
+    }
+    /// Removes several secrets and returns those that could not be removed.
+    fn delete_all(&self, keys: &[SecretKey]) -> Vec<SecretKey> {
+        keys.iter()
+            .filter(|key| self.delete(key).is_err())
+            .cloned()
+            .collect()
+    }
     /// The lock file [`CredentialStore`] holds around each write and delete,
     /// and across the steps of [`CredentialStore::set_if`]. `None` when no
     /// other program shares this backend.
@@ -318,6 +339,34 @@ impl CredentialStore {
         self.counted(self.backend.delete(key))
     }
 
+    /// [`CredentialBackend::set_all`] under one write lock.
+    fn set_all(
+        &self,
+        secrets: &[(&SecretKey, &Secret)],
+    ) -> Result<(), (Range<usize>, CredentialError)> {
+        // With nothing to store, the store is not touched (and nobody asked).
+        if secrets.is_empty() {
+            return Ok(());
+        }
+        let _writes = self.lock_writes().map_err(|error| (0..0, error))?;
+        self.backend.set_all(secrets).inspect_err(|_| {
+            self.write_failures.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+
+    /// [`CredentialBackend::delete_all`] under one write lock.
+    fn delete_all(&self, keys: &[SecretKey]) -> Vec<SecretKey> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let Ok(_writes) = self.lock_writes() else {
+            return keys.to_vec();
+        };
+        let left = self.backend.delete_all(keys);
+        self.write_failures.fetch_add(left.len(), Ordering::SeqCst);
+        left
+    }
+
     /// Deletes the secret only if `wanted` holds, asked under the lock of
     /// [`Self::set_if`].
     pub fn delete_if(
@@ -400,11 +449,7 @@ impl Copied {
     /// original may remain. Error values are dropped, never shown.
     #[must_use]
     pub fn remove_originals(&self, from: &CredentialStore) -> Vec<SecretKey> {
-        self.keys
-            .iter()
-            .filter(|key| from.delete(key).is_err())
-            .cloned()
-            .collect()
+        from.delete_all(&self.keys)
     }
 
     /// Deletes the copies from `to` after a switch was abandoned, so no secret
@@ -460,15 +505,21 @@ pub fn copy_secrets(
             Err(error) => return Err(error.into()),
         }
     }
-    let mut copied = Copied::default();
-    for (key, value) in &found {
-        if let Err(error) = to.set(key, value) {
+    let writes: Vec<_> = found.iter().map(|(key, value)| (*key, value)).collect();
+    let mut copied = Copied {
+        keys: writes.iter().map(|(key, _)| (*key).clone()).collect(),
+        source_unavailable: false,
+    };
+    if let Err((doubtful, error)) = to.set_all(&writes) {
+        // What was stored for sure is removed again, and what could not be
+        // is reported.
+        copied.keys.truncate(doubtful.start);
+        let mut left = copied.remove_copies(to);
+        for (key, value) in &writes[doubtful] {
             // A failed write can still have stored the value (the local file
             // is renamed into place before its directory is flushed, #2049),
             // so it is deleted if it reads back. The read is under the write
             // lock, so a later writer's secret is never the one deleted.
-            // What could not be deleted of the other copies is reported.
-            let mut left = copied.remove_copies(to);
             let other_value = Cell::new(false);
             let removed = to.delete_if(key, || {
                 to.get(key).is_ok_and(|stored| {
@@ -481,9 +532,8 @@ pub fn copy_secrets(
             if removed.is_err() && !other_value.get() {
                 left.push((*key).clone());
             }
-            return Err(CopyError { error, left });
         }
-        copied.keys.push((*key).clone());
+        return Err(CopyError { error, left });
     }
     Ok(copied)
 }
@@ -811,6 +861,52 @@ impl VaultBackend {
             let _ = self.entries.remove(name);
         }
     }
+
+    /// Removes `keys` with one read and at most one write of the vault, and
+    /// returns those that failed, with why.
+    fn remove_all(&self, keys: &[SecretKey]) -> Vec<(SecretKey, CredentialError)> {
+        let mut state = self.lock();
+        let all_failed = |error: CredentialError| {
+            keys.iter()
+                .map(|key| (key.clone(), error.clone()))
+                .collect()
+        };
+        let _programs = match ProgramsLock::take(self.lock_path.as_deref()) {
+            Ok(lock) => lock,
+            Err(error) => return all_failed(error),
+        };
+        let mut secrets = match self.reload(&mut state) {
+            Ok(secrets) => secrets.clone(),
+            Err(error) => return all_failed(error),
+        };
+        let held = secrets.len();
+        for key in keys {
+            secrets.remove(&key.name());
+        }
+        let unwritten = if secrets.len() == held {
+            None
+        } else {
+            self.store(&mut state, secrets).err()
+        };
+        let mut failed = Vec::new();
+        for key in keys {
+            let name = key.name();
+            // After a failed write the vault still holds what it held.
+            if let Some(error) = &unwritten
+                && state
+                    .secrets
+                    .as_ref()
+                    .is_some_and(|held| held.contains_key(&name))
+            {
+                failed.push((key.clone(), error.clone()));
+            } else if state.separate_checked.insert(name.clone())
+                && let Err(error) = self.entries.remove(&name)
+            {
+                failed.push((key.clone(), error));
+            }
+        }
+        failed
+    }
 }
 
 impl CredentialBackend for VaultBackend {
@@ -845,33 +941,44 @@ impl CredentialBackend for VaultBackend {
     }
 
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
-        let name = key.name();
-        let mut state = self.lock();
-        let _programs = ProgramsLock::take(self.lock_path.as_deref())?;
-        let secrets = self.reload(&mut state)?;
-        if secrets.get(&name).map(String::as_str) != Some(value.expose()) {
-            let mut secrets = secrets.clone();
-            secrets.insert(name.clone(), value.expose().to_owned());
-            self.store(&mut state, secrets)?;
-        }
-        self.clear_separate(&mut state, &name);
-        Ok(())
+        self.set_all(&[(key, value)]).map_err(|(_, error)| error)
     }
 
     fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
-        let name = key.name();
-        let mut state = self.lock();
-        let _programs = ProgramsLock::take(self.lock_path.as_deref())?;
-        let secrets = self.reload(&mut state)?;
-        if secrets.contains_key(&name) {
-            let mut secrets = secrets.clone();
-            secrets.remove(&name);
-            self.store(&mut state, secrets)?;
+        match self.remove_all(std::slice::from_ref(key)).pop() {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
         }
-        if state.separate_checked.insert(name.clone()) {
-            self.entries.remove(&name)?;
+    }
+
+    fn set_all(
+        &self,
+        secrets: &[(&SecretKey, &Secret)],
+    ) -> Result<(), (Range<usize>, CredentialError)> {
+        let mut state = self.lock();
+        let _programs =
+            ProgramsLock::take(self.lock_path.as_deref()).map_err(|error| (0..0, error))?;
+        let held = self.reload(&mut state).map_err(|error| (0..0, error))?;
+        let mut next = held.clone();
+        for (key, value) in secrets {
+            next.insert(key.name(), value.expose().to_owned());
+        }
+        if next != *held {
+            // One write: every secret is in doubt when it fails.
+            self.store(&mut state, next)
+                .map_err(|error| (0..secrets.len(), error))?;
+        }
+        for (key, _) in secrets {
+            self.clear_separate(&mut state, &key.name());
         }
         Ok(())
+    }
+
+    fn delete_all(&self, keys: &[SecretKey]) -> Vec<SecretKey> {
+        self.remove_all(keys)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
     }
 
     fn write_lock_file(&self) -> Option<PathBuf> {
@@ -1573,6 +1680,7 @@ mod tests {
         entries: Mutex<BTreeMap<String, String>>,
         prompts: Mutex<usize>,
         writes: Mutex<usize>,
+        refuse_writes: Mutex<bool>,
     }
 
     impl FakeEntries {
@@ -1599,6 +1707,9 @@ mod tests {
         }
 
         fn write(&self, name: &str, value: &str) -> Result<(), CredentialError> {
+            if *self.refuse_writes.lock().unwrap() {
+                return Err(CredentialError::Access("test write refusal".into()));
+            }
             *self.writes.lock().unwrap() += 1;
             self.entries
                 .lock()
@@ -1707,6 +1818,87 @@ mod tests {
             SecretKey::CayenslateServerKey.name(),
             SecretKey::TranslationServerKey.name()
         );
+    }
+
+    /// Vault accesses of each step of a switch to the local file and back
+    /// (#2083): every read of the entry and every write may ask the user.
+    #[test]
+    fn a_switch_reads_and_writes_the_vault_once_per_step() {
+        let entries = Arc::new(FakeEntries::default());
+        let keys = [
+            SecretKey::server_password("ircnet"),
+            SecretKey::sasl_password("ircnet"),
+            SecretKey::uploader_token("imgbb"),
+        ];
+        for key in &keys {
+            vault(&entries).set(key, &Secret::new("dummy")).unwrap();
+        }
+        // A new process.
+        let system = vault(&entries);
+        let local = memory(CredentialBackendKind::LocalFile);
+        let mut seen = (entries.prompts(), entries.writes());
+        let mut step = || {
+            let now = (entries.prompts(), entries.writes());
+            let used = (now.0 - seen.0, now.1 - seen.1);
+            seen = now;
+            used
+        };
+        let show = |store: &CredentialStore| {
+            for key in &keys {
+                assert!(store.contains(key).unwrap());
+            }
+        };
+
+        show(&system);
+        assert_eq!(step(), (1, 0), "showing the settings");
+        show(&system);
+        assert_eq!(step(), (0, 0), "showing them again");
+
+        let copied = copy_secrets(&system, &local, &keys).unwrap();
+        assert_eq!(step(), (0, 0), "reading what to move out");
+        assert!(copied.remove_originals(&system).is_empty());
+        assert_eq!(step(), (1, 1), "removing the originals");
+
+        let copied = copy_secrets(&local, &system, &keys).unwrap();
+        assert_eq!(step(), (1, 1), "saving what moves back");
+        assert!(copied.remove_originals(&local).is_empty());
+        assert_eq!(step(), (0, 0), "removing the local originals");
+        show(&system);
+        assert_eq!(step(), (0, 0), "showing them after the switch");
+    }
+
+    /// The batched write and delete keep the originals and report every key
+    /// when the vault cannot be written (#2083).
+    #[test]
+    fn a_switch_with_an_unwritable_vault_keeps_originals_and_reports_them() {
+        let entries = Arc::new(FakeEntries::default());
+        let system = vault(&entries);
+        let local = memory(CredentialBackendKind::LocalFile);
+        let keys = [
+            SecretKey::server_password("ircnet"),
+            SecretKey::sasl_password("ircnet"),
+        ];
+        for key in &keys {
+            local.set(key, &Secret::new("dummy")).unwrap();
+        }
+
+        *entries.refuse_writes.lock().unwrap() = true;
+        let failed = copy_secrets(&local, &system, &keys).unwrap_err();
+        assert!(failed.left.is_empty());
+        for key in &keys {
+            assert!(local.contains(key).unwrap());
+            assert!(!system.contains(key).unwrap());
+        }
+
+        *entries.refuse_writes.lock().unwrap() = false;
+        let copied = copy_secrets(&local, &system, &keys).unwrap();
+        *entries.refuse_writes.lock().unwrap() = true;
+        let failures = system.write_failures();
+        assert_eq!(copied.remove_copies(&system), keys);
+        assert_eq!(system.write_failures() - failures, keys.len());
+        for key in &keys {
+            assert!(system.contains(key).unwrap());
+        }
     }
 
     #[test]
