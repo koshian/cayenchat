@@ -540,8 +540,6 @@ impl SettingsWindow {
         if backend == BackendChoice::External {
             items.extend(self.translation_server_items(this));
             items.extend(self.use_items(this, false));
-            #[cfg(target_os = "macos")]
-            items.push(self.command_item(this));
             return items;
         }
         // With no model, only the list and what to do with it (#1232).
