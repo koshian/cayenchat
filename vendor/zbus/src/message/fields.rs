@@ -1,6 +1,6 @@
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
-    de::{Error, SeqAccess, Visitor, value::U8Deserializer},
+    de::{Error, IgnoredAny, SeqAccess, Visitor, value::U8Deserializer},
     ser::{SerializeSeq, SerializeStruct},
 };
 use std::{borrow::Cow, num::NonZeroU32};
@@ -106,6 +106,51 @@ impl<'de: 'f, 'f> Deserialize<'de> for Fields<'f> {
 
 struct FieldsVisitor;
 
+/// One `(yv)` header field.
+///
+/// Local patch (RUSTSEC-2026-0724, see PATCHES.md): the value of an unknown field is skipped
+/// without being built, because a [`Value`] array takes many times the memory of its data.
+struct Field<'f> {
+    code: u8,
+    /// `None` for an unknown code.
+    value: Option<Value<'f>>,
+}
+
+impl<'de: 'f, 'f> Deserialize<'de> for Field<'f> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_tuple(2, FieldVisitor)
+    }
+}
+
+struct FieldVisitor;
+
+impl<'de> Visitor<'de> for FieldVisitor {
+    type Value = Field<'de>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a D-Bus message header field")
+    }
+
+    fn visit_seq<V>(self, mut visitor: V) -> Result<Field<'de>, V::Error>
+    where
+        V: SeqAccess<'de>,
+    {
+        let missing = || V::Error::custom("incomplete header field");
+        let code = visitor.next_element::<u8>()?.ok_or_else(missing)?;
+        let value = if (1..=9).contains(&code) {
+            Some(visitor.next_element::<Value<'de>>()?.ok_or_else(missing)?)
+        } else {
+            visitor.next_element::<IgnoredAny>()?.ok_or_else(missing)?;
+            None
+        };
+
+        Ok(Field { code, value })
+    }
+}
+
 impl<'de> Visitor<'de> for FieldsVisitor {
     type Value = Fields<'de>;
 
@@ -118,15 +163,14 @@ impl<'de> Visitor<'de> for FieldsVisitor {
         V: SeqAccess<'de>,
     {
         let mut fields = Fields::new();
-        while let Some((code, value)) = visitor.next_element::<(u8, Value<'de>)>()? {
+        while let Some(Field { code, value }) = visitor.next_element::<Field<'de>>()? {
             // Local patch (RUSTSEC-2026-0724, see PATCHES.md): the specification
             // requires unknown fields to be ignored, and 0 to stay an error.
-            let code = match code {
-                0 => return Err(V::Error::custom("invalid header field code 0")),
-                1..=9 => FieldCode::deserialize(U8Deserializer::<V::Error>::new(code))?,
-                _ => continue,
-            };
-            match code {
+            if code == 0 {
+                return Err(V::Error::custom("invalid header field code 0"));
+            }
+            let Some(value) = value else { continue };
+            match FieldCode::deserialize(U8Deserializer::<V::Error>::new(code))? {
                 FieldCode::Path => {
                     fields.path = Some(ObjectPath::try_from(value).map_err(V::Error::custom)?)
                 }

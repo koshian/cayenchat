@@ -16,6 +16,8 @@ A message with a header field code or a flag bit that zbus does not know stopped
 the connection from reading. Both are now ignored, as the D-Bus specification
 says (field code 0 stays an error). Upstream:
 [zbus#2251](https://github.com/z-galaxy/zbus/pull/2251) for fields; 6.0 already
-ignores unknown flags.
+ignores unknown flags. The value of an unknown field is skipped with
+`IgnoredAny`, never built: a `zvariant::Value` array takes many times the memory
+of its data.
 
 Test: `crates/storage/tests/zbus_header.rs`.
