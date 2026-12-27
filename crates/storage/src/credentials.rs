@@ -234,16 +234,21 @@ pub trait CredentialBackend: Send + Sync {
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError>;
     /// Removes the secret; a missing secret is not an error.
     fn delete(&self, key: &SecretKey) -> Result<(), CredentialError>;
-    /// Stores several secrets. An error comes with the range of the writes in
-    /// doubt: those before it are stored, those after it were not tried. A
-    /// backend that keeps them together writes them at once (#2083).
+    /// Stores several secrets, or deletes those given as `None`. An error
+    /// comes with the range of the writes in doubt: those before it were made,
+    /// those after it were not tried. A backend that keeps the secrets
+    /// together writes them at once (#2083); when that write fails nothing was
+    /// stored, so the range is empty, at the start.
     fn set_all(
         &self,
-        secrets: &[(&SecretKey, &Secret)],
+        secrets: &[(&SecretKey, Option<&Secret>)],
     ) -> Result<(), (Range<usize>, CredentialError)> {
         for (index, (key, value)) in secrets.iter().enumerate() {
-            self.set(key, value)
-                .map_err(|error| (index..index + 1, error))?;
+            match value {
+                Some(value) => self.set(key, value),
+                None => self.delete(key),
+            }
+            .map_err(|error| (index..index + 1, error))?;
         }
         Ok(())
     }
@@ -339,7 +344,7 @@ impl CredentialStore {
         self.counted(self.backend.delete(key))
     }
 
-    /// [`CredentialBackend::set_all`] under one write lock.
+    /// [`Self::set`] for several secrets under one write lock.
     fn set_all(
         &self,
         secrets: &[(&SecretKey, &Secret)],
@@ -349,7 +354,11 @@ impl CredentialStore {
             return Ok(());
         }
         let _writes = self.lock_writes().map_err(|error| (0..0, error))?;
-        self.backend.set_all(secrets).inspect_err(|_| {
+        let secrets: Vec<_> = secrets
+            .iter()
+            .map(|(key, value)| (*key, to_store(value)))
+            .collect();
+        self.backend.set_all(&secrets).inspect_err(|_| {
             self.write_failures.fetch_add(1, Ordering::SeqCst);
         })
     }
@@ -416,12 +425,17 @@ impl CredentialStore {
     }
 
     fn put(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
-        self.counted(if value.is_empty() {
-            self.backend.delete(key)
-        } else {
-            self.backend.set(key, value)
+        self.counted(match to_store(value) {
+            Some(value) => self.backend.set(key, value),
+            None => self.backend.delete(key),
         })
     }
+}
+
+/// What a store keeps for `value`: nothing when it is empty, so saving an
+/// empty value deletes the secret.
+fn to_store(value: &Secret) -> Option<&Secret> {
+    (!value.is_empty()).then_some(value)
 }
 
 /// Secrets copied by [`copy_secrets`] whose originals are still in the source.
@@ -941,7 +955,8 @@ impl CredentialBackend for VaultBackend {
     }
 
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
-        self.set_all(&[(key, value)]).map_err(|(_, error)| error)
+        self.set_all(&[(key, Some(value))])
+            .map_err(|(_, error)| error)
     }
 
     fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
@@ -953,20 +968,22 @@ impl CredentialBackend for VaultBackend {
 
     fn set_all(
         &self,
-        secrets: &[(&SecretKey, &Secret)],
+        secrets: &[(&SecretKey, Option<&Secret>)],
     ) -> Result<(), (Range<usize>, CredentialError)> {
+        // There is one write of the vault, so a failure stores nothing.
+        let nothing_stored = |error| (0..0, error);
         let mut state = self.lock();
-        let _programs =
-            ProgramsLock::take(self.lock_path.as_deref()).map_err(|error| (0..0, error))?;
-        let held = self.reload(&mut state).map_err(|error| (0..0, error))?;
+        let _programs = ProgramsLock::take(self.lock_path.as_deref()).map_err(nothing_stored)?;
+        let held = self.reload(&mut state).map_err(nothing_stored)?;
         let mut next = held.clone();
         for (key, value) in secrets {
-            next.insert(key.name(), value.expose().to_owned());
+            match value {
+                Some(value) => _ = next.insert(key.name(), value.expose().to_owned()),
+                None => _ = next.remove(&key.name()),
+            }
         }
         if next != *held {
-            // One write: every secret is in doubt when it fails.
-            self.store(&mut state, next)
-                .map_err(|error| (0..secrets.len(), error))?;
+            self.store(&mut state, next).map_err(nothing_stored)?;
         }
         for (key, _) in secrets {
             self.clear_separate(&mut state, &key.name());
@@ -1680,7 +1697,9 @@ mod tests {
         entries: Mutex<BTreeMap<String, String>>,
         prompts: Mutex<usize>,
         writes: Mutex<usize>,
-        refuse_writes: Mutex<bool>,
+        /// How many of the next writes are refused.
+        refuse_writes: Mutex<usize>,
+        refused_writes: Mutex<usize>,
     }
 
     impl FakeEntries {
@@ -1707,7 +1726,10 @@ mod tests {
         }
 
         fn write(&self, name: &str, value: &str) -> Result<(), CredentialError> {
-            if *self.refuse_writes.lock().unwrap() {
+            let mut refuse = self.refuse_writes.lock().unwrap();
+            if *refuse > 0 {
+                *refuse -= 1;
+                *self.refused_writes.lock().unwrap() += 1;
                 return Err(CredentialError::Access("test write refusal".into()));
             }
             *self.writes.lock().unwrap() += 1;
@@ -1831,7 +1853,7 @@ mod tests {
             SecretKey::uploader_token("imgbb"),
         ];
         for key in &keys {
-            vault(&entries).set(key, &Secret::new("dummy")).unwrap();
+            vault(&entries).set(key, &Secret::new(key.name())).unwrap();
         }
         // A new process.
         let system = vault(&entries);
@@ -1865,6 +1887,76 @@ mod tests {
         assert_eq!(step(), (0, 0), "removing the local originals");
         show(&system);
         assert_eq!(step(), (0, 0), "showing them after the switch");
+        // What reached the store, as another process reads it.
+        let stored = vault(&entries);
+        for key in &keys {
+            assert_eq!(stored.get(key).unwrap().unwrap().expose(), key.name());
+        }
+    }
+
+    /// A refused write of the whole vault stored nothing, so nothing is
+    /// removed afterwards: what the target already held stays, and the store
+    /// is not asked again (#2083).
+    #[test]
+    fn a_refused_vault_write_leaves_what_the_vault_already_held() {
+        let keys = [
+            SecretKey::server_password("ircnet"),
+            SecretKey::sasl_password("ircnet"),
+            SecretKey::uploader_token("imgbb"),
+        ];
+        // Refused once, and every time.
+        for refusals in [1, usize::MAX] {
+            let entries = Arc::new(FakeEntries::default());
+            let local = memory(CredentialBackendKind::LocalFile);
+            for key in &keys {
+                local.set(key, &Secret::new(key.name())).unwrap();
+            }
+            for key in &keys[1..] {
+                vault(&entries).set(key, &Secret::new(key.name())).unwrap();
+            }
+            let system = vault(&entries);
+            let (reads, writes) = (entries.prompts(), entries.writes());
+
+            *entries.refuse_writes.lock().unwrap() = refusals;
+            let failed = copy_secrets(&local, &system, &keys).unwrap_err();
+
+            assert!(failed.left.is_empty());
+            assert_eq!(entries.prompts() - reads, 1);
+            assert_eq!(entries.writes(), writes);
+            assert_eq!(*entries.refused_writes.lock().unwrap(), 1);
+            assert_eq!(system.write_failures(), 1);
+            let stored = vault(&entries);
+            assert!(!stored.contains(&keys[0]).unwrap());
+            for key in &keys[1..] {
+                assert_eq!(stored.get(key).unwrap().unwrap().expose(), key.name());
+            }
+            for key in &keys {
+                assert!(local.contains(key).unwrap());
+            }
+        }
+    }
+
+    /// An empty value in the source deletes the secret from the target, as
+    /// saving it does, instead of being stored as an empty password.
+    #[test]
+    fn copying_an_empty_value_deletes_it_from_the_target() {
+        let empty = SecretKey::server_password("ircnet");
+        let filled = SecretKey::sasl_password("ircnet");
+        let source = MemoryBackend::new(CredentialBackendKind::LocalFile);
+        source.set(&empty, &Secret::default()).unwrap();
+        source.set(&filled, &Secret::new("sasl")).unwrap();
+        let source = CredentialStore::with_backend(Arc::new(source));
+        let entries = Arc::new(FakeEntries::default());
+
+        for target in [vault(&entries), memory(CredentialBackendKind::System)] {
+            target.set(&empty, &Secret::new("old")).unwrap();
+            let writes = entries.writes();
+            copy_secrets(&source, &target, &[empty.clone(), filled.clone()]).unwrap();
+            assert!(!target.contains(&empty).unwrap());
+            assert_eq!(target.get(&filled).unwrap().unwrap().expose(), "sasl");
+            assert!(entries.writes() - writes <= 1);
+        }
+        assert!(!vault(&entries).contains(&empty).unwrap());
     }
 
     /// The batched write and delete keep the originals and report every key
@@ -1882,7 +1974,7 @@ mod tests {
             local.set(key, &Secret::new("dummy")).unwrap();
         }
 
-        *entries.refuse_writes.lock().unwrap() = true;
+        *entries.refuse_writes.lock().unwrap() = usize::MAX;
         let failed = copy_secrets(&local, &system, &keys).unwrap_err();
         assert!(failed.left.is_empty());
         for key in &keys {
@@ -1890,9 +1982,9 @@ mod tests {
             assert!(!system.contains(key).unwrap());
         }
 
-        *entries.refuse_writes.lock().unwrap() = false;
+        *entries.refuse_writes.lock().unwrap() = 0;
         let copied = copy_secrets(&local, &system, &keys).unwrap();
-        *entries.refuse_writes.lock().unwrap() = true;
+        *entries.refuse_writes.lock().unwrap() = usize::MAX;
         let failures = system.write_failures();
         assert_eq!(copied.remove_copies(&system), keys);
         assert_eq!(system.write_failures() - failures, keys.len());
