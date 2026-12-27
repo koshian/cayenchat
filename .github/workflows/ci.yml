@@ -105,41 +105,6 @@ jobs:
         shell: pwsh
         run: git config --global core.longpaths true
 
-      # TEMPORARY (#2079): run package.yml's Windows package check on both
-      # Windows runners. Remove before review.
-      - name: Diagnose package check, make zips (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path diag\clean\locales, diag\bad\backends
-          Set-Content diag\clean\cayenchat.exe x
-          Set-Content diag\clean\locales\en.json x
-          Set-Content diag\bad\backends\manifest.json x
-          Compress-Archive -Path diag\clean\* -DestinationPath clean.zip
-          Compress-Archive -Path diag\bad\* -DestinationPath bad.zip
-      - name: Diagnose package check, run it (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          ENGINE_FILES="$(tr -d '\r' < .github/workflows/package.yml | sed -n "s/^  ENGINE_FILES: '\(.*\)'$/\1/p")"
-          test -n "$ENGINE_FILES"
-          export ENGINE_FILES
-          # The step body in package.yml (both jobs' copies are identical).
-          check="$(tr -d '\r' < .github/workflows/package.yml |
-            awk '/name: Check the package has no translation engine/ {n++; next}
-                 n == 1 && /run: \|/ {r=1; next}
-                 r && !/^          / {exit}
-                 r {print substr($0, 11)}')"
-          echo "$check"
-          for zip in clean bad; do
-            echo "== $zip"; "$SYSTEMROOT/System32/tar.exe" -tf "$zip.zip"
-          done
-          PACKAGE=clean bash -e -o pipefail -c "$check"
-          if PACKAGE=bad bash -e -o pipefail -c "$check"; then
-            echo "::error::the check did not find the engine"; exit 1
-          fi
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
