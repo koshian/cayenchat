@@ -9,10 +9,10 @@ name: Package Cayenslate
 # With `test` on they are Test Build packages named after the commit, uploaded
 # as the bare file and kept for 7 days.
 #
-# The Linux and Windows x86_64 packages have llama.cpp's backends as modules
-# (D121): every CPU variant and Vulkan, from the same build as the daemon.
-# Neither the Vulkan loader nor a GPU driver is packaged. Windows ARM64 and
-# macOS link the engine statically (the CPU; Metal on macOS); see
+# The Linux, Windows and FreeBSD x86_64 packages have llama.cpp's backends as
+# modules (D121): every CPU variant and Vulkan, from the same build as the
+# daemon. Neither the Vulkan loader nor a GPU driver is packaged. Windows ARM64
+# and macOS link the engine statically (the CPU; Metal on macOS); see
 # spec/development.md, "Packaging Cayenslate".
 
 on:
@@ -693,6 +693,7 @@ jobs:
       package15: ${{ steps.name.outputs.package15 }}
       depends: ${{ steps.package.outputs.depends }}
       sha256: ${{ steps.package.outputs.sha256 }}
+      modules: ${{ steps.name.outputs.modules }}
     env:
       # The packages of the libraries the binaries link, sorted; the VM step
       # fails unless they are exactly what `ldd` resolves.
@@ -753,6 +754,12 @@ jobs:
             echo "PKG_VERSION=$version"
             echo "PACKAGE=$stem-freebsd14-$end"
           } >> "$GITHUB_ENV"
+          # A Test Build may package a ref from before the FreeBSD modules: it
+          # is built and packaged statically linked, as it was.
+          if grep -q FreeBSD scripts/backends/build-key.sh 2>/dev/null; then
+            echo "modules=true" >> "$GITHUB_OUTPUT"
+            echo "MODULES=true" >> "$GITHUB_ENV"
+          fi
 
       - name: Install cargo-about
         run: cargo install cargo-about --version 0.9.2 --locked --features cli
@@ -777,8 +784,13 @@ jobs:
           cp LICENSE THIRD_PARTY_NOTICES.md THIRD_PARTY_LICENSES.html "$doc/"
           cp licenses/* "$doc/licenses/"
 
-      # The engine is linked statically and runs on the CPU. The GGML_*
-      # variables keep the x86-64 baseline, as in the Linux job.
+      # The translation is built as on Linux (D121): every CPU variant and
+      # Vulkan as modules of the same build, with the key their manifest
+      # repeats, and the GGML_* variables that keep the x86-64 baseline. The
+      # programs find llama.cpp's libraries beside themselves (a DT_RPATH with
+      # $ORIGIN); `build/deps` is for the binding's build script, and
+      # VULKAN_SDK makes it link the system's loader. `cayenslate-gui` needs
+      # that loader anyway (wgpu), so the package depends on it.
       - name: Build, check and package in a FreeBSD VM
         env:
           GGML_SSE42: "OFF"
@@ -794,10 +806,12 @@ jobs:
           # Fat LTO (the dist profile) needs more than the default 6 GB.
           mem: "12288"
           copyback: true
-          envs: BUILD_PROFILE FEATURES PACKAGES LINKED_PKGS PACKAGE PKG_NAME PKG_VERSION GITHUB_RUN_NUMBER GGML_SSE42 GGML_AVX GGML_AVX2 GGML_BMI2 GGML_FMA GGML_F16C
+          envs: MODULES BUILD_PROFILE FEATURES PACKAGES LINKED_PKGS PACKAGE PKG_NAME PKG_VERSION GITHUB_RUN_NUMBER GGML_SSE42 GGML_AVX GGML_AVX2 GGML_BMI2 GGML_FMA GGML_F16C
           prepare: |
             # Use rustup's toolchain so its host binaries match this VM.
-            pkg install -y curl ca_root_nss pkgconf cmake libxcb libxkbcommon wayland fontconfig freetype2
+            # The last line is for the modules and their scripts.
+            pkg install -y curl ca_root_nss pkgconf cmake libxcb libxkbcommon wayland fontconfig freetype2 \
+              vulkan-loader vulkan-headers spirv-headers shaderc bash git jq
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           run: |
             set -eu
@@ -805,33 +819,55 @@ jobs:
             case $(freebsd-version -u) in 14.4-RELEASE*) ;; *) echo "::error::not FreeBSD 14.4"; exit 1 ;; esac
             . "$HOME/.cargo/env"
             export CARGO_TARGET_DIR="$HOME/target"
-            cargo build --profile "$BUILD_PROFILE" --locked $PACKAGES --features "$FEATURES"
-            : > "$HOME/linked"
+            built=$CARGO_TARGET_DIR/$BUILD_PROFILE
+            private=$(realpath freebsd-root/usr/local/lib/cayenslate)
+            if [ "${MODULES:-}" = true ]; then
+              export ImageOS=FreeBSD ImageVersion="$(freebsd-version -u)"
+              export VULKAN_VERSION="$(pkg query %n-%v vulkan-headers spirv-headers shaderc | xargs)"
+              ./scripts/backends/build-key.sh > backend-key.txt
+              cat backend-key.txt
+              export CAYENCHAT_BACKEND_KEY="$(sed -n 1p backend-key.txt)"
+              export VULKAN_SDK=/usr/local
+              export RUSTFLAGS='--cfg cayenchat_dynamic_backends --cfg cayenchat_vulkan -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-Wl,-z,origin'
+              mkdir -p "$built/build/deps"
+              cargo build --profile "$BUILD_PROFILE" --locked $PACKAGES --features "$FEATURES" \
+                --message-format=json-render-diagnostics > build-messages.json
+              ./scripts/backends/collect-build.sh build-messages.json "$CAYENCHAT_BACKEND_KEY" target/backend-package
+              ./scripts/backends/select.sh "$CAYENCHAT_BACKEND_KEY" target/backend-package/backends vulkan
+              cp target/backend-package/lib/* "$private/"
+              cp -R target/backend-package/backends "$private/"
+            else
+              cargo build --profile "$BUILD_PROFILE" --locked $PACKAGES --features "$FEATURES"
+            fi
             for name in cayenslate cayenslate-gui cayenslated; do
-              built="$CARGO_TARGET_DIR/$BUILD_PROFILE/$name"
-              file "$built"
-              file "$built" | grep -q 'ELF 64-bit LSB .*x86-64.*FreeBSD'
-              ldd "$built"
-              for lib in $(readelf -d "$built" | sed -n 's/.*NEEDED.*\[\(.*\)\]$/\1/p'); do
-                path=$(ldd "$built" | awk -v lib="$lib" '$1 == lib { print $3 }')
+              file "$built/$name"
+              file "$built/$name" | grep -q 'ELF 64-bit LSB .*x86-64.*FreeBSD'
+              cp "$built/$name" "$private/"
+            done
+            # What the programs, the libraries beside them and the modules link:
+            # base, the package's own libraries, or a package.
+            : > "$HOME/linked"
+            for binary in "$private"/cayenslate* "$private"/*.so* "$private"/backends/*.so; do
+              [ -f "$binary" ] || continue
+              ldd "$binary"
+              for lib in $(readelf -d "$binary" | sed -n 's/.*NEEDED.*\[\(.*\)\]$/\1/p'); do
+                path=$(LD_LIBRARY_PATH="$private" ldd "$binary" | awk -v lib="$lib" '$1 == lib { print $3 }')
                 if [ -z "$path" ] || [ ! -e "$path" ]; then
                   echo "::error::$lib is not found"
                   exit 1
                 fi
-                case $path in /lib/* | /usr/lib/*) continue ;; esac
+                case $path in /lib/* | /usr/lib/* | "$private"/*) continue ;; esac
                 owner=$(pkg which -q "$path") || { echo "::error::no package has $path"; exit 1; }
                 pkg query %n "$owner" >> "$HOME/linked"
               done
-              cp "$built" freebsd-root/usr/local/lib/cayenslate/
             done
-            linked=$(sort -u "$HOME/linked" | xargs)
+            # The loader is a dependency in any case (the window, the module).
+            linked=$(sort -u "$HOME/linked" | grep -vx vulkan-loader | xargs)
             echo "Linked packages: $linked"
             if [ "$linked" != "$LINKED_PKGS" ]; then
               echo "::error::The binaries link the packages \"$linked\", but LINKED_PKGS in cayenslate-package.yml is \"$LINKED_PKGS\""
               exit 1
             fi
-            # The window loads the Vulkan loader at run time (wgpu).
-            pkg install -y vulkan-loader
             sh packaging/scripts/freebsd/make-pkg.sh freebsd-root "$PKG_NAME" "$PKG_VERSION" "$PACKAGE.pkg" $LINKED_PKGS vulkan-loader
 
       - name: Describe the package
@@ -884,6 +920,7 @@ jobs:
       PKG_VERSION: ${{ needs.freebsd-x86_64.outputs.version }}
       DEPENDS: ${{ needs.freebsd-x86_64.outputs.depends }}
       EXPECTED_SHA256: ${{ needs.freebsd-x86_64.outputs.sha256 }}
+      MODULES: ${{ needs.freebsd-x86_64.outputs.modules }}
 
     steps:
       - name: Check out the packaging scripts
@@ -905,7 +942,7 @@ jobs:
           release: ${{ matrix.release }}
           usesh: true
           copyback: true
-          envs: RELEASE MAJOR SOURCE PACKAGE PKG_NAME PKG_VERSION DEPENDS EXPECTED_SHA256
+          envs: RELEASE MAJOR SOURCE PACKAGE PKG_NAME PKG_VERSION DEPENDS EXPECTED_SHA256 MODULES
           run: |
             set -eu
             freebsd-version -u
