@@ -217,10 +217,12 @@ expect pass "CayenChat makes no cayenslate" gone_ok
 ln -s cayenchat "$BIN/cayenslate"
 sh "$WORK/chat-postinst" configure
 expect pass "CayenChat removes its old link" gone_ok
-for target in ../lib/cayenslate/cayenslate "$BIN/cayenchat" other; do
+for target in ../lib/cayenslate/cayenslate "$BIN/cayenchat" other 'cayenchat
+'; do
   ln -sfn "$target" "$BIN/cayenslate"
   sh "$WORK/chat-postinst" configure
-  expect pass "CayenChat keeps a link to $target" test "$(readlink "$BIN/cayenslate")" = "$target"
+  expect pass "CayenChat keeps a link to $target" \
+    test "$(readlink -n "$BIN/cayenslate"; echo x)" = "${target}x"
   rm "$BIN/cayenslate"
 done
 echo mine > "$BIN/cayenslate"

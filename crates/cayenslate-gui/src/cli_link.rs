@@ -46,14 +46,13 @@ pub fn paths() -> Option<Paths> {
 /// Whether `target` is an executable of a CayenChat app bundle, as the links
 /// CayenChat made spell it. The app may have been moved or removed since.
 fn is_cayenchat(target: &Path) -> bool {
-    let mut parts = target.components().rev().map(|part| part.as_os_str());
-    target.is_absolute()
-        && parts.next().is_some_and(|part| part == "CayenChat")
-        && parts.next().is_some_and(|part| part == "MacOS")
-        && parts.next().is_some_and(|part| part == "Contents")
-        && parts
-            .next()
-            .is_some_and(|part| Path::new(part).extension().is_some_and(|e| e == "app"))
+    // The text as written: `Path::components` would overlook a trailing `/`
+    // or `/.`, which CayenChat never wrote.
+    let bundle = target
+        .as_os_str()
+        .as_encoded_bytes()
+        .strip_suffix(b".app/Contents/MacOS/CayenChat");
+    target.is_absolute() && bundle.is_some_and(|bundle| !bundle.ends_with(b"/"))
 }
 
 pub fn status(paths: &Paths) -> Status {
@@ -206,6 +205,10 @@ mod tests {
             Path::new("/usr/local/bin/CayenChat"),
             Path::new("/Applications/Other.app/Contents/MacOS/Other"),
             Path::new("../CayenChat.app/Contents/MacOS/CayenChat"),
+            Path::new("/Applications/CayenChat.app/Contents/MacOS/CayenChat/"),
+            Path::new("/Applications/CayenChat.app/Contents/MacOS/CayenChat/."),
+            Path::new("/Applications/CayenChat.app/Contents/MacOS/CayenChat\n"),
+            Path::new("/Applications/.app/Contents/MacOS/CayenChat"),
         ] {
             symlink(target, &paths.link).unwrap();
             assert_kept(&paths);

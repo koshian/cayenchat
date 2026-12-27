@@ -4,7 +4,8 @@
 set -e
 case "$1" in
     configure)
-        if [ "$(readlink /usr/bin/cayenslate 2>/dev/null)" = cayenchat ]; then
+        # The `x` keeps a target's own trailing newlines from being dropped.
+        if [ "$(readlink -n /usr/bin/cayenslate 2>/dev/null; echo x)" = cayenchatx ]; then
             rm -f /usr/bin/cayenslate
         fi
         ;;
