@@ -18,7 +18,9 @@ use cayenchat_translate::openai::{self, ServerUrlError};
 use cayenchat_translate_ui::copy_helper;
 use cayenchat_translate_ui::kit::{self, KeyControls, KeyStoreRows, ServerRows, ServerState};
 use cayenchat_translate_ui::models::{self, Follow, Operation};
-use cayenchat_translate_ui::service::{self, ServerView, Shared, StoreChoice, StoreMove};
+use cayenchat_translate_ui::service::{
+    self, DeviceStatus, ServerView, Shared, StoreChoice, StoreMove,
+};
 use cayenchat_translate_ui::settings::{
     ModelActionHandler, ModelEntry, ModelRowLabels, ModelState, ModelStatusTexts, ServerField,
     ServerKeyStatus, ServerSettings, model_row, model_status, size_text,
@@ -41,14 +43,14 @@ pub struct SettingsView {
     app: WeakEntity<Cayenslate>,
     entries: [ModelEntry; 4],
     /// The model whose license is being asked about.
-    consent: Option<ModelId>,
-    url: Entity<TextInput>,
+    pub(crate) consent: Option<ModelId>,
+    pub(crate) url: Entity<TextInput>,
     server_model: Entity<TextInput>,
     key: Entity<TextInput>,
     feedback: Option<String>,
     /// The key of "Translate from other apps" is being recorded; the notice
     /// says why the last key pressed was not taken.
-    recording: Option<KeyRecording>,
+    pub(crate) recording: Option<KeyRecording>,
     /// The copy helper the settings ask for is not running.
     helper_failed: bool,
     /// The default model and the device, which the daemon keeps and
@@ -67,7 +69,7 @@ pub struct SettingsView {
     _activation: Subscription,
 }
 
-struct KeyRecording {
+pub(crate) struct KeyRecording {
     notice: Option<&'static str>,
     _subscription: Subscription,
     /// Recording ends when the window's own focus is left (the search field,
@@ -190,6 +192,10 @@ impl SettingsView {
                 cx.notify();
             }
         });
+        // A button that had the focus may leave the window; its keys (Escape)
+        // would then reach nothing.
+        cx.on_focus_lost(window, |this, window, cx| window.focus(&this.focus, cx))
+            .detach();
         let mut view = Self {
             _activation: activation,
             entries,
@@ -343,7 +349,7 @@ impl SettingsView {
     // ----- the key of "Translate from other apps" -----
 
     /// Starts recording a key; again while recording stops.
-    fn toggle_key_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_key_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.recording.take().is_some() {
             cx.notify();
             return;
@@ -475,7 +481,7 @@ impl SettingsView {
 
     // ----- models -----
 
-    fn ask_license(&mut self, model: ModelId, cx: &mut Context<Self>) {
+    pub(crate) fn ask_license(&mut self, model: ModelId, cx: &mut Context<Self>) {
         self.consent = Some(model);
         cx.notify();
     }
@@ -869,6 +875,17 @@ impl SettingsView {
                 true,
             ));
         }
+        if service::incompatible(
+            settings.backend == TranslationBackend::External,
+            &self.service,
+            &self.server,
+        ) {
+            intro.push(Self::note(
+                this,
+                i18n.text("translation_error_incompatible"),
+                true,
+            ));
+        }
         intro.push(Self::choice_row(
             this,
             i18n.text("translation_backend"),
@@ -914,6 +931,32 @@ impl SettingsView {
         kit::page(i18n.text("cayenslate_page_translation"), groups, cx)
     }
 
+    /// Where the last translation ran (D122): the device in use, which may
+    /// not be the one chosen.
+    fn device_in_use(&self, cx: &App) -> AnyElement {
+        let status = self
+            .app
+            .read_with(cx, |app, _| app.device_status())
+            .unwrap_or(DeviceStatus::NotLoaded);
+        let text = self.i18n(cx).text(match status {
+            DeviceStatus::NotLoaded => "translation_device_not_loaded",
+            DeviceStatus::Cpu => "translation_device_in_use_cpu",
+            DeviceStatus::Gpu => "translation_device_in_use_gpu",
+            DeviceStatus::FellBack => "translation_device_in_use_fell_back",
+            DeviceStatus::GpuNext => "translation_device_in_use_gpu_next",
+        });
+        let color = if status == DeviceStatus::FellBack {
+            cx.theme().warning
+        } else {
+            cx.theme().muted_foreground
+        };
+        div()
+            .debug_selector(move || format!("translation-device-in-use-{status:?}"))
+            .text_color(color)
+            .child(text)
+            .into_any_element()
+    }
+
     /// The default model, the device and the models to download.
     fn model_group(&mut self, this: &WeakEntity<Self>, i18n: &Text) -> SettingGroup {
         let mut items = Vec::new();
@@ -946,6 +989,16 @@ impl SettingsView {
                     ],
                 },
             ));
+            items.push(
+                // The status is a sentence: under the name, not beside it.
+                kit::wide_field_item(
+                    this,
+                    i18n.text("translation_device_in_use"),
+                    i18n.text("cayenslate_device_in_use_hint"),
+                    |this, _, cx| this.device_in_use(cx),
+                )
+                .keywords([i18n.text("translation_device")]),
+            );
         }
         items.push(Self::note(this, i18n.text("translation_model_hint"), false));
         for model in ModelId::ALL {
@@ -987,7 +1040,9 @@ impl SettingsView {
         )];
         let shared_status = match &self.server {
             ServerView::Reading => i18n.text("translation_server_reading"),
-            ServerView::Failed => i18n.text("translation_server_unreadable"),
+            ServerView::Failed | ServerView::Incompatible => {
+                i18n.text("translation_server_unreadable")
+            }
             ServerView::Read(state) => match service::shown_server(state) {
                 Some([url, model]) => i18n.format(
                     "translation_server_shared_status",
@@ -999,7 +1054,7 @@ impl SettingsView {
         // Said of the key only once the service has answered.
         let key_unavailable = i18n.text(match self.server {
             ServerView::Reading => "translation_server_reading",
-            ServerView::Failed => "translation_server_unreadable",
+            ServerView::Failed | ServerView::Incompatible => "translation_server_unreadable",
             ServerView::Read(_) => "translation_server_key_unavailable",
         });
         items.push(Self::note(this, shared_status, false));
@@ -1308,6 +1363,32 @@ impl SettingsView {
     }
 }
 
+impl SettingsView {
+    /// An Escape that nothing inside took (the key recording, the search
+    /// field, a list or a menu) answers the license question with no, and
+    /// otherwise closes the window. One press does one thing: a repeat of a
+    /// held key is not a new Escape, an input method composing in a field keeps
+    /// it, and an edit menu left open (the focus can leave it by Tab) is closed
+    /// instead.
+    fn escape(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let inputs = [&self.url, &self.server_model, &self.key];
+        if event.keystroke.key != "escape"
+            || event.keystroke.modifiers.modified()
+            || event.is_held
+            || inputs.iter().any(|input| input.read(cx).is_composing())
+        {
+            return;
+        }
+        if let Some(input) = inputs.into_iter().find(|input| input.read(cx).has_menu()) {
+            input.update(cx, |input, cx| input.close_menu(cx));
+        } else if self.consent.take().is_some() {
+            cx.notify();
+        } else {
+            window.remove_window();
+        }
+    }
+}
+
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         kit::sync(cx);
@@ -1326,6 +1407,8 @@ impl Render for SettingsView {
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
+            .on_key_down(crate::close_window_on_key)
+            .on_key_down(cx.listener(Self::escape))
             .size_full()
             .bg(background)
             .text_color(foreground)

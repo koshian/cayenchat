@@ -34,6 +34,7 @@ use crate::theme::Theme;
 use crate::tooltip::TextTooltip;
 use crate::translate_daemon;
 use cayenchat_translate_ui::ReceivedTranslations;
+pub(crate) use cayenchat_translate_ui::service::DeviceStatus;
 use cayenchat_translate_ui::service::{self, Shared};
 pub(crate) use cayenchat_translate_ui::{Key, Pressed, View};
 
@@ -163,6 +164,8 @@ pub(crate) struct Translations {
     /// The model files that are there. Whether this install has the daemon is
     /// not part of it ([`translate_daemon::available`]).
     installed: HashSet<ModelId>,
+    /// Whether there was a daemon when `installed` was last read.
+    daemon_there: bool,
     /// The model of received messages, and of the uses that name none.
     model: ModelId,
     send_model: Option<ModelId>,
@@ -188,6 +191,7 @@ impl Translations {
         Self {
             enabled: false,
             installed: HashSet::new(),
+            daemon_there: false,
             model: ModelId::default(),
             send_model: None,
             target: Language::Japanese,
@@ -221,7 +225,8 @@ impl Translations {
     pub(crate) fn usable(&self, model: Option<ModelId>) -> bool {
         self.enabled
             && match (&self.server, model) {
-                (Some(server), _) => server.is_set_up(),
+                // The daemon asks the server too.
+                (Some(server), _) => server.is_set_up() && translate_daemon::available(),
                 (None, Some(model)) => self.installed.contains(&model),
                 (None, None) => translate_daemon::available(),
             }
@@ -261,12 +266,8 @@ impl Translations {
 
     /// What the settings show about where the local model runs.
     pub(crate) fn device_status(&self) -> DeviceStatus {
-        let Some(translator) = &self.translator else {
-            return DeviceStatus::NotLoaded;
-        };
-        let in_use = translator.device_in_use();
-        let fell_back = in_use.is_some_and(|(_, fell_back)| fell_back);
-        DeviceStatus::of(self.device, in_use.map(|(device, _)| device), fell_back)
+        let in_use = self.translator.as_ref().and_then(|t| t.device_in_use());
+        DeviceStatus::of(self.device == TranslationDevice::Gpu, in_use)
     }
 
     /// The model the "translate and send" setting names, if any.
@@ -406,34 +407,6 @@ pub(crate) fn engine_device(choice: TranslationDevice) -> Device {
     }
 }
 
-/// Where the local model runs, for the settings (#1468): the choice and the
-/// device the loaded model actually uses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DeviceStatus {
-    /// No model is loaded: nothing has run yet, or it was released.
-    NotLoaded,
-    Cpu,
-    Gpu,
-    /// A GPU was asked for, was tried and could not be used: the CPU runs.
-    FellBack,
-    /// The GPU was chosen while the CPU runs: the next translation tries it.
-    GpuNext,
-}
-
-impl DeviceStatus {
-    /// `fell_back`: the worker saw the GPU load fail (not merely a CPU run).
-    /// With "auto", running on the CPU is ordinary and never a fallback.
-    fn of(choice: TranslationDevice, running: Option<Device>, fell_back: bool) -> Self {
-        match running {
-            None => Self::NotLoaded,
-            Some(Device::Gpu) => Self::Gpu,
-            Some(Device::Cpu) if choice != TranslationDevice::Gpu => Self::Cpu,
-            Some(Device::Cpu) if fell_back => Self::FellBack,
-            Some(Device::Cpu) => Self::GpuNext,
-        }
-    }
-}
-
 /// The longest translation drawn, in characters (the text is cut by the
 /// display gate, [`display::shown_line`]).
 const SHOWN_LIMIT: usize = 1000;
@@ -529,6 +502,11 @@ impl ChatWindow {
     /// asks for. Only while a local translation is on, since the read starts
     /// the daemon.
     pub(crate) fn follow_translation_service(&mut self, cx: &mut Context<Self>) {
+        // Cayenslate may have been installed or removed meanwhile (#2066):
+        // which models count, and what rows offer, follow it.
+        if translate_daemon::available() != self.translation.daemon_there {
+            self.translation_model_changed(cx);
+        }
         let local = self.saved.experimental.translation_backend == TranslationBackend::Local;
         if !(local && self.translation.enabled() && translate_daemon::available()) {
             return;
@@ -585,7 +563,8 @@ impl ChatWindow {
 
     fn refresh_translation_model(&mut self) -> Vec<ModelId> {
         // Without the daemon no model counts as there.
-        let installed = if translate_daemon::available() {
+        self.translation.daemon_there = translate_daemon::available();
+        let installed = if self.translation.daemon_there {
             models_on_disk()
         } else {
             HashSet::new()
@@ -942,7 +921,7 @@ mod tests {
 
 #[cfg(test)]
 mod device_tests {
-    use super::{DeviceStatus, Translations, engine_device};
+    use super::{Translations, engine_device};
     use cayenchat_storage::TranslationDevice;
     use cayenchat_translate::{Device, Translator};
 
@@ -951,27 +930,6 @@ mod device_tests {
         assert_eq!(engine_device(TranslationDevice::Cpu), Device::Cpu);
         assert_eq!(engine_device(TranslationDevice::Auto), Device::Gpu);
         assert_eq!(engine_device(TranslationDevice::Gpu), Device::Gpu);
-    }
-
-    #[test]
-    fn the_status_names_what_runs_and_a_fallback() {
-        use DeviceStatus::*;
-        use TranslationDevice as Choice;
-        let cpu = Some(Device::Cpu);
-        assert_eq!(DeviceStatus::of(Choice::Gpu, None, false), NotLoaded);
-        assert_eq!(DeviceStatus::of(Choice::Cpu, cpu, false), Cpu);
-        assert_eq!(DeviceStatus::of(Choice::Gpu, Some(Device::Gpu), false), Gpu);
-        assert_eq!(
-            DeviceStatus::of(Choice::Auto, Some(Device::Gpu), false),
-            Gpu
-        );
-        // A GPU was asked for and failed: the CPU runs and it is said.
-        assert_eq!(DeviceStatus::of(Choice::Gpu, cpu, true), FellBack);
-        // Chosen while the CPU runs, not tried yet: no fallback is claimed.
-        assert_eq!(DeviceStatus::of(Choice::Gpu, cpu, false), GpuNext);
-        // "Auto" on the CPU is ordinary, with or without a failed GPU.
-        assert_eq!(DeviceStatus::of(Choice::Auto, cpu, true), Cpu);
-        assert_eq!(DeviceStatus::of(Choice::Auto, cpu, false), Cpu);
     }
 
     #[test]

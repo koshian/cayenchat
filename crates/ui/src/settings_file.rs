@@ -395,9 +395,10 @@ mod tests {
     use crate::localization::Key;
     use std::sync::Arc;
 
-    use cayenchat_storage::credentials::MemoryBackend;
+    use cayenchat_storage::credentials::{CredentialBackend, MemoryBackend};
     use cayenchat_storage::{
-        Appearance, CredentialBackendKind, CredentialStore, Secret, Settings, ThemeMode,
+        Appearance, CredentialBackendKind, CredentialError, CredentialStore, Secret, SecretKey,
+        Settings, ThemeMode,
     };
     use gpui::{Focusable, TestAppContext};
 
@@ -1788,6 +1789,52 @@ mod tests {
         let written = super::load().unwrap().unwrap();
         let profile = written.profile(&shown.id).unwrap();
         assert!(!profile.server_password_saved() && !profile.sasl_key_saved);
+        drop(file);
+    }
+
+    #[gpui::test]
+    fn a_password_whose_note_could_not_be_written_can_be_saved_again(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let profile = settings.selected_profile().unwrap();
+        let (id, key) = (profile.id.clone(), profile.server_password_key());
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let store = cx.update(|_, cx| secrets::store(cx));
+        form.update_in(cx, |form, window, cx| {
+            form.settings
+                .server_password
+                .update(cx, |field, cx| field.set_text("pw", cx));
+            super::lock_elsewhere(true);
+            form.save_credential(Credential::Server, window, cx);
+        });
+        cx.run_until_parked();
+        form.read_with(cx, |form, cx| {
+            // Not shown as saved, with the typed password still there.
+            assert_eq!(
+                form.settings.credential_state(Credential::Server),
+                (false, false)
+            );
+            assert_eq!(form.settings.server_password.read(cx).text(), "pw");
+            let shown = form.feedback.as_deref().unwrap();
+            let failed = form.i18n.text(Key::CredentialNoteFailed);
+            assert!(shown.starts_with(failed.split('{').next().unwrap()));
+        });
+        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "pw");
+        assert_eq!(super::load().unwrap().unwrap(), settings);
+
+        super::lock_elsewhere(false);
+        form.update_in(cx, |form, window, cx| {
+            form.save_credential(Credential::Server, window, cx);
+        });
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
+            assert_eq!(
+                form.settings.credential_state(Credential::Server),
+                (true, false)
+            );
+        });
+        let written = super::load().unwrap().unwrap();
+        assert!(written.profile(&id).unwrap().server_password_saved());
         drop(file);
     }
 
@@ -3223,6 +3270,203 @@ mod tests {
         assert!(super::load_leftovers().unwrap().is_empty());
         assert_eq!(a.get(&key).unwrap().unwrap().expose(), "v");
         assert_eq!(b.get(&key).unwrap(), None);
+        drop(file);
+    }
+
+    /// Stores one secret, then refuses the channel key and every delete.
+    struct OneWrite(MemoryBackend);
+
+    impl CredentialBackend for OneWrite {
+        fn kind(&self) -> CredentialBackendKind {
+            self.0.kind()
+        }
+        fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+            self.0.get(key)
+        }
+        fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
+            if *key == SecretKey::channel_key("ircnet", "#a") {
+                return Err(CredentialError::Access("refused".into()));
+            }
+            self.0.set(key, value)
+        }
+        fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
+            self.0.delete(key)
+        }
+    }
+
+    /// The same double failure as below, and the record cannot be written
+    /// either (#2048): the report of the switch names what may remain, and
+    /// not the copy recorded earlier, which the window still warns about.
+    #[gpui::test]
+    fn a_copy_that_cannot_be_recorded_is_reported_at_once(cx: &mut TestAppContext) {
+        let settings = settings_with_channels("#a");
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let before = super::load().unwrap().unwrap().credential_backend;
+        let recorded = SecretKey::uploader_token("imgbb");
+        let new = SecretKey::uploader_token("gyazo");
+        let second = SecretKey::channel_key("ircnet", "#a");
+        let from = CredentialStore::with_backend(Arc::new(MemoryBackend::new(before)));
+        let to = CredentialStore::with_backend(Arc::new(OneWrite(MemoryBackend::failing_deletes(
+            CredentialBackendKind::LocalFile,
+        ))));
+        for key in [&recorded, &new, &second] {
+            from.set(key, &Secret::new("hunter2-secret")).unwrap();
+        }
+        let mut record = super::load_leftovers().unwrap();
+        record.add(
+            CredentialBackendKind::LocalFile,
+            std::slice::from_ref(&recorded),
+        );
+        super::save_leftovers(&record).unwrap();
+        super::break_leftovers(false, true);
+        let moved = crate::account_settings::move_secrets(
+            &from,
+            &to,
+            CredentialBackendKind::LocalFile,
+            &settings,
+            vec![recorded.clone(), new.clone(), second],
+            None,
+        );
+        assert_eq!(super::load_leftovers().unwrap(), record);
+
+        form.update(cx, |form, cx| {
+            form.credential_backend_moved(CredentialBackendKind::LocalFile, to, moved, cx);
+            let shown = form.status_message().expect("a report");
+            // A long path is shown shortened.
+            let path = cayenchat_model::display::shown_line(&secrets::local_path_text(), Some(60));
+            let location = form.i18n.credential_leftovers_where_file(&path);
+            assert!(shown.contains("refused"), "{shown}");
+            assert!(shown.contains(&new.name()), "{shown}");
+            assert!(!shown.contains(&recorded.name()), "{shown}");
+            assert!(shown.contains(&location), "{shown}");
+            assert!(shown.contains("cannot write the record"), "{shown}");
+            assert!(!shown.contains("hunter2"), "{shown}");
+        });
+        drop(file);
+    }
+
+    /// The second copy and the removal of the first both fail (#2040): the
+    /// switch does not happen, and the copy left in the store not in use is
+    /// recorded, so a window opened again still warns about it.
+    #[gpui::test]
+    fn a_copy_left_by_a_failed_switch_is_recorded_and_warned_about(cx: &mut TestAppContext) {
+        let settings = settings_with_channels("#a");
+        let file = TestFile::with(&settings);
+        let before = super::load().unwrap().unwrap().credential_backend;
+        assert_eq!(before, CredentialBackendKind::System);
+        let first = SecretKey::uploader_token("imgbb");
+        let second = SecretKey::channel_key("ircnet", "#a");
+        let from = CredentialStore::with_backend(Arc::new(MemoryBackend::new(before)));
+        let to = CredentialStore::with_backend(Arc::new(OneWrite(MemoryBackend::failing_deletes(
+            CredentialBackendKind::LocalFile,
+        ))));
+        // Copies are made in key order.
+        assert!(first < second);
+        for key in [&first, &second] {
+            from.set(key, &Secret::new("hunter2-secret")).unwrap();
+        }
+        let moved = crate::account_settings::move_secrets(
+            &from,
+            &to,
+            CredentialBackendKind::LocalFile,
+            &settings,
+            vec![first.clone(), second.clone()],
+            None,
+        );
+        assert!(moved.is_err());
+        assert!(from.contains(&first).unwrap() && from.contains(&second).unwrap());
+        assert_eq!(super::load().unwrap().unwrap().credential_backend, before);
+
+        let record = super::load_leftovers().unwrap();
+        assert_eq!(
+            record.keys(CredentialBackendKind::LocalFile),
+            std::slice::from_ref(&first)
+        );
+        assert!(!format!("{record:?}").contains("hunter2"));
+        let (form, cx) = open(&settings, cx);
+        form.update(cx, |form, _| {
+            assert!(
+                form.leftovers
+                    .as_ref()
+                    .is_ok_and(|record| record.has_pending(before))
+            );
+        });
+        drop(file);
+    }
+
+    /// The switch is abandoned after the copies and they cannot be removed
+    /// (#2059): the record write failed, so the report names them.
+    #[gpui::test]
+    fn copies_left_by_an_unwritable_record_are_reported(cx: &mut TestAppContext) {
+        let settings = settings_with_channels("#a");
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        let before = super::load().unwrap().unwrap().credential_backend;
+        let key = cayenchat_storage::SecretKey::uploader_token("imgbb");
+        let from = CredentialStore::with_backend(Arc::new(MemoryBackend::new(before)));
+        let to = CredentialStore::with_backend(Arc::new(MemoryBackend::failing_deletes(
+            CredentialBackendKind::LocalFile,
+        )));
+        from.set(&key, &Secret::new("hunter2-secret")).unwrap();
+        super::break_leftovers(false, true);
+        let moved = crate::account_settings::move_secrets(
+            &from,
+            &to,
+            CredentialBackendKind::LocalFile,
+            &settings,
+            vec![key.clone()],
+            None,
+        );
+        assert!(to.contains(&key).unwrap(), "the copy could not be removed");
+        assert_eq!(super::load().unwrap().unwrap().credential_backend, before);
+
+        form.update(cx, |form, cx| {
+            form.credential_backend_moved(CredentialBackendKind::LocalFile, to, moved, cx);
+            let shown = form.status_message().expect("a report");
+            // A long path is shown shortened.
+            let path = cayenchat_model::display::shown_line(&secrets::local_path_text(), Some(60));
+            let location = form.i18n.credential_leftovers_where_file(&path);
+            assert!(shown.contains(&key.name()), "{shown}");
+            assert!(shown.contains(&location), "{shown}");
+            assert!(shown.contains("cannot write the record"), "{shown}");
+            assert!(!shown.contains("hunter2"), "{shown}");
+        });
+        drop(file);
+    }
+
+    /// The settings file cannot be written after the copies and they cannot
+    /// be removed (#2059): they are recorded, and the originals, still in
+    /// use, are not.
+    #[gpui::test]
+    fn copies_left_by_an_unsaved_choice_are_recorded(cx: &mut TestAppContext) {
+        let settings = settings_with_channels("#a");
+        let file = TestFile::with(&settings);
+        let (_form, _cx) = open(&settings, cx);
+        let before = super::load().unwrap().unwrap().credential_backend;
+        let key = cayenchat_storage::SecretKey::uploader_token("imgbb");
+        let from = CredentialStore::with_backend(Arc::new(MemoryBackend::new(before)));
+        let to = CredentialStore::with_backend(Arc::new(MemoryBackend::failing_deletes(
+            CredentialBackendKind::LocalFile,
+        )));
+        from.set(&key, &Secret::new("v")).unwrap();
+        super::fail_saves(true);
+        let moved = crate::account_settings::move_secrets(
+            &from,
+            &to,
+            CredentialBackendKind::LocalFile,
+            &settings,
+            vec![key.clone()],
+            None,
+        );
+        super::fail_saves(false);
+        assert!(moved.is_err());
+        let record = super::load_leftovers().unwrap();
+        assert_eq!(
+            record.keys(CredentialBackendKind::LocalFile),
+            std::slice::from_ref(&key)
+        );
+        assert!(record.keys(before).is_empty());
         drop(file);
     }
 

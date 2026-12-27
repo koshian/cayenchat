@@ -995,6 +995,7 @@ name = "cayenchat-model"
 version = "1.3.0"
 dependencies = [
  "serde_json",
+ "url",
 ]
 
 [[package]]

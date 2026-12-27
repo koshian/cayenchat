@@ -1978,7 +1978,11 @@ D021 that stored typed passwords with Save of the server.
   autosave never writes a password. A saved value is never shown again.
   The typed passwords of the other servers are kept per server like the
   fields. **Save** and **Delete** of a registered server act at once. A failed save or delete is reported, stops the
-  save, and leaves what was stored and what was typed. The store is
+  save, and leaves what was stored and what was typed. When the store took a
+  Save or Delete (also of a SASL key) but the settings file could not note it,
+  that is reported as a failure and the screen keeps what it showed before, so
+  doing the same again records it (#2014). The shown public key still follows
+  the store: a stored key shows its own, a deleted key shows none. The store is
   read and written on the UI thread at the moment of the action, like the
   upload tokens (a slow store can stall the UI as it does there; moving the
   store off the UI thread is one app-wide design, #640). A saved password
@@ -3838,7 +3842,8 @@ list). The account name is the same field as for the other mechanisms.
   reaches the handshake as the `password` of `SaslCredentials` (whose `Debug`
   already redacts it); the handshake clears it after signing. The settings
   file holds only `sasl_key_saved`, a note like D068's, and the store is read
-  only when the note is set or the user asks (show the public key, Connect).
+  only when the note is set or the user asks (show the public key, Generate,
+  Import, Connect).
   Removing the server deletes the key (`forget_removed_profiles`); a settings import
   clears the note. A stored value that is not a valid
   P-256 key counts as missing. Choosing another mechanism leaves the key; the
@@ -3848,8 +3853,12 @@ list). The account name is the same field as for the other mechanisms.
   Delete; the compressed public key (33 bytes, base64) is shown after making,
   importing or asking, with a Copy button that copies the public key only.
   Replacing a key (and Delete) asks first because the old key cannot be got
-  back; with the local file as the store the plaintext warning of D068 is
-  asked as for a password. The server must be saved first. Import reads at
+  back. Generate and Import ask without reading the store when the note is
+  set, as this process's copy of the store may be older (#2017). Without the
+  note they read the store, since the settings file may not have taken it
+  (#2014), and skip the question only when the store says there is no key.
+  With the local file as the store the plaintext warning of D068 is asked as
+  for a password. The server must be saved first. Import reads at
   most 16 KiB off the UI thread, accepts unencrypted PKCS#8 (`PRIVATE KEY`) and
   SEC1 (`EC PRIVATE KEY`, also after an `EC PARAMETERS` block) and refuses an
   encrypted key, an OpenSSH or RSA key, a public key or certificate and any
@@ -6721,12 +6730,24 @@ Credentials never go somewhere the user did not pick them for:
   nothing is derived from them; the settings say so, and the upload carries
   no authentication.
 - An announced endpoint is used only after approval. The approval records
-  the endpoint, the authentication and the Basic user name; a different
-  announcement, SASL mechanism or account asks again. The prompt that shows
+  the IRC host, the endpoint, the authentication and the Basic user name; a
+  different host, announcement, SASL mechanism or account asks again
+  (#2018). The prompt that shows
   the destination and whether credentials go with it belongs to the upload
   flow that uses FILEHOST (#1396); this decision fixes what it binds. The
   manual endpoint needs no approval, since the user entered it. An imported
   settings file carries no approval and no saved-credential notes (D059).
+- The approval holds on the IRC host it was given on (the host alone, spaces
+  and case aside; not the port or TLS choices). Reading the settings drops one
+  whose host is not the server's, so changing the host and back asks again,
+  after a restart or a merge with another client's write as well. An approval
+  saved before the host was recorded cannot be checked: it is dropped, and
+  the next upload asks once more. An announcement is used only while its
+  connection's host is the one the settings name. Just before an announced
+  upload is sent, the settings file is read again: nothing is sent when it
+  names another host by then, and a confirmation that relied on an earlier
+  approval is offered again when the file no longer holds it (the host was
+  changed and changed back, say) (#2018).
 
 HTTP certificate verification does not follow the IRC
 `verify_tls_certificates` setting: `upload::post_filehost` always verifies
@@ -6735,6 +6756,13 @@ same `is_filehost_endpoint` the upload applies; the settings show the same
 check as a warning. Changing the manual URL keeps the saved credentials,
 like changing the password itself: it is the user's own choice of
 destination, made in the settings.
+
+**No credential in the manual URL (2026-12-25, #2019).** A URL with a user
+name, password or token-like parameter is not only refused at upload but not
+kept: the settings do not take it over, and one already in a file is reduced
+to `https://removed@host/path` when loaded, so no save or export writes the
+secret again. Clearing the URL instead was rejected, since images would then
+go to the application-wide provider without the user choosing it.
 
 ## D120 — Explicit translation device selection and CPU fallback (#1392)
 
@@ -6785,9 +6813,12 @@ by `ggml_backend_load`:
   that does not match is skipped.
 - Order: the best-scoring CPU variant (`ggml_backend_score`, as llama.cpp's own
   search; only one is registered) is loaded first, and the registry must then
-  have a CPU device. Only after that is any GPU module loaded, each on its own;
-  one that fails to load is skipped and the CPU translates (D120). No GPU
-  library is opened before the CPU is known to work.
+  have a CPU device. A GPU module is loaded only after that, and only once a
+  translation asks for a GPU (#2065), each on its own; one that fails to load
+  is skipped and the CPU translates (D120). No GPU library is opened before the
+  CPU is known to work, nor by a process that translates on the CPU, so a
+  driver that crashed the daemon is not touched again after the user chooses
+  the CPU.
 - Paths go to `ggml_backend_load` as bytes, so a non-UTF-8 path does not panic
   as `load_backends_from_path` would. On Windows the loader converts the
   `const char *` through the ANSI code page, which cannot spell every folder.
@@ -6798,6 +6829,11 @@ by `ggml_backend_load`:
   (`SetDefaultDllDirectories`, `AddDllDirectory`), which keeps the current
   directory out of the search for a module's dependencies. Both Windows parts
   ran on a real x86_64 machine, from ASCII and Japanese folders (#1479).
+
+A GPU module may be part of the same build: `cfg(cayenchat_vulkan)` on top of
+the dynamic build adds the binding's `vulkan` feature. Cayenslate's Linux and
+Windows x86_64 packages do so and ship it (D130, #2065); CayenChat's packages
+have CPU (and Metal) modules only.
 
 The build is opt-in because the pinned binding's `build.rs` finds the cargo
 target directory from `OUT_DIR` by a fixed depth and fails with Cargo 1.100's
@@ -7017,9 +7053,30 @@ Decided while moving the app and the command to the daemon (#1527):
   `cayenslate` build it the same way (`ui`: `translate_daemon.rs`,
   `translation::backend_translator`). The daemon's answers are already cleaned
   (#1175), so the client does not decode them again.
-- **The daemon's executable** is `cayenslated` beside the client's own, links
-  resolved. Without it the local model is shown as not available, as a build
-  without the engine was; an external server still works.
+- **The daemon's executable** is Cayenslate's `cayenslated` (#2066; it used to
+  be only the one beside the client's own). It is looked for, in this order:
+  beside the client's executable, links resolved (development builds and the
+  packages that still carry it); at the path Cayenslate noted; at the system
+  package's place (`/usr/lib/cayenslate/` on Linux,
+  `/Applications/Cayenslate.app` on macOS, `/usr/local/lib/cayenslate/` on
+  FreeBSD; none on Windows, and never in a test build, whose daemon must be a
+  test build). Cayenslate (the
+  window, its helper and the command) writes the absolute path of the daemon
+  beside it to `<data directory>/cayenchat-shared/cayenslated-path` when it
+  starts, by rename; test builds use a place of their own
+  (`storage::translation_daemon_record_path`). The record counts only when it
+  is an absolute path of an existing file named `cayenslated`
+  (`.exe` on Windows). On Windows, where the zip can be anywhere, starting
+  Cayenslate once is enough; the registry and the disk are not searched.
+  Programs of the same user that rewrite the record are not guarded against:
+  they can run anything already. Nothing found or missing is kept for good:
+  the look is repeated at most every two seconds when a view asks, and the
+  client asks for the path each time it starts a daemon. Without a daemon
+  neither the local model nor an external server translates (both go through
+  it): the settings then say that Cayenslate is needed, where to get it and to
+  start it once, and the saved choices and model files are left alone. A
+  daemon of another protocol version refuses the settings request, which is
+  reported as a request to update both products (`Error::Incompatible`).
 - **The switch.** `cayenslate` reads the settings and refuses when the
   translation is off (D102's promise). It translates with the settings'
   model, device and backend, so for an external server it reads the saved API
@@ -7364,7 +7421,8 @@ Decided:
   `cayenslate` and `cayenslate-gui` into `/usr/bin`. CayenChat's package still
   makes the `cayenslate` -> `cayenchat` link of #1179 when nothing is there;
   Cayenslate's `postinst` replaces that link (and no other file) and its
-  `postrm` gives it back when CayenChat is installed. Windows is a folder
+  `postrm` gives it back when CayenChat is installed (Linux only; FreeBSD's
+  is under "Platforms"). Windows is a folder
   (`cayenslate-<version>-windows-<arch>.zip`) and macOS is `Cayenslate.app`
   (`com.cayenchat.cayenslate`; the Test Build another name and identifier),
   each with the window, the command and the daemon beside each other.
@@ -7372,16 +7430,35 @@ Decided:
   the model directory and the copy-twice watch lock, at run time. Nothing is
   shared on disk by the packages; removing one product leaves the models and
   the other product untouched.
-- **GPU backends are not shared and not shipped yet.** The dynamic backend
-  modules (D121) are found relative to the executable of the product that
-  carries them, so CayenChat's modules are never loaded by Cayenslate's
-  daemon, and Cayenslate's packages link the engine statically (CPU; Metal on
-  macOS) with no modules. The optional GPU modules (`gpu-modules.yml`) are
-  CayenChat's.
-- **Platforms.** Linux x86_64 (`.deb`), Windows x86_64 and ARM64 (`.zip`) and
-  macOS ARM64 (`.zip`), like CayenChat's baseline. No FreeBSD package: D124's
-  VM build and install checks are not repeated for a product that is new, and
-  the issue's baseline does not include it.
+- **Backend modules are not shared; the GPU is Cayenslate's (#2065).** The
+  dynamic backend modules (D121) are found relative to the executable of the
+  product that carries them, so one product never loads the other's. The Linux
+  and Windows x86_64 packages of Cayenslate carry every CPU variant and a
+  Vulkan module from the same build as the daemon (`cfg(cayenchat_vulkan)`,
+  the pinned binding's `vulkan` feature; no second CMake build, so one key
+  covers them all): users only need the GPU driver. No Vulkan loader or driver
+  is packaged, and the `.deb` only recommends `libvulkan1`. Unlike the earlier
+  plan (GPU modules in a manual workflow only), these regular packages build
+  the module: a failure stops Cayenslate's distribution, not CayenChat's,
+  which has its own workflow and ships no GPU module. Windows ARM64 (no
+  modules with the pinned binding), macOS (Metal) and FreeBSD (CPU; Vulkan
+  is #2071) link statically. The
+  default device stays the CPU (D122), and Vulkan is not initialised until a
+  GPU is asked for (D121). A driver that fails there is skipped (llama.cpp
+  catches it); one that crashes takes the daemon with it, and the next daemon
+  translates on the CPU once the user chooses it. The settings window shows
+  the device the last translation of its program ran on, as D122 describes.
+- **Platforms.** Linux x86_64 (`.deb`), Windows x86_64 and ARM64 (`.zip`),
+  macOS ARM64 (`.zip`) and FreeBSD x86_64 (`.pkg` for 14 and 15), like
+  CayenChat's. FreeBSD was left out at first and added in #2070, so that
+  FreeBSD keeps translation when CayenChat stops shipping the daemon (#2066).
+  It is built and checked as D124's packages are, engine linked statically
+  (CPU), with the programs in `/usr/local/lib/cayenslate` and the two
+  commands linked into `/usr/local/bin`, as the `.deb` does. The packages have
+  no scripts: CayenChat's FreeBSD package no longer has the `cayenslate` link,
+  so the two share no path. A CayenChat package from before that still has it,
+  so CayenChat is updated before Cayenslate is installed (documented, not
+  worked around in a script).
 - **Update and removal.** Neither product checks for updates itself, so
   "updating" is installing a newer package (the `.deb` upgrades in place; a
   zip or app is replaced as a whole). WinGet, `scripts/winget` and the
@@ -7393,8 +7470,10 @@ Decided:
   and set on the window on X11.
 - **Accepted limitations.** Cayenslate has no About window and no version
   display yet (D139). The licenses are only in the package (`LICENSE`,
-  `THIRD_PARTY_*`, `licenses/`). Linux and Windows use the CPU, macOS uses
-  Metal, and separate GPU backend modules are not shipped. The
+  `THIRD_PARTY_*`, `licenses/`). The GPU is used through Vulkan on Linux and
+  Windows x86_64 (not yet verified on a real GPU) and through Metal on macOS;
+  Windows ARM64 and FreeBSD have the CPU only, and there are no CUDA or ROCm
+  modules. The
   shared engine still sends `User-Agent: CayenChat/<version>` to an external
   server (D125 shares the implementation). GitHub's generated notes of a
   Cayenslate release list all pull requests between its tags, CayenChat's

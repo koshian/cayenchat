@@ -4,8 +4,18 @@ Base: the published `zed-xim` 0.4.0-zed.
 
 ## COMPOUND_TEXT decoding
 
-`ctext.rs` decodes the text of commits and preedit leniently; upstream panics
-on what it cannot decode (Mozc via IBus).
+`ctext.rs` decodes the text of commits, preedit and IC reset replies
+leniently; upstream panics on what it cannot decode (Mozc via IBus).
+
+An unsupported character becomes exactly one U+FFFD, a two-byte one included.
+XIM counts `chg_first`, `chg_length`, the caret and the feedbacks of a preedit
+in characters, so a decoder that drops or merges them, or replaces a whole
+string with one, moves later edits and highlights to the wrong place. Not
+panicking is not enough when switching back.
+
+Tests: `ctext.rs`, `unsupported_character_preserves_compound_text_character_offset`,
+`unsupported_single_byte_set_preserves_following_characters`,
+`ibus_mozc_gb2312_designation` and `malformed_input_does_not_panic`.
 
 ## Input style selection
 

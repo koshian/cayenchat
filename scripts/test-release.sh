@@ -51,7 +51,8 @@ cayenslate_artifacts() { # cayenslate_artifacts VERSION -> directory
   local dir="$WORK/cayenslate-$1"
   mkdir -p "$dir"
   touch "$dir/cayenslate-$1-linux-x86_64.deb" "$dir/cayenslate-$1-macos-arm64.zip" \
-    "$dir/cayenslate-$1-windows-arm64.zip" "$dir/cayenslate-$1-windows-x86_64.zip"
+    "$dir/cayenslate-$1-windows-arm64.zip" "$dir/cayenslate-$1-windows-x86_64.zip" \
+    "$dir/cayenslate-$1-freebsd14-x86_64.pkg" "$dir/cayenslate-$1-freebsd15-x86_64.pkg"
   echo "$dir"
 }
 expect pass "Cayenslate release" "$ROOT/check-artifacts.sh" "$(cayenslate_artifacts 0.1.0)" 0.1.0 cayenslate
@@ -61,6 +62,8 @@ expect fail "Cayenslate wrong version" "$ROOT/check-artifacts.sh" "$(cayenslate_
 expect fail "unknown product" "$ROOT/check-artifacts.sh" "$(cayenslate_artifacts 0.1.0)" 0.1.0 other
 mkdir "$WORK/cs-missing" && cp "$(cayenslate_artifacts 0.1.0)"/* "$WORK/cs-missing" && rm "$WORK/cs-missing"/*linux*
 expect fail "Cayenslate missing Linux" "$ROOT/check-artifacts.sh" "$WORK/cs-missing" 0.1.0 cayenslate
+mkdir "$WORK/cs-freebsd" && cp "$(cayenslate_artifacts 0.1.0)"/* "$WORK/cs-freebsd" && rm "$WORK/cs-freebsd"/*freebsd15*
+expect fail "Cayenslate missing FreeBSD 15" "$ROOT/check-artifacts.sh" "$WORK/cs-freebsd" 0.1.0 cayenslate
 for f in "$(cayenslate_artifacts 0.1.0)"/*; do
   case "$(basename "$f")" in
     *[!A-Za-z0-9._-]*) echo "FAIL: asset name $(basename "$f") has characters GitHub rewrites"; FAILED=1 ;;
@@ -293,11 +296,11 @@ case "$2" in
 esac
 EOF_GH
 chmod +x "$PUB/bin/gh"
-publishes() { # publishes FAILING_STEP -> whether the tag is at C3 afterwards
+publishes() { # publishes FAILING_STEP [NOTE] -> whether the tag is at C3 afterwards
   : > "$PUB/calls"
   git -C "$BETA_REPO" push -q --force origin "$C0:refs/tags/cayenslate-beta"
   (cd "$BETA_REPO" && FAIL="$1" CALLS="$PUB/calls" PATH="$PUB/bin:$PATH" \
-    "$ROOT/publish-beta.sh" cayenslate-beta Cayenslate "$C3" "$PUB/dist") || true
+    "$ROOT/publish-beta.sh" cayenslate-beta Cayenslate "$C3" "$PUB/dist" "${@:2}") || true
   [ "$(git -C "$PUB/origin.git" rev-parse refs/tags/cayenslate-beta)" = "$C3" ]
 }
 expect pass "a beta is published" publishes none
@@ -305,6 +308,8 @@ expect pass "the old build's asset is deleted, and no other" \
   test "$(grep delete-asset "$PUB/calls")" = "release delete-asset cayenslate-beta old.deb --yes"
 expect fail "a failed upload keeps the tag" publishes upload
 expect fail "a missing release keeps the tag" publishes view
+expect pass "a beta with a note is published" publishes none "追記の案内"
+expect pass "the note is in the release notes" grep -qx "追記の案内" "$PUB/calls"
 
 [ "$FAILED" = 0 ] && echo "release checks OK"
 exit "$FAILED"

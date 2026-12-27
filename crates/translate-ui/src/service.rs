@@ -10,12 +10,42 @@ use std::sync::Arc;
 use cayenchat_model::display::shown_line;
 use cayenchat_storage::CredentialBackendKind;
 use cayenchat_translate::daemon::{Client, DeviceChoice, KeyStatus, ServerState, Settings, Update};
-use cayenchat_translate::{Error, ModelId};
+use cayenchat_translate::{Device, Error, ModelId};
 use gpui::{App, AppContext as _, Context, SharedString};
 use gpui_component::setting::SettingItem;
 
+use crate::Failure;
 use crate::kit;
 use crate::settings::ServerKeyStatus;
+
+/// Where the local model runs, for the settings (#1468): the choice and the
+/// device the loaded model actually uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceStatus {
+    /// No model is loaded: nothing has run yet, or it was released.
+    NotLoaded,
+    Cpu,
+    Gpu,
+    /// A GPU was asked for, was tried and could not be used: the CPU runs.
+    FellBack,
+    /// The GPU was chosen while the CPU runs: the next translation tries it.
+    GpuNext,
+}
+
+impl DeviceStatus {
+    /// `gpu_chosen`: the choice is "GPU"; with "auto", running on the CPU is
+    /// ordinary and never a fallback. `in_use` is
+    /// [`cayenchat_translate::Translator::device_in_use`].
+    pub fn of(gpu_chosen: bool, in_use: Option<(Device, bool)>) -> Self {
+        match in_use {
+            None => Self::NotLoaded,
+            Some((Device::Gpu, _)) => Self::Gpu,
+            Some((Device::Cpu, _)) if !gpu_chosen => Self::Cpu,
+            Some((Device::Cpu, true)) => Self::FellBack,
+            Some((Device::Cpu, false)) => Self::GpuNext,
+        }
+    }
+}
 
 /// Runs one server operation away from the UI thread and applies its answer
 /// to the window that requested it.
@@ -102,6 +132,9 @@ pub enum ServerView {
     #[default]
     Reading,
     Failed,
+    /// The daemon does not take the request: it is of another version, which
+    /// one that still answers for its settings can be.
+    Incompatible,
     Read(ServerState),
 }
 
@@ -109,7 +142,7 @@ impl ServerView {
     pub fn state(&self) -> Option<&ServerState> {
         match self {
             ServerView::Read(state) => Some(state),
-            ServerView::Reading | ServerView::Failed => None,
+            ServerView::Reading | ServerView::Failed | ServerView::Incompatible => None,
         }
     }
 
@@ -128,7 +161,9 @@ impl ServerView {
             Ok(state) => *self = ServerView::Read(state),
             Err(error) => {
                 log::warn!("translation daemon: {error}");
-                if self.state().is_none() {
+                if error == Error::Incompatible {
+                    *self = ServerView::Incompatible;
+                } else if *self == ServerView::Reading {
                     *self = ServerView::Failed;
                 }
             }
@@ -146,6 +181,17 @@ impl ServerView {
     }
 }
 
+/// Whether a window is to say that the daemon is of another version, as told
+/// by the request the rows of its backend are read with. Each host says so
+/// apart from those rows, which are not always there.
+pub fn incompatible(external: bool, shared: &Shared, server: &ServerView) -> bool {
+    if external {
+        *server == ServerView::Incompatible
+    } else {
+        shared.problem == Some(Failure::Incompatible)
+    }
+}
+
 /// What a window knows of the daemon's settings.
 #[derive(Debug, Default)]
 pub struct Shared {
@@ -156,8 +202,9 @@ pub struct Shared {
     in_flight: bool,
     /// What was asked meanwhile, as one request: a later item wins.
     queued: Option<Update>,
-    /// The daemon did not answer the last request (#1736): the rows say so.
-    not_responding: bool,
+    /// Why the last request failed, when the rows have something to say of
+    /// it: the daemon did not answer (#1736) or is of another version.
+    problem: Option<Failure>,
 }
 
 impl Shared {
@@ -186,7 +233,11 @@ impl Shared {
     /// Takes in the answer of the request in flight; returns the settings it
     /// gave and the request to send next, if one was asked meanwhile.
     fn settle(&mut self, result: Result<Settings, Error>) -> (Option<Settings>, Option<Update>) {
-        self.not_responding = matches!(result, Err(Error::NotResponding));
+        self.problem = result
+            .as_ref()
+            .err()
+            .and_then(Failure::of)
+            .filter(|failure| matches!(failure, Failure::NotResponding | Failure::Incompatible));
         let settings = result.ok().map(|settings| *self.value.insert(settings));
         self.in_flight = self.queued.is_some();
         (settings, self.queued.take())
@@ -288,15 +339,12 @@ pub fn items<V: 'static>(
     let note = kit::element_item(this, move |this, _, cx| {
         use gpui::{IntoElement as _, ParentElement as _, Styled as _, div};
         use gpui_component::ActiveTheme as _;
-        let silent = (host.shared)(this).not_responding;
+        let problem = ((host.shared)(this).problem == Some(Failure::NotResponding))
+            .then(|| not_responding.clone());
         div()
             .text_color(cx.theme().muted_foreground)
             .child(shared_note.clone())
-            .children(silent.then(|| {
-                div()
-                    .text_color(cx.theme().warning)
-                    .child(not_responding.clone())
-            }))
+            .children(problem.map(|text| div().text_color(cx.theme().warning).child(text)))
             .into_any_element()
     });
     let model = row(
@@ -417,6 +465,22 @@ mod tests {
     }
 
     #[test]
+    fn the_device_status_names_what_runs_and_a_fallback() {
+        use DeviceStatus::*;
+        let cpu = |fell_back| Some((Device::Cpu, fell_back));
+        assert_eq!(DeviceStatus::of(true, None), NotLoaded);
+        assert_eq!(DeviceStatus::of(false, cpu(false)), Cpu);
+        assert_eq!(DeviceStatus::of(true, Some((Device::Gpu, false))), Gpu);
+        assert_eq!(DeviceStatus::of(false, Some((Device::Gpu, false))), Gpu);
+        // A GPU was asked for and failed: the CPU runs and it is said.
+        assert_eq!(DeviceStatus::of(true, cpu(true)), FellBack);
+        // Chosen while the CPU runs, not tried yet: no fallback is claimed.
+        assert_eq!(DeviceStatus::of(true, cpu(false)), GpuNext);
+        // "Auto" on the CPU is ordinary, with or without a failed GPU.
+        assert_eq!(DeviceStatus::of(false, cpu(true)), Cpu);
+    }
+
+    #[test]
     fn requests_asked_while_one_is_on_its_way_are_sent_after_it_as_one() {
         let mut shared = Shared::default();
         assert_eq!(shared.submit(Update::default()), Some(Update::default()));
@@ -455,6 +519,20 @@ mod tests {
         assert_eq!(shared.settle(Err(Error::Unavailable)), (None, None));
         assert_eq!(shared.value(), Some(gpu()));
         assert!(shared.idle());
+    }
+
+    #[test]
+    fn a_refused_server_is_said_until_it_is_read_again() {
+        let shared = Shared::default();
+        let mut server = ServerView::default();
+        server.answered(Ok(ServerState::default()));
+        server.answered(Err(Error::Incompatible));
+        assert!(incompatible(true, &shared, &server));
+        assert!(!incompatible(false, &shared, &server));
+        server.answered(Err(Error::Unavailable));
+        assert!(incompatible(true, &shared, &server));
+        server.answered(Ok(ServerState::default()));
+        assert!(!incompatible(true, &shared, &server));
     }
 
     #[test]

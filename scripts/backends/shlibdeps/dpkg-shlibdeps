@@ -5,4 +5,17 @@
 # `$ORIGIN` RPATH, fails, and cargo-deb ships a .deb with no dependencies at
 # all. CAYENCHAT_PRIVATE_LIBS is the directory of those libraries; they belong
 # to no Debian package, hence --ignore-missing-info.
-exec /usr/bin/dpkg-shlibdeps "-l${CAYENCHAT_PRIVATE_LIBS:?}" --ignore-missing-info "$@"
+#
+# cargo-deb asks once per file, the last argument. The Vulkan module is loaded
+# only where the loader is, so the loader is left out of what it needs (the
+# package recommends it); its other libraries stay.
+set -e
+for last; do :; done
+real=${CAYENCHAT_REAL_SHLIBDEPS:-/usr/bin/dpkg-shlibdeps}
+case $last in
+  */libggml-vulkan.so)
+    found=$("$real" "-l${CAYENCHAT_PRIVATE_LIBS:?}" --ignore-missing-info "$@")
+    printf '%s\n' "$found" | sed 's/, libvulkan1[^,]*//g; s/=libvulkan1[^,]*, /=/'
+    ;;
+  *) exec "$real" "-l${CAYENCHAT_PRIVATE_LIBS:?}" --ignore-missing-info "$@" ;;
+esac

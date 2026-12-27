@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: check-artifacts.sh DIR VERSION [PRODUCT]
 # Fails unless DIR holds exactly the release packages of PRODUCT (cayenchat,
-# the default, or cayenslate) for VERSION. Cayenslate has no FreeBSD package.
+# the default, or cayenslate) for VERSION.
 set -euo pipefail
 
 DIR="$1"
@@ -18,7 +18,9 @@ cayenchat-${VERSION}-windows-arm64.zip
 cayenchat-${VERSION}-windows-x86_64.zip"
     ;;
   cayenslate)
-    EXPECTED="cayenslate-${VERSION}-linux-x86_64.deb
+    EXPECTED="cayenslate-${VERSION}-freebsd14-x86_64.pkg
+cayenslate-${VERSION}-freebsd15-x86_64.pkg
+cayenslate-${VERSION}-linux-x86_64.deb
 cayenslate-${VERSION}-macos-arm64.zip
 cayenslate-${VERSION}-windows-arm64.zip
 cayenslate-${VERSION}-windows-x86_64.zip"

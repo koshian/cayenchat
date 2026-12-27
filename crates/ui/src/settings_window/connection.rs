@@ -605,7 +605,11 @@ impl SettingsWindow {
                         &form.filehost_url
                     }),
                 );
-                if !cayenchat_upload::is_filehost_endpoint(settings.url.trim()) {
+                // What loading kept of a URL with credentials gets the
+                // reason and the fix.
+                if cayenchat_model::uri::had_credentials_removed(settings.url.trim()) {
+                    items.push(self.note_item(this, Key::FilehostUrlCredentials, true));
+                } else if !cayenchat_upload::is_filehost_endpoint(settings.url.trim()) {
                     items.push(self.note_item(this, Key::FilehostUrlInvalid, true));
                 }
                 let auths = FileHostAuth::ALL;

@@ -27,6 +27,8 @@ lines=$(jq -er '
         and (.backend | test("^[a-z0-9_]+$")))))
   then ([.key] + (.notices | map("N\t" + .)) + (.modules | map("M\t" + .backend + "\t" + .path + "\t" + .sha256)))[]
   else error("unexpected manifest shape") end' "$manifest") || { echo "manifest is unusable" >&2; exit 1; }
+# jq on Windows ends its lines with CRLF.
+lines=${lines//$'\r'/}
 
 [ "$(printf '%s\n' "$lines" | head -n1)" = "$key" ] || { echo "key differs" >&2; exit 1; }
 
