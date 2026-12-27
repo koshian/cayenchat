@@ -819,7 +819,8 @@ jobs:
             case $(freebsd-version -u) in 14.4-RELEASE*) ;; *) echo "::error::not FreeBSD 14.4"; exit 1 ;; esac
             . "$HOME/.cargo/env"
             export CARGO_TARGET_DIR="$HOME/target"
-            cargo build --profile "$BUILD_PROFILE" --locked --features "$FEATURES"
+            # Empty unless isolated, and the VM may not pass an empty one on.
+            cargo build --profile "$BUILD_PROFILE" --locked --features "${FEATURES:-}"
             BIN="$CARGO_TARGET_DIR/$BUILD_PROFILE/cayenchat"
             file "$BIN"
             file "$BIN" | grep -q 'ELF 64-bit LSB .*x86-64.*FreeBSD'
