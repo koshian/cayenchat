@@ -1114,11 +1114,12 @@ deletes one.
 `translate-cli` is the command library of `cayenchat translate` and
 `cayenslate`: argument parsing, bounded standard input/output and
 terminal-safe output. It depends on `model` and `translate`; each host supplies
-language defaults, translation, help text and panel behavior, as well as
-settings and credentials. In particular it does not depend on `storage`, IRC,
-chat UI or upload, and it starts no GUI. CayenChat's `cli.rs` adapter answers
-`--panel` with how to run Cayenslate (D131); `cli_link.rs` makes the macOS
-`cayenslate` link.
+its name, language defaults, translation, help text and panel behavior, as well
+as settings and credentials. In particular it does not depend on `storage`, IRC,
+chat UI or upload, and it starts no GUI. CayenChat's `cli.rs` adapter takes the
+`translate` subcommand and answers `--panel` with how to run Cayenslate (D131).
+The macOS `cayenslate` link is Cayenslate's (`cayenslate-gui`'s `cli_link.rs`,
+#2080).
 
 The `ipc` module is the local door for other programs of the same user (#1179,
 D102): a Unix socket or Windows named pipe reachable by the owner only, one
@@ -4505,8 +4506,8 @@ light/dark columns and the picker, the theme library buttons, the wallpaper mini
 the rest of the list below. No tab is left outside the Kit: every tab is a
 `SettingPage` (the old `render_items`, `panel` and `tab_heading` are gone).
 
-A control holding a long sentence or a full path (the `cayenslate` link's
-state, the debug log file) goes in `wide_field_item`, under the name and
+A control holding a long sentence or a full path (the debug log file,
+Cayenslate's `cayenslate` link) goes in `wide_field_item`, under the name and
 description: beside them, `field_item` keeps it at its own width, which
 squeezes the description and runs off the window (#1767).
 

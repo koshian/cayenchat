@@ -702,9 +702,11 @@ publishes nothing. A missing or mismatched Cayenslate crate version fails the
 check before any package job starts. The selected workflow ref supplies its
 local reusable workflow definitions; `ref` selects the source commit to build.
 
-The Linux job installs the `.deb` on its runner with CayenChat's
-`cayenslate` link in place, runs `cayenslate --help`, checks the libraries and
-removes it again (the link comes back). Before that it installs the `.deb` in a
+The Linux job installs the `.deb` on its runner with the link an earlier
+CayenChat made in place, runs `cayenslate --help`, checks the libraries and
+removes it again (no `cayenslate` is left, #2080). CayenChat's Linux job
+installs its `.deb` over such a link and checks that it goes and that
+`cayenchat translate` runs. Before that it installs the `.deb` in a
 clean container without Vulkan and runs `cayenslated --check-engine`, with and
 without `gpu` (the CPU only), then with the loader and Mesa's software driver
 (Vulkan loads only with `gpu`). The Windows x86_64 job does the same from the
@@ -1872,77 +1874,59 @@ To look at the settings with a model without downloading one, a sparse file of
 the model's name and exact size there counts as installed (it fails the hash
 check when loaded).
 
-### Translating from other programs: `cayenslate` (experimental, #1179, D102)
-
-Since the final migration in #1693, CayenChat keeps the standard-input translation
-command but no longer opens a panel. `cayenchat translate --panel` prints how to
-run the standalone Cayenslate executable with `--panel` before reading standard
-input. A `cayenslate` compatibility link made by CayenChat still runs its ordinary
-CLI and cannot open the panel; if an old link shadows the standalone command,
-check its target before removing it or run the standalone executable by its full
-path. The historical details below are superseded where they describe CayenChat
-opening the panel.
+### Translating from other programs: `cayenchat translate` (experimental, #1179, D102)
 
 While the experimental translation is on, `cayenchat translate` translates
 text with the translation of the app's settings: the daemon (with a downloaded
-model) or the external server. The app need not be running, except for
-`--panel`, which asks it through a local socket (a named pipe on Windows).
-Started under the name `cayenslate` (a link or a copy of the executable) it is
-the same command.
+model) or the external server. The app need not be running.
 
 ```text
-echo "こんにちは" | cayenslate                  # Japanese into English (the "translate and send" languages)
-echo "Hello"      | cayenslate --from en --to ja
-echo "Hello"      | cayenslate --from auto --to ja   # the language of the text is detected
-echo "Hello"      | cayenslate --panel          # opens it in the translation window, prints nothing
-echo "Hello"      | cayenslate --model 8b       # with the 8B instead of the settings' model
+echo "こんにちは" | cayenchat translate            # Japanese into English (the "translate and send" languages)
+echo "Hello"      | cayenchat translate --from en --to ja
+echo "Hello"      | cayenchat translate --from auto --to ja   # the language of the text is detected
+echo "Hello"      | cayenchat translate --model 8b            # with the 8B instead of the settings' model
 ```
 
 It reads standard input to the end (at most 2000 bytes of UTF-8) and writes
 the translation and a line break to standard output. `--from` and `--to` take
 the codes of the model card (`ja`, `en`, `zh-hans`, ...; `--from auto` detects).
 `--model 0.8b|2b|8b|31b` names the model (#1189, D103); left out, it is the
-default model of the settings, and with `--panel` the model selected in the
-open translation window (a new window starts with the settings' model for it,
-#1235). A named model that is not downloaded is an error (never another model
-in its place). When the translation is off, the model is missing or, for
-`--panel`, CayenChat is not running, it says so on standard error and exits
-with 1 (2 for a wrong command line, an unknown model included).
+default model of the settings. A named model that is not downloaded is an error
+(never another model in its place). When the translation is off or the model is
+missing, it says so on standard error and exits with 1 (2 for a wrong command
+line, an unknown model included).
 
-- **Linux:** the Debian package makes `/usr/bin/cayenslate`. With another
-  package, `ln -s cayenchat /usr/local/bin/cayenslate` (not on FreeBSD, where
-  that path is Cayenslate's package's, #2070). A shortcut for the
-  selection is up to the user's desktop: on X11 `xclip -o | cayenslate --panel`,
-  on Wayland `wl-paste --primary | cayenslate --panel` (no helper watches other
-  applications' clipboards on Linux).
-- **macOS:** Settings > Experimental > Command line tool makes the link
-  `~/.local/bin/cayenslate` to the app's executable (and removes it). Add that
-  folder to `PATH` if Terminal does not find it. A test build's settings and
-  sockets are in its own directory, so set `CAYENCHAT_TEST_DIR` to the same
-  directory for the app and for the command.
-- **Windows:** nothing is put on `PATH`. A batch file such as
-  `cayenslate.cmd` in a folder of the user's choice calls the app:
+CayenChat opens no panel (#1693): `--panel` prints how to run Cayenslate before
+reading standard input. It makes no `cayenslate` command or link either, and
+the executable's name does not select the command (#2080): `cayenslate` is
+Cayenslate's alone.
 
-  ```bat
-  @echo off
-  "%LOCALAPPDATA%\Programs\CayenChat\cayenchat.exe" translate %*
-  ```
-
-  (use the folder CayenChat is installed in). Pipe text in as usual:
-  `echo Hello | cayenslate.cmd --from en --to ja` (an omitted language follows
-  the "translate and send" defaults, so `--to ja` alone would be Japanese into
-  Japanese; `--from auto` detects it). The release build is a GUI program, so
-  run it from a console or redirect its output.
+- **Linux:** the Debian package's `postinst` removes the `/usr/bin/cayenslate`
+  -> `cayenchat` link of earlier packages, and nothing else of that name.
+- **macOS:** a `~/.local/bin/cayenslate` made by an earlier CayenChat stays
+  until the user replaces it in Cayenslate's settings or removes it; until then
+  it starts CayenChat's window.
+- **Windows:** nothing is put on `PATH`. A batch file in a folder of the user's
+  choice can call the app (`"%LOCALAPPDATA%\Programs\CayenChat\cayenchat.exe"
+  translate %*`, with the folder CayenChat is installed in). The release build
+  is a GUI program, so run it from a console or redirect its output.
 
 #### Cayenslate without CayenChat (#1586, D139)
 
 `cargo build -p cayenslate -p cayenslate-gui -p cayenslated [--features llama]`
 makes the command `cayenslate`, the window `cayenslate-gui` and the daemon
 `cayenslated`; the first two look for the daemon (and `cayenslate` for the
-window) in the folder of their own executable. `cayenslate` is the command of
-the section above as an executable of its own: the same options, input and
-output, but with Cayenslate's settings (`Cayenslate/settings.json`; see D139)
-and, for `--panel`, Cayenslate's window, which it starts when it is not running.
+window) in the folder of their own executable. `cayenslate` takes the options,
+input and output of `cayenchat translate` above, but with Cayenslate's settings
+(`Cayenslate/settings.json`; see D139), and `--panel` opens the text in
+Cayenslate's window, which it starts when it is not running (`--model` left out
+keeps the model selected in an open window). On Linux, a shortcut for the
+selection is up to the user's desktop: on X11 `xclip -o | cayenslate --panel`,
+on Wayland `wl-paste --primary | cayenslate --panel` (no helper watches other
+applications' clipboards). On macOS, the settings' "Other apps" > "Command line
+tool" makes the link `~/.local/bin/cayenslate` to the command in the app (and
+removes it); a link CayenChat made is replaced there, any other file or link is
+left alone. On Windows nothing is put on `PATH`.
 `cayenslate-gui [--settings]` opens the translation window; Ctrl+, (Cmd+, on
 macOS) opens the settings, where the models are downloaded after the license
 question and an external server is set up. Its buttons and fields are tab stops:
