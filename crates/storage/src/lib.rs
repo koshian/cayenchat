@@ -3100,6 +3100,19 @@ fn fixed_test_directory(value: Option<std::ffi::OsString>) -> Result<Option<Path
     Ok(Some(directory))
 }
 
+/// Has a program that `command` starts use this test build's directory
+/// instead of a new one of its own, so that both read one credentials file
+/// and one set of settings, also after that program is started again. Does
+/// nothing in a normal build.
+pub fn share_test_build_directory(command: &mut std::process::Command) {
+    #[cfg(feature = "test-build")]
+    if let Ok(directory) = test_build_directory() {
+        command.env("CAYENCHAT_TEST_DIR", directory);
+    }
+    #[cfg(not(feature = "test-build"))]
+    let _ = command;
+}
+
 /// A test build's configuration directory: new and empty for every launch,
 /// under the system temporary directory, readable only by the user. Unless
 /// `CAYENCHAT_TEST_DIR` names a directory, which is then used and kept.
@@ -3569,8 +3582,8 @@ mod tests {
             CredentialBackendKind::System,
         )));
         from.set(&key, &Secret::new("hunter2")).unwrap();
-        let copied =
-            credentials::copy_secrets(&from, &to, &settings.connection_secret_keys()).unwrap();
+        let keys = settings.connection_secret_keys();
+        let copied = credentials::copy_secrets(&from, &to, &keys, &Default::default()).unwrap();
         assert!(copied.remove_originals(&from).is_empty());
         assert_eq!(copied.count(), 1);
         assert!(from.get(&key).unwrap().is_none());
@@ -5855,6 +5868,21 @@ mod tests {
         .unwrap();
         let loaded = load_from(&path).unwrap().unwrap();
         assert_eq!(loaded.keybindings["later_action"], "ctrl-x");
+    }
+
+    #[cfg(feature = "test-build")]
+    #[test]
+    fn a_started_program_is_given_the_test_builds_directory() {
+        let mut command = std::process::Command::new("cayenslated");
+        share_test_build_directory(&mut command);
+        let directory = test_build_directory().unwrap();
+        assert_eq!(
+            command.get_envs().collect::<Vec<_>>(),
+            [(
+                std::ffi::OsStr::new("CAYENCHAT_TEST_DIR"),
+                Some(directory.as_os_str())
+            )]
+        );
     }
 
     #[test]

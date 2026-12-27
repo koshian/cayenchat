@@ -201,16 +201,37 @@ that cannot be stored leaves the settings as they were. The
 key is in the credential store of the daemon under its own entry
 (`SecretKey::TranslationServiceKey`), together with the address it was saved for
 (`bind_translation_key`), and the answers carry only `none`, `saved`,
-`other-url` or `unavailable` (the store cannot be read), never the key. The
-store is the one chosen in the client that saves the key (`server-apply
-<system|local-file>`); the daemon notes it in the settings file and reads and
-deletes there, so which product started the daemon changes nothing. With no
-key saved no store is opened. The daemon counts the keys it saves
-(`revision` in the answers, kept in the settings file); `server-key delete`
-names the one the client was shown and is refused once another has been saved,
-so an old screen does not delete a newer key, while a change of the address or
-model alone refuses nothing. `server` reads the settings and the key state
-under the lock that `server-apply` holds, so it never answers half of a change.
+`other-url` or `unavailable` (the store cannot be read), never the key. Where
+keys are kept is the service's own setting (#2016): the operating system's
+store until the user chooses the plain local file, noted in the settings file
+and used whichever product saves a key or started the daemon (a store an older
+client names in `server-apply` is ignored). It is independent of CayenChat's
+credential choice, which moves only CayenChat's own secrets. With no key saved
+no store is opened. The daemon counts the keys it saves, moves and deletes
+(`revision` in the answers, kept in the settings file); `server-apply` with a
+key, `server-key delete` and a move name the one the client was shown and are
+refused once it is out of date, so an old screen neither deletes a newer key nor
+saves one in a place it does not show, while a change of the address or model
+alone refuses nothing. `server` reads the settings and the key state under the
+lock that `server-apply` holds, so it never answers half of a change.
+
+`server-store` reads the same with `store` and `left`; `server-store
+<system|local-file> <revision> [leave]` moves the key. The key is saved in the
+new store and read back from the store itself, not from this process's cache
+(`CredentialStore::read_back`), before the settings name it, and only then is
+the original deleted; a failure before that keeps the key where it was. A key
+that cannot be read is not moved. So that the user is not stuck with a store
+that does not exist in this session, the settings window shows that the key will
+have to be typed again and, once answered, sends `leave`; a key that can be
+read by then is moved all the same. An original that cannot be deleted, or is
+left, is noted as `left` in the same write and shown in both settings windows
+until the copy is gone or `server-key delete` removes it; `server-key delete`
+fails while that copy cannot be deleted, even though the current key is gone.
+The new verb leaves the earlier answers unchanged, because clients of an
+earlier version reject a line they do not know. A new client reads an earlier
+daemon through `server`, says that it cannot show the store, and cannot save a
+key with it (a revision in place of a store is `bad-input` there), rather than
+name a store of its own.
 Both products write the address and model into their sentences through
 `cayenchat_model::display::shown_line` (`service::shown_server`).
 
@@ -577,8 +598,9 @@ Tests install an in-memory store, and while it is installed, switching
 backends opens another in-memory store and the system store probe succeeds
 without asking the operating system (2026-10-02, #115).
 
-On macOS the system backend keeps every secret in one Keychain item and every
-backend value is cached for the process (2026-09-27). Separate items made the
+On macOS the system backend keeps every secret in one Keychain item and keeps
+it in memory until a program writes it (2026-09-27, 2026-12-25 #2017); the
+other backends keep nothing and ask each time. Separate items made the
 legacy Keychain ask for the login password once per secret on each connect and
 again on opening settings, since ad hoc signed builds drop off each item's
 access list on every update. The data protection Keychain would avoid the
@@ -4831,8 +4853,7 @@ otherwise be sent the old host's passwords.
   desktop asks `channel_keys::still_names` before and after reading the keys,
   and sends none unless both answers are yes; a file that is missing or
   unreadable counts as changed. The JOIN itself is sent without a key. A change
-  made and undone within one read is not noticed, nor is a value the credential
-  backend cached earlier.
+  made and undone within one read is not noticed.
 - **Accepted limitation.** If some of the entries were deleted before another
   one failed, the notes are not changed; the entries that are gone are
   reported missing at the next connection, as after any outside change.

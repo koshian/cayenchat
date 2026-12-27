@@ -9,9 +9,7 @@
 use std::path::Path;
 
 use cayenchat_model::display;
-use cayenchat_storage::{
-    CredentialBackendKind, TranslationBackend, TranslationDevice, TranslationTarget,
-};
+use cayenchat_storage::{TranslationBackend, TranslationDevice, TranslationTarget};
 use cayenchat_translate::{Language, ModelId};
 use serde::{Deserialize, Serialize};
 
@@ -38,8 +36,6 @@ pub struct Settings {
     /// service holds the key now, D131). Kept, not read.
     pub server_key_saved: bool,
     pub server_key_url: String,
-    /// Where the API key is kept.
-    pub credential_backend: CredentialBackendKind,
     /// Whether the copy-twice helper runs while Cayenslate does (#1587;
     /// macOS and Windows). Off by default, as in CayenChat: copying twice
     /// opens the window with the text only when the user has asked for it.
@@ -67,7 +63,6 @@ impl Default for Settings {
             server_model: String::new(),
             server_key_saved: false,
             server_key_url: String::new(),
-            credential_backend: CredentialBackendKind::default(),
             copy_helper: false,
             copy_helper_key: None,
             copy_helper_background: false,

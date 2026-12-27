@@ -22,7 +22,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{CredentialBackendKind, CredentialStore, SecretKey};
+use super::{CredentialBackendKind, CredentialError, CredentialStore, SecretKey};
 
 const VERSION: u32 = 1;
 
@@ -125,6 +125,25 @@ impl Leftovers {
     /// Drops the recorded `keys` of `kind`'s store (they were deleted).
     pub fn remove(&mut self, kind: CredentialBackendKind, keys: &[SecretKey]) {
         self.list_mut(kind).retain(|key| !keys.contains(key));
+    }
+
+    /// Before a switch to `to`: refuses it while `to` holds a recorded
+    /// original that the switch does not overwrite (`copies` is false: the
+    /// secret is not among those it moves, was deleted, or the store in use
+    /// cannot be read). Switching would put that old value in use, and the
+    /// record cannot tell the original from a value saved there since, so
+    /// nothing is deleted: a person removes it.
+    pub(super) fn check_overwritten(
+        &self,
+        to: &CredentialStore,
+        copies: impl Fn(&SecretKey) -> bool,
+    ) -> Result<(), CredentialError> {
+        for key in self.list(to.kind()) {
+            if !copies(key) && to.get(key)?.is_some() {
+                return Err(CredentialError::StaleOriginals);
+            }
+        }
+        Ok(())
     }
 
     /// Reads the record. A missing file is an empty record; a file that
