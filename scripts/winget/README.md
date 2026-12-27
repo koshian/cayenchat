@@ -4,8 +4,8 @@ Use `Koshian.CayenChat` when submitting CayenChat to the community repository
 [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs). The
 manifests install the version-pinned **final release** ZIPs
 (`cayenchat-<version>-windows-x86_64.zip` and `-windows-arm64.zip`) as a *portable*
-package: WinGet unpacks the whole ZIP (`locales/`, licenses, and the translation
-files when the release has them) into its per-user packages folder and links
+package: WinGet unpacks the whole ZIP (`locales/`, `webui/`, licenses; no
+translation engine) into its per-user packages folder and links
 `cayenchat.exe` as the command `cayenchat`. Each architecture depends on the
 Microsoft package `Microsoft.VCRedist.2015+.x64` / `.arm64` for the VC++ runtime
 (`VCRUNTIME140.dll`, `MSVCP140.dll`, `VCRUNTIME140_1.dll`); no DLL is bundled and
@@ -99,7 +99,7 @@ Record in PowerShell before each scenario: the runtime version
 
 1. **No runtime.** Uninstall the VC++ redistributable (or use a fresh image) and
    run `winget install --manifest <dir>`. Pass: the redistributable is installed first,
-   `cayenchat` starts, the translation works and Japanese text is shown.
+   `cayenchat` starts and Japanese text is shown.
 2. **Older runtime.** Install an older redistributable (for example 14.38) from
    Microsoft's archive, then install. Pass: WinGet upgrades it to at least `MIN_VCREDIST`
    and the program starts. Without `MinimumVersion` it would be left as is.

@@ -400,45 +400,17 @@ with HEIF Image Extensions and HEVC Video Extensions, unzip it and run
 `run-heic-test.cmd`; it runs the `heic::` tests, the ignored ones included, and
 `test result: ok` means they passed. Without the extensions the ignored test
 fails with `WIC reads HEIC here`.
-Every package (Test Build, Beta Release and Release) is built
-with the translation engine (#1169, #1177, D098), so the experimental local
-translation can be turned on in those platforms, with or without
-`isolated`. It stays off until the user turns it on, and the model is not in
-the package. The engine is in the daemon `cayenslated` (D125), packaged beside
-the app: `/usr/bin/` in the `.deb`, `/usr/local/bin/` on FreeBSD, next to
-`cayenchat.exe` in the Windows zips and `Contents/MacOS/` in the macOS bundle,
-where it is signed before the bundle. Each job builds both crates with
-`cayenslated/llama` in one `cargo build`, takes the backend modules from that
-build, and fails if `THIRD_PARTY_LICENSES.html` does not list llama.cpp. A ref
-from before the daemon has no `crates/cayenslated`; the job then builds the app
-alone with `cayenchat-ui/translation`, as it used to. A change to `package.yml`
-is tried with `gh workflow run test-build.yml --ref <branch> -f ref=<SHA>`:
-without `--ref` the workflow of `master` runs. llama.cpp is built with the CMake and C++ compiler already on the
-runners (for FreeBSD, the base system's compiler and `cmake` in its VM). On
-Windows ARM64 the pinned llama.cpp needs `GGML_NATIVE` with MSVC,
-and its build script turns that on only for `target-cpu=native`, which would
-tune the binary to the runner's CPU. The package build therefore passes
-`RUSTFLAGS=-C target-cpu=native -C target-cpu=generic` (the build script sees
-the first, rustc uses the last, so the Rust code is generic) and
-`CMAKE_PROJECT_INCLUDE` pointing at a CMake file the job writes itself (not
-read from the ref, so an older ref can still be built), which answers
-ggml's CPU probes in advance (no dotprod, i8mm, SVE or SME), so the binary
-runs on any ARMv8 CPU, a little slower where those exist. A job step checks only the one
-`CMakeCache.txt` of llama.cpp: dotprod, i8mm, SVE and SME are OFF, FMA is ON,
-and no other `GGML_MACHINE_SUPPORTS_*` variable exists besides the matching
-`no*` ones. It fails otherwise, and when there is not exactly one cache, so a
-renamed or new ggml CPU probe cannot silently bring back a runner-CPU build.
-The compile flags are not checked automatically. **When bumping the llama.cpp
-rev, read the Windows ARM64 Test Build log by eye**: the ggml-cpu compile must
-undefine the four `__ARM_FEATURE_*` (`-U__ARM_FEATURE_DOTPROD` and so on; with
-the Visual Studio generator they show as `UndefinePreprocessorDefinitions` of
-the project) and define `__ARM_FEATURE_FMA=1`. On x86_64 (Linux and
-Windows) ggml enables AVX, AVX2, BMI2, FMA and F16C by default even without
-`GGML_NATIVE`, so the jobs set `GGML_SSE42`, `GGML_AVX`, `GGML_AVX2`,
-`GGML_BMI2`, `GGML_FMA` and `GGML_F16C` to `OFF`: the translation then runs on
-any x86-64 CPU, as the rest of the binary does, but more slowly. `ci.yml` keeps
-`target-cpu=native` for the runner's own tests. The FreeBSD job sets the same
-`GGML_*` variables and passes them into its VM.
+No package (Test Build, Beta Release or Release) has the translation daemon
+`cayenslated`, llama.cpp's libraries or CPU modules (#2066, #2079): they are
+Cayenslate's (below), and CayenChat's translation uses the installed
+Cayenslate (D125). Each job fails if the finished package has a file matching
+`ENGINE_FILES` in `package.yml`, or if `THIRD_PARTY_LICENSES.html` lists
+llama.cpp; `scripts/test-release.sh`, which CI runs, checks the pattern and
+that the definitions do not build or list the daemon. A change to
+`package.yml` is tried with
+`gh workflow run test-build.yml --ref <branch> -f ref=<SHA>`: without `--ref`
+the workflow of `master` runs, so a Test Build of an older ref has no
+translation engine either.
 It only has a read-only token and publishes nothing, so the beta is
 unaffected. Link the run and the commit SHA in the PR or issue; downloading
 an artifact needs a signed-in GitHub account. It,
@@ -478,12 +450,10 @@ oldest supported 14.x release as it changes, and move the build baseline to 15
 only after FreeBSD 14 support ends (2028-11-30).
 
 The build uses `cargo build --profile "$BUILD_PROFILE" --locked` with the
-`FEATURES` of the other packages; the translation engine is linked statically
-into `cayenslated` (no backend modules), runs on the CPU and needs no library
-package of its own (libc++ is in the base system). Cargo's target directory is
-kept outside the synced sources. In the VM the job checks that both binaries
-are FreeBSD x86-64 ELF, prints `ldd`, and fails unless the packages of the
-libraries they need directly (`readelf` NEEDED, resolved by `ldd`, owner from `pkg which`; base
+`FEATURES` of the other packages. Cargo's target directory is
+kept outside the synced sources. In the VM the job checks that the binary
+is a FreeBSD x86-64 ELF, prints `ldd`, and fails unless the packages of the
+libraries it needs directly (`readelf` NEEDED, resolved by `ldd`, owner from `pkg which`; base
 system libraries left out) are exactly `LINKED_PKGS` in the job. The package
 depends on those and on `vulkan-loader` (loaded at run time by wgpu). GPU
 drivers, `libheif` and the file chooser portal are optional: the package's
@@ -493,7 +463,7 @@ install message names them, and the job checks that `libheif`,
 `scripts/freebsd/make-pkg.sh` writes the manifest and runs `pkg create`;
 `scripts/freebsd/pkg-version.sh` gives the version. Both are checked out from
 the workflow's commit, not the ref, so that older refs can be packaged. The
-package installs below `/usr/local`: `bin/cayenchat`, `bin/cayenslated`,
+package installs below `/usr/local`: `bin/cayenchat`,
 `share/cayenchat/locales/`, the `.deb`'s desktop file and SVG
 icon (no `bin/cayenslate`, which is Cayenslate's, #2070), and the license files in `share/doc/<package>/`. It has no scripts, so
 removing or upgrading it never touches the settings or logs in users' homes.
@@ -516,11 +486,7 @@ dependencies, that the binary's SHA-256 is the one the build job packaged,
 failure there fails the workflow, so the beta and releases do not publish.
 CI's `freebsd-check` uses the same 14.4 build baseline.
 
-A ref without commit `9fd68616` (#1458, the llama.cpp pin for #1377) does not
-build for FreeBSD, since its llama.cpp rejects the target. The `freebsd-ref`
-job checks for that commit: a Test Build of all platforms skips FreeBSD for
-such a ref, with a notice, and keeps the other packages; asking for FreeBSD
-alone, or a beta or release build, fails. `THIRD_PARTY_LICENSES.html` is
+`THIRD_PARTY_LICENSES.html` is
 generated on the Linux runner (cargo-about reads only the metadata) with
 `--target x86_64-unknown-freebsd`, which replaces `about.toml`'s targets. The
 VM has 12 GB of memory for fat LTO, and the job a 90-minute timeout (the Linux
@@ -621,6 +587,31 @@ needs none of this. `cayenslated --check-engine` starts the engine without a
 model as a CPU translation does and prints the devices it sees (with `gpu`
 appended, as a GPU translation does, which loads Vulkan), which also helps a
 bug report. Windows ARM64 and macOS have no modules.
+
+llama.cpp is built with the CMake and C++ compiler already on the runners (for
+FreeBSD, the base system's compiler and `cmake` in its VM). On Windows ARM64
+the pinned llama.cpp needs `GGML_NATIVE` with MSVC, and its build script turns
+that on only for `target-cpu=native`, which would tune the binary to the
+runner's CPU. The package build therefore passes
+`RUSTFLAGS=-C target-cpu=native -C target-cpu=generic` (the build script sees
+the first, rustc uses the last, so the Rust code is generic) and
+`CMAKE_PROJECT_INCLUDE` pointing at a CMake file the job writes itself, which
+answers ggml's CPU probes in advance (no dotprod, i8mm, SVE or SME), so the
+binary runs on any ARMv8 CPU, a little slower where those exist. A job step
+checks only the one `CMakeCache.txt` of llama.cpp: dotprod, i8mm, SVE and SME
+are OFF, FMA is ON, and no other `GGML_MACHINE_SUPPORTS_*` variable exists
+besides the matching `no*` ones. It fails otherwise, and when there is not
+exactly one cache, so a renamed or new ggml CPU probe cannot silently bring
+back a runner-CPU build. The compile flags are not checked automatically.
+**When bumping the llama.cpp rev, read the Windows ARM64 Cayenslate Test Build
+log by eye**: the ggml-cpu compile must undefine the four `__ARM_FEATURE_*`
+(`-U__ARM_FEATURE_DOTPROD` and so on; with the Visual Studio generator they
+show as `UndefinePreprocessorDefinitions` of the project) and define
+`__ARM_FEATURE_FMA=1`. On x86_64 ggml enables AVX, AVX2, BMI2, FMA and F16C by
+default even without `GGML_NATIVE`, so the jobs set `GGML_SSE42`, `GGML_AVX`,
+`GGML_AVX2`, `GGML_BMI2`, `GGML_FMA` and `GGML_F16C` to `OFF`: the translation
+then runs on any x86-64 CPU, but more slowly. `ci.yml` keeps
+`target-cpu=native` for the runner's own tests.
 
 The FreeBSD packages (platform `freebsd-x86_64`, #2070) follow CayenChat's
 above: built on 14.4, `LINKED_PKGS` checked, made by the same
@@ -951,10 +942,11 @@ The notices of the dependency crates are one more file, `THIRD_PARTY_LICENSES.ht
 installed beside the others. `package.yml` generates it in each job with
 `cargo about generate --locked --workspace about.hbs`
 with the same `--features` as the build (`FEATURES`; `--workspace` because the
-daemon's dependencies are not the app's, so that every package
-lists `llama-cpp-2` and `llama-cpp-sys-2`; llama.cpp's own MIT notice is
-`licenses/LLAMA-CPP-MIT.txt`, whose text `about.hbs` also prints at the end
-of the file, since llama.cpp is not a Rust crate)
+bundled WebUI is a crate of its own). `about.hbs` prints llama.cpp's own MIT
+notice (`licenses/LLAMA-CPP-MIT.txt`, since llama.cpp is not a Rust crate) only
+where `llama-cpp-sys-2` is listed, which is in Cayenslate's packages alone.
+`licenses/` is the same in every package, and `THIRD_PARTY_NOTICES.md` says
+which packages each entry is for
 (cargo-about, installed at a pinned version like cargo-deb) and it is not
 committed (`.gitignore`). `about.toml` lists the platforms packaged, plus
 `wasm32-unknown-unknown` for the bundled WebUI (FreeBSD's `--target` flags name
