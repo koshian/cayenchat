@@ -24,7 +24,10 @@ license text and copyright notices it is distributed under.</p>
 {{/each}}
 </ul>
 <pre>{{text}}</pre>
-{{/each}}
+{{!-- llama.cpp is compiled by this crate, so its notice is printed only
+      where the crate is listed: CayenChat's packages have neither. --}}
+{{#each used_by}}
+{{#if (eq crate.name "llama-cpp-sys-2")}}
 <hr>
 <h2 id="llama-cpp">llama.cpp (MIT License)</h2>
 <p>The experimental translation links <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a>
@@ -52,5 +55,8 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.</pre>
+{{/if}}
+{{/each}}
+{{/each}}
 </body>
 </html>

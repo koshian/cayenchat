@@ -47,11 +47,12 @@ from it, in every Cayenslate package) includes the glyph of Lucide's
 `languages` icon, under the ISC License (`licenses/LUCIDE-ISC.txt`). This icon
 is not among those derived from Feather.
 
-The experimental translation (in every package, run by the daemon
+The experimental translation (in every Cayenslate package, run by the daemon
 `cayenslated`) links [llama.cpp](https://github.com/ggml-org/llama.cpp) through
 the `llama-cpp-2` and `llama-cpp-sys-2` crates, which compile it. llama.cpp is
 licensed under the MIT License, Copyright (c) 2023-2026 The ggml authors; its
-LICENSE is retained verbatim in `licenses/LLAMA-CPP-MIT.txt`.
+LICENSE is retained verbatim in `licenses/LLAMA-CPP-MIT.txt`. CayenChat's
+packages contain neither the daemon nor llama.cpp.
 
 Cayenslate's Linux and Windows x86_64 packages also have llama.cpp's Vulkan
 backend as a module, built with
