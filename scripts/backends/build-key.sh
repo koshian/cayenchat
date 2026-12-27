@@ -11,7 +11,7 @@ source_env=$("$here/llama-source.sh")
 while IFS= read -r line; do export "${line?}"; done <<<"$source_env"
 TARGET=$(rustc -vV | sed -n 's/^host: //p')
 case $(uname -s) in
-  Darwin) CXX_VERSION=$(c++ -dumpversion) ;;
+  Darwin | FreeBSD) CXX_VERSION=$(c++ -dumpversion) ;;
   MINGW* | MSYS*)
     # The newest MSVC toolset of the newest Visual Studio, which CMake picks.
     CXX_VERSION=$(pwsh -NoProfile -Command '

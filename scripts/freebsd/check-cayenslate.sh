@@ -3,7 +3,8 @@
 # after `pkg update`), in cayenslate-package.yml. The environment names the
 # FreeBSD 14 package (SOURCE), the one for this release (PACKAGE; made here
 # from SOURCE's files when MAJOR is not 14), PKG_NAME, PKG_VERSION, DEPENDS and
-# EXPECTED_SHA256, of the programs built on 14.4.
+# EXPECTED_SHA256, of the programs built on 14.4; MODULES=true when the package
+# has the backend modules.
 set -eu
 
 here=$(dirname "$0")
@@ -111,6 +112,43 @@ case $answer in
   *"the translation model is not downloaded"*) ;;
   *) fail "the daemon did not answer" ;;
 esac
+
+# The engine starts from the modules beside the daemon (the manifest and the
+# checksums are verified there) with the CPU alone while there is no driver,
+# also without the Vulkan module. No model is read; this is not a translation
+# and not a test of a GPU.
+if [ "${MODULES:-}" = true ]; then
+  backends=/usr/local/lib/cayenslate/backends
+  module=$backends/libggml-vulkan.so
+  [ -f "$module" ] || fail "no Vulkan module"
+  check() { # check [gpu]: the devices of the engine, which always has the CPU
+    devices=$(GGML_VK_VISIBLE_DEVICES=0 /usr/local/lib/cayenslate/cayenslated --check-engine "$@")
+    echo "$devices"
+    echo "$devices" | grep -q "^CPU: " || fail "the engine has no CPU"
+  }
+  no_vulkan() {
+    if echo "$devices" | grep -q "^Vulkan: "; then fail "unexpected Vulkan device"; fi
+  }
+  without_module() {
+    mv "$module" vulkan-module.saved
+    check gpu
+    no_vulkan
+    mv vulkan-module.saved "$module"
+  }
+  check
+  no_vulkan
+  check gpu
+  no_vulkan
+  without_module
+  # With Mesa's software driver: the CPU still leaves Vulkan alone, and asking
+  # for a GPU loads the module.
+  pkg install -y mesa-dri
+  check
+  no_vulkan
+  check gpu
+  echo "$devices" | grep -q "^Vulkan: " || fail "the Vulkan module found no device"
+  without_module
+fi
 
 # Updating or removing one leaves the other working.
 pkg install -y ./chat-newer.pkg

@@ -607,7 +607,7 @@ ARM64 `.zip`, macOS ARM64 `.zip`, FreeBSD x86_64 `.pkg` for 14 and 15. Each
 package holds `cayenslate` (the command), `cayenslate-gui` (the window) and
 `cayenslated` (the daemon), built with `cayenslated/llama`.
 
-The Linux and Windows x86_64 packages have llama.cpp's backends as modules
+The Linux, Windows and FreeBSD x86_64 packages have llama.cpp's backends as modules
 (D121, `scripts/backends/`): every CPU variant and Vulkan, from the same build
 as the daemon (`--cfg cayenchat_dynamic_backends --cfg cayenchat_vulkan`, with
 the key and manifest of `build-key.sh` and `collect-build.sh`). The libraries
@@ -620,7 +620,7 @@ first. A local `cargo build` without the two cfgs stays statically linked and
 needs none of this. `cayenslated --check-engine` starts the engine without a
 model as a CPU translation does and prints the devices it sees (with `gpu`
 appended, as a GPU translation does, which loads Vulkan), which also helps a
-bug report. Windows ARM64, macOS and FreeBSD have no modules.
+bug report. Windows ARM64 and macOS have no modules.
 
 The FreeBSD packages (platform `freebsd-x86_64`, #2070) follow CayenChat's
 above: built on 14.4, `LINKED_PKGS` checked, made by the same
@@ -628,21 +628,42 @@ above: built on 14.4, `LINKED_PKGS` checked, made by the same
 version). The package is `cayenslate`, a Test Build's `cayenslate-test` with
 the same files. The three programs are in `/usr/local/lib/cayenslate`, linked
 as `/usr/local/bin/cayenslate` and `cayenslate-gui`, with no scripts.
+
+The libraries and `backends/` are in that directory too (#2071). The VM build
+installs `vulkan-headers spirv-headers shaderc` (and `bash git jq` for the
+scripts), sets `VULKAN_SDK=/usr/local` so the linker finds the loader, links
+with `-z origin` for the `$ORIGIN` rpath, and runs the same key, collect and
+verify scripts as Linux. The `ldd` check covers the libraries and modules too;
+the package depends on `vulkan-loader` and on no driver.
 `scripts/freebsd/check-cayenslate.sh` runs on clean 14.4 and 15.1 VMs: it
 installs the package beside stand-in CayenChat packages made by the same
 script (one updated from a package that still had the `cayenslate` link),
 runs the three programs as far as they go without a display or a model (the
 command reaches the daemon), updates and removes each product with the other
 left working, and checks that the regular and Test Build packages are never
-both installed. No model is read there, so translation on the CPU is not
+both installed. It also runs `cayenslated --check-engine` without a driver and
+with Mesa's software driver (`mesa-dri`), each with and without the Vulkan
+module: the CPU is always there, and Vulkan appears only with the driver, the
+module and `gpu`. No model is read there, so translation on the CPU is not
 checked by the workflow, and the window is not checked at all. Both were
 looked at once by hand (#2070, a 14.4 VM emulated without a GPU, the
 package the workflow built): the command translated with the 2B model, and
 the window opened under Xvfb with software rendering. That is not a check on
 a real machine. The maintainer left that check to reports from beta users
 (#2070), not a condition of merging: the README and the beta and release notes
-say the window is unchecked and ask for reports, and reported problems are
-handled one by one.
+say the window and translation on a GPU are unchecked and ask for reports, and
+reported problems are handled one by one.
+
+CPU translation with the modules was also checked by hand (#2071, commit
+a5892137, the packages of release rehearsal run 52036032907, 14.4 and 15.1 VMs
+emulated without a GPU, the 0.8B model). With the device setting `gpu` and
+`libggml-vulkan.so` moved out of `backends/`, `cayenslate --from en --to ja`
+translated, a `cayenslated/2 translate … gpu` request on the daemon's socket was
+answered `ok … cpu-fallback` with the translation, and `procstat -v` showed
+only a CPU module loaded. To repeat it: put the model in
+`~/.local/share/CayenChat/models`, write `{"device":"gpu","model":"0.8b"}` to
+`translation-service-v2.json` there, and send the request with `nc -U` (not
+`-N`, which cancels it).
 
 To release: set the `version` of `cayenslate` and `cayenslate-gui` (the same
 number; `scripts/release/product-version.sh cayenslate` prints it) and merge;
