@@ -259,6 +259,20 @@ DEB="$ROOT/../../assets/linux/cayenslate/debian"
 BIN="$WORK/usr/bin"
 mkdir -p "$BIN"
 for s in postinst postrm; do sed "s#/usr/bin#$BIN#g" "$DEB/$s" > "$WORK/$s"; done
+# A target that differs from ours, or CayenChat's, only by a trailing newline
+# is somebody else's link (#2087).
+keeps() { # keeps NAME TARGET SCRIPT ARG
+  ln -sfn "$2" "$BIN/$1"
+  sh "$WORK/$3" "$4" 2>/dev/null
+  [ "$(readlink -n "$BIN/$1"; echo x)" = "${2}x" ]
+}
+for name in cayenslate cayenslate-gui; do
+  for target in "../lib/cayenslate/$name"$'\n' $'cayenchat\n'; do
+    expect pass "configure keeps $name -> ${target@Q}" keeps "$name" "$target" postinst configure
+    expect pass "remove keeps $name -> ${target@Q}" keeps "$name" "$target" postrm remove
+  done
+  rm -f "$BIN/cayenslate" "$BIN/cayenslate-gui"
+done
 touch "$BIN/cayenchat"; chmod +x "$BIN/cayenchat"
 ln -s cayenchat "$BIN/cayenslate"
 ln -s cayenchat "$BIN/cayenslate-gui"
