@@ -46,6 +46,7 @@ fn invoke(list: &[&str], socket: &Socket, stdin: &[u8]) -> (i32, String, String)
                 .map_err(|reason| ClientError::Refused(reason).to_string())
         },
         Host {
+            name: "cayenchat translate",
             help: HELP,
             panel_migration: Some(PANEL_MIGRATION),
             open_panel: |_| unreachable!("CayenChat has no translation panel"),
@@ -177,18 +178,18 @@ fn panel_shows_the_migration_path_without_forwarding_the_text() {
     let socket = socket(Ok(String::new()));
     let (status, out, err) = invoke(&["--panel"], &socket, b"");
     assert_eq!((status, out.as_str()), (EXIT_FAILURE, ""));
-    assert!(err.contains("standalone Cayenslate"), "{err}");
-    assert!(err.contains("compatibility link"), "{err}");
+    assert!(err.starts_with("cayenchat translate: "), "{err}");
+    assert!(err.contains("cayenslate --panel"), "{err}");
     assert!(socket.fake.seen.lock().unwrap().is_empty());
 }
 
 #[test]
-fn the_name_and_the_subcommand_run_the_same_command() {
+fn only_the_subcommand_starts_the_command() {
     let rest = |list: &[&str]| translate_arguments(&args(list)).map(<[OsString]>::to_vec);
     let expected = Some(args(&["--panel"]));
-    assert_eq!(rest(&["cayenslate", "--panel"]), expected);
-    assert_eq!(rest(&["/usr/local/bin/cayenslate", "--panel"]), expected);
-    assert_eq!(rest(&["bin/Cayenslate.exe", "--panel"]), expected);
+    // The executable's name starts nothing (#2080).
+    assert_eq!(rest(&["cayenslate"]), None);
+    assert_eq!(rest(&["/usr/local/bin/cayenslate", "--panel"]), None);
     assert_eq!(rest(&["cayenchat", "translate", "--panel"]), expected);
     assert_eq!(
         rest(&["/opt/CayenChat/cayenchat.exe", "translate", "--panel"]),
@@ -198,18 +199,6 @@ fn the_name_and_the_subcommand_run_the_same_command() {
     assert_eq!(rest(&["cayenchat", "--autostart"]), None);
     // Only the first argument is the subcommand.
     assert_eq!(rest(&["cayenchat", "--autostart", "translate"]), None);
-
-    // Whichever way it was called, the same input gives the same output.
-    let socket = socket(Ok("Hello".into()));
-    for list in [rest(&["cayenslate"]), rest(&["cayenchat", "translate"])] {
-        let (status, out, _) = invoke_with(&list.unwrap(), &socket, "こんにちは".as_bytes());
-        assert_eq!((status, out.as_str()), (0, "Hello\n"));
-    }
-}
-
-fn invoke_with(list: &[OsString], socket: &Socket, stdin: &[u8]) -> (i32, String, String) {
-    let strings: Vec<&str> = list.iter().map(|arg| arg.to_str().unwrap()).collect();
-    invoke(&strings, socket, stdin)
 }
 
 #[test]

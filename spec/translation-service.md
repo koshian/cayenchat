@@ -198,7 +198,15 @@ Cayenslate が汎用翻訳パネルとコピー連携を所有する。CayenChat
 
 通常の `cayenchat translate` の入出力を維持する。`cayenchat translate --panel`
 は入力を読まずに、独立版 Cayenslate の実行ファイルに `--panel` を付けて
-起動する方法を案内する。CayenChat が作る `cayenslate` 互換リンクは通常の
-CLI 翻訳用で、パネルを開けない。古いリンクが独立版より先に見つかる場合は、
-リンク先を確認して削除するか、独立版をフルパスで起動する。移行先は独自の
-外部送信許可を持つため、別製品へ標準入力を黙って転送しない。
+起動する方法を案内する。移行先は独自の外部送信許可を持つため、別製品へ
+標準入力を黙って転送しない。
+
+`cayenslate` という名前のコマンドとリンクは Cayenslate だけが作る（#2080）。
+CayenChat のコマンドは `cayenchat translate` だけで、実行ファイルの名前では
+選ばれない。旧版が作ったリンクの扱いは次のとおり。
+
+- Linux: CayenChat の `.deb` の更新時に、`/usr/bin/cayenslate -> cayenchat`
+  だけを削除する。
+- macOS: `~/.local/bin/cayenslate` が CayenChat を指すとき、Cayenslate の設定で
+  利用者が置き換えられる。ほかのファイルやリンクは変更しない。
+- FreeBSD: 現行のパッケージにリンクはなく、更新で旧版のリンクも消える。

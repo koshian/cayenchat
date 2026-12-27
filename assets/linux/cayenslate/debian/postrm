@@ -11,11 +11,6 @@ case "$1" in
                 rm -f "/usr/bin/$name"
             fi
         done
-        # CayenChat, when installed, has the `cayenslate` command as well
-        # (#1179): give its link back, as its package made it.
-        if [ -x /usr/bin/cayenchat ] && [ ! -e /usr/bin/cayenslate ] && [ ! -L /usr/bin/cayenslate ]; then
-            ln -s cayenchat /usr/bin/cayenslate
-        fi
         ;;
 esac
 exit 0

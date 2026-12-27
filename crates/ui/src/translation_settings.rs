@@ -69,9 +69,6 @@ pub(crate) struct TranslationSettings {
     /// It cannot be answered any more.
     consent_closing: Option<(ModelId, Pixels, u64)>,
     consent_close_generation: u64,
-    /// The last change of the `cayenslate` link failed (macOS).
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) command_failed: bool,
     /// The default model and the device, which the daemon keeps and
     /// Cayenslate shows too (D131).
     service: Shared,
@@ -104,7 +101,6 @@ impl TranslationSettings {
             consent_bounds: Rc::default(),
             consent_closing: None,
             consent_close_generation: 0,
-            command_failed: false,
             service: Shared::default(),
             server: ServerView::default(),
             store_choice: StoreChoice::default(),
@@ -548,8 +544,6 @@ impl SettingsWindow {
         if backend == BackendChoice::External {
             items.extend(self.translation_server_items(this));
             items.extend(self.use_items(this, false));
-            #[cfg(target_os = "macos")]
-            items.push(self.command_item(this));
             return items;
         }
         // With no model, only the list and what to do with it (#1232).
@@ -602,12 +596,6 @@ impl SettingsWindow {
                     .keywords([model_name(i18n, model)]),
                 );
             }
-        }
-        // The `cayenslate` link (#1179): macOS only, the other systems get
-        // it from the package or a batch file.
-        #[cfg(target_os = "macos")]
-        if set_up {
-            items.push(self.command_item(this));
         }
         items
     }
@@ -675,17 +663,6 @@ impl SettingsWindow {
             .keywords([i18n.text(Key::TranslationDevice)]),
         );
         items
-    }
-
-    #[cfg(target_os = "macos")]
-    fn command_item(&self, this: &WeakEntity<Self>) -> SettingItem {
-        // The status names the link's full path: under the hint, not beside it.
-        crate::settings_kit::wide_field_item(
-            this,
-            self.i18n.text(Key::TranslationCommand),
-            self.i18n.text(Key::TranslationCommandHint),
-            |this, _, cx| this.command_row(cx),
-        )
     }
 
     /// The external server (#1390): its address and model, what is wrong
@@ -1098,70 +1075,6 @@ impl SettingsWindow {
             }
         }
         items
-    }
-
-    /// The `cayenslate` link: where it is, and the button that fits it.
-    #[cfg(target_os = "macos")]
-    fn command_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        use crate::cli_link::{self, Status};
-        let theme = settings_theme::palette(cx);
-        let i18n = &self.i18n;
-        let (Some(link), Ok(executable)) = (cli_link::link_path(), std::env::current_exe()) else {
-            return div().into_any_element();
-        };
-        let status = cli_link::status(&link, &executable);
-        let path = link.display().to_string();
-        let (text, color) = match status {
-            _ if self.translation.command_failed => {
-                (i18n.translation_command_failed(&path), theme.warning)
-            }
-            Status::Missing => (
-                i18n.translation_command_missing(&path),
-                theme.text_secondary,
-            ),
-            Status::Installed => (i18n.translation_command_ready(&path), theme.text_secondary),
-            Status::Occupied => (i18n.translation_command_occupied(&path), theme.warning),
-        };
-        div()
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap_2()
-            .child(div().w_full().min_w_0().text_color(color).child(text))
-            .when(status == Status::Missing, |d| {
-                d.child(
-                    settings_theme::button("translation-command-install", false, cx)
-                        .child(i18n.text(Key::TranslationCommandInstall))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.change_command(true, cx);
-                        })),
-                )
-            })
-            .when(status == Status::Installed, |d| {
-                d.child(
-                    settings_theme::button("translation-command-remove", false, cx)
-                        .child(i18n.text(Key::TranslationCommandRemove))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.change_command(false, cx);
-                        })),
-                )
-            })
-            .into_any_element()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn change_command(&mut self, install: bool, cx: &mut Context<Self>) {
-        use crate::cli_link;
-        let (Some(link), Ok(executable)) = (cli_link::link_path(), std::env::current_exe()) else {
-            return;
-        };
-        let result = if install {
-            cli_link::install(&link, &executable)
-        } else {
-            cli_link::remove(&link, &executable)
-        };
-        self.translation.command_failed = result.is_err();
-        cx.notify();
     }
 
     /// The models the two uses are set to that are not downloaded and not

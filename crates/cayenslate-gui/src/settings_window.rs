@@ -53,6 +53,12 @@ pub struct SettingsView {
     pub(crate) recording: Option<KeyRecording>,
     /// The copy helper the settings ask for is not running.
     helper_failed: bool,
+    /// The command link of macOS, when the command is beside this program.
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    command: Option<crate::cli_link::Paths>,
+    /// The last change of that link failed.
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    command_failed: bool,
     /// The default model and the device, which the daemon keeps and
     /// CayenChat shows too (D131).
     service: Shared,
@@ -202,6 +208,10 @@ impl SettingsView {
             consent: None,
             recording: None,
             helper_failed: false,
+            #[cfg(any(target_os = "macos", all(test, unix)))]
+            command: crate::cli_link::paths(),
+            #[cfg(any(target_os = "macos", all(test, unix)))]
+            command_failed: false,
             url: field(
                 &i18n.text("translation_server_url_placeholder"),
                 &settings.server_url,
@@ -1189,11 +1199,98 @@ impl SettingsView {
             }),
             |this, _, cx| this.copy_key_control(cx),
         );
-        kit::page(
-            i18n.text("cayenslate_page_other_apps"),
-            vec![SettingGroup::new().item(item).item(background).item(key)],
-            cx,
+        let groups = vec![SettingGroup::new().item(item).item(background).item(key)];
+        // macOS alone: the other systems' packages put the command in place.
+        #[cfg(any(target_os = "macos", all(test, unix)))]
+        let groups = {
+            let mut groups = groups;
+            if self.command.is_some() {
+                groups.push(SettingGroup::new().item(self.command_item(this, i18n)));
+            }
+            groups
+        };
+        kit::page(i18n.text("cayenslate_page_other_apps"), groups, cx)
+    }
+
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    fn command_item(&self, this: &WeakEntity<Self>, i18n: &Text) -> SettingItem {
+        // The status names the link's full path: under the hint, not beside it.
+        kit::wide_field_item(
+            this,
+            i18n.text("cayenslate_command"),
+            i18n.text("cayenslate_command_hint"),
+            |this, _, cx| this.command_row(cx),
         )
+    }
+
+    /// The `cayenslate` link: where it is, and the button that fits it.
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    fn command_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::cli_link::{self, Status};
+        let Some(paths) = &self.command else {
+            return div().into_any_element();
+        };
+        let i18n = self.i18n(cx);
+        let path = paths.link.display().to_string();
+        let status = cli_link::status(paths);
+        let (key, warning) = match status {
+            _ if self.command_failed => ("cayenslate_command_failed", true),
+            Status::Missing => ("cayenslate_command_missing", false),
+            Status::Installed => ("cayenslate_command_ready", false),
+            Status::CayenChat => ("cayenslate_command_cayenchat", true),
+            Status::Occupied => ("cayenslate_command_occupied", true),
+        };
+        let button = match status {
+            Status::Missing => Some(("command-install", "cayenslate_command_install", true)),
+            Status::CayenChat => Some(("command-replace", "cayenslate_command_replace", true)),
+            Status::Installed => Some(("command-remove", "cayenslate_command_remove", false)),
+            Status::Occupied => None,
+        };
+        let button = button.map(|(id, label, install)| {
+            let this = cx.entity().downgrade();
+            model_button(
+                id.to_owned(),
+                i18n.text(label).into(),
+                Box::new(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.change_command(install, cx));
+                }),
+                cx,
+            )
+        });
+        let theme = cx.theme();
+        let color = if warning {
+            theme.warning
+        } else {
+            theme.muted_foreground
+        };
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_2()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_color(color)
+                    .child(i18n.format(key, &[("path", &path)])),
+            )
+            .children(button)
+            .into_any_element()
+    }
+
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    fn change_command(&mut self, install: bool, cx: &mut Context<Self>) {
+        let Some(paths) = &self.command else {
+            return;
+        };
+        let result = if install {
+            crate::cli_link::install(paths)
+        } else {
+            crate::cli_link::remove(paths)
+        };
+        self.command_failed = result.is_err();
+        cx.notify();
     }
 
     /// The switch that keeps the helper watching while Cayenslate is not
@@ -1546,6 +1643,52 @@ mod tests {
         );
         let key = app.read_with(cx, |app, _| app.settings.copy_helper_key.clone());
         assert_eq!(key.as_deref(), Some("ctrl-shift-t"), "the key is kept");
+    }
+
+    /// The command row of the second page replaces CayenChat's old link,
+    /// removes its own and makes it again (#2080).
+    #[cfg(unix)]
+    #[gpui::test]
+    fn the_command_row_replaces_removes_and_installs_the_link(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let directory = tempfile::tempdir().unwrap();
+        let paths = crate::cli_link::Paths {
+            link: directory.path().join("cayenslate-link"),
+            command: directory.path().join("cayenslate"),
+        };
+        std::fs::write(&paths.command, "").unwrap();
+        std::os::unix::fs::symlink(
+            "/Applications/CayenChat.app/Contents/MacOS/CayenChat",
+            &paths.link,
+        )
+        .unwrap();
+        let (view, cx) = cx
+            .add_window_view(|window, cx| SettingsView::new(WeakEntity::new_invalid(), window, cx));
+        view.update(cx, |view, _| view.command = Some(paths.clone()));
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(2000.)));
+        cx.run_until_parked();
+        for y in [70., 90., 110., 130.] {
+            if cx.debug_bounds("command-replace").is_some() {
+                break;
+            }
+            cx.simulate_click(
+                gpui::point(gpui::px(85.), gpui::px(y)),
+                gpui::Modifiers::none(),
+            );
+            cx.run_until_parked();
+        }
+        let press = |id: &'static str, cx: &mut gpui::VisualTestContext| {
+            let button = cx.debug_bounds(id).expect(id);
+            cx.simulate_click(button.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        press("command-replace", cx);
+        assert_eq!(std::fs::read_link(&paths.link).unwrap(), paths.command);
+        press("command-remove", cx);
+        assert!(std::fs::symlink_metadata(&paths.link).is_err());
+        press("command-install", cx);
+        assert_eq!(std::fs::read_link(&paths.link).unwrap(), paths.command);
     }
 
     /// Searching for a model and pressing its "Download…" button still shows

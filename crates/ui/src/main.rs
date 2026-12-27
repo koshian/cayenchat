@@ -30,8 +30,6 @@ mod channel_keys;
 mod channel_look;
 mod channel_settings_dialog;
 mod cli;
-#[cfg(unix)]
-mod cli_link;
 mod color_picker;
 mod connect_auth;
 mod conversation_log;

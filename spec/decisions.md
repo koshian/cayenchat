@@ -90,9 +90,8 @@ The final migration (#1693) removes CayenChat's general translation panel,
 copy-helper startup, related settings and inter-product panel handoff. CayenChat
 keeps received-message translation, translate-and-send and its standard CLI;
 `cayenchat translate --panel` reports how to run the standalone Cayenslate
-executable with `--panel` without reading or forwarding the input. The
-`cayenslate` compatibility link made by CayenChat remains for standard input
-translation and cannot open the panel. Old CayenChat copy settings are ignored. See
+executable with `--panel` without reading or forwarding the input. CayenChat
+makes no `cayenslate` command or link (#2080, D102). Old CayenChat copy settings are ignored. See
 [`spec/translation-service.md`](translation-service.md).
 The panel and copy-helper behavior described in the earlier D098, D102 and
 D129 stages is historical and superseded by this final migration.
@@ -5467,7 +5466,9 @@ daemon of its own, which the command asks itself: it now reads the settings
 At this stage `panel` stayed on this door, which also answered `translate`
 for a command of an earlier version. D131's final migration (#1693) removes
 this panel door and its command handler from CayenChat; only Cayenslate handles
-`--panel` now.
+`--panel` now. Since #2080, `cayenslate` is Cayenslate's command alone:
+CayenChat's is `cayenchat translate` only, and it makes no link of that name
+(below, "Command" and "Distribution").
 
 The app translated for other programs of the same user. The model stayed in
 the app (D098); the command and any helper only hand text over.
@@ -5564,10 +5565,11 @@ the app (D098); the command and any helper only hand text over.
   refused before the text is read; a peer that stalls sending is dropped after
   10 seconds (Unix; a pipe has no such timeout, and only the same user can
   connect).
-- **Command.** `cayenchat translate` and `cayenslate` (argument 0, extension
-  and case ignored, like `vi` and `view`) use the shared
-  `cayenchat-translate-cli` crate for parsing and standard I/O. The host
-  adapter supplies settings defaults, translation, help text and the panel
+- **Command.** `cayenchat translate` and Cayenslate's `cayenslate` use the
+  shared `cayenchat-translate-cli` crate for parsing and standard I/O. The
+  `translate` argument alone selects CayenChat's command, not the executable's
+  name (#2080; it used to answer to `cayenslate` as argument 0). The host
+  adapter supplies its name for diagnostics, settings defaults, translation, help text and the panel
   operation; it owns persistence, IPC setup and credential lookup; the shared
   CLI crate receives no credential value. The command runs before logging and
   the GUI start and loads neither the model nor credentials itself. STDIN to
@@ -5664,17 +5666,18 @@ the app (D098); the command and any helper only hand text over.
   menu item and the title are "Translation Panel". The helper's switch is shown
   in the settings once there is a model, and can be changed while the
   translation is on (D106).
-- **Distribution.** The Linux package's postinst makes a `cayenslate` link
-  next to `cayenchat` only where nothing is (a file, directory or another
-  link there is left alone); on macOS the Experimental tab makes and removes
-  only a link that is known to lead to the running executable (the file
-  system resolves it, from the link's own directory, to that file). Anything else is never
-  touched, by making or by removing: another installation's link, a link
-  whose target is gone or cannot be checked, a regular file. The tab only
-  says that another `cayenslate` is there; a link left behind by a moved app
-  is not replaced and the user removes it. Windows
-  puts nothing on `PATH`: the documentation gives a batch file that calls
-  `cayenchat.exe translate` (`spec/development.md`).
+- **Distribution (#2080).** CayenChat's packages make no `cayenslate`. The
+  Linux package's `postinst` removes `/usr/bin/cayenslate` only when it is the
+  `-> cayenchat` link earlier packages made. On macOS the link
+  `~/.local/bin/cayenslate` is made and removed by Cayenslate's settings ("Other
+  apps"), to the command inside its app: only a link that is known to lead there
+  (the file system resolves it, from the link's own directory) is removed. A
+  link whose target, as written, is an absolute
+  `.../<name>.app/Contents/MacOS/CayenChat` is the one an earlier CayenChat made,
+  and is replaced when the user asks, also when the app is gone. Anything else
+  is never touched: another installation's link, a regular file. CayenChat does
+  not change the old link itself; until it is replaced it starts CayenChat's
+  window. Windows puts nothing on `PATH` (`spec/development.md`).
 - **Copy twice (macOS, Windows).** `cayenchat copy-helper` (`copy_helper.rs`)
   is the detection helper: a subcommand of the same executable, started by the
   app as a child process while the translation and the switch "Translate when
@@ -7272,7 +7275,7 @@ sit on the shared boundary of #1585, next to `cayenslated`:
 - **`cayenslate`** (MPL-2.0): a library with the product's settings, the
   translator they choose, and the `panel` call, and the executable
   `cayenslate`, the command line. It is a program of its own, not a link to
-  an app: it reads `args[1..]`, so `translate_arguments` is not used. Options,
+  an app: it reads `args[1..]` without a subcommand. Options,
   standard input/output, exit statuses and the language defaults (Japanese
   into English) are those of `cayenchat-translate-cli`, so they are the
   command D102 describes. It depends on `model`, `translate`, `translate-cli`
@@ -7430,10 +7433,10 @@ Decided:
   Debian package `cayenslate` has no path of `cayenchat-ui`: programs and its
   copy of the daemon are in `/usr/lib/cayenslate` (the command and the window
   look for the daemon beside themselves), and the maintainer scripts link
-  `cayenslate` and `cayenslate-gui` into `/usr/bin`. CayenChat's package still
-  makes the `cayenslate` -> `cayenchat` link of #1179 when nothing is there;
-  Cayenslate's `postinst` replaces that link (and no other file) and its
-  `postrm` gives it back when CayenChat is installed (Linux only; FreeBSD's
+  `cayenslate` and `cayenslate-gui` into `/usr/bin`. CayenChat's package makes
+  no `cayenslate` (#2080). Cayenslate's `postinst` still replaces the
+  `cayenslate` -> `cayenchat` link an earlier CayenChat package left (and no
+  other file), and its `postrm` does not make it again (Linux only; FreeBSD's
   is under "Platforms"). Windows is a folder
   (`cayenslate-<version>-windows-<arch>.zip`) and macOS is `Cayenslate.app`
   (`com.cayenchat.cayenslate`; the Test Build another name and identifier),
