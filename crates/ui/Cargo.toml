@@ -37,8 +37,8 @@ assets = [
   ["../../THIRD_PARTY_LICENSES.html", "usr/share/doc/cayenchat-ui/", "644"],
   ["../../licenses/*", "usr/share/doc/cayenchat-ui/licenses/", "644"],
 ]
-# Makes and removes the `cayenslate` link next to the binary (#1179). The Test
-# Build variant inherits them.
+# Removes the `cayenslate` link earlier packages made (#2080). The Test Build
+# variant inherits it.
 maintainer-scripts = "../../assets/linux/debian"
 # Installed as `/usr/share/doc/<package>/copyright` instead of the generated
 # one-line file.

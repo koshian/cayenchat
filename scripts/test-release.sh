@@ -187,8 +187,8 @@ fi
 
 # Cayenslate's Debian maintainer scripts, run against a stand-in /usr/bin:
 # a purge of the old package after a switch to the other one (regular <->
-# Test Build) must leave the new package's links, and CayenChat's own links
-# beside the command are kept.
+# Test Build) must leave the new package's links, and others' links beside
+# the command are kept.
 DEB="$ROOT/../../assets/linux/cayenslate/debian"
 BIN="$WORK/usr/bin"
 mkdir -p "$BIN"
@@ -206,8 +206,27 @@ links_ok() {
 }
 expect pass "purge leaves the current package's links and others' links" links_ok
 sh "$WORK/postrm" remove
-back_ok() { [ "$(readlink "$BIN/cayenslate")" = cayenchat ]; }
-expect pass "remove gives CayenChat's link back" back_ok
+gone_ok() { [ ! -e "$BIN/cayenslate" ] && [ ! -L "$BIN/cayenslate" ]; }
+expect pass "remove makes no CayenChat link" gone_ok
+
+# CayenChat's postinst removes the link its earlier packages made (#2080), and
+# nothing else at that name.
+sed "s#/usr/bin#$BIN#g" "$ROOT/../../assets/linux/debian/postinst" > "$WORK/chat-postinst"
+sh "$WORK/chat-postinst" configure
+expect pass "CayenChat makes no cayenslate" gone_ok
+ln -s cayenchat "$BIN/cayenslate"
+sh "$WORK/chat-postinst" configure
+expect pass "CayenChat removes its old link" gone_ok
+for target in ../lib/cayenslate/cayenslate "$BIN/cayenchat" other; do
+  ln -sfn "$target" "$BIN/cayenslate"
+  sh "$WORK/chat-postinst" configure
+  expect pass "CayenChat keeps a link to $target" test "$(readlink "$BIN/cayenslate")" = "$target"
+  rm "$BIN/cayenslate"
+done
+echo mine > "$BIN/cayenslate"
+sh "$WORK/chat-postinst" configure
+expect pass "CayenChat keeps a file of that name" grep -qx mine "$BIN/cayenslate"
+rm "$BIN/cayenslate"
 
 # --- the commit the rolling beta publishes
 BETA_REPO="$WORK/beta-repo"
