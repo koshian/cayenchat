@@ -20,6 +20,7 @@ fn translates_bounded_utf8_input_and_writes_one_line() {
             Ok("Hello".into())
         },
         Host {
+            name: "althost",
             help: HELP,
             panel_migration: None,
             open_panel: |_| Err("Alternate host panel is unavailable".into()),
@@ -47,6 +48,7 @@ fn same_language_is_a_usage_error_without_translation() {
             Ok(String::new())
         },
         Host {
+            name: "althost",
             help: HELP,
             panel_migration: None,
             open_panel: |_| Err("Alternate host panel is unavailable".into()),
@@ -71,6 +73,7 @@ fn an_argument_line_break_stays_inside_one_diagnostic_line() {
         || DEFAULTS,
         |_| Ok(String::new()),
         Host {
+            name: "althost",
             help: HELP,
             panel_migration: None,
             open_panel: |_| Ok(()),
@@ -100,6 +103,7 @@ fn terminal_output_is_sanitized() {
         || DEFAULTS,
         |_| Ok("\u{1b}[31mred\u{202e}x".into()),
         Host {
+            name: "althost",
             help: HELP,
             panel_migration: None,
             open_panel: |_| Err("Alternate host panel is unavailable".into()),
@@ -122,6 +126,7 @@ fn alternate_host_supplies_its_help_and_panel_error() {
         || DEFAULTS,
         |_| unreachable!(),
         Host {
+            name: "althost",
             help: HELP,
             panel_migration: None,
             open_panel: |_| unreachable!(),
@@ -140,6 +145,7 @@ fn alternate_host_supplies_its_help_and_panel_error() {
         || DEFAULTS,
         |_| unreachable!(),
         Host {
+            name: "althost",
             help: HELP,
             panel_migration: None,
             open_panel: |_| Err("AltHost panel socket is not available".into()),
@@ -152,7 +158,7 @@ fn alternate_host_supplies_its_help_and_panel_error() {
     assert!(out.is_empty());
     assert_eq!(
         String::from_utf8(err).unwrap(),
-        "cayenslate: AltHost panel socket is not available\n"
+        "althost: AltHost panel socket is not available\n"
     );
 }
 
@@ -179,6 +185,7 @@ fn host_migration_replaces_panel_before_defaults_and_input_are_used() {
             || panic!("panel migration must not resolve language defaults"),
             |_| panic!("panel migration must not translate"),
             Host {
+                name: "althost",
                 help: HELP,
                 panel_migration: Some("use the standalone panel"),
                 open_panel: |_| panic!("a removed panel must not be opened"),
@@ -192,7 +199,7 @@ fn host_migration_replaces_panel_before_defaults_and_input_are_used() {
         assert!(out.is_empty());
         assert_eq!(
             String::from_utf8(err).unwrap(),
-            "cayenslate: use the standalone panel\n"
+            "althost: use the standalone panel\n"
         );
     }
 }
