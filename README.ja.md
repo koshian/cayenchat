@@ -43,7 +43,7 @@ open target/CayenChat.app
 
 ## Windows
 
-リリースには `cayenchat-<version>-windows-x86_64.zip` と `cayenchat-<version>-windows-arm64.zip` があります。ZIP の中身をすべて展開して `cayenchat.exe` を実行してください。`locales/` や(翻訳機能がある場合は)その DLL・`backends/` は `cayenchat.exe` と同じ場所に置いたままにします。
+リリースには `cayenchat-<version>-windows-x86_64.zip` と `cayenchat-<version>-windows-arm64.zip` があります。ZIP の中身をすべて展開して `cayenchat.exe` を実行してください。`locales/` と `webui/` は `cayenchat.exe` と同じ場所に置いたままにします。
 
 実行には Microsoft Visual C++ ランタイム(`VCRUNTIME140.dll`、`MSVCP140.dll`。x64 版は `VCRUNTIME140_1.dll` も)が必要です。Windows に含まれていないことがあり、無い場合は DLL が見つからないというメッセージが出て起動できません。お使いのアーキテクチャ(x64 または ARM64)向けの最新の「Microsoft Visual C++ 再頒布可能パッケージ」を [Microsoft の配布ページ](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist)から入れてください。古いランタイムが入っていると動かないことがあるので、同じ方法で更新します。
 
@@ -51,7 +51,7 @@ WinGet パッケージ(`Koshian.CayenChat`。ランタイムも一緒に導入�
 
 ## FreeBSD
 
-正式リリースには `cayenchat-<version>-freebsd14-x86_64.pkg` と `cayenchat-<version>-freebsd15-x86_64.pkg` があります(ベータは `cayenchat-freebsd14-x86_64.pkg` と `cayenchat-freebsd15-x86_64.pkg`)。FreeBSD 14 向けに 14.4 でビルドした同じバイナリを、系列ごとにパッケージにしたものです。パッケージ作成のワークフローで、14.4 と 15.1 の VM へのインストールと引数の解析までは確かめますが、実機で動くことは確認できていません。試した結果を Issue で知らせてください。実験的なローカル翻訳も入っています(CPU で動きます)。X11 でだけ動きます。
+正式リリースには `cayenchat-<version>-freebsd14-x86_64.pkg` と `cayenchat-<version>-freebsd15-x86_64.pkg` があります(ベータは `cayenchat-freebsd14-x86_64.pkg` と `cayenchat-freebsd15-x86_64.pkg`)。FreeBSD 14 向けに 14.4 でビルドした同じバイナリを、系列ごとにパッケージにしたものです。パッケージ作成のワークフローで、14.4 と 15.1 の VM へのインストールと引数の解析までは確かめますが、実機で動くことは確認できていません。試した結果を Issue で知らせてください。X11 でだけ動きます。
 
 お使いの FreeBSD の版に合ったファイルをダウンロードし、root でインストールします。必要なライブラリは `pkg` が入れます。このほかに GPU に合った Vulkan ドライバーが必要です。
 
@@ -64,6 +64,8 @@ pkg install ./cayenchat-<version>-freebsd14-x86_64.pkg
 ## Cayenslate
 
 Cayenslate は CayenChat の翻訳機能を単独のプログラムにしたもので、リリースも別です。タグは `cayenslate-v<version>`（CayenChat は `v<version>`）、ファイルは `cayenslate-<version>-linux-x86_64.deb`、`-windows-x86_64.zip`、`-windows-arm64.zip`、`-macos-arm64.zip`（`Cayenslate.app`）、`-freebsd14-x86_64.pkg`、`-freebsd15-x86_64.pkg` です。[Cayenslate のリリース一覧](https://github.com/koshian/cayenchat/releases?q=cayenslate)から取得できます。そこにある `cayenslate-beta` は、多くて1日1回更新される試験版です。バージョンと設定は独立していて、CayenChat と並べてインストール・更新・削除でき、共有するのは翻訳デーモンのソケットとダウンロードしたモデルだけです。独自アイコン、About 画面、アプリ内のバージョン表示はまだありません。サードパーティのライセンス通知はパッケージに含まれます。Linux・Windows・FreeBSD の x86_64 のパッケージは、Vulkan で NVIDIA・AMD・Intel の GPU でも翻訳できます。設定で GPU を選び（既定は CPU）、GPU のドライバーを用意してください。実際の GPU ではまだ確認していません。Windows ARM64 は CPU、macOS は Metal を使います。Cayenslate のリリースは「Latest」にならず、Latest は CayenChat のままです。詳しくは[Cayenslate のパッケージとリリース](spec/development.md)を参照してください。
+
+CayenChat のパッケージには翻訳エンジンは入っていません。CayenChat の実験的な翻訳を使うには、Cayenslate をインストールして一度起動してください。
 
 FreeBSD では、お使いの版に合ったファイルを root で `pkg install ./cayenslate-<version>-freebsd14-x86_64.pkg` のようにインストールします(`pkg delete cayenslate` で削除)。CayenChat を入れている場合は、先に CayenChat を更新してください。古い CayenChat の FreeBSD パッケージも `/usr/local/bin/cayenslate` を持っています。今後 `cayenslate` は Cayenslate だけのコマンドです(CayenChat では `cayenchat translate`)。Test Build はパッケージ名が `cayenslate-test` で、`cayenslate` と同時には入れられません。画面には X11 と Vulkan ドライバーが必要ですが、コマンドは GPU を選ばなければどちらも不要です。14.4 と 15.1 の VM でのインストールと起動は確かめますが、画面の表示と GPU での翻訳は FreeBSD の実機では確認できていません。実機でベータ版を試した方は、画面の表示と操作ができたか、GPU で翻訳できたか（GPU とドライバーも）を [Issue](https://github.com/koshian/cayenchat/issues) でお知らせください。
 
