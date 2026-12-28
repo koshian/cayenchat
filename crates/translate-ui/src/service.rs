@@ -192,6 +192,39 @@ pub fn incompatible(external: bool, shared: &Shared, server: &ServerView) -> boo
     }
 }
 
+/// What a window says when the service did not do what was asked of the
+/// server's settings or key (#2016): `operation` (the locale key of what
+/// failed), why and what to do, and what the system said. `text` looks a
+/// locale key up. None of it holds a secret.
+pub fn server_failure(
+    text: impl Fn(&'static str) -> String,
+    operation: &'static str,
+    error: &Error,
+) -> String {
+    let cause = match error {
+        Error::KeyChanged => "translation_server_failure_changed",
+        Error::KeyStore(_) => "translation_server_failure_key_store",
+        Error::SettingsNotSaved(_) => "translation_server_failure_settings",
+        Error::BadInput => "translation_server_failure_refused",
+        Error::NotResponding => "translation_error_not_responding",
+        Error::Incompatible => "translation_error_incompatible",
+        _ => "translation_server_failure_service",
+    };
+    let mut said = format!("{}\n{}", text(operation), text(cause));
+    let detail = match error {
+        Error::KeyStore(detail) | Error::SettingsNotSaved(detail) | Error::Engine(detail) => detail,
+        _ => "",
+    };
+    if !detail.is_empty() {
+        said = format!(
+            "{said}\n{}: {detail}",
+            text("translation_server_failure_detail")
+        );
+    }
+    log::warn!("translation daemon: {error}");
+    said
+}
+
 /// What a window knows of the daemon's settings.
 #[derive(Debug, Default)]
 pub struct Shared {

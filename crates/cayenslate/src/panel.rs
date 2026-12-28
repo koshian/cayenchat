@@ -15,7 +15,7 @@ const RETRY_EVERY: Duration = Duration::from_millis(100);
 fn describe(error: &ClientError) -> String {
     match error {
         ClientError::NotRunning(_) => "the Cayenslate window did not open".to_owned(),
-        ClientError::Refused(reason) => {
+        ClientError::Refused(reason) | ClientError::Explained(reason, _) => {
             format!("the Cayenslate window refused the text ({})", reason.code())
         }
         ClientError::Io(error) => format!("could not talk to the Cayenslate window: {error}"),

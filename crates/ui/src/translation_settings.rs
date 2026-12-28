@@ -72,6 +72,9 @@ pub(crate) struct TranslationSettings {
     /// The last change of the `cayenslate` link failed (macOS).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) command_failed: bool,
+    /// The last failure of the server's settings or key, which the status
+    /// line offers to copy while it is the one shown.
+    pub(crate) key_error: Option<String>,
     /// The default model and the device, which the daemon keeps and
     /// Cayenslate shows too (D131).
     service: Shared,
@@ -105,6 +108,7 @@ impl TranslationSettings {
             consent_closing: None,
             consent_close_generation: 0,
             command_failed: false,
+            key_error: None,
             service: Shared::default(),
             server: ServerView::default(),
             store_choice: StoreChoice::default(),
@@ -819,17 +823,16 @@ impl SettingsWindow {
             client,
             move |client| client.move_server_key(chosen.to, chosen.revision, chosen.leave),
             |this, result, cx| {
-                let said = match result {
+                match result {
                     Ok(state) => {
                         this.translation.server = ServerView::Read(state);
-                        Key::TranslationServerKeyStoreMoved
+                        this.feedback = Some(this.i18n.text(Key::TranslationServerKeyStoreMoved));
                     }
-                    Err(_) => {
+                    Err(error) => {
                         this.refresh_translation_server(cx);
-                        Key::TranslationServerKeyStoreFailed
+                        this.say_server_failure(Key::TranslationServerKeyStoreFailed, &error);
                     }
-                };
-                this.feedback = Some(this.i18n.text(said));
+                }
                 cx.notify();
             },
             cx,
@@ -957,7 +960,10 @@ impl SettingsWindow {
         let shown = self.translation.server.key_save_revision();
         if key.is_some() && shown.is_none() {
             self.refresh_translation_server(cx);
-            self.feedback = Some(self.i18n.text(Key::TranslationServerApplyFailed));
+            self.say_server_failure(
+                Key::TranslationServerApplyFailed,
+                &cayenchat_translate::Error::KeyChanged,
+            );
             cx.notify();
             return;
         }
@@ -980,7 +986,7 @@ impl SettingsWindow {
                 client.apply_server(&url, &model, key)
             },
             move |this: &mut Self, result, cx| {
-                let done = match result {
+                match result {
                     Ok(state) => {
                         this.translation.server = ServerView::Read(state);
                         this.settings
@@ -988,27 +994,36 @@ impl SettingsWindow {
                             .experimental
                             .translation_server_allowed_url = allowed;
                         this.save_translation(cx);
-                        if with_key {
+                        let done = if with_key {
                             this.translation_key
                                 .update(cx, |field, cx| field.set_text("", cx));
                             Key::TranslationServerKeySavedFeedback
                         } else {
                             Key::TranslationServerApplied
+                        };
+                        // What kept the settings file from being written
+                        // stays said.
+                        if this.feedback.is_none() {
+                            this.feedback = Some(this.i18n.text(done));
                         }
                     }
-                    Err(_) => {
+                    Err(error) => {
                         this.refresh_translation_server(cx);
-                        Key::TranslationServerApplyFailed
+                        this.say_server_failure(Key::TranslationServerApplyFailed, &error);
                     }
-                };
-                // What kept the settings file from being written stays said.
-                if this.feedback.is_none() || done == Key::TranslationServerApplyFailed {
-                    this.feedback = Some(this.i18n.text(done));
                 }
                 cx.notify();
             },
             cx,
         );
+    }
+
+    /// Says in the status line why `operation` failed.
+    fn say_server_failure(&mut self, operation: Key, error: &cayenchat_translate::Error) {
+        let said =
+            service::server_failure(|key| self.i18n.text_named(key), operation.as_str(), error);
+        self.translation.key_error = Some(said.clone());
+        self.feedback = Some(said);
     }
 
     /// Applies the fields and saves the typed key in the service, which keeps
@@ -1042,17 +1057,17 @@ impl SettingsWindow {
             client,
             move |client| client.delete_server_key(revision),
             |this, result, cx| {
-                let said = match result {
+                match result {
                     Ok(state) => {
                         this.translation.server = ServerView::Read(state);
-                        Key::TranslationServerKeyDeletedFeedback
+                        this.feedback =
+                            Some(this.i18n.text(Key::TranslationServerKeyDeletedFeedback));
                     }
-                    Err(_) => {
+                    Err(error) => {
                         this.refresh_translation_server(cx);
-                        Key::TranslationServerKeyDeleteFailed
+                        this.say_server_failure(Key::TranslationServerKeyDeleteFailed, &error);
                     }
-                };
-                this.feedback = Some(this.i18n.text(said));
+                }
                 cx.notify();
             },
             cx,

@@ -19,7 +19,7 @@ use cayenchat_translate_ui::copy_helper;
 use cayenchat_translate_ui::kit::{self, KeyControls, KeyStoreRows, ServerRows, ServerState};
 use cayenchat_translate_ui::models::{self, Follow, Operation};
 use cayenchat_translate_ui::service::{
-    self, DeviceStatus, ServerView, Shared, StoreChoice, StoreMove,
+    self, DeviceStatus, ServerView, Shared, StoreChoice, StoreMove, server_failure,
 };
 use cayenchat_translate_ui::settings::{
     ModelActionHandler, ModelEntry, ModelRowLabels, ModelState, ModelStatusTexts, ServerField,
@@ -48,6 +48,9 @@ pub struct SettingsView {
     server_model: Entity<TextInput>,
     key: Entity<TextInput>,
     feedback: Option<String>,
+    /// The last failure of the server's settings or key, shown with a way to
+    /// copy it while it is the feedback.
+    key_error: Option<String>,
     /// The key of "Translate from other apps" is being recorded; the notice
     /// says why the last key pressed was not taken.
     pub(crate) recording: Option<KeyRecording>,
@@ -221,6 +224,7 @@ impl SettingsView {
                 cx,
             ),
             feedback: None,
+            key_error: None,
             service: Shared::default(),
             server: ServerView::default(),
             store_choice: StoreChoice::default(),
@@ -606,7 +610,11 @@ impl SettingsView {
         let shown = self.server.key_save_revision();
         if key.is_some() && shown.is_none() {
             self.refresh_server(cx);
-            self.feedback = Some(i18n.text("translation_server_apply_failed"));
+            self.say_server_failure(
+                "translation_server_apply_failed",
+                &cayenchat_translate::Error::KeyChanged,
+                cx,
+            );
             cx.notify();
             return;
         }
@@ -644,9 +652,9 @@ impl SettingsView {
                             }));
                         }
                     }
-                    Err(_) => {
+                    Err(error) => {
                         this.refresh_server(cx);
-                        this.feedback = Some(i18n.text("translation_server_apply_failed"));
+                        this.say_server_failure("translation_server_apply_failed", &error, cx);
                     }
                 }
                 cx.notify();
@@ -688,17 +696,17 @@ impl SettingsView {
             client,
             move |client| client.move_server_key(chosen.to, chosen.revision, chosen.leave),
             |this: &mut Self, result, cx| {
-                let i18n = this.i18n(cx);
-                this.feedback = Some(i18n.text(match result {
+                match result {
                     Ok(state) => {
                         this.server = ServerView::Read(state);
-                        "translation_server_key_store_moved"
+                        this.feedback =
+                            Some(this.i18n(cx).text("translation_server_key_store_moved"));
                     }
-                    Err(_) => {
+                    Err(error) => {
                         this.refresh_server(cx);
-                        "translation_server_key_store_failed"
+                        this.say_server_failure("translation_server_key_store_failed", &error, cx);
                     }
-                }));
+                }
                 cx.notify();
             },
             cx,
@@ -775,21 +783,36 @@ impl SettingsView {
             client,
             move |client| client.delete_server_key(revision),
             |this: &mut Self, result, cx| {
-                let i18n = this.i18n(cx);
-                this.feedback = Some(i18n.text(match result {
+                match result {
                     Ok(state) => {
                         this.server = ServerView::Read(state);
-                        "translation_server_key_deleted_feedback"
+                        this.feedback = Some(
+                            this.i18n(cx)
+                                .text("translation_server_key_deleted_feedback"),
+                        );
                     }
-                    Err(_) => {
+                    Err(error) => {
                         this.refresh_server(cx);
-                        "translation_server_key_delete_failed"
+                        this.say_server_failure("translation_server_key_delete_failed", &error, cx);
                     }
-                }));
+                }
                 cx.notify();
             },
             cx,
         );
+    }
+
+    /// Says why `operation` (a locale key) failed.
+    fn say_server_failure(
+        &mut self,
+        operation: &'static str,
+        error: &cayenchat_translate::Error,
+        cx: &mut Context<Self>,
+    ) {
+        let i18n = self.i18n(cx);
+        let said = server_failure(|key| i18n.text(key), operation, error);
+        self.key_error = Some(said.clone());
+        self.feedback = Some(said);
     }
 
     // ----- drawing -----
@@ -924,9 +947,25 @@ impl SettingsView {
             } else {
                 ModelId::ALL.map(|model| model_name(i18n, model)).to_vec()
             };
-            groups.push(
-                SettingGroup::new().item(Self::note(this, feedback.clone(), false).keywords(terms)),
-            );
+            let said = if self.key_error.as_ref() == Some(feedback) {
+                let message = feedback.clone();
+                let copy: SharedString = i18n.text("copy_error").into();
+                kit::element_item(this, move |_, _, cx| {
+                    let theme = theme::current(cx);
+                    div()
+                        .text_color(theme.warning)
+                        .child(kit::copyable_error(
+                            message.clone(),
+                            copy.clone(),
+                            &theme,
+                            cx,
+                        ))
+                        .into_any_element()
+                })
+            } else {
+                Self::note(this, feedback.clone(), false)
+            };
+            groups.push(SettingGroup::new().item(said.keywords(terms)));
         }
         kit::page(i18n.text("cayenslate_page_translation"), groups, cx)
     }

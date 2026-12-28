@@ -242,6 +242,14 @@ pub enum Error {
     /// could not be reached or did not answer in time, or it refused the
     /// request (an HTTP error status, such as a wrong API key).
     Server,
+    /// The server's key, or where it is kept, changed since the client was
+    /// shown it, so nothing was done (#2016).
+    KeyChanged,
+    /// The store of the server's API key failed; what the system said.
+    KeyStore(String),
+    /// The service's settings file could not be written; what the system
+    /// said.
+    SettingsNotSaved(String),
     /// The daemon took the connection but did not answer (#1736). Its
     /// settings and models are files: ending its process loses neither.
     NotResponding,
@@ -277,6 +285,13 @@ impl fmt::Display for Error {
             }
             Error::Server => {
                 f.write_str("the translation server could not be reached or refused the request")
+            }
+            Error::KeyChanged => f.write_str("the server's key or where it is kept has changed"),
+            Error::KeyStore(detail) => {
+                write!(f, "the store of the server's API key failed: {detail}")
+            }
+            Error::SettingsNotSaved(detail) => {
+                write!(f, "the translation settings could not be written: {detail}")
             }
             Error::NotResponding => f.write_str(
                 "the translation service (cayenslated) is not responding; force quit the \

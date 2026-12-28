@@ -568,6 +568,37 @@ pub fn current(cx: &App) -> Option<&ResolvedTheme> {
     Some(&variants[usize::from(is_dark(cx))].resolved)
 }
 
+/// A failure with the button that copies the whole of it, to report it
+/// (#2016). The text takes the color around it; `message` holds no secret.
+pub fn copyable_error(
+    message: String,
+    copy: SharedString,
+    theme: &UiTheme,
+    cx: &App,
+) -> AnyElement {
+    let copied = message.clone();
+    let focus_border = theme.text;
+    div()
+        .flex()
+        .items_start()
+        .gap_2()
+        .w_full()
+        .child(div().flex_1().min_w_0().child(message))
+        .child(
+            native_button("copy-error", false, current(cx), theme)
+                .debug_selector(|| "copy-error".into())
+                .flex_none()
+                .tab_index(0)
+                .focus(move |style| style.border_color(focus_border))
+                .text_color(theme.text)
+                .child(copy)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                }),
+        )
+        .into_any_element()
+}
+
 /// For [`SettingsInputAppearance`] of a text field: the native metrics.
 pub fn input_appearance(cx: &App) -> Option<SettingsInputAppearance> {
     current(cx).map(input_appearance_of)

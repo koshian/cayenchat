@@ -399,6 +399,13 @@ pub enum Reason {
     InUse,
     /// A model file could not be written or removed.
     Storage,
+    /// The server's key, or where it is kept, changed since the client was
+    /// shown it (#2016).
+    KeyChanged,
+    /// The store of the server's key failed; the answer says how.
+    KeyStore,
+    /// The service's settings file could not be written; the answer says how.
+    SettingsWrite,
 }
 
 impl Reason {
@@ -417,6 +424,9 @@ impl Reason {
             Reason::WorkerStart => "worker-start",
             Reason::InUse => "in-use",
             Reason::Storage => "storage",
+            Reason::KeyChanged => "key-changed",
+            Reason::KeyStore => "key-store",
+            Reason::SettingsWrite => "settings-write",
         }
     }
 
@@ -435,6 +445,9 @@ impl Reason {
             Reason::WorkerStart,
             Reason::InUse,
             Reason::Storage,
+            Reason::KeyChanged,
+            Reason::KeyStore,
+            Reason::SettingsWrite,
         ]
         .into_iter()
         .find(|reason| reason.code() == code)
@@ -461,6 +474,9 @@ impl Reason {
             Reason::WorkerStart => "the translation worker could not start",
             Reason::InUse => "the translation model is in use; nothing was removed",
             Reason::Storage => "the translation model file could not be written or removed",
+            Reason::KeyChanged => "the server's key or where it is kept has changed",
+            Reason::KeyStore => "the store of the server's API key failed",
+            Reason::SettingsWrite => "the translation settings could not be written",
             Reason::Engine => {
                 "the translation failed (if the model could not be loaded, for example for lack of memory, choose a smaller one)"
             }
@@ -481,6 +497,9 @@ impl From<&Error> for Reason {
             Error::ModelMismatch => Reason::Server,
             Error::ModelDamaged => Reason::ModelDamaged,
             Error::Server => Reason::Server,
+            Error::KeyChanged => Reason::KeyChanged,
+            Error::KeyStore(_) => Reason::KeyStore,
+            Error::SettingsNotSaved(_) => Reason::SettingsWrite,
         }
     }
 }
@@ -509,7 +528,37 @@ pub(crate) trait Service: Send + Sync + 'static {
 }
 
 /// Answers a request that was read; it may wait as long as the work takes.
-pub(crate) type Reply<'a> = Box<dyn FnOnce(&Peer) -> Result<Answer, Reason> + 'a>;
+pub(crate) type Reply<'a> = Box<dyn FnOnce(&Peer) -> Result<Answer, Refusal> + 'a>;
+
+/// Why a request got no answer, and what the system said of it when the
+/// client shows that to the user. Never a secret.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub(crate) reason: Reason,
+    pub(crate) detail: Option<String>,
+}
+
+impl From<Reason> for Refusal {
+    fn from(reason: Reason) -> Self {
+        Refusal {
+            reason,
+            detail: None,
+        }
+    }
+}
+
+/// The most of a [`Refusal`]'s detail that a client shows.
+const MAX_DETAIL: usize = 300;
+
+/// `detail` as one bounded line that cannot reorder the text around it.
+pub(crate) fn detail_line(detail: &str) -> String {
+    detail
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .filter(|c| !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(MAX_DETAIL)
+        .collect()
+}
 
 /// A successful answer: the text, and a word about it in the header when the
 /// protocol has one (the daemon's: where the translation ran).
@@ -528,6 +577,7 @@ impl Service for Commands {
                 self.0
                     .handle(command, peer)
                     .map(|text| Answer { tag: None, text })
+                    .map_err(Refusal::from)
             }) as Reply<'a>
         }))
     }
@@ -835,7 +885,7 @@ fn accept_loop(listener: &platform::Listener, shared: &Shared) {
         let Some(count) = active.enter(*max_connections) else {
             // A few bytes into an empty buffer, and under the socket's write
             // timeout on Unix: it does not wait for the peer (#1207).
-            let _ = write_err(&mut stream, Reason::Busy);
+            let _ = write_err(&mut stream, &Reason::Busy.into());
             continue;
         };
         // From here the slot and the count are given back, whatever happens.
@@ -921,9 +971,17 @@ pub(crate) fn read_header(stream: &mut (impl Read + ?Sized)) -> io::Result<Strin
     String::from_utf8(line).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "header"))
 }
 
-fn write_err(stream: &mut impl Write, reason: Reason) -> io::Result<()> {
-    let message = reason.message();
-    write!(stream, "err {} {}\n{message}", reason.code(), message.len())?;
+fn write_err(stream: &mut impl Write, refusal: &Refusal) -> io::Result<()> {
+    let message = match &refusal.detail {
+        Some(detail) => detail_line(detail),
+        None => refusal.reason.message().to_owned(),
+    };
+    write!(
+        stream,
+        "err {} {}\n{message}",
+        refusal.reason.code(),
+        message.len()
+    )?;
     stream.flush()
 }
 
@@ -991,9 +1049,9 @@ fn serve(
     }
     let answer = match request {
         // The server was closed while the request came in: it is not served.
-        Ok(_) if stop.load(Ordering::SeqCst) => Err(Reason::Disabled),
+        Ok(_) if stop.load(Ordering::SeqCst) => Err(Reason::Disabled.into()),
         Ok(reply) => reply(&Peer { probe }),
-        Err(reason) => Err(reason),
+        Err(reason) => Err(reason.into()),
     };
     // Fixed when the answer is ready, before the watch is started.
     let watchdog = Watchdog::start(stream, Instant::now() + send_within)?;
@@ -1005,7 +1063,7 @@ fn serve(
             tag: Some(tag),
             text,
         }) => write!(stream, "ok {} {tag}\n{text}", text.len()).and_then(|()| stream.flush()),
-        Err(reason) => write_err(&mut &mut *stream, reason),
+        Err(refusal) => write_err(&mut &mut *stream, &refusal),
     }
     // Written out, so the peer can read the answer before the close.
     .and_then(|()| stream.finish());
@@ -1020,6 +1078,9 @@ pub enum ClientError {
     NotRunning(io::Error),
     /// CayenChat answered that it will not translate.
     Refused(Reason),
+    /// A refusal whose answer says what the system said of it
+    /// ([`Reason::KeyStore`], [`Reason::SettingsWrite`]).
+    Explained(Reason, String),
     /// The connection broke or the answer was not understood.
     Io(io::Error),
     /// CayenChat did not answer within the deadline (#1190).
@@ -1033,6 +1094,7 @@ impl fmt::Display for ClientError {
                 "CayenChat is not running, or its experimental translation is switched off",
             ),
             ClientError::Refused(reason) => reason.fmt(f),
+            ClientError::Explained(reason, detail) => write!(f, "{reason}: {detail}"),
             ClientError::Io(error) => write!(f, "could not talk to CayenChat: {error}"),
             ClientError::TimedOut(limit) => write!(
                 f,
@@ -1255,7 +1317,13 @@ pub(crate) fn send(mut stream: &mut dyn Duplex, message: &[u8]) -> Result<Receiv
     let mut body = vec![0u8; length];
     stream.read_exact(&mut body).map_err(ClientError::Io)?;
     if let Some(reason) = reason {
-        return Err(ClientError::Refused(reason));
+        return Err(match reason {
+            Reason::KeyStore | Reason::SettingsWrite => {
+                let detail = detail_line(&String::from_utf8_lossy(&body));
+                ClientError::Explained(reason, detail)
+            }
+            _ => ClientError::Refused(reason),
+        });
     }
     let text = String::from_utf8(body).map_err(|_| invalid("answer is not UTF-8"))?;
     Ok(Received { tag, text })
