@@ -239,6 +239,23 @@ jobs:
           cargo deb --no-build --profile "$BUILD_PROFILE" --variant test
           finish
 
+      # Installed where an earlier package left its `cayenslate` link: the
+      # link goes and none is made (#2080). A ref from before that makes it.
+      - name: Install, run and remove the package
+        run: |
+          set -euxo pipefail
+          if grep -q 'ln -s cayenchat /usr/bin/cayenslate' assets/linux/debian/postinst; then
+            exit 0
+          fi
+          sudo ln -s cayenchat /usr/bin/cayenslate
+          sudo apt-get update
+          sudo apt-get install -y "./$PACKAGE.deb"
+          test ! -L /usr/bin/cayenslate
+          test ! -e /usr/bin/cayenslate
+          cayenchat translate --help
+          sudo apt-get remove -y "$(dpkg-deb -f "$PACKAGE.deb" Package)"
+          test ! -e /usr/bin/cayenslate
+
       - name: Upload package
         if: inputs.test
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
