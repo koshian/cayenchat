@@ -1,19 +1,12 @@
 #!/bin/sh
-# `cayenslate` is `cayenchat translate` under another name (#1179).
+# Earlier packages made a `cayenslate` -> `cayenchat` link (#1179). The name is
+# Cayenslate's alone now (#2080): that link goes, and nothing else is touched.
 set -e
 case "$1" in
     configure)
-        # Never over a file or directory somebody else put there.
-        if [ -L /usr/bin/cayenslate ]; then
-            if [ "$(readlink /usr/bin/cayenslate)" = cayenchat ]; then
-                :
-            else
-                echo "cayenchat: /usr/bin/cayenslate exists, not replaced" >&2
-            fi
-        elif [ -e /usr/bin/cayenslate ]; then
-            echo "cayenchat: /usr/bin/cayenslate exists, not replaced" >&2
-        else
-            ln -s cayenchat /usr/bin/cayenslate
+        # The `x` keeps a target's own trailing newlines from being dropped.
+        if [ "$(readlink -n /usr/bin/cayenslate 2>/dev/null; echo x)" = cayenchatx ]; then
+            rm -f /usr/bin/cayenslate
         fi
         ;;
 esac

@@ -158,6 +158,11 @@ if [ "$jobs_using" != "$jobs_generating" ] || [ "$jobs_checking" != "$jobs_gener
   echo "FAIL: each package job must apply the notices and check the licenses it generates"
   FAILED=1
 fi
+# Test Build's HEIC test zip has licenses of its own to generate.
+if ! grep -q 'run: packaging/scripts/release/cayenchat-notices.sh' "$ROOT/../../.github/workflows/test-build.yml"; then
+  echo "FAIL: test-build.yml's HEIC test must apply the notices"
+  FAILED=1
+fi
 ENGINE_NOTICES="$(sed -n "s/^  ENGINE_NOTICES: '\(.*\)'$/\1/p" "$PACKAGE_YML")"
 engine_notice() { [ -n "$ENGINE_NOTICES" ] && grep -qE "$ENGINE_NOTICES" <<<"$1"; }
 expect pass "llama.cpp crate in the notices" engine_notice '<li>llama-cpp-sys-2 0.1.0</li>'
@@ -248,12 +253,26 @@ fi
 
 # Cayenslate's Debian maintainer scripts, run against a stand-in /usr/bin:
 # a purge of the old package after a switch to the other one (regular <->
-# Test Build) must leave the new package's links, and CayenChat's own links
-# beside the command are kept.
+# Test Build) must leave the new package's links, and others' links beside
+# the command are kept.
 DEB="$ROOT/../../assets/linux/cayenslate/debian"
 BIN="$WORK/usr/bin"
 mkdir -p "$BIN"
 for s in postinst postrm; do sed "s#/usr/bin#$BIN#g" "$DEB/$s" > "$WORK/$s"; done
+# A target that differs from ours, or CayenChat's, only by a trailing newline
+# is somebody else's link (#2087).
+keeps() { # keeps NAME TARGET SCRIPT ARG
+  ln -sfn "$2" "$BIN/$1"
+  sh "$WORK/$3" "$4" 2>/dev/null
+  [ "$(readlink -n "$BIN/$1"; echo x)" = "${2}x" ]
+}
+for name in cayenslate cayenslate-gui; do
+  for target in "../lib/cayenslate/$name"$'\n' $'cayenchat\n'; do
+    expect pass "configure keeps $name -> ${target@Q}" keeps "$name" "$target" postinst configure
+    expect pass "remove keeps $name -> ${target@Q}" keeps "$name" "$target" postrm remove
+  done
+  rm -f "$BIN/cayenslate" "$BIN/cayenslate-gui"
+done
 touch "$BIN/cayenchat"; chmod +x "$BIN/cayenchat"
 ln -s cayenchat "$BIN/cayenslate"
 ln -s cayenchat "$BIN/cayenslate-gui"
@@ -267,8 +286,29 @@ links_ok() {
 }
 expect pass "purge leaves the current package's links and others' links" links_ok
 sh "$WORK/postrm" remove
-back_ok() { [ "$(readlink "$BIN/cayenslate")" = cayenchat ]; }
-expect pass "remove gives CayenChat's link back" back_ok
+gone_ok() { [ ! -e "$BIN/cayenslate" ] && [ ! -L "$BIN/cayenslate" ]; }
+expect pass "remove makes no CayenChat link" gone_ok
+
+# CayenChat's postinst removes the link its earlier packages made (#2080), and
+# nothing else at that name.
+sed "s#/usr/bin#$BIN#g" "$ROOT/../../assets/linux/debian/postinst" > "$WORK/chat-postinst"
+sh "$WORK/chat-postinst" configure
+expect pass "CayenChat makes no cayenslate" gone_ok
+ln -s cayenchat "$BIN/cayenslate"
+sh "$WORK/chat-postinst" configure
+expect pass "CayenChat removes its old link" gone_ok
+for target in ../lib/cayenslate/cayenslate "$BIN/cayenchat" other 'cayenchat
+'; do
+  ln -sfn "$target" "$BIN/cayenslate"
+  sh "$WORK/chat-postinst" configure
+  expect pass "CayenChat keeps a link to $target" \
+    test "$(readlink -n "$BIN/cayenslate"; echo x)" = "${target}x"
+  rm "$BIN/cayenslate"
+done
+echo mine > "$BIN/cayenslate"
+sh "$WORK/chat-postinst" configure
+expect pass "CayenChat keeps a file of that name" grep -qx mine "$BIN/cayenslate"
+rm "$BIN/cayenslate"
 
 # --- the commit the rolling beta publishes
 BETA_REPO="$WORK/beta-repo"

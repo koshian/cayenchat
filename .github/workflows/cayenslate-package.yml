@@ -246,8 +246,9 @@ jobs:
             grep -q "^Vulkan: " <<<"$devices"
           '
 
-      # Install, run and remove it on the runner; with CayenChat's own link
-      # `cayenslate` -> `cayenchat` in place first, as its package leaves it.
+      # Install, run and remove it on the runner; with the link
+      # `cayenslate` -> `cayenchat` in place first, as an earlier CayenChat
+      # package left it.
       - name: Install, run and remove the package
         run: |
           set -euxo pipefail
@@ -266,7 +267,13 @@ jobs:
           sudo dpkg -r "$(dpkg-deb -f "$PACKAGE.deb" Package)"
           test ! -L /usr/bin/cayenslate-gui
           test ! -e /usr/bin/cayenslate-gui
-          [ "$(readlink /usr/bin/cayenslate)" = cayenchat ]
+          # A ref from before #2080 gives CayenChat's link back.
+          if grep -q 'ln -s cayenchat' assets/linux/cayenslate/debian/postrm; then
+            [ "$(readlink /usr/bin/cayenslate)" = cayenchat ]
+          else
+            test ! -L /usr/bin/cayenslate
+            test ! -e /usr/bin/cayenslate
+          fi
           test ! -e /usr/lib/cayenslate
           sudo rm -f /usr/bin/cayenslate /usr/bin/cayenchat
 

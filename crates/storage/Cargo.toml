@@ -40,3 +40,7 @@ test-build = []
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# Tests the local patch in vendor/zbus, which `keyring` pulls in here.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
+zbus = "5"

@@ -80,6 +80,7 @@ fn main() -> ExitCode {
         || defaults(settings.as_ref().ok()),
         |request| translate_by(settings.as_ref()?, request),
         Host {
+            name: "cayenslate",
             help: HELP,
             panel_migration: None,
             open_panel: |request: Request| {

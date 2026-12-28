@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Shared command-line parsing and standard I/O for `cayenchat translate` and
-//! `cayenslate` (#1179). A host supplies language defaults, translation,
-//! panel behavior and help text; this crate does not read settings or
-//! credentials.
+//! `cayenslate` (#1179). A host supplies its name, language defaults,
+//! translation, panel behavior and help text; this crate does not read
+//! settings or credentials.
 //!
 //! Without `--panel` it reads standard input to the end and writes the
 //! translation to standard output, asking the shared daemon (D125), which
@@ -14,14 +14,9 @@
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::path::Path;
 
 use cayenchat_model::display;
 pub use cayenchat_translate::{Language, MAX_INPUT_BYTES, ModelId, Request};
-
-/// The name the command is also known by, as a link or a copy of the
-/// executable (like `vi` and `view`).
-pub const COMMAND_NAME: &str = "cayenslate";
 
 pub const EXIT_FAILURE: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
@@ -31,21 +26,6 @@ pub const EXIT_USAGE: i32 = 2;
 /// so its intentional line breaks remain intact.
 fn diagnostic_text(message: &str) -> String {
     display::terminal_text(message).replace('\n', " ")
-}
-
-/// The command-line arguments after the command's own name when this process
-/// was started as the translation command: by the name `cayenslate`
-/// (argument 0, with or without an extension) or by `translate` as the first
-/// argument. `None` for an ordinary start of the app.
-pub fn translate_arguments(args: &[OsString]) -> Option<&[OsString]> {
-    let name = Path::new(args.first()?).file_stem()?;
-    if name.eq_ignore_ascii_case(COMMAND_NAME) {
-        Some(&args[1..])
-    } else if args.get(1).is_some_and(|arg| arg == "translate") {
-        Some(&args[2..])
-    } else {
-        None
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -134,6 +114,8 @@ pub struct Defaults {
 
 /// Host-provided behavior that must not be guessed by the shared command.
 pub struct Host<'a, OpenPanel> {
+    /// What the user typed to start the command; it begins each diagnostic.
+    pub name: &'a str,
     pub help: &'a str,
     /// A host may replace its removed panel command before language or input
     /// processing (for example, with migration instructions).
@@ -188,8 +170,9 @@ pub fn run(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> i32 {
+    let name = host.name;
     let fail = |err: &mut dyn Write, status: i32, message: &str| {
-        let _ = writeln!(err, "{COMMAND_NAME}: {}", diagnostic_text(message));
+        let _ = writeln!(err, "{name}: {}", diagnostic_text(message));
         status
     };
     let options = match parse(args) {
@@ -200,7 +183,7 @@ pub fn run(
         Ok(Parsed::Run(options)) => options,
         Err(message) => {
             let message = diagnostic_text(&message);
-            let _ = writeln!(err, "{COMMAND_NAME}: {message}\n\n{}", host.help);
+            let _ = writeln!(err, "{name}: {message}\n\n{}", host.help);
             return EXIT_USAGE;
         }
     };
