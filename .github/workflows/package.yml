@@ -52,14 +52,15 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Every package (Test Build, Beta Release and Release) has the experimental
-  # translation (llama.cpp, built with the CMake and C++ compiler of the runner
-  # or, for FreeBSD, of its VM); it is off until the user turns it on. The
-  # engine is in the daemon `cayenslated`, packaged beside the app (D125); each
-  # job's "Name the package" step adds it to FEATURES and PACKAGES, and sets
-  # DAEMON. A ref from before the daemon has no such crate and links the engine
-  # into the app (`cayenchat-ui/translation`). `isolated` adds test-build.
-  UI_FEATURES: ${{ inputs.isolated && 'cayenchat-ui/translation,cayenchat-ui/test-build' || 'cayenchat-ui/translation' }}
+  # No package has the translation service `cayenslated` or its engine: they are
+  # Cayenslate's (D125, cayenslate-package.yml). Each job checks what it
+  # packaged against ENGINE_FILES. `isolated` builds with test-build.
+  FEATURES: ${{ inputs.isolated && 'cayenchat-ui/test-build' || '' }}
+  ENGINE_FILES: '(^|/)(cayenslated(\.exe)?$|(lib)?(llama|ggml)[^/]*\.(so|dylib|dll)|backends/)'
+  # What THIRD_PARTY_LICENSES.html must not have either: the crate that
+  # compiles llama.cpp, or llama.cpp's own notice. Each job takes the notice
+  # template from the workflow's commit (scripts/release/cayenchat-notices.sh).
+  ENGINE_NOTICES: 'llama-cpp-sys-2 [0-9]|id="llama-cpp"'
   SUFFIX: ${{ inputs.isolated && '-isolated' || '' }}
   TEST: ${{ inputs.test && 'true' || 'false' }}
   PREFIX: ${{ inputs.prefix }}
@@ -116,6 +117,22 @@ jobs:
           name: webui-assets
           path: target/webui
 
+      # The packaging's notices, so that refs branched before the translation
+      # engine left the package are packaged with ones that match.
+      - name: Check out the packaging's notices
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: packaging
+          sparse-checkout: |
+            scripts/release
+            assets/linux
+          persist-credentials: false
+
+      - name: Apply the packaging's notices
+        shell: bash
+        run: packaging/scripts/release/cayenchat-notices.sh
+
       - name: Name the package
         shell: bash
         run: |
@@ -123,13 +140,6 @@ jobs:
             echo "PACKAGE=cayenchat-test-$(git rev-parse --short=7 HEAD)-linux-x86_64${SUFFIX}" >> "$GITHUB_ENV"
           else
             echo "PACKAGE=${PREFIX}-linux-x86_64" >> "$GITHUB_ENV"
-          fi
-          if [ -f crates/cayenslated/Cargo.toml ]; then
-            echo "FEATURES=${UI_FEATURES},cayenslated/llama" >> "$GITHUB_ENV"
-            echo "PACKAGES=-p cayenchat-ui -p cayenslated" >> "$GITHUB_ENV"
-            echo "DAEMON=cayenslated" >> "$GITHUB_ENV"
-          else
-            echo "FEATURES=${UI_FEATURES}" >> "$GITHUB_ENV"
           fi
 
       - name: Install Rust
@@ -157,93 +167,25 @@ jobs:
         run: cargo install cargo-about --version 0.9.2 --locked --features cli
 
       # Written to the repository root, where the .deb assets pick it up. The
-      # whole workspace: the daemon's dependencies, llama.cpp's crates among
-      # them, are not the app's, and the package must list them.
+      # whole workspace, since the bundled WebUI is a crate of its own.
       - name: Generate third-party licenses
         run: |
           set -euo pipefail
           cargo about generate --locked --workspace --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
-          grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list llama.cpp"; exit 1; }
+          if grep -qE "$ENGINE_NOTICES" THIRD_PARTY_LICENSES.html; then echo "::error::the notices list llama.cpp, which is not packaged"; exit 1; fi
           if [ -f scripts/webui/package.sh ]; then
             grep -q 'gpui-pre-web [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list the WebUI's crates"; exit 1; }
           fi
 
-      # ggml turns on AVX, AVX2, BMI2, FMA and F16C by default even without
-      # GGML_NATIVE, so the translation would stop with SIGILL on a CPU
-      # without them. They are turned off to keep the x86-64 baseline of the
-      # rest of the binary (the build script forwards GGML_* variables).
-      # The translation is built with llama.cpp's dynamic backends (D121): the
-      # CPU is a module too, so the package carries the CPU modules, their
-      # manifest and the checksums of this very build, and the app is given the
-      # key the manifest must repeat. No SDK or other module is built here;
-      # the optional ones come from a separate manual workflow.
-      #
-      # A Test Build may package a ref branched before this existed: without
-      # scripts/backends the key stays unset, and that ref is built and
-      # packaged statically linked, as it always was. A ref with the modules
-      # but from before build-key.sh and collect-build.sh (a release or beta of
-      # an earlier commit) takes those two from this workflow's commit.
-      - name: Compute the backend key
-        if: hashFiles('scripts/backends/collect.sh') != ''
-        env:
-          GGML_SSE42: "OFF"
-          GGML_AVX: "OFF"
-          GGML_AVX2: "OFF"
-          GGML_BMI2: "OFF"
-          GGML_FMA: "OFF"
-          GGML_F16C: "OFF"
-        run: |
-          set -euo pipefail
-          if [ ! -f scripts/backends/build-key.sh ]; then
-            git fetch --depth=1 origin "$GITHUB_WORKFLOW_SHA"
-            git checkout FETCH_HEAD -- scripts/backends/build-key.sh scripts/backends/collect-build.sh
-          fi
-          ./scripts/backends/build-key.sh > backend-key.txt
-          cat backend-key.txt
-          echo "CAYENCHAT_BACKEND_KEY=$(sed -n 1p backend-key.txt)" >> "$GITHUB_ENV"
-
-      # The daemon finds its libraries in `../lib/cayenchat` of its directory
-      # (a DT_RPATH, which the libraries inherit) and its modules in
-      # `backends` below that. `build/deps` is made first because the
-      # binding's build script looks for it under a target directory that
-      # Cargo 1.100's layout puts one level up (D121).
       - name: Build release binary
-        env:
-          GGML_SSE42: "OFF"
-          GGML_AVX: "OFF"
-          GGML_AVX2: "OFF"
-          GGML_BMI2: "OFF"
-          GGML_FMA: "OFF"
-          GGML_F16C: "OFF"
-          RUSTFLAGS: ${{ env.CAYENCHAT_BACKEND_KEY != '' && '--cfg cayenchat_dynamic_backends -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,$ORIGIN/../lib/cayenchat' || '' }}
-        run: |
-          set -euo pipefail
-          mkdir -p "target/$BUILD_PROFILE/build/deps"
-          cargo build --profile "$BUILD_PROFILE" --locked ${PACKAGES:-} --features "$FEATURES" \
-            --message-format=json-render-diagnostics > build-messages.json
-
-      # The libraries and CPU modules come from the build that made the daemon,
-      # and the package is refused without them.
-      - name: Collect the backend modules
-        if: env.CAYENCHAT_BACKEND_KEY != ''
-        run: |
-          set -euo pipefail
-          ./scripts/backends/collect-build.sh build-messages.json "$CAYENCHAT_BACKEND_KEY" target/backend-package
-          ls -l target/backend-package/lib target/backend-package/backends
-          readelf -d "target/$BUILD_PROFILE/${DAEMON:-cayenchat}" | grep -E 'RPATH|RUNPATH|libllama'
+        run: cargo build --profile "$BUILD_PROFILE" --locked --features "$FEATURES"
 
       - name: Build Debian package
         shell: bash
         run: |
           set -euxo pipefail
-          # cargo-deb runs dpkg-shlibdeps, which finds the package's own
-          # libraries only when told where they are (see the script). When it
-          # fails, cargo-deb only warns and leaves the dependencies out, so
-          # the finished package is checked for them.
-          if [ -n "${CAYENCHAT_BACKEND_KEY:-}" ]; then
-            export PATH="$GITHUB_WORKSPACE/scripts/backends/shlibdeps:$PATH"
-            export CAYENCHAT_PRIVATE_LIBS="$GITHUB_WORKSPACE/target/backend-package/lib"
-          fi
+          # When dpkg-shlibdeps fails, cargo-deb only warns and leaves the
+          # dependencies out, so the finished package is checked for them.
           finish() {
             mv target/debian/*.deb "$PACKAGE.deb"
             depends=$(dpkg-deb -f "$PACKAGE.deb" Depends)
@@ -254,12 +196,13 @@ jobs:
               dpkg-deb --fsys-tarfile "$PACKAGE.deb" | tar -tf - \
                 ./usr/share/cayenchat/webui/{index.html,IBMPlexSans-OFL.txt,pkg/cayenchat_webui.js,pkg/cayenchat_webui_bg.wasm}
             fi
-            if [ -n "${DAEMON:-}" ]; then
-              dpkg-deb -c "$PACKAGE.deb" | grep ' \./usr/bin/cayenslated$' >/dev/null \
-                || { echo "::error::the package has no cayenslated"; exit 1; }
-            fi
+            files=$(dpkg-deb --fsys-tarfile "$PACKAGE.deb" | tar -tf -)
+            if grep -E "$ENGINE_FILES" <<<"$files"; then echo "::error::the package has the translation engine"; exit 1; fi
           }
           if [ "$TEST" != true ]; then
+            # A ref from before the engine left the package lists it in its
+            # assets, which this build did not make.
+            sed -i '/target\/release\/cayenslated/d; /target\/backend-package/d' crates/ui/Cargo.toml
             # cargo-deb names the file after the Debian version, which has a
             # `~` in a pre-release; GitHub rewrites that in asset names.
             cargo deb --no-build --profile "$BUILD_PROFILE"
@@ -271,12 +214,6 @@ jobs:
           # same paths as the regular package, so the two conflict. Its
           # licenses go to its own documentation directory, so `assets` repeats
           # the list in crates/ui/Cargo.toml with that directory renamed.
-          # A ref from before #1481 looks for its modules beside the binary,
-          # so their directory is the one the ref's own package uses.
-          backends_dir=usr/bin/backends/
-          if grep -q '"usr/lib/cayenchat/backends/"' crates/ui/Cargo.toml; then
-            backends_dir=usr/lib/cayenchat/backends/
-          fi
           cat >> crates/ui/Cargo.toml <<'EOF_VARIANT'
 
           [package.metadata.deb.variants.test]
@@ -284,9 +221,6 @@ jobs:
           conflicts = "cayenchat-ui"
           assets = [
             ["target/release/cayenchat", "usr/bin/", "755"],
-            ["target/release/cayenslated", "usr/bin/", "755"],
-            ["../../target/backend-package/lib/*", "usr/lib/cayenchat/", "644"],
-            ["../../target/backend-package/backends/*", "BACKENDS_DIR", "644"],
             ["../../locales/*.json", "usr/share/cayenchat/locales/", "644"],
             ["../../target/webui/index.html", "usr/share/cayenchat/webui/", "644"],
             ["../../target/webui/IBMPlexSans-OFL.txt", "usr/share/cayenchat/webui/", "644"],
@@ -299,15 +233,8 @@ jobs:
             ["../../licenses/*", "usr/share/doc/cayenchat-test/licenses/", "644"],
           ]
           EOF_VARIANT
-          sed -i "s|\"BACKENDS_DIR\"|\"$backends_dir\"|" crates/ui/Cargo.toml
           if [ ! -f scripts/webui/package.sh ]; then
             sed -i '/target\/webui\//d' crates/ui/Cargo.toml
-          fi
-          if [ -z "${DAEMON:-}" ]; then
-            sed -i '/target\/release\/cayenslated/d' crates/ui/Cargo.toml
-          fi
-          if [ -z "${CAYENCHAT_BACKEND_KEY:-}" ]; then
-            sed -i '/target\/backend-package/d' crates/ui/Cargo.toml
           fi
           cargo deb --no-build --profile "$BUILD_PROFILE" --variant test
           finish
@@ -354,6 +281,22 @@ jobs:
           name: webui-assets
           path: target/webui
 
+      # The packaging's notices, so that refs branched before the translation
+      # engine left the package are packaged with ones that match.
+      - name: Check out the packaging's notices
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: packaging
+          sparse-checkout: |
+            scripts/release
+            assets/linux
+          persist-credentials: false
+
+      - name: Apply the packaging's notices
+        shell: bash
+        run: packaging/scripts/release/cayenchat-notices.sh
+
       # A Test Build may package a ref from before the daemon: nothing to do.
       - name: Name the package
         shell: bash
@@ -390,10 +333,13 @@ jobs:
           set -euo pipefail
           scripts/headless/package.sh "target/headless/$PACKAGE" "$BUILD_PROFILE" target/webui
           cargo about generate --locked --workspace about.hbs -o "target/headless/$PACKAGE/THIRD_PARTY_LICENSES.html"
+          if grep -qE "$ENGINE_NOTICES" "target/headless/$PACKAGE/THIRD_PARTY_LICENSES.html"; then echo "::error::the notices list llama.cpp, which is not packaged"; exit 1; fi
           if [ -f scripts/webui/package.sh ]; then
             grep -q 'gpui-pre-web [0-9]' "target/headless/$PACKAGE/THIRD_PARTY_LICENSES.html" || { echo "::error::the notices do not list the WebUI's crates"; exit 1; }
           fi
           tar -czf "$PACKAGE.tar.gz" -C target/headless "$PACKAGE"
+          files=$(tar -tzf "$PACKAGE.tar.gz")
+          if grep -E "$ENGINE_FILES" <<<"$files"; then echo "::error::the package has the translation engine"; exit 1; fi
           "target/headless/$PACKAGE/cayenchatd" --version
 
       - name: Upload package
@@ -433,6 +379,22 @@ jobs:
           name: webui-assets
           path: target/webui
 
+      # The packaging's notices, so that refs branched before the translation
+      # engine left the package are packaged with ones that match.
+      - name: Check out the packaging's notices
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: packaging
+          sparse-checkout: |
+            scripts/release
+            assets/linux
+          persist-credentials: false
+
+      - name: Apply the packaging's notices
+        shell: bash
+        run: packaging/scripts/release/cayenchat-notices.sh
+
       # The git dependency's llama.cpp submodule has paths over 260 characters
       # (D098); cargo fetches it even for a build without the translation.
       - name: Allow long paths in git
@@ -447,61 +409,15 @@ jobs:
           else
             echo "PACKAGE=${PREFIX}-windows-x86_64" >> "$GITHUB_ENV"
           fi
-          if [ -f crates/cayenslated/Cargo.toml ]; then
-            echo "FEATURES=${UI_FEATURES},cayenslated/llama" >> "$GITHUB_ENV"
-            echo "PACKAGES=-p cayenchat-ui -p cayenslated" >> "$GITHUB_ENV"
-            echo "DAEMON=cayenslated" >> "$GITHUB_ENV"
-          else
-            echo "FEATURES=${UI_FEATURES}" >> "$GITHUB_ENV"
-          fi
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
 
-      # The Windows x86_64 package uses the same dynamic-backend build as the
-      # Linux package. Keep ARM64 on its static build: the pinned binding does
-      # not support dynamic backends there (D121).
-      - name: Compute the backend key
-        if: hashFiles('scripts/backends/collect-windows.ps1') != ''
-        shell: bash
-        env:
-          GGML_SSE42: "OFF"
-          GGML_AVX: "OFF"
-          GGML_AVX2: "OFF"
-          GGML_BMI2: "OFF"
-          GGML_FMA: "OFF"
-          GGML_F16C: "OFF"
-        run: |
-          set -euo pipefail
-          # See the Linux job.
-          if [ ! -f scripts/backends/build-key.sh ]; then
-            git fetch --depth=1 origin "$GITHUB_WORKFLOW_SHA"
-            git checkout FETCH_HEAD -- scripts/backends/build-key.sh scripts/backends/collect-build.sh
-          fi
-          ./scripts/backends/build-key.sh > backend-key.txt
-          cat backend-key.txt
-          echo "CAYENCHAT_BACKEND_KEY=$(sed -n 1p backend-key.txt)" >> "$GITHUB_ENV"
-
-      # Same as the Linux build: no AVX or later instruction set by default.
       - name: Build release binary
         shell: bash
-        env:
-          GGML_SSE42: "OFF"
-          GGML_AVX: "OFF"
-          GGML_AVX2: "OFF"
-          GGML_BMI2: "OFF"
-          GGML_FMA: "OFF"
-          GGML_F16C: "OFF"
-          RUSTFLAGS: ${{ env.CAYENCHAT_BACKEND_KEY != '' && '--cfg cayenchat_dynamic_backends' || '' }}
-          CAYENCHAT_BACKEND_KEY: ${{ env.CAYENCHAT_BACKEND_KEY }}
-        run: cargo build --profile "$BUILD_PROFILE" --locked ${PACKAGES:-} --features "$FEATURES" --message-format=json-render-diagnostics > build-messages.json
-
-      - name: Collect and validate Windows backend DLLs
-        if: env.CAYENCHAT_BACKEND_KEY != ''
-        shell: bash
-        run: ./scripts/backends/collect-build.sh build-messages.json "$CAYENCHAT_BACKEND_KEY" target/backend-package
+        run: cargo build --profile "$BUILD_PROFILE" --locked --features "$FEATURES"
 
       # Pinned like cargo-deb: the notices are distributed, so a new release
       # is taken only by changing this version on purpose.
@@ -514,7 +430,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo about generate --locked --workspace --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
-          grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list llama.cpp"; exit 1; }
+          if grep -qE "$ENGINE_NOTICES" THIRD_PARTY_LICENSES.html; then echo "::error::the notices list llama.cpp, which is not packaged"; exit 1; fi
           if [ -f scripts/webui/package.sh ]; then
             grep -q 'gpui-pre-web [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list the WebUI's crates"; exit 1; }
           fi
@@ -524,12 +440,6 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path package\locales
           Copy-Item "target\$env:BUILD_PROFILE\cayenchat.exe" package\
-          if ($env:DAEMON) { Copy-Item "target\$env:BUILD_PROFILE\cayenslated.exe" package\ }
-          if ($env:CAYENCHAT_BACKEND_KEY) {
-            Copy-Item target\backend-package\*.dll package\
-            New-Item -ItemType Directory -Force -Path package\backends | Out-Null
-            Copy-Item target\backend-package\backends\* package\backends\
-          }
           Copy-Item locales\*.json package\locales\
           if (Test-Path scripts/webui/package.sh) { Copy-Item target/webui package/webui -Recurse }
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, THIRD_PARTY_LICENSES.html package\
@@ -537,9 +447,14 @@ jobs:
           Compress-Archive `
             -Path package\* `
             -DestinationPath "$env:PACKAGE.zip"
-          if ($env:CAYENCHAT_BACKEND_KEY) {
-            ./scripts/backends/verify-windows-package.ps1 "$env:PACKAGE.zip" $env:CAYENCHAT_BACKEND_KEY
-          }
+
+      - name: Check the package has no translation engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Windows' own tar reads zip files; Git Bash here has no unzip.
+          files=$("$SYSTEMROOT/System32/tar.exe" -tf "$PACKAGE.zip" | tr -d '\r')
+          if grep -E "$ENGINE_FILES" <<<"$files"; then echo "::error::the package has the translation engine"; exit 1; fi
 
       - name: Upload package
         if: inputs.test
@@ -578,6 +493,22 @@ jobs:
           name: webui-assets
           path: target/webui
 
+      # The packaging's notices, so that refs branched before the translation
+      # engine left the package are packaged with ones that match.
+      - name: Check out the packaging's notices
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: packaging
+          sparse-checkout: |
+            scripts/release
+            assets/linux
+          persist-credentials: false
+
+      - name: Apply the packaging's notices
+        shell: bash
+        run: packaging/scripts/release/cayenchat-notices.sh
+
       # The git dependency's llama.cpp submodule has paths over 260 characters
       # (D098); cargo fetches it even for a build without the translation.
       - name: Allow long paths in git
@@ -592,79 +523,15 @@ jobs:
           else
             echo "PACKAGE=${PREFIX}-windows-arm64" >> "$GITHUB_ENV"
           fi
-          if [ -f crates/cayenslated/Cargo.toml ]; then
-            echo "FEATURES=${UI_FEATURES},cayenslated/llama" >> "$GITHUB_ENV"
-            echo "PACKAGES=-p cayenchat-ui -p cayenslated" >> "$GITHUB_ENV"
-            echo "DAEMON=cayenslated" >> "$GITHUB_ENV"
-          else
-            echo "FEATURES=${UI_FEATURES}" >> "$GITHUB_ENV"
-          fi
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
 
-      # The pinned llama.cpp requires GGML_NATIVE on MSVC ARM, and its build
-      # script turns that on only when the first target-cpu in RUSTFLAGS is
-      # native. GGML_NATIVE makes CMake probe the runner's CPU (dotprod, i8mm,
-      # SVE, SME) and compile for what it finds, so the probes are answered in
-      # advance by the CMake file below (a baseline ARMv8.0 CPU) instead. The
-      # second target-cpu overrides the first one for rustc (the last wins), so
-      # the Rust code is generic too and the package runs on older ARM CPUs.
-      # The CMake file is written here, not read from the ref, so that refs
-      # branched before this existed can be packaged too. A probe is skipped
-      # when its result variable is already in the CMake cache; FMA is
-      # mandatory in ARMv8-A. CMAKE_PROJECT_INCLUDE is read right after
-      # project() and forwarded by the llama-cpp-sys-2 build script.
       - name: Build release binary
         shell: bash
-        env:
-          RUSTFLAGS: -C target-cpu=native -C target-cpu=generic
-        run: |
-          set -euxo pipefail
-          BASELINE="$RUNNER_TEMP/ggml-arm64-baseline.cmake"
-          cat > "$BASELINE" <<'EOF_CMAKE'
-          set(GGML_MACHINE_SUPPORTS_dotprod OFF CACHE BOOL "ggml probe preset" FORCE)
-          set(GGML_MACHINE_SUPPORTS_i8mm OFF CACHE BOOL "ggml probe preset" FORCE)
-          set(GGML_MACHINE_SUPPORTS_sve OFF CACHE BOOL "ggml probe preset" FORCE)
-          set(GGML_MACHINE_SUPPORTS_sme OFF CACHE BOOL "ggml probe preset" FORCE)
-          set(GGML_MACHINE_SUPPORTS_fma ON CACHE BOOL "ggml probe preset" FORCE)
-          EOF_CMAKE
-          export CMAKE_PROJECT_INCLUDE="$(cygpath -m "$BASELINE")"
-          cargo build --profile "$BUILD_PROFILE" --locked ${PACKAGES:-} --features "$FEATURES"
-
-      # The presets above depend on llama.cpp's internal variable names. If a
-      # newer llama.cpp renames them, the preset is ignored and the build
-      # silently targets the runner's CPU, so the CMake cache is checked: the
-      # presets are still there, and no other GGML_MACHINE_SUPPORTS_* variable
-      # exists (a renamed or new probe would show up as one). The compile flags
-      # are not checked here; whoever bumps the llama.cpp rev reads them in the
-      # Test Build log (spec/development.md).
-      - name: Check the build is baseline ARMv8
-        shell: bash
-        run: |
-          set -euo pipefail
-          # find can fail on over-long paths below the build directory
-          mapfile -t caches < <(find target -name CMakeCache.txt -path '*llama-cpp-sys-2*' 2>/dev/null || true)
-          if [ "${#caches[@]}" -ne 1 ]; then
-            echo "::error::expected exactly one CMakeCache.txt of llama-cpp-sys-2, found ${#caches[@]}: ${caches[*]:-}"
-            exit 1
-          fi
-          cache=${caches[0]}
-          echo "== $cache"
-          grep -E 'GGML_NATIVE|GGML_MACHINE_SUPPORTS' "$cache" || true
-          fail=0
-          for tag in dotprod i8mm sve sme; do
-            grep -Eq "^GGML_MACHINE_SUPPORTS_$tag:[A-Z]+=(OFF|FALSE|0)$" "$cache" || { echo "::error::$tag was not preset to OFF"; fail=1; }
-          done
-          grep -Eq '^GGML_MACHINE_SUPPORTS_fma:[A-Z]+=(ON|TRUE|1)$' "$cache" || { echo "::error::fma was not ON"; fail=1; }
-          unknown=$(grep -oE '^GGML_MACHINE_SUPPORTS_[A-Za-z0-9_]*' "$cache" | grep -Ev '^GGML_MACHINE_SUPPORTS_(no)?(dotprod|i8mm|sve|sme|fma)$' || true)
-          if [ -n "$unknown" ]; then
-            echo "::error::llama.cpp probes the CPU under new names (update the presets): $unknown"
-            fail=1
-          fi
-          exit $fail
+        run: cargo build --profile "$BUILD_PROFILE" --locked --features "$FEATURES"
 
       # Pinned like cargo-deb: the notices are distributed, so a new release
       # is taken only by changing this version on purpose.
@@ -677,7 +544,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo about generate --locked --workspace --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
-          grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list llama.cpp"; exit 1; }
+          if grep -qE "$ENGINE_NOTICES" THIRD_PARTY_LICENSES.html; then echo "::error::the notices list llama.cpp, which is not packaged"; exit 1; fi
           if [ -f scripts/webui/package.sh ]; then
             grep -q 'gpui-pre-web [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list the WebUI's crates"; exit 1; }
           fi
@@ -687,7 +554,6 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path package\locales
           Copy-Item "target\$env:BUILD_PROFILE\cayenchat.exe" package\
-          if ($env:DAEMON) { Copy-Item "target\$env:BUILD_PROFILE\cayenslated.exe" package\ }
           Copy-Item locales\*.json package\locales\
           if (Test-Path scripts/webui/package.sh) { Copy-Item target/webui package/webui -Recurse }
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, THIRD_PARTY_LICENSES.html package\
@@ -695,6 +561,14 @@ jobs:
           Compress-Archive `
             -Path package\* `
             -DestinationPath "$env:PACKAGE.zip"
+
+      - name: Check the package has no translation engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Windows' own tar reads zip files; Git Bash here has no unzip.
+          files=$("$SYSTEMROOT/System32/tar.exe" -tf "$PACKAGE.zip" | tr -d '\r')
+          if grep -E "$ENGINE_FILES" <<<"$files"; then echo "::error::the package has the translation engine"; exit 1; fi
 
       - name: Upload package
         if: inputs.test
@@ -735,6 +609,22 @@ jobs:
           name: webui-assets
           path: target/webui
 
+      # The packaging's notices, so that refs branched before the translation
+      # engine left the package are packaged with ones that match.
+      - name: Check out the packaging's notices
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: packaging
+          sparse-checkout: |
+            scripts/release
+            assets/linux
+          persist-credentials: false
+
+      - name: Apply the packaging's notices
+        shell: bash
+        run: packaging/scripts/release/cayenchat-notices.sh
+
       - name: Name the package
         shell: bash
         run: |
@@ -743,58 +633,15 @@ jobs:
           else
             echo "PACKAGE=${PREFIX}-macos-arm64" >> "$GITHUB_ENV"
           fi
-          if [ -f crates/cayenslated/Cargo.toml ]; then
-            echo "FEATURES=${UI_FEATURES},cayenslated/llama" >> "$GITHUB_ENV"
-            echo "PACKAGES=-p cayenchat-ui -p cayenslated" >> "$GITHUB_ENV"
-            echo "DAEMON=cayenslated" >> "$GITHUB_ENV"
-          else
-            echo "FEATURES=${UI_FEATURES}" >> "$GITHUB_ENV"
-          fi
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
 
-      # The same dynamic-backend build as the Linux package (D121), with the
-      # CPU and Metal as modules of this very build. A ref without the macOS
-      # bundle check is built and bundled statically linked, as it was.
-      - name: Compute the backend key
-        if: hashFiles('scripts/backends/verify-macos-bundle.sh') != ''
-        shell: bash
-        run: |
-          set -euo pipefail
-          # See the Linux job.
-          if [ ! -f scripts/backends/build-key.sh ]; then
-            git fetch --depth=1 origin "$GITHUB_WORKFLOW_SHA"
-            git checkout FETCH_HEAD -- scripts/backends/build-key.sh scripts/backends/collect-build.sh
-          fi
-          ./scripts/backends/build-key.sh > backend-key.txt
-          cat backend-key.txt
-          echo "CAYENCHAT_BACKEND_KEY=$(sed -n 1p backend-key.txt)" >> "$GITHUB_ENV"
-
-      # The daemon finds its libraries in the bundle's Contents/Frameworks and its
-      # modules in Contents/Resources/backends. `build/deps`: see the Linux job.
       - name: Build release binary
         shell: bash
-        env:
-          RUSTFLAGS: ${{ env.CAYENCHAT_BACKEND_KEY != '' && '--cfg cayenchat_dynamic_backends -C link-arg=-Wl,-rpath,@executable_path/../Frameworks' || '' }}
-        run: |
-          set -euo pipefail
-          mkdir -p "target/$BUILD_PROFILE/build/deps"
-          cargo build --profile "$BUILD_PROFILE" --locked ${PACKAGES:-} --features "$FEATURES" \
-            --message-format=json-render-diagnostics > build-messages.json
-
-      # The libraries and modules come from the build that made the daemon, signed
-      # before their checksums are taken; the package is refused without the
-      # CPU modules, Metal or a library.
-      - name: Collect the backend modules
-        if: env.CAYENCHAT_BACKEND_KEY != ''
-        shell: bash
-        run: |
-          set -euo pipefail
-          ./scripts/backends/collect-build.sh build-messages.json "$CAYENCHAT_BACKEND_KEY" target/backend-package
-          ls -l target/backend-package/lib target/backend-package/backends
+        run: cargo build --profile "$BUILD_PROFILE" --locked --features "$FEATURES"
 
       # Pinned like cargo-deb: the notices are distributed, so a new release
       # is taken only by changing this version on purpose.
@@ -806,7 +653,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo about generate --locked --workspace --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
-          grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list llama.cpp"; exit 1; }
+          if grep -qE "$ENGINE_NOTICES" THIRD_PARTY_LICENSES.html; then echo "::error::the notices list llama.cpp, which is not packaged"; exit 1; fi
           if [ -f scripts/webui/package.sh ]; then
             grep -q 'gpui-pre-web [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list the WebUI's crates"; exit 1; }
           fi
@@ -835,9 +682,6 @@ jobs:
 
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/locales"
           cp "target/$BUILD_PROFILE/cayenchat" "$APP/Contents/MacOS/CayenChat"
-          if [ -n "${DAEMON:-}" ]; then
-            cp "target/$BUILD_PROFILE/cayenslated" "$APP/Contents/MacOS/cayenslated"
-          fi
           cp crates/ui/resources/macos/CayenChat.icns "$APP/Contents/Resources/CayenChat.icns"
           cp locales/*.json "$APP/Contents/Resources/locales/"
           if [ -f scripts/webui/package.sh ]; then
@@ -845,11 +689,6 @@ jobs:
           fi
           cp LICENSE THIRD_PARTY_NOTICES.md THIRD_PARTY_LICENSES.html "$APP/Contents/Resources/"
           cp -R licenses "$APP/Contents/Resources/licenses"
-          if [ -n "${CAYENCHAT_BACKEND_KEY:-}" ]; then
-            mkdir -p "$APP/Contents/Frameworks"
-            cp target/backend-package/lib/*.dylib "$APP/Contents/Frameworks/"
-            cp -R target/backend-package/backends "$APP/Contents/Resources/backends"
-          fi
           chmod +x "$APP/Contents/MacOS/CayenChat"
 
           cat > "$APP/Contents/Info.plist" <<EOF_PLIST
@@ -886,22 +725,15 @@ jobs:
             fi
           done
 
-          # Seal the completed app bundle. Its other executable is signed
-          # first: signing the bundle signs the main one only.
-          if [ -n "${DAEMON:-}" ]; then
-            codesign --force --sign - "$APP/Contents/MacOS/cayenslated"
-          fi
+          # Seal the completed app bundle.
           codesign --force --sign - "$APP"
           codesign --verify --deep --strict --verbose=2 "$APP"
 
           ditto -c -k --sequesterRsrc --keepParent "$APP" "$PACKAGE.zip"
 
-          # Check what is shipped: the bundle as it comes out of the zip.
-          if [ -n "${CAYENCHAT_BACKEND_KEY:-}" ]; then
-            mkdir -p target/tmp/unpacked
-            ditto -x -k "$PACKAGE.zip" target/tmp/unpacked
-            ./scripts/backends/verify-macos-bundle.sh "target/tmp/unpacked/$APP" "$CAYENCHAT_BACKEND_KEY"
-          fi
+          # Check what is shipped: the zip.
+          files=$(unzip -Z1 "$PACKAGE.zip")
+          if grep -E "$ENGINE_FILES" <<<"$files"; then echo "::error::the package has the translation engine"; exit 1; fi
 
       - name: Upload package
         if: inputs.test
@@ -920,53 +752,17 @@ jobs:
           path: ${{ env.PACKAGE }}.zip
           if-no-files-found: error
 
-  # A ref without 9fd68616 (#1458) pins a llama.cpp that does not build on
-  # FreeBSD. A Test Build of all platforms leaves FreeBSD out for it, so that
-  # its other packages still come out green; anything else fails here.
-  freebsd-ref:
-    name: Check that the ref builds on FreeBSD
-    needs: webui
-    if: inputs.platform == 'all' || inputs.platform == 'freebsd-x86_64'
-    runs-on: ubuntu-24.04
-    outputs:
-      build: ${{ steps.check.outputs.build }}
-
-    steps:
-      # Full history, to look for the commit.
-      - name: Check out requested ref
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.webui.outputs.sha }}
-          persist-credentials: false
-          fetch-depth: 0
-
-      - name: Check for FreeBSD support
-        id: check
-        shell: bash
-        env:
-          PLATFORM: ${{ inputs.platform }}
-        run: |
-          reason="the ref has no FreeBSD support (it predates #1458)"
-          if git merge-base --is-ancestor 9fd68616216b8d1ca4e0adff72475db7535ce641 HEAD; then
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          elif [ "$TEST" = true ] && [ "$PLATFORM" = all ]; then
-            echo "::notice::No FreeBSD package: $reason"
-          else
-            echo "::error::Cannot package FreeBSD: $reason"
-            exit 1
-          fi
-
   # A build for FreeBSD 14, made in a FreeBSD VM the way ci.yml's
-  # freebsd-check is (a cross build does not work), with the translation
-  # engine linked statically. The binary is checked in the VM and made into the
-  # FreeBSD 14 package there. freebsd-package-check then installs it on a clean
-  # FreeBSD 14, and on FreeBSD 15 makes that release's package from the same
-  # files and installs it, so the workflow (and the release built on it) fails
-  # if either does not work.
+  # freebsd-check is (a cross build does not work). The binary is checked in
+  # the VM and made into the FreeBSD 14 package there.
+  # freebsd-package-check then installs it on a clean FreeBSD 14, and on
+  # FreeBSD 15 makes that release's package from the same files and installs
+  # it, so the workflow (and the release built on it) fails if either does not
+  # work.
   freebsd-x86_64:
     name: Package FreeBSD x86_64
-    needs: [freebsd-ref, webui]
-    if: needs.freebsd-ref.outputs.build == 'true'
+    needs: webui
+    if: inputs.platform == 'all' || inputs.platform == 'freebsd-x86_64'
     runs-on: ubuntu-24.04
     # The dist build (fat LTO) takes about 18 minutes on Linux; in the VM,
     # with its boot and package installs, allow several times that.
@@ -977,7 +773,6 @@ jobs:
       package14: ${{ steps.name.outputs.package14 }}
       package15: ${{ steps.name.outputs.package15 }}
       depends: ${{ steps.package.outputs.depends }}
-      daemon: ${{ steps.name.outputs.daemon }}
       sha256: ${{ steps.package.outputs.sha256 }}
     env:
       # The packages of the libraries the binaries link, sorted. The VM step
@@ -1001,15 +796,23 @@ jobs:
           name: webui-assets
           path: target/webui
 
-      # The packaging scripts are those of the workflow, not of the ref, so
-      # that refs branched before they existed can be packaged too.
-      - name: Check out the packaging scripts
+      # The packaging scripts and notices are those of the workflow, not of the
+      # ref, so that refs branched before they existed or before the translation
+      # engine left the package can be packaged too.
+      - name: Check out the packaging's notices
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           path: packaging
-          sparse-checkout: scripts/freebsd
+          sparse-checkout: |
+            scripts/release
+            assets/linux
+            scripts/freebsd
           persist-credentials: false
+
+      - name: Apply the packaging's notices
+        shell: bash
+        run: packaging/scripts/release/cayenchat-notices.sh
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
@@ -1040,14 +843,6 @@ jobs:
             stem=$PREFIX
             end=x86_64
           fi
-          if [ -f crates/cayenslated/Cargo.toml ]; then
-            echo "FEATURES=${UI_FEATURES},cayenslated/llama" >> "$GITHUB_ENV"
-            echo "PACKAGES=-p cayenchat-ui -p cayenslated" >> "$GITHUB_ENV"
-            echo "DAEMON=cayenslated" >> "$GITHUB_ENV"
-            echo "daemon=cayenslated" >> "$GITHUB_OUTPUT"
-          else
-            echo "FEATURES=${UI_FEATURES}" >> "$GITHUB_ENV"
-          fi
           {
             echo "name=$name"
             echo "version=$version"
@@ -1073,7 +868,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo about generate --locked --workspace --target x86_64-unknown-freebsd --target wasm32-unknown-unknown --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
-          grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list llama.cpp"; exit 1; }
+          if grep -qE "$ENGINE_NOTICES" THIRD_PARTY_LICENSES.html; then echo "::error::the notices list llama.cpp, which is not packaged"; exit 1; fi
           if [ -f scripts/webui/package.sh ]; then
             grep -q 'gpui-pre-web [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list the WebUI's crates"; exit 1; }
           fi
@@ -1098,16 +893,8 @@ jobs:
 
       # The target directory stays outside the synced sources, so it is not
       # copied back. `translate --help` runs the binary up to its argument
-      # parsing, which needs no display. The GGML_* variables keep the x86-64
-      # baseline, as in the Linux job.
+      # parsing, which needs no display.
       - name: Build, check and package in a FreeBSD VM
-        env:
-          GGML_SSE42: "OFF"
-          GGML_AVX: "OFF"
-          GGML_AVX2: "OFF"
-          GGML_BMI2: "OFF"
-          GGML_FMA: "OFF"
-          GGML_F16C: "OFF"
         uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
         with:
           # Use the oldest supported FreeBSD 14 release as the ABI baseline.
@@ -1116,7 +903,7 @@ jobs:
           # Fat LTO (the dist profile) needs more than the default 6 GB.
           mem: "12288"
           copyback: true
-          envs: BUILD_PROFILE FEATURES PACKAGES DAEMON LINKED_PKGS PACKAGE PKG_NAME PKG_VERSION CAYENCHAT_COMMIT GITHUB_RUN_NUMBER GGML_SSE42 GGML_AVX GGML_AVX2 GGML_BMI2 GGML_FMA GGML_F16C
+          envs: BUILD_PROFILE FEATURES LINKED_PKGS PACKAGE PKG_NAME PKG_VERSION CAYENCHAT_COMMIT GITHUB_RUN_NUMBER
           prepare: |
             # Use rustup's toolchain so its host binaries match this VM.
             pkg install -y curl ca_root_nss pkgconf cmake libxcb libxkbcommon wayland fontconfig freetype2
@@ -1127,26 +914,24 @@ jobs:
             case $(freebsd-version -u) in 14.4-RELEASE*) ;; *) echo "::error::not FreeBSD 14.4"; exit 1 ;; esac
             . "$HOME/.cargo/env"
             export CARGO_TARGET_DIR="$HOME/target"
-            cargo build --profile "$BUILD_PROFILE" --locked ${PACKAGES:-} --features "$FEATURES"
+            # Empty unless isolated, and the VM may not pass an empty one on.
+            cargo build --profile "$BUILD_PROFILE" --locked --features "${FEATURES:-}"
             BIN="$CARGO_TARGET_DIR/$BUILD_PROFILE/cayenchat"
-            # The package of each library the binaries need directly (pkg
+            file "$BIN"
+            file "$BIN" | grep -q 'ELF 64-bit LSB .*x86-64.*FreeBSD'
+            ldd "$BIN"
+            # The package of each library the binary needs directly (pkg
             # installs what those need); the base system's need none.
             : > "$HOME/linked"
-            for name in cayenchat ${DAEMON:-}; do
-              built="$CARGO_TARGET_DIR/$BUILD_PROFILE/$name"
-              file "$built"
-              file "$built" | grep -q 'ELF 64-bit LSB .*x86-64.*FreeBSD'
-              ldd "$built"
-              for lib in $(readelf -d "$built" | sed -n 's/.*NEEDED.*\[\(.*\)\]$/\1/p'); do
-                path=$(ldd "$built" | awk -v lib="$lib" '$1 == lib { print $3 }')
-                if [ -z "$path" ] || [ ! -e "$path" ]; then
-                  echo "::error::$lib is not found"
-                  exit 1
-                fi
-                case $path in /lib/* | /usr/lib/*) continue ;; esac
-                owner=$(pkg which -q "$path") || { echo "::error::no package has $path"; exit 1; }
-                pkg query %n "$owner" >> "$HOME/linked"
-              done
+            for lib in $(readelf -d "$BIN" | sed -n 's/.*NEEDED.*\[\(.*\)\]$/\1/p'); do
+              path=$(ldd "$BIN" | awk -v lib="$lib" '$1 == lib { print $3 }')
+              if [ -z "$path" ] || [ ! -e "$path" ]; then
+                echo "::error::$lib is not found"
+                exit 1
+              fi
+              case $path in /lib/* | /usr/lib/*) continue ;; esac
+              owner=$(pkg which -q "$path") || { echo "::error::no package has $path"; exit 1; }
+              pkg query %n "$owner" >> "$HOME/linked"
             done
             linked=$(sort -u "$HOME/linked" | xargs)
             echo "Linked packages: $linked"
@@ -1165,9 +950,6 @@ jobs:
             done
             "$BIN" translate --help
             cp "$BIN" freebsd-root/usr/local/bin/cayenchat
-            if [ -n "${DAEMON:-}" ]; then
-              cp "$CARGO_TARGET_DIR/$BUILD_PROFILE/$DAEMON" freebsd-root/usr/local/bin/
-            fi
             sh packaging/scripts/freebsd/make-pkg.sh freebsd-root "$PKG_NAME" "$PKG_VERSION" "$PACKAGE.pkg" $LINKED_PKGS vulkan-loader
 
       - name: Describe the package
@@ -1177,6 +959,9 @@ jobs:
           set -euo pipefail
           echo "depends=$LINKED_PKGS vulkan-loader" >> "$GITHUB_OUTPUT"
           echo "sha256=$(sha256sum freebsd-root/usr/local/bin/cayenchat | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          # The FreeBSD 15 package is made from the files of this one.
+          files=$(tar -tf "$PACKAGE.pkg")
+          if grep -E "$ENGINE_FILES" <<<"$files"; then echo "::error::the package has the translation engine"; exit 1; fi
 
       - name: Upload package
         if: inputs.test
@@ -1225,7 +1010,6 @@ jobs:
       PKG_VERSION: ${{ needs.freebsd-x86_64.outputs.version }}
       DEPENDS: ${{ needs.freebsd-x86_64.outputs.depends }}
       EXPECTED_SHA256: ${{ needs.freebsd-x86_64.outputs.sha256 }}
-      DAEMON: ${{ needs.freebsd-x86_64.outputs.daemon }}
 
     steps:
       - name: Check out the packaging scripts
@@ -1247,7 +1031,7 @@ jobs:
           release: ${{ matrix.release }}
           usesh: true
           copyback: true
-          envs: RELEASE MAJOR SOURCE PACKAGE PKG_NAME PKG_VERSION DEPENDS EXPECTED_SHA256 DAEMON
+          envs: RELEASE MAJOR SOURCE PACKAGE PKG_NAME PKG_VERSION DEPENDS EXPECTED_SHA256
           run: |
             set -eu
             freebsd-version -u
@@ -1283,12 +1067,6 @@ jobs:
             if [ -e /usr/local/bin/cayenslate ] || [ -L /usr/local/bin/cayenslate ]; then
               echo '::error::the package has /usr/local/bin/cayenslate'
               exit 1
-            fi
-            # Run without its arguments, the daemon loads and prints its usage.
-            if [ -n "${DAEMON:-}" ]; then
-              status=0
-              "/usr/local/bin/$DAEMON" || status=$?
-              [ "$status" = 2 ] || { echo "::error::$DAEMON did not start ($status)"; exit 1; }
             fi
             for file in share/cayenchat/locales/en.json share/cayenchat/locales/ja.json \
               share/applications/cayenchat.desktop share/icons/hicolor/scalable/apps/cayenchat.svg \

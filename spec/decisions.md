@@ -592,6 +592,12 @@ internal IDs, never nicknames, hostnames or display names. `Secret`,
 `ConnectionConfig` and `SaslCredentials`
 redact their `Debug` output; credential errors carry sanitized text only.
 
+A switch also moves the saved credentials of upload providers that are not
+selected, so that reusing one does not find it in the other store (#2082). The
+confirmation for the local file and the setting's description say so; neither
+reads the store to list or count them. The shared translation server's key is
+not part of the switch (D131).
+
 The UI reads the store only from a GPUI global that startup installs before
 any window opens; a missing global panics instead of opening the system store.
 Tests install an in-memory store, and while it is installed, switching
@@ -5265,8 +5271,10 @@ translation engine.
 - **In every package (#1177).** Test Build, Beta Release and Release packages
   are all built with the `translation` feature, on all four platforms (an
   earlier "not in the regular packages" was only temporary, #1169). The switch
-  stays off and the model is still not bundled. The Windows ARM64 package is
-  built for baseline ARMv8 (`spec/development.md`, "Test Build"), not for the
+  stays off and the model is still not bundled. Since #2079 the engine is in
+  Cayenslate's packages alone, and what follows is about those. The Windows
+  ARM64 package is built for baseline ARMv8 (`spec/development.md`,
+  "Packaging and releasing Cayenslate"), not for the
   runner's CPU. llama.cpp's MIT license is in `licenses/` and
   `THIRD_PARTY_NOTICES.md`, and the `cargo about` run uses the same features.
 - **Windows ARM64: `GGML_NATIVE=ON` with the CPU probes answered in advance
@@ -6832,8 +6840,9 @@ by `ggml_backend_load`:
 
 A GPU module may be part of the same build: `cfg(cayenchat_vulkan)` on top of
 the dynamic build adds the binding's `vulkan` feature. Cayenslate's Linux,
-Windows and FreeBSD x86_64 packages do so and ship it (D130, #2065, #2071);
-CayenChat's packages have CPU (and Metal) modules only.
+Windows and FreeBSD x86_64 packages do so and ship it (D130, #2065, #2071).
+CayenChat's packages had CPU (and Metal) modules only, and none since #2079:
+the packages named below are Cayenslate's from then on.
 
 The build is opt-in because the pinned binding's `build.rs` finds the cargo
 target directory from `OUT_DIR` by a fixed depth and fails with Cargo 1.100's
@@ -6937,9 +6946,12 @@ the file's, older or newer, so a tester can also go back. Details in
 ## D125 — One on-demand translation daemon per user: `cayenslated` (#1522)
 
 **Status:** Accepted; implemented: the daemon and its client (#1526), and the
-app and `cayenslate` as its clients (#1527), both below, with the daemon in
-every package (#1527, a maintainer's change of the split: `master` stays
-releasable). Checks and measurements (#1528), on Linux x86_64 only:
+app and `cayenslate` as its clients (#1527), both below. The daemon was in
+every package of both products (#1527, a maintainer's change of the split:
+`master` stays releasable); since #2079 (#2066) it, llama.cpp's libraries and
+CPU modules are only in Cayenslate's, and CayenChat uses the installed
+Cayenslate. Checks and measurements (#1528), on Linux x86_64 only, made with
+the CayenChat Test Build of that time:
 
 - The Test Build `.deb`'s daemon, unpacked, loads its libraries and CPU module
   from beside itself after the manifest check and translates.
@@ -7055,8 +7067,8 @@ Decided while moving the app and the command to the daemon (#1527):
   (#1175), so the client does not decode them again.
 - **The daemon's executable** is Cayenslate's `cayenslated` (#2066; it used to
   be only the one beside the client's own). It is looked for, in this order:
-  beside the client's executable, links resolved (development builds and the
-  packages that still carry it); at the path Cayenslate noted; at the system
+  beside the client's executable, links resolved (development builds,
+  Cayenslate's own programs and CayenChat packages from before #2079); at the path Cayenslate noted; at the system
   package's place (`/usr/lib/cayenslate/` on Linux,
   `/Applications/Cayenslate.app` on macOS, `/usr/local/lib/cayenslate/` on
   FreeBSD; none on Windows, and never in a test build, whose daemon must be a
@@ -7412,8 +7424,8 @@ Decided:
   and its notes start at the previous `cayenslate-v*` tag. Its rolling beta is
   the `cayenslate-beta` release, at most once a day (2026-12-25; first decided
   without one). The shared daemon `cayenslated` keeps the workspace version; it is
-  built from the same commit into each product's package, and a daemon of
-  another protocol version runs beside this one (D125).
+  built into Cayenslate's package alone (#2079; CayenChat's had it too until
+  then), and a daemon of another protocol version runs beside this one (D125).
 - **Own files, so both install, update and uninstall independently.** The
   Debian package `cayenslate` has no path of `cayenchat-ui`: programs and its
   copy of the daemon are in `/usr/lib/cayenslate` (the command and the window

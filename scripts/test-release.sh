@@ -128,6 +128,72 @@ is_pre() { [[ "$1" == *-* ]]; }
 expect pass "Cayenslate RC is a pre-release" is_pre 0.1.0-rc.1
 expect fail "Cayenslate final release is not a pre-release" is_pre 0.1.0
 
+# CayenChat's packages have no translation service or engine (#2079): the
+# definitions neither build nor list them, and the pattern package.yml checks
+# the finished packages against finds them.
+PACKAGE_YML="$ROOT/../../.github/workflows/package.yml"
+if grep -nE 'cayenslated/llama|-p cayenslated|collect-build|CAYENCHAT_BACKEND_KEY' "$PACKAGE_YML" ||
+    grep -nE 'cayenslated|backend-package' "$ROOT/../../crates/ui/Cargo.toml"; then
+  echo "FAIL: CayenChat's package definitions must not have the translation engine"
+  FAILED=1
+fi
+ENGINE_FILES="$(sed -n "s/^  ENGINE_FILES: '\(.*\)'$/\1/p" "$PACKAGE_YML")"
+engine_file() { [ -n "$ENGINE_FILES" ] && grep -qE "$ENGINE_FILES" <<<"$1"; }
+for path in ./usr/bin/cayenslated cayenslated.exe 'CayenChat.app/Contents/MacOS/cayenslated' \
+  /usr/local/bin/cayenslated ./usr/lib/cayenchat/libllama.so.0 ggml-base.dll \
+  CayenChat.app/Contents/Frameworks/libggml.dylib backends/manifest.json; do
+  expect pass "engine file $path" engine_file "$path"
+done
+for path in ./usr/bin/cayenchat cayenchat.exe licenses/LLAMA-CPP-MIT.txt \
+  ./usr/share/cayenchat/locales/en.json; do
+  expect fail "other file $path" engine_file "$path"
+done
+
+# A ref from before the engine left the package is packaged with the
+# workflow's notices (cayenchat-notices.sh), which every package job applies.
+jobs_using="$(grep -c 'run: packaging/scripts/release/cayenchat-notices.sh' "$PACKAGE_YML")"
+jobs_generating="$(grep -c 'cargo about generate' "$PACKAGE_YML")"
+jobs_checking="$(grep -c 'grep -qE "\$ENGINE_NOTICES"' "$PACKAGE_YML")"
+if [ "$jobs_using" != "$jobs_generating" ] || [ "$jobs_checking" != "$jobs_generating" ]; then
+  echo "FAIL: each package job must apply the notices and check the licenses it generates"
+  FAILED=1
+fi
+# Test Build's HEIC test zip has licenses of its own to generate.
+if ! grep -q 'run: packaging/scripts/release/cayenchat-notices.sh' "$ROOT/../../.github/workflows/test-build.yml"; then
+  echo "FAIL: test-build.yml's HEIC test must apply the notices"
+  FAILED=1
+fi
+ENGINE_NOTICES="$(sed -n "s/^  ENGINE_NOTICES: '\(.*\)'$/\1/p" "$PACKAGE_YML")"
+engine_notice() { [ -n "$ENGINE_NOTICES" ] && grep -qE "$ENGINE_NOTICES" <<<"$1"; }
+expect pass "llama.cpp crate in the notices" engine_notice '<li>llama-cpp-sys-2 0.1.0</li>'
+expect pass "llama.cpp notice" engine_notice '<h2 id="llama-cpp">llama.cpp (MIT License)</h2>'
+expect fail "another crate" engine_notice '<li>gpui-pre-web 0.3.12</li>'
+# llama.cpp's notice is printed once, where its crate is listed: Cayenslate's.
+if [ "$(grep -c 'id="llama-cpp"' "$ROOT/../../about.hbs")" != 1 ] ||
+    ! sed -n '/{{#if (eq crate.name "llama-cpp-sys-2")}}/,/{{\/if}}/p' "$ROOT/../../about.hbs" |
+      grep -q 'id="llama-cpp"'; then
+  echo "FAIL: about.hbs must print llama.cpp's notice for llama-cpp-sys-2 only"
+  FAILED=1
+fi
+
+OLD="$WORK/old-ref"
+mkdir -p "$OLD/assets/linux"
+echo '<h2 id="llama-cpp">llama.cpp</h2>' > "$OLD/about.hbs"
+echo 'Files: usr/bin/cayenslated' > "$OLD/assets/linux/copyright"
+echo 'The experimental translation (in every package) links llama.cpp.' > "$OLD/THIRD_PARTY_NOTICES.md"
+(cd "$OLD" && "$ROOT/cayenchat-notices.sh")
+old_ref_ok() {
+  cmp "$OLD/about.hbs" "$ROOT/../../about.hbs" &&
+    cmp "$OLD/assets/linux/copyright" "$ROOT/../../assets/linux/copyright" &&
+    grep -q 'in every package' "$OLD/THIRD_PARTY_NOTICES.md" &&
+    grep -q 'packages contain neither the daemon nor llama.cpp' "$OLD/THIRD_PARTY_NOTICES.md"
+}
+expect pass "an old ref gets the packaging's notices" old_ref_ok
+cp "$ROOT/../../THIRD_PARTY_NOTICES.md" "$OLD/THIRD_PARTY_NOTICES.md"
+(cd "$OLD" && "$ROOT/cayenchat-notices.sh")
+expect pass "current notices are left as they are" \
+  cmp "$OLD/THIRD_PARTY_NOTICES.md" "$ROOT/../../THIRD_PARTY_NOTICES.md"
+
 PKG_VERSION="$ROOT/../freebsd/pkg-version.sh"
 pkg_version() { # pkg_version EXPECTED ARGS...
   [ "$("$PKG_VERSION" "${@:2}")" = "$1" ]
@@ -193,6 +259,20 @@ DEB="$ROOT/../../assets/linux/cayenslate/debian"
 BIN="$WORK/usr/bin"
 mkdir -p "$BIN"
 for s in postinst postrm; do sed "s#/usr/bin#$BIN#g" "$DEB/$s" > "$WORK/$s"; done
+# A target that differs from ours, or CayenChat's, only by a trailing newline
+# is somebody else's link (#2087).
+keeps() { # keeps NAME TARGET SCRIPT ARG
+  ln -sfn "$2" "$BIN/$1"
+  sh "$WORK/$3" "$4" 2>/dev/null
+  [ "$(readlink -n "$BIN/$1"; echo x)" = "${2}x" ]
+}
+for name in cayenslate cayenslate-gui; do
+  for target in "../lib/cayenslate/$name"$'\n' $'cayenchat\n'; do
+    expect pass "configure keeps $name -> ${target@Q}" keeps "$name" "$target" postinst configure
+    expect pass "remove keeps $name -> ${target@Q}" keeps "$name" "$target" postrm remove
+  done
+  rm -f "$BIN/cayenslate" "$BIN/cayenslate-gui"
+done
 touch "$BIN/cayenchat"; chmod +x "$BIN/cayenchat"
 ln -s cayenchat "$BIN/cayenslate"
 ln -s cayenchat "$BIN/cayenslate-gui"

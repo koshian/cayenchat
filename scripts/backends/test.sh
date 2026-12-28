@@ -284,19 +284,17 @@ for workflow in package beta-release test-build release; do
   fi
 done
 
-# The regular package carries the CPU modules of its own build and is given the key.
-grep -q 'collect-build.sh' ../../.github/workflows/package.yml || { echo "FAIL: package.yml does not collect the modules"; FAILED=1; }
-# Cayenslate's package also has the Vulkan module, which its dependencies only
-# recommend.
+# Cayenslate's package carries the CPU modules of its own build and the Vulkan
+# module, which its dependencies only recommend (CayenChat's has neither:
+# scripts/test-release.sh).
 cayenslate=../../.github/workflows/cayenslate-package.yml
 grep -q 'collect-build.sh' "$cayenslate" && grep -q 'target/backend-package/backends vulkan' "$cayenslate" \
   || { echo "FAIL: cayenslate-package.yml does not collect the Vulkan module"; FAILED=1; }
 grep -qx 'recommends = "libvulkan1"' ../../crates/cayenslate-gui/Cargo.toml \
   || { echo "FAIL: Cayenslate's .deb does not recommend the Vulkan loader"; FAILED=1; }
-grep -q 'verify-macos-bundle.sh "' ../../.github/workflows/package.yml || { echo "FAIL: package.yml does not check the macOS bundle"; FAILED=1; }
-grep -q 'CAYENCHAT_BACKEND_KEY' ../../.github/workflows/package.yml || { echo "FAIL: package.yml does not pass the key"; FAILED=1; }
-grep -q 'backends/shlibdeps' ../../.github/workflows/package.yml && [ -x shlibdeps/dpkg-shlibdeps ] \
-  || { echo "FAIL: package.yml cannot resolve the dependencies of the .deb"; FAILED=1; }
+grep -q 'CAYENCHAT_BACKEND_KEY' "$cayenslate" || { echo "FAIL: cayenslate-package.yml does not pass the key"; FAILED=1; }
+grep -q 'backends/shlibdeps' "$cayenslate" && [ -x shlibdeps/dpkg-shlibdeps ] \
+  || { echo "FAIL: cayenslate-package.yml cannot resolve the dependencies of the .deb"; FAILED=1; }
 # The workflow that publishes holds the write permission alone.
 awk '/^  [a-z-]+:$/ {job=$1} /contents: write/ {print job}' ../../.github/workflows/gpu-modules.yml | grep -qx 'publish:' \
   && [ "$(grep -c 'contents: write' ../../.github/workflows/gpu-modules.yml)" = 1 ] || { echo "FAIL: write permission outside the publish job"; FAILED=1; }

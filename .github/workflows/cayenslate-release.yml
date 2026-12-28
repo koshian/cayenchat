@@ -2,13 +2,13 @@ name: Cayenslate Release
 
 # Publishes an immutable versioned release of Cayenslate from a `cayenslate-v*`
 # tag, for example
-#   git tag -a cayenslate-v0.1.0 -m "Cayenslate 0.1.0"
-#   git push origin cayenslate-v0.1.0
+#   git tag -a cayenslate-v1.0.0 -m "Cayenslate 1.0.0"
+#   git push origin cayenslate-v1.0.0
 # The version is Cayenslate's own (the crates `cayenslate` and `cayenslate-gui`,
 # which must agree), not CayenChat's. CayenChat's releases are `v*` tags
 # (release.yml); the two never share a tag, a version or a package.
 # The tag is never moved or recreated by this workflow, and an existing release
-# is never overwritten. Pre-release tags such as v1.0.0-rc.1 become pre-releases.
+# is never overwritten. Tags such as cayenslate-v1.0.0-rc.1 become pre-releases.
 #
 # Run it manually with a branch or commit to rehearse after this workflow is
 # registered. Before merge, the existing `release.yml` has a Cayenslate

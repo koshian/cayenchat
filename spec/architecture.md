@@ -47,7 +47,8 @@ Dependency direction:
   or `ui`. The two products share the daemon and the model files, not code of
   the chat.
 - Only `cayenslated` enables the llama.cpp engine (`translate`'s `llama`
-  feature, through its own feature of that name).
+  feature, through its own feature of that name). CayenChat's packages have
+  neither `cayenslated` nor llama.cpp (#2079); they are Cayenslate's alone.
 
 ### License boundary (D042)
 
