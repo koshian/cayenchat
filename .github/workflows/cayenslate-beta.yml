@@ -90,4 +90,4 @@ jobs:
           SHA: ${{ needs.prepare.outputs.sha }}
         run: >-
           scripts/release/publish-beta.sh cayenslate-beta Cayenslate "$SHA" dist
-          "FreeBSD 版パッケージの画面表示と GPU（Vulkan）での翻訳は、FreeBSD の実機では未確認です。表示、操作、翻訳ができたかどうかを [Issue](https://github.com/koshian/cayenchat/issues) でお知らせください。"
+          "FreeBSD 15.2-RELEASE の Radeon R9 280X（VRAM 3 GB）搭載機で、Cayenslate ベータ版（aa17b49）を使って [Vulkan で翻訳できたとの報告](https://github.com/koshian/cayenchat/issues/2096) がありました。ほかの環境での動作報告も [Issue](https://github.com/koshian/cayenchat/issues) で受け付けています。"

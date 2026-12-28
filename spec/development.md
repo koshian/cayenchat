@@ -150,8 +150,8 @@ FreeBSD toolchain). `--all-features` includes the translation engine (D098,
 #1377), and the job also builds `cayenchat-translate`'s tests with the `llama`
 feature, so llama.cpp is compiled and linked against FreeBSD's libc++. It runs
 no tests and builds no package (`package.yml` does, see "FreeBSD package"
-below). The app's GUI is not started in CI, and nobody has confirmed it or the
-translation on a real FreeBSD, so do not claim more than that it builds.
+below). This job does not run the GUI or translate. See the Cayenslate
+packaging section for separate VM and hardware checks.
 
 The "Dependency advisories" job runs `cargo deny check advisories` against
 the RustSec database on every pull request and push, whatever changed, since
@@ -644,11 +644,14 @@ module and `gpu`. No model is read there, so translation on the CPU is not
 checked by the workflow, and the window is not checked at all. Both were
 looked at once by hand (#2070, a 14.4 VM emulated without a GPU, the
 package the workflow built): the command translated with the 2B model, and
-the window opened under Xvfb with software rendering. That is not a check on
-a real machine. The maintainer left that check to reports from beta users
-(#2070), not a condition of merging: the README and the beta and release notes
-say the window and translation on a GPU are unchecked and ask for reports, and
-reported problems are handled one by one.
+the window opened under Xvfb with software rendering. Hardware checks rely
+on beta user reports and do not block merging (#2070).
+
+A [beta user](https://github.com/koshian/cayenchat/issues/2096) reported
+successful Vulkan translation with Cayenslate `aa17b49` on FreeBSD
+15.2-RELEASE (x86_64, Radeon R9 280X with 3 GB VRAM). The user listed a
+Wayland session. The report does not establish which display backend the
+window used or how the GUI behaved.
 
 CPU translation with the modules was also checked by hand (#2071, commit
 a5892137, the packages of release rehearsal run 52036032907, 14.4 and 15.1 VMs

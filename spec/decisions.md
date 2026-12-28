@@ -7468,9 +7468,10 @@ Decided:
 - **Accepted limitations.** Cayenslate has no About window and no version
   display yet (D139). The licenses are only in the package (`LICENSE`,
   `THIRD_PARTY_*`, `licenses/`). The GPU is used through Vulkan on Linux,
-  Windows and FreeBSD x86_64 (not yet verified on a real GPU) and through Metal
-  on macOS; Windows ARM64 has the CPU only, and there are no CUDA or ROCm
-  modules. The shared engine still sends `User-Agent: CayenChat/<version>` to an external
+  Windows and FreeBSD x86_64 and through Metal on macOS. A FreeBSD 15.2
+  beta user [reported Vulkan translation on a Radeon R9 280X](https://github.com/koshian/cayenchat/issues/2096).
+  Windows ARM64 has the CPU only, and there are no CUDA or ROCm modules.
+  The shared engine still sends `User-Agent: CayenChat/<version>` to an external
   server (D125 shares the implementation). GitHub's generated notes of a
   Cayenslate release list all pull requests between its tags, CayenChat's
   too; edit the body.
