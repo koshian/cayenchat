@@ -57,3 +57,18 @@ jobs:
           record 'after Cayenslate opened by LaunchServices (open), shared test record' \
             "$HOME/Library/Application Support/CayenChat Test Build/cayenslated-path"
           true
+
+          shared="$HOME/Library/Application Support/CayenChat Test Build/cayenslated-path"
+          rm -f "$CAYENCHAT_TEST_DIR/cayenslated-path" "$shared"
+          env -u CAYENCHAT_TEST_DIR "$gui" --help > /dev/null
+          record 'Cayenslate without CAYENCHAT_TEST_DIR: test directory' "$CAYENCHAT_TEST_DIR/cayenslated-path"
+          record 'Cayenslate without CAYENCHAT_TEST_DIR: shared test record' "$shared"
+          probe 'CayenChat with CAYENCHAT_TEST_DIR, Cayenslate without it'
+
+          rm -f "$shared"
+          launchctl setenv CAYENCHAT_TEST_DIR "$CAYENCHAT_TEST_DIR"
+          env -u CAYENCHAT_TEST_DIR open -W -n "Cayenslate Test.app" --args --help
+          record 'launchctl setenv, then opened by LaunchServices: test directory' "$CAYENCHAT_TEST_DIR/cayenslated-path"
+          record 'launchctl setenv, then opened by LaunchServices: shared test record' "$shared"
+          launchctl unsetenv CAYENCHAT_TEST_DIR
+          true
