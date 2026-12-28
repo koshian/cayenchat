@@ -973,6 +973,45 @@ fn a_failed_key_save_says_why_and_can_be_copied(cx: &mut TestAppContext) {
     assert_eq!(copied, Some(said));
 }
 
+/// A window that never read the server sends no key and says that the service
+/// could not be reached, not that the key changed.
+#[cfg(unix)]
+#[gpui::test]
+fn a_key_save_without_the_service_is_not_called_a_change(cx: &mut TestAppContext) {
+    let settings = server_settings("http://127.0.0.1:9");
+    let _file = crate::settings_file::TestFile::with(&settings);
+    let (_chat, cx) = crate::support::window(&settings, cx);
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let client = cayenchat_translate::daemon::Client::new(
+        directory.path().join("s.sock"),
+        "/nonexistent/cayenslated",
+        "/nonexistent",
+    );
+    crate::translate_daemon::set_daemon(Some((
+        std::sync::Arc::new(client),
+        directory.path().to_owned(),
+    )));
+    let form = open_server_settings(&settings, cx);
+
+    let said = save_key_in_settings(form, "http://127.0.0.1:9", "sk-typed", cx).unwrap();
+    let i18n = form.update(cx, |form, _, _| form.i18n.clone()).unwrap();
+    assert!(
+        said.contains(&i18n.text_named("translation_server_failure_service")),
+        "{said}"
+    );
+    assert!(!said.contains(&i18n.text_named("translation_server_failure_changed")));
+    assert!(!said.contains("sk-typed"));
+
+    let mut window = VisualTestContext::from_window(form.into(), cx);
+    window.run_until_parked();
+    let button = window.debug_bounds("copy-error").expect("a copy button");
+    window.simulate_click(button.center(), gpui::Modifiers::default());
+    let copied = window.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied, Some(said));
+    crate::translate_daemon::set_daemon(None);
+}
+
 #[gpui::test]
 fn a_key_is_only_saved_for_an_address_that_can_be_used_and_only_sent_there(
     cx: &mut TestAppContext,

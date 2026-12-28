@@ -1317,9 +1317,11 @@ impl Client {
     }
 
     /// Moves the service's key, and where it keeps one from now on, to `to`,
-    /// if the key is still the one of `revision`; otherwise, or when it
-    /// cannot be moved, [`Error::Server`] and nothing changes. With `leave`,
-    /// a key that cannot be read stays where it is, to be typed again.
+    /// if the key is still the one of `revision`; otherwise
+    /// [`Error::KeyChanged`]. When it cannot be moved
+    /// ([`Error::KeyStore`], [`Error::SettingsNotSaved`]) nothing changes.
+    /// With `leave`, a key that cannot be read stays where it is, to be typed
+    /// again.
     pub fn move_server_key(
         &self,
         to: CredentialBackendKind,
@@ -1339,12 +1341,13 @@ impl Client {
     /// that address in the service's store, all or nothing. The key comes
     /// with the revision of the state shown
     /// ([`ServerSettings::key_revision`]); once a key was saved, moved or
-    /// deleted since, nothing is changed ([`Error::Server`]). A daemon of an
+    /// deleted since, nothing is changed ([`Error::KeyChanged`]). A daemon of an
     /// earlier version takes no key this way ([`Error::BadInput`]): it would
     /// need this client to name a store. An incomplete server, or an
     /// address the backend refuses (D116, D117), is [`Error::BadInput`]; a key
-    /// that cannot be stored is [`Error::Server`]. Nothing is sent anywhere,
-    /// and a key saved earlier stays bound to its own address.
+    /// that cannot be stored is [`Error::KeyStore`], and settings that cannot
+    /// be written [`Error::SettingsNotSaved`]. Nothing is sent anywhere, and a
+    /// key saved earlier stays bound to its own address.
     pub fn apply_server(
         &self,
         url: &str,
@@ -1371,7 +1374,8 @@ impl Client {
 
     /// Deletes the saved key, if it is still the one of `revision`
     /// ([`ServerSettings::key_revision`] of the state shown); otherwise
-    /// [`Error::Server`].
+    /// [`Error::KeyChanged`]. A key that cannot be deleted is
+    /// [`Error::KeyStore`].
     pub fn delete_server_key(&self, revision: u64) -> Result<ServerState, Error> {
         let deleted =
             self.server_exchange(format!("{PROTOCOL} server-key delete {revision}\n").as_bytes())?;

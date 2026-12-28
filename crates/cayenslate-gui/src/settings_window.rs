@@ -284,7 +284,7 @@ impl SettingsView {
 
     fn refresh_server(&mut self, cx: &mut Context<Self>) {
         let Some((client, _)) = backend::daemon() else {
-            self.server = ServerView::Failed;
+            self.server = ServerView::Failed(cayenchat_translate::Error::Unavailable);
             return;
         };
         service::server_request(
@@ -607,18 +607,20 @@ impl SettingsView {
         };
         // A key goes with the revision this window shows, so that it is not
         // saved where the screen does not say.
-        let shown = self.server.key_save_revision();
-        if key.is_some() && shown.is_none() {
-            self.refresh_server(cx);
-            self.say_server_failure(
-                "translation_server_apply_failed",
-                &cayenchat_translate::Error::KeyChanged,
-                cx,
-            );
-            cx.notify();
-            return;
-        }
-        let key = key.zip(shown);
+        let shown = key.map(|key| {
+            self.server
+                .key_save_revision(|key| i18n.text(key), "translation_server_apply_failed")
+                .map(|shown| (key, shown))
+        });
+        let key = match shown.transpose() {
+            Ok(key) => key,
+            Err(said) => {
+                self.refresh_server(cx);
+                self.show_failure(said);
+                cx.notify();
+                return;
+            }
+        };
         let with_key = key.is_some();
         let (allowed_url, allowed_model) = (url.clone(), model.clone());
         service::server_request(
@@ -810,7 +812,10 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let i18n = self.i18n(cx);
-        let said = server_failure(|key| i18n.text(key), operation, error);
+        self.show_failure(server_failure(|key| i18n.text(key), operation, error));
+    }
+
+    fn show_failure(&mut self, said: String) {
         self.key_error = Some(said.clone());
         self.feedback = Some(said);
     }
@@ -1079,7 +1084,7 @@ impl SettingsView {
         )];
         let shared_status = match &self.server {
             ServerView::Reading => i18n.text("translation_server_reading"),
-            ServerView::Failed | ServerView::Incompatible => {
+            ServerView::Failed(_) | ServerView::Incompatible => {
                 i18n.text("translation_server_unreadable")
             }
             ServerView::Read(state) => match service::shown_server(state) {
@@ -1093,7 +1098,7 @@ impl SettingsView {
         // Said of the key only once the service has answered.
         let key_unavailable = i18n.text(match self.server {
             ServerView::Reading => "translation_server_reading",
-            ServerView::Failed | ServerView::Incompatible => "translation_server_unreadable",
+            ServerView::Failed(_) | ServerView::Incompatible => "translation_server_unreadable",
             ServerView::Read(_) => "translation_server_key_unavailable",
         });
         items.push(Self::note(this, shared_status, false));
