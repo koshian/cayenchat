@@ -149,6 +149,17 @@ jobs:
           target/tmp/elan/elan-init -y --no-modify-path --default-toolchain "$(cat formalization/lean-toolchain)"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
+      # Temporary (#2016), removed once its log was read: saving the
+      # translation key with the user's HOME and with an empty one.
+      - name: Diagnose the Keychain under another HOME (temporary)
+        if: runner.os == 'macOS'
+        timeout-minutes: 20
+        run: |
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          cargo test --locked -p cayenchat-storage --test diag_keychain -- --ignored --nocapture
+          mkdir -p "$RUNNER_TEMP/diag-home"
+          HOME="$RUNNER_TEMP/diag-home" cargo test --locked -p cayenchat-storage --test diag_keychain -- --ignored --nocapture
+
       - name: Build
         run: cargo build --workspace --locked --verbose
 
