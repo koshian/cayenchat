@@ -47,7 +47,13 @@ impl Failure {
             Error::NoModel => Some(Self::NoModel),
             Error::Unavailable => Some(Self::Unavailable),
             Error::Engine(_) | Error::GpuContextInit(_) => Some(Self::Engine),
-            Error::ModelMismatch | Error::Server => Some(Self::Server),
+            // The last three are of the server's settings, not of a
+            // translation ([`service::server_failure`]).
+            Error::ModelMismatch
+            | Error::Server
+            | Error::KeyChanged
+            | Error::KeyStore(_)
+            | Error::SettingsNotSaved(_) => Some(Self::Server),
             Error::ModelDamaged => Some(Self::ModelDamaged),
             Error::NotResponding => Some(Self::NotResponding),
             Error::Incompatible => Some(Self::Incompatible),

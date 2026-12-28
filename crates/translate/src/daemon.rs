@@ -94,8 +94,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::ipc::{
-    self, Answer, Busy, CALL_DEADLINE, ClientError, Duplex, Peer, Reason, Reply, Server, Service,
-    Watchdog, platform,
+    self, Answer, Busy, CALL_DEADLINE, ClientError, Duplex, Peer, Reason, Refusal, Reply, Server,
+    Service, Watchdog, platform,
 };
 use crate::openai::{self, OpenAiBackend};
 use crate::stall::Stall;
@@ -372,13 +372,13 @@ impl Daemon {
 
     /// Saves `secret` in the store of `kind` and returns what puts back what
     /// that store held.
-    fn put_key(&self, kind: CredentialBackendKind, secret: &Secret) -> Result<PutKey, Reason> {
+    fn put_key(&self, kind: CredentialBackendKind, secret: &Secret) -> Result<PutKey, Refusal> {
         let store = (self.credentials)(kind);
         // An unreadable entry can still be replaced, but not put back.
         let previous = store.get(&SecretKey::TranslationServiceKey);
         store
             .set(&SecretKey::TranslationServiceKey, secret)
-            .map_err(|_| Reason::Server)?;
+            .map_err(store_failed)?;
         Ok(PutKey { store, previous })
     }
 
@@ -394,11 +394,11 @@ impl Daemon {
         to: CredentialBackendKind,
         shown: u64,
         leave: bool,
-    ) -> Result<ServerState, Reason> {
+    ) -> Result<ServerState, Refusal> {
         let held = self.hold_server();
         let server = self.store.load_server();
         if shown != server.key_revision {
-            return Err(Reason::Server);
+            return Err(Reason::KeyChanged.into());
         }
         let from = server.store();
         if to == from {
@@ -411,26 +411,34 @@ impl Daemon {
                 Ok(Some(secret)) => {
                     let put = self.put_key(to, &secret)?;
                     let read = put.store.read_back(&SecretKey::TranslationServiceKey);
-                    if !matches!(read, Ok(Some(read)) if read == secret) {
+                    let failed = match read {
+                        Ok(Some(read)) if read == secret => None,
+                        Ok(_) => Some(Refusal {
+                            reason: Reason::KeyStore,
+                            detail: Some("the store did not keep the key".into()),
+                        }),
+                        Err(error) => Some(store_failed(error)),
+                    };
+                    if let Some(failed) = failed {
                         put.undo();
-                        return Err(Reason::Server);
+                        return Err(failed);
                     }
                     copied = Some(put);
                 }
                 Ok(None) => {}
                 Err(_) if leave => left_unread = true,
-                Err(_) => return Err(Reason::Server),
+                Err(error) => return Err(store_failed(error)),
             }
         }
         let has_copy = copied.is_some();
         // The original is noted with the switch, so that a daemon that ends
         // before deleting it does not forget it.
         let left = (has_copy || left_unread).then_some(from);
-        if self.store.move_store(to, has_copy, left).is_err() {
+        if let Err(error) = self.store.move_store(to, has_copy, left) {
             if let Some(put) = copied {
                 put.undo();
             }
-            return Err(Reason::Engine);
+            return Err(not_written(error));
         }
         if has_copy
             && (self.credentials)(from)
@@ -468,7 +476,7 @@ impl Daemon {
         url: &str,
         model: &str,
         key: Option<(&str, Option<u64>)>,
-    ) -> Result<ServerState, Reason> {
+    ) -> Result<ServerState, Refusal> {
         let (url, model) = settings::checked_server(url, model).ok_or(Reason::BadInput)?;
         let held = self.hold_server();
         let server = self.store.load_server();
@@ -476,23 +484,19 @@ impl Daemon {
         let mut put = None;
         if let Some((key, shown)) = key {
             if shown.is_some_and(|shown| shown != server.key_revision) {
-                return Err(Reason::Server);
+                return Err(Reason::KeyChanged.into());
             }
             if key.is_empty() || key.contains(['\n', '\r']) {
-                return Err(Reason::BadInput);
+                return Err(Reason::BadInput.into());
             }
             let destination = openai::destination(&url).map_err(|_| Reason::BadInput)?;
             put = Some(self.put_key(kind, &bind_translation_key(&destination, key))?);
         }
-        if self
-            .store
-            .set_server(url, model, key.map(|_| kind))
-            .is_err()
-        {
+        if let Err(error) = self.store.set_server(url, model, key.map(|_| kind)) {
             if let Some(put) = put {
                 put.undo();
             }
-            return Err(Reason::Engine);
+            return Err(not_written(error));
         }
         Ok(self.server_state(&held))
     }
@@ -500,24 +504,24 @@ impl Daemon {
     /// Deletes the key, for a client that was shown the one saved now
     /// (`key_revision`): an out of date screen does not delete a key saved
     /// since it was read, whichever address either is for.
-    fn delete_key(&self, shown: u64) -> Result<ServerState, Reason> {
+    fn delete_key(&self, shown: u64) -> Result<ServerState, Refusal> {
         let held = self.hold_server();
         let server = self.store.load_server();
         if shown != server.key_revision {
-            return Err(Reason::Server);
+            return Err(Reason::KeyChanged.into());
         }
         if let Some(kind) = server.key_store {
             (self.credentials)(kind)
                 .delete(&SecretKey::TranslationServiceKey)
-                .map_err(|_| Reason::Server)?;
-            self.store.forget_key_store().map_err(|_| Reason::Engine)?;
+                .map_err(store_failed)?;
+            self.store.forget_key_store().map_err(not_written)?;
         }
         // A copy left in the other store goes too; while it cannot, the
         // key has not been deleted, though the current one is gone.
         if let Some(kind) = server.left_store {
             (self.credentials)(kind)
                 .delete(&SecretKey::TranslationServiceKey)
-                .map_err(|_| Reason::Server)?;
+                .map_err(store_failed)?;
             // If this is not written, the next read finds nothing there.
             let _ = self.store.forget_left_store();
         }
@@ -596,7 +600,9 @@ impl Daemon {
     ) -> Result<Reply<'a>, Reason> {
         let model = ModelId::from_code(model).ok_or(Reason::BadInput)?;
         Ok(Box::new(move |_: &Peer| {
-            act(self, model).map(|text| Answer { tag: None, text })
+            act(self, model)
+                .map(|text| Answer { tag: None, text })
+                .map_err(Refusal::from)
         }))
     }
 
@@ -720,6 +726,7 @@ impl Service for Daemon {
                                 tag: None,
                                 text: settings.to_text(),
                             })
+                            .map_err(Refusal::from)
                     })),
                     _ => Err(Reason::BadInput),
                 },
@@ -803,6 +810,7 @@ impl Service for Daemon {
                 };
                 Ok(Ok(Box::new(move |peer: &Peer| {
                     self.translate_server(request, &allowed, peer)
+                        .map_err(Refusal::from)
                 })))
             }
             [PROTOCOL, "translate", source, target, model, device, length] => {
@@ -837,6 +845,7 @@ impl Service for Daemon {
                 };
                 Ok(Ok(Box::new(move |peer: &Peer| {
                     self.translate(request, model, device, peer)
+                        .map_err(Refusal::from)
                 })))
             }
             _ => Ok(Err(Reason::BadInput)),
@@ -869,6 +878,27 @@ fn stores_answer(state: ServerState) -> Answer {
     Answer {
         tag: None,
         text: state.to_text_with_stores(),
+    }
+}
+
+/// A failure of the store of the server's key, with what the system said of
+/// it. An error of unreadable contents may quote them, so it is not passed on.
+fn store_failed(error: CredentialError) -> Refusal {
+    let detail = match error {
+        CredentialError::Format(_) => "Stored credentials are unreadable".to_owned(),
+        error => error.to_string(),
+    };
+    Refusal {
+        reason: Reason::KeyStore,
+        detail: Some(detail),
+    }
+}
+
+/// A failure to write the settings file (an I/O error names no path).
+fn not_written(error: io::Error) -> Refusal {
+    Refusal {
+        reason: Reason::SettingsWrite,
+        detail: Some(error.to_string()),
     }
 }
 
@@ -1287,9 +1317,11 @@ impl Client {
     }
 
     /// Moves the service's key, and where it keeps one from now on, to `to`,
-    /// if the key is still the one of `revision`; otherwise, or when it
-    /// cannot be moved, [`Error::Server`] and nothing changes. With `leave`,
-    /// a key that cannot be read stays where it is, to be typed again.
+    /// if the key is still the one of `revision`; otherwise
+    /// [`Error::KeyChanged`]. When it cannot be moved
+    /// ([`Error::KeyStore`], [`Error::SettingsNotSaved`]) nothing changes.
+    /// With `leave`, a key that cannot be read stays where it is, to be typed
+    /// again.
     pub fn move_server_key(
         &self,
         to: CredentialBackendKind,
@@ -1309,12 +1341,13 @@ impl Client {
     /// that address in the service's store, all or nothing. The key comes
     /// with the revision of the state shown
     /// ([`ServerSettings::key_revision`]); once a key was saved, moved or
-    /// deleted since, nothing is changed ([`Error::Server`]). A daemon of an
+    /// deleted since, nothing is changed ([`Error::KeyChanged`]). A daemon of an
     /// earlier version takes no key this way ([`Error::BadInput`]): it would
     /// need this client to name a store. An incomplete server, or an
     /// address the backend refuses (D116, D117), is [`Error::BadInput`]; a key
-    /// that cannot be stored is [`Error::Server`]. Nothing is sent anywhere,
-    /// and a key saved earlier stays bound to its own address.
+    /// that cannot be stored is [`Error::KeyStore`], and settings that cannot
+    /// be written [`Error::SettingsNotSaved`]. Nothing is sent anywhere, and a
+    /// key saved earlier stays bound to its own address.
     pub fn apply_server(
         &self,
         url: &str,
@@ -1341,7 +1374,8 @@ impl Client {
 
     /// Deletes the saved key, if it is still the one of `revision`
     /// ([`ServerSettings::key_revision`] of the state shown); otherwise
-    /// [`Error::Server`].
+    /// [`Error::KeyChanged`]. A key that cannot be deleted is
+    /// [`Error::KeyStore`].
     pub fn delete_server_key(&self, revision: u64) -> Result<ServerState, Error> {
         let deleted =
             self.server_exchange(format!("{PROTOCOL} server-key delete {revision}\n").as_bytes())?;
@@ -1525,6 +1559,14 @@ impl Client {
                 }
                 starts.succeeded();
                 Ok(received)
+            }
+            Err(ClientError::Explained(reason, detail)) => {
+                starts.succeeded();
+                Err(match reason {
+                    Reason::KeyStore => Error::KeyStore(detail).into(),
+                    Reason::SettingsWrite => Error::SettingsNotSaved(detail).into(),
+                    reason => Called::Refused(reason),
+                })
             }
             Err(ClientError::Refused(reason)) => {
                 if matches!(
@@ -1772,6 +1814,9 @@ fn refusal(reason: Reason) -> Error {
         Reason::Cancelled => Error::Cancelled,
         Reason::ModelDamaged => Error::ModelDamaged,
         Reason::Server => Error::Server,
+        Reason::KeyChanged => Error::KeyChanged,
+        Reason::KeyStore => Error::KeyStore(String::new()),
+        Reason::SettingsWrite => Error::SettingsNotSaved(String::new()),
         Reason::Engine
         | Reason::Disabled
         | Reason::WorkerStart

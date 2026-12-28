@@ -131,7 +131,8 @@ pub fn shown_server(state: &ServerState) -> Option<[String; 2]> {
 pub enum ServerView {
     #[default]
     Reading,
-    Failed,
+    /// No answer has been read; why the last request failed.
+    Failed(Error),
     /// The daemon does not take the request: it is of another version, which
     /// one that still answers for its settings can be.
     Incompatible,
@@ -142,17 +143,32 @@ impl ServerView {
     pub fn state(&self) -> Option<&ServerState> {
         match self {
             ServerView::Read(state) => Some(state),
-            ServerView::Reading | ServerView::Failed | ServerView::Incompatible => None,
+            ServerView::Reading | ServerView::Failed(_) | ServerView::Incompatible => None,
         }
     }
 
-    /// The revision a typed key is saved with. None while the window cannot
-    /// say where the key is kept: a daemon of an earlier version has a
-    /// revision too, and a newer one may take its place before the save.
-    pub fn key_save_revision(&self) -> Option<u64> {
-        self.state()
-            .filter(|state| state.store.is_some())
-            .map(|state| state.server.key_revision)
+    /// The revision a typed key is saved with. While the window cannot say
+    /// where the key is kept no key is sent, and `Err` is what it says of
+    /// `operation` instead ([`server_failure`]): a daemon of an earlier
+    /// version has a revision too, and a newer one may take its place before
+    /// the save.
+    pub fn key_save_revision(
+        &self,
+        text: impl Fn(&'static str) -> String,
+        operation: &'static str,
+    ) -> Result<u64, String> {
+        let why = match self {
+            ServerView::Reading => "translation_server_failure_reading",
+            ServerView::Failed(error) => return Err(server_failure(text, operation, error)),
+            ServerView::Incompatible => {
+                return Err(server_failure(text, operation, &Error::Incompatible));
+            }
+            ServerView::Read(state) if state.store.is_none() => {
+                "translation_server_key_store_old_service"
+            }
+            ServerView::Read(state) => return Ok(state.server.key_revision),
+        };
+        Err(format!("{}\n{}", text(operation), text(why)))
     }
 
     /// Takes in an answer; a failed request keeps what an earlier one said.
@@ -163,8 +179,8 @@ impl ServerView {
                 log::warn!("translation daemon: {error}");
                 if error == Error::Incompatible {
                     *self = ServerView::Incompatible;
-                } else if *self == ServerView::Reading {
-                    *self = ServerView::Failed;
+                } else if matches!(self, ServerView::Reading | ServerView::Failed(_)) {
+                    *self = ServerView::Failed(error);
                 }
             }
         }
@@ -190,6 +206,39 @@ pub fn incompatible(external: bool, shared: &Shared, server: &ServerView) -> boo
     } else {
         shared.problem == Some(Failure::Incompatible)
     }
+}
+
+/// What a window says when the service did not do what was asked of the
+/// server's settings or key (#2016): `operation` (the locale key of what
+/// failed), why and what to do, and what the system said. `text` looks a
+/// locale key up. None of it holds a secret.
+pub fn server_failure(
+    text: impl Fn(&'static str) -> String,
+    operation: &'static str,
+    error: &Error,
+) -> String {
+    let cause = match error {
+        Error::KeyChanged => "translation_server_failure_changed",
+        Error::KeyStore(_) => "translation_server_failure_key_store",
+        Error::SettingsNotSaved(_) => "translation_server_failure_settings",
+        Error::BadInput => "translation_server_failure_refused",
+        Error::NotResponding => "translation_error_not_responding",
+        Error::Incompatible => "translation_error_incompatible",
+        _ => "translation_server_failure_service",
+    };
+    let mut said = format!("{}\n{}", text(operation), text(cause));
+    let detail = match error {
+        Error::KeyStore(detail) | Error::SettingsNotSaved(detail) | Error::Engine(detail) => detail,
+        _ => "",
+    };
+    if !detail.is_empty() {
+        said = format!(
+            "{said}\n{}: {detail}",
+            text("translation_server_failure_detail")
+        );
+    }
+    log::warn!("translation daemon: {error}");
+    said
 }
 
 /// What a window knows of the daemon's settings.
@@ -533,6 +582,36 @@ mod tests {
         assert!(incompatible(true, &shared, &server));
         server.answered(Ok(ServerState::default()));
         assert!(!incompatible(true, &shared, &server));
+    }
+
+    #[test]
+    fn a_key_refused_for_an_unknown_store_is_not_called_a_change() {
+        let refused = |server: &ServerView| server.key_save_revision(str::to_owned, "save");
+        let why = |cause: &str| Err(format!("save\n{cause}"));
+        let mut server = ServerView::default();
+        assert_eq!(refused(&server), why("translation_server_failure_reading"));
+        server.answered(Err(Error::Engine("os error 21".into())));
+        assert_eq!(
+            refused(&server),
+            why(
+                "translation_server_failure_service\ntranslation_server_failure_detail: os error 21"
+            )
+        );
+        server.answered(Err(Error::NotResponding));
+        assert_eq!(refused(&server), why("translation_error_not_responding"));
+        server.answered(Err(Error::Incompatible));
+        assert_eq!(refused(&server), why("translation_error_incompatible"));
+        // A daemon of an earlier version does not say where the key is kept.
+        server.answered(Ok(ServerState::default()));
+        assert_eq!(
+            refused(&server),
+            why("translation_server_key_store_old_service")
+        );
+        server.answered(Ok(ServerState {
+            store: Some(CredentialBackendKind::System),
+            ..ServerState::default()
+        }));
+        assert_eq!(refused(&server), Ok(0));
     }
 
     #[test]

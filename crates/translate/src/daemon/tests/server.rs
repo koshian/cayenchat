@@ -524,7 +524,7 @@ fn a_key_from_an_out_of_date_screen_is_not_saved() {
         let before = (client.server().unwrap(), system.key(), file.key());
         assert_eq!(
             client.apply_server("https://b.example/v1", "m2", Some((OTHER_KEY, shown))),
-            Err(Error::Server)
+            Err(Error::KeyChanged)
         );
         assert_eq!((client.server().unwrap(), system.key(), file.key()), before);
     };
@@ -579,7 +579,10 @@ fn a_move_reads_the_key_back_from_the_store_itself() {
         let client = running.client();
         store_to(&client, FILE).unwrap();
         put(&client, "https://a.example/v1", "m1", KEY).unwrap();
-        assert_eq!(store_to(&client, SYSTEM), Err(Error::Server));
+        assert_eq!(
+            store_to(&client, SYSTEM),
+            Err(Error::KeyStore("the store did not keep the key".into()))
+        );
         assert!(file.key().is_some());
         assert_eq!(noted_store(&running), FILE);
     }
@@ -620,9 +623,9 @@ fn moving_the_key_keeps_it_usable_and_touches_nothing_else() {
     // A screen that was shown the key before the move changes nothing.
     assert_eq!(
         client.move_server_key(SYSTEM, shown, false),
-        Err(Error::Server)
+        Err(Error::KeyChanged)
     );
-    assert_eq!(client.delete_server_key(shown), Err(Error::Server));
+    assert_eq!(client.delete_server_key(shown), Err(Error::KeyChanged));
     assert!(file.key().is_some());
     // The answer with the stores holds no key either.
     let answer = client
@@ -644,7 +647,13 @@ fn a_move_that_cannot_save_the_key_keeps_it_where_it_was() {
     let before = client.server().unwrap();
 
     file.refuses_set.store(true, Ordering::SeqCst);
-    assert_eq!(store_to(&client, FILE), Err(Error::Server));
+    // What the store said reaches the client.
+    assert_eq!(
+        store_to(&client, FILE),
+        Err(Error::KeyStore(
+            "Credential storage refused access: refused".into()
+        ))
+    );
     assert_eq!(client.server().unwrap(), before);
     assert!(system.key().is_some() && file.key().is_none());
 
@@ -655,7 +664,10 @@ fn a_move_that_cannot_save_the_key_keeps_it_where_it_was() {
         .join(settings::FILE)
         .with_extension("json.part");
     fs::create_dir(&blocked).unwrap();
-    assert!(matches!(store_to(&client, FILE), Err(Error::Engine(_))));
+    assert!(matches!(
+        store_to(&client, FILE),
+        Err(Error::SettingsNotSaved(_))
+    ));
     assert!(system.key().is_some() && file.key().is_none());
     assert_eq!(noted_store(&running), SYSTEM);
 }
@@ -676,7 +688,10 @@ fn a_copy_that_cannot_be_deleted_is_said_until_it_is_gone() {
     // worked, neither with the current key nor with the copy alone.
     for _ in 0..2 {
         let shown = client.server().unwrap().server.key_revision;
-        assert_eq!(client.delete_server_key(shown), Err(Error::Server));
+        assert!(matches!(
+            client.delete_server_key(shown),
+            Err(Error::KeyStore(_))
+        ));
         let state = client.server().unwrap();
         assert_eq!((state.left, state.key), (Some(SYSTEM), KeyStatus::None));
         assert!(system.key().is_some() && file.key().is_none());
@@ -712,7 +727,7 @@ fn a_key_that_cannot_be_read_is_left_only_when_chosen() {
     let shown = client.server().unwrap().server.key_revision;
 
     system.gone.store(true, Ordering::SeqCst);
-    assert_eq!(store_to(&client, FILE), Err(Error::Server));
+    assert!(matches!(store_to(&client, FILE), Err(Error::KeyStore(_))));
     assert_eq!(noted_store(&running), SYSTEM);
     assert_eq!(client.server().unwrap().key, KeyStatus::Unavailable);
 
@@ -855,7 +870,7 @@ fn an_old_screen_does_not_delete_a_key_saved_since() {
         let before = saved_key(&running);
         assert_eq!(
             client.delete_server_key(revision(shown)),
-            Err(Error::Server)
+            Err(Error::KeyChanged)
         );
         assert_eq!(saved_key(&running), before);
     };
@@ -948,7 +963,9 @@ fn a_key_that_cannot_be_stored_leaves_the_server_as_it_was() {
     let before = client.server().unwrap();
     assert_eq!(
         put(&client, "https://b.example/v1", "m2", KEY),
-        Err(Error::Server)
+        Err(Error::KeyStore(
+            "Credential storage is unavailable: locked".into()
+        ))
     );
     assert_eq!(client.server().unwrap(), before);
 }
@@ -968,7 +985,7 @@ fn settings_that_cannot_be_saved_leave_the_key_as_it_was() {
         let before = (client.server().unwrap(), saved_key(&running));
         assert!(matches!(
             put(&client, "https://b.example/v1", "m2", OTHER_KEY),
-            Err(Error::Engine(_))
+            Err(Error::SettingsNotSaved(_))
         ));
         assert_eq!((client.server().unwrap(), saved_key(&running)), before);
     };

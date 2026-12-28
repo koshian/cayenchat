@@ -69,6 +69,9 @@ pub(crate) struct TranslationSettings {
     /// It cannot be answered any more.
     consent_closing: Option<(ModelId, Pixels, u64)>,
     consent_close_generation: u64,
+    /// The last failure of the server's settings or key, which the status
+    /// line offers to copy while it is the one shown.
+    pub(crate) key_error: Option<String>,
     /// The default model and the device, which the daemon keeps and
     /// Cayenslate shows too (D131).
     service: Shared,
@@ -101,6 +104,7 @@ impl TranslationSettings {
             consent_bounds: Rc::default(),
             consent_closing: None,
             consent_close_generation: 0,
+            key_error: None,
             service: Shared::default(),
             server: ServerView::default(),
             store_choice: StoreChoice::default(),
@@ -214,7 +218,7 @@ impl SettingsWindow {
     /// the key.
     pub(crate) fn refresh_translation_server(&mut self, cx: &mut Context<Self>) {
         let Some((client, _)) = translate_daemon::daemon() else {
-            self.translation.server = ServerView::Failed;
+            self.translation.server = ServerView::Failed(cayenchat_translate::Error::Unavailable);
             return;
         };
         service::server_request(
@@ -683,7 +687,7 @@ impl SettingsWindow {
         items.push(element_item(this, move |this, _, cx| {
             let text = match &server {
                 ServerView::Reading => this.i18n.text(Key::TranslationServerReading),
-                ServerView::Failed | ServerView::Incompatible => {
+                ServerView::Failed(_) | ServerView::Incompatible => {
                     this.i18n.text(Key::TranslationServerUnreadable)
                 }
                 ServerView::Read(state) => match service::shown_server(state) {
@@ -796,17 +800,16 @@ impl SettingsWindow {
             client,
             move |client| client.move_server_key(chosen.to, chosen.revision, chosen.leave),
             |this, result, cx| {
-                let said = match result {
+                match result {
                     Ok(state) => {
                         this.translation.server = ServerView::Read(state);
-                        Key::TranslationServerKeyStoreMoved
+                        this.feedback = Some(this.i18n.text(Key::TranslationServerKeyStoreMoved));
                     }
-                    Err(_) => {
+                    Err(error) => {
                         this.refresh_translation_server(cx);
-                        Key::TranslationServerKeyStoreFailed
+                        this.say_server_failure(Key::TranslationServerKeyStoreFailed, &error);
                     }
-                };
-                this.feedback = Some(this.i18n.text(said));
+                }
                 cx.notify();
             },
             cx,
@@ -850,7 +853,7 @@ impl SettingsWindow {
                 key_unavailable: i18n
                     .text(match self.translation.server {
                         ServerView::Reading => Key::TranslationServerReading,
-                        ServerView::Failed | ServerView::Incompatible => {
+                        ServerView::Failed(_) | ServerView::Incompatible => {
                             Key::TranslationServerUnreadable
                         }
                         ServerView::Read(_) => Key::TranslationServerKeyUnavailable,
@@ -931,14 +934,24 @@ impl SettingsWindow {
         let daemon = translate_daemon::daemon();
         // A key goes with the revision this window shows, so that it is not
         // saved where the screen does not say.
-        let shown = self.translation.server.key_save_revision();
-        if key.is_some() && shown.is_none() {
-            self.refresh_translation_server(cx);
-            self.feedback = Some(self.i18n.text(Key::TranslationServerApplyFailed));
-            cx.notify();
-            return;
-        }
-        let key = key.zip(shown);
+        let shown = key.map(|key| {
+            self.translation
+                .server
+                .key_save_revision(
+                    |key| self.i18n.text_named(key),
+                    Key::TranslationServerApplyFailed.as_str(),
+                )
+                .map(|shown| (key, shown))
+        });
+        let key = match shown.transpose() {
+            Ok(key) => key,
+            Err(said) => {
+                self.refresh_translation_server(cx);
+                self.show_server_failure(said);
+                cx.notify();
+                return;
+            }
+        };
         let (None, Some((client, _))) = (problem, daemon) else {
             // Nothing is written: not the key, and not the address.
             self.feedback = Some(
@@ -957,7 +970,7 @@ impl SettingsWindow {
                 client.apply_server(&url, &model, key)
             },
             move |this: &mut Self, result, cx| {
-                let done = match result {
+                match result {
                     Ok(state) => {
                         this.translation.server = ServerView::Read(state);
                         this.settings
@@ -965,27 +978,40 @@ impl SettingsWindow {
                             .experimental
                             .translation_server_allowed_url = allowed;
                         this.save_translation(cx);
-                        if with_key {
+                        let done = if with_key {
                             this.translation_key
                                 .update(cx, |field, cx| field.set_text("", cx));
                             Key::TranslationServerKeySavedFeedback
                         } else {
                             Key::TranslationServerApplied
+                        };
+                        // What kept the settings file from being written
+                        // stays said.
+                        if this.feedback.is_none() {
+                            this.feedback = Some(this.i18n.text(done));
                         }
                     }
-                    Err(_) => {
+                    Err(error) => {
                         this.refresh_translation_server(cx);
-                        Key::TranslationServerApplyFailed
+                        this.say_server_failure(Key::TranslationServerApplyFailed, &error);
                     }
-                };
-                // What kept the settings file from being written stays said.
-                if this.feedback.is_none() || done == Key::TranslationServerApplyFailed {
-                    this.feedback = Some(this.i18n.text(done));
                 }
                 cx.notify();
             },
             cx,
         );
+    }
+
+    /// Says in the status line why `operation` failed.
+    fn say_server_failure(&mut self, operation: Key, error: &cayenchat_translate::Error) {
+        let said =
+            service::server_failure(|key| self.i18n.text_named(key), operation.as_str(), error);
+        self.show_server_failure(said);
+    }
+
+    fn show_server_failure(&mut self, said: String) {
+        self.translation.key_error = Some(said.clone());
+        self.feedback = Some(said);
     }
 
     /// Applies the fields and saves the typed key in the service, which keeps
@@ -1019,17 +1045,17 @@ impl SettingsWindow {
             client,
             move |client| client.delete_server_key(revision),
             |this, result, cx| {
-                let said = match result {
+                match result {
                     Ok(state) => {
                         this.translation.server = ServerView::Read(state);
-                        Key::TranslationServerKeyDeletedFeedback
+                        this.feedback =
+                            Some(this.i18n.text(Key::TranslationServerKeyDeletedFeedback));
                     }
-                    Err(_) => {
+                    Err(error) => {
                         this.refresh_translation_server(cx);
-                        Key::TranslationServerKeyDeleteFailed
+                        this.say_server_failure(Key::TranslationServerKeyDeleteFailed, &error);
                     }
-                };
-                this.feedback = Some(this.i18n.text(said));
+                }
                 cx.notify();
             },
             cx,
@@ -2307,6 +2333,9 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(client.server().unwrap().key, KeyStatus::None);
         form.update(cx, |form, cx| {
+            let said = form.translation.key_error.as_deref().expect("said");
+            let why = "translation_server_key_store_old_service";
+            assert!(said.contains(&form.i18n.text_named(why)), "{said}");
             let shown = form.translation.server.state().expect("read again");
             assert!(shown.store.is_some());
             form.save_server_key(cx);

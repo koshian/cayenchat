@@ -633,7 +633,7 @@ impl EntryStore for KeyringEntries {
     #[cfg(target_os = "macos")]
     fn write(&self, name: &str, value: &str) -> Result<(), CredentialError> {
         security_framework::passwords::set_generic_password(SERVICE, name, value.as_bytes())
-            .map_err(|error| CredentialError::Access(error.to_string()))
+            .map_err(|error| CredentialError::Access(with_os_status(&error)))
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -705,6 +705,21 @@ fn system_entry(name: &str) -> Result<keyring::Entry, CredentialError> {
     keyring::Entry::new(SERVICE, name).map_err(map_keyring_error)
 }
 
+/// What the system said, with its error code where the text has none (macOS),
+/// for the user to report (#2016).
+fn platform_detail(error: &(dyn std::error::Error + Send + Sync + 'static)) -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(error) = error.downcast_ref::<security_framework::base::Error>() {
+        return with_os_status(error);
+    }
+    error.to_string()
+}
+
+#[cfg(target_os = "macos")]
+fn with_os_status(error: &security_framework::base::Error) -> String {
+    format!("{error} (OSStatus {})", error.code())
+}
+
 /// Keeps platform detail but drops any payload, which may hold secret bytes.
 fn map_keyring_error(error: keyring::Error) -> CredentialError {
     use keyring::Error as E;
@@ -713,8 +728,8 @@ fn map_keyring_error(error: keyring::Error) -> CredentialError {
             CredentialError::Unavailable("no system credential store was found".into())
         }
         E::NotSupportedByStore(detail) => CredentialError::Unavailable(detail),
-        E::PlatformFailure(detail) => CredentialError::Unavailable(detail.to_string()),
-        E::NoStorageAccess(detail) => CredentialError::Access(detail.to_string()),
+        E::PlatformFailure(detail) => CredentialError::Unavailable(platform_detail(&*detail)),
+        E::NoStorageAccess(detail) => CredentialError::Access(platform_detail(&*detail)),
         E::BadEncoding(_) | E::BadDataFormat(..) => {
             CredentialError::Format("the stored value is not valid text".into())
         }

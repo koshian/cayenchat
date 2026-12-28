@@ -5138,13 +5138,22 @@ impl SettingsWindow {
             // seen wherever it was made (#1904). Below the page: a line that
             // appears does not move the rows under the pointer.
             .when_some(self.status_message(), |d, message| {
+                // A failure of the translation key can be copied to report.
+                let message = if self.translation.key_error.as_ref() == Some(&message) {
+                    let copy = self.i18n.text(Key::CopyError).into();
+                    let ui_theme = theme::current(cx);
+                    cayenchat_translate_ui::kit::copyable_error(message, copy, &ui_theme, cx)
+                } else {
+                    message.into_any_element()
+                };
                 d.child(
                     div()
                         .id("settings-status")
                         .debug_selector(|| "settings-status".into())
                         .flex_shrink_0()
                         .w_full()
-                        .max_h(px(96.))
+                        // Room for a failure with its cause and details.
+                        .max_h(px(160.))
                         .overflow_y_scroll()
                         .px_4()
                         .py_2()
