@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-15, macos-26]
+        os: [macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -40,7 +40,7 @@ jobs:
           gui="./Cayenslate Test.app/Contents/MacOS/cayenslate-gui"
 
           export CAYENCHAT_TEST_DIR="$(mktemp -d "$HOME/cc2016.XXXXXX")"
-          printf '%s' '{"version":15,"experimental":{"translation":true,"translation_backend":"external","translation_server_url":"http://127.0.0.1:9","translation_server_model":"test"}}' \
+          printf '%s' '{"version":15,"experimental":{"translation":true,"translation_backend":"external","translation_server_url":"http://127.0.0.1:9","translation_server_allowed_url":"http://127.0.0.1:9","translation_server_model":"test"}}' \
             > "$CAYENCHAT_TEST_DIR/settings.json"
           probe() { echo "--- $1"; echo hello | "$chat" translate 2>&1; echo "exit $?"; }
           record() { echo "--- record: $1"; cat "$2" 2>/dev/null || echo '(none)'; echo; }
