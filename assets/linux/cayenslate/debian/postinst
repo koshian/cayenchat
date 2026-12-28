@@ -9,8 +9,8 @@ link() { # link NAME TAKEOVER: /usr/bin/NAME -> ../lib/cayenslate/NAME
     if [ -L "$path" ]; then
         # The `x` keeps a target's own trailing newlines from being dropped.
         current="$(readlink -n "$path"; echo x)"
-        # Our own link stays. CayenChat's `cayenslate` -> `cayenchat` (the only
-        # link it makes) gives way: this package is the real command. Any
+        # Our own link stays. The `cayenslate` -> `cayenchat` of an earlier
+        # CayenChat package gives way: this package is the real command. Any
         # other link, `cayenslate-gui` -> `cayenchat` included, is somebody's.
         if [ "$current" = "${target}x" ] || { [ "$2" = takeover ] && [ "$current" = cayenchatx ]; }; then
             ln -sfn "$target" "$path"

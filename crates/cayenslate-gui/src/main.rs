@@ -7,6 +7,8 @@
 
 mod app;
 mod background;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod cli_link;
 mod ipc;
 #[cfg(any(target_os = "macos", test))]
 mod launch_agent;
