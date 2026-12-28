@@ -28,7 +28,8 @@ case ${name%-test} in
     message="CayenChat runs on X11 and needs a Vulkan driver for your GPU.
 Optional: libheif, to convert HEIC images for upload, and xdg-desktop-portal
 with a backend (for example xdg-desktop-portal-gtk) and a D-Bus session bus,
-for the system file chooser."
+for the system file chooser.
+This build has not been confirmed to work on a real FreeBSD machine."
     ;;
   cayenslate)
     comment="Translate text on your own computer"
@@ -50,8 +51,7 @@ settings."
     fi
     message="The window runs on X11 and needs a Vulkan driver. $translation
 A CayenChat package from before Cayenslate had its own FreeBSD package also
-has /usr/local/bin/cayenslate: update CayenChat before installing this.
-The window and translation with a GPU have not been checked on a real FreeBSD."
+has /usr/local/bin/cayenslate: update CayenChat before installing this."
     ;;
   *)
     echo "::error::unknown package $name"
@@ -75,8 +75,7 @@ licenses: ["GPLv3"]
 messages: [
   { type: install, message: <<EOM
 $message
-This build has not been confirmed to work on a real FreeBSD machine; please
-report what you find at https://github.com/koshian/cayenchat/issues
+Please report what you find at https://github.com/koshian/cayenchat/issues
 EOM
   }
 ]

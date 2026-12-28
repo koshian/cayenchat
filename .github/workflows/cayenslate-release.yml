@@ -172,11 +172,12 @@ jobs:
           cat > intro.md <<'EOF_NOTES'
           Downloads: the Linux x86_64 `.deb`, the Windows x86_64 and ARM64 `.zip`
           files, the macOS ARM64 `.zip` (`Cayenslate.app`) and the FreeBSD x86_64
-          `.pkg` packages for FreeBSD 14 and 15 (install with
-          `pkg install ./<file>.pkg`; update CayenChat first if you have it;
-          the window and translation with a GPU have not been checked on a real
-          FreeBSD, so please report whether they work in an
-          [issue](https://github.com/koshian/cayenchat/issues)). `SHA256SUMS`
+          `.pkg` packages for FreeBSD 14 and 15. On FreeBSD, update CayenChat
+          first if you have it, then run `pkg install ./<file>.pkg`. A beta user
+          [reported successful Vulkan translation](https://github.com/koshian/cayenchat/issues/2096)
+          on FreeBSD 15.2-RELEASE with a Radeon R9 280X. We welcome
+          [reports](https://github.com/koshian/cayenchat/issues) on the GUI and other GPUs.
+          `SHA256SUMS`
           lists their SHA-256 checksums (`sha256sum -c SHA256SUMS`). Cayenslate
           is separate from CayenChat and can be installed beside it.
           EOF_NOTES
