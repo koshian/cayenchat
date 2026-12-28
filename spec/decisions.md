@@ -570,6 +570,12 @@ internal IDs, never nicknames, hostnames or display names. `Secret`,
 `ConnectionConfig` and `SaslCredentials`
 redact their `Debug` output; credential errors carry sanitized text only.
 
+A switch also moves the saved credentials of upload providers that are not
+selected, so that reusing one does not find it in the other store (#2082). The
+confirmation for the local file and the setting's description say so; neither
+reads the store to list or count them. The shared translation server's key is
+not part of the switch (D131).
+
 The UI reads the store only from a GPUI global that startup installs before
 any window opens; a missing global panics instead of opening the system store.
 Tests install an in-memory store, and while it is installed, switching

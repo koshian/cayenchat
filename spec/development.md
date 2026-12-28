@@ -188,7 +188,7 @@ passes again and the next failure is a new finding. An entry is by ID, so it
 also covers a later version or another lock; remove it once the scanner
 reports it as unused. Nothing detects an
 advisory in the vendored crates (`gpui-pre*`, `irc`, `irc-proto`, `zed-xim`,
-`rav1d`), which are path dependencies outside any database; when the
+`rav1d`, `zbus`), which are path dependencies outside any database; when the
 OSV job runs, also check their upstreams' releases and security advisories and
 compare with `vendor/README.md`. The packaging
 workflow installs a pinned cargo-deb version, since it writes the published

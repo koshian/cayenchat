@@ -35,6 +35,10 @@ with [mp4parse](https://github.com/mozilla/mp4parse-rust) (MPL-2.0). Both are Ca
 dependencies and no C code is built. rav1d is used as a patched copy in `vendor/rav1d`
 (see its `PATCHES.md`); its license text is kept there as `COPYING`.
 
+On Linux and FreeBSD, D-Bus is spoken with [zbus 5.19.0](https://github.com/z-galaxy/zbus),
+licensed under the MIT License. It is used as a patched copy in `vendor/zbus`
+(see its `PATCHES.md`); its license text is kept there as `LICENSE`.
+
 UI icons in `assets/icons/ui/` are individual SVG files copied from
 [Lucide](https://github.com/lucide-icons/lucide), licensed under the ISC License;
 icons derived from Feather (including `link` and `external-link`) are
