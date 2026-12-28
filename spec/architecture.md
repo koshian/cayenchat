@@ -4008,6 +4008,24 @@ whose `set_password` first looks the item up with its data and so asked once
 more: saving a password into an existing vault asks for at most the read and
 the write (#635).
 
+A switch of backends hands the vault all its secrets at once
+(`CredentialBackend::set_all` and `delete_all`; the other backends take them
+one by one), so each step reads the vault at most once and writes it at most
+once, however many secrets move (#2083; three saved one by one cost three of
+each). Out of the vault: one read to show or copy the secrets (none when
+already read), then one read and one write to remove the originals. Into it:
+one read and one write to save. A batched save follows the same rule as a
+single one: an empty value deletes the secret, and if its separate item cannot
+be removed the save fails before the vault is written (the old value would come
+back after a restart; a failed removal is tried again next time). A refused save
+stored nothing,
+so nothing is removed afterwards (what the vault already held stays, and the
+store is not asked again); a refused removal reports every key still there.
+These are accesses to the Keychain item, counted with a fake store, not
+dialogs: whether macOS asks for each one depends on the item's
+access list and on the user's answer ("Allow" or "Always Allow"). Old
+separate items are still looked up and removed one by one.
+
 The backend is chosen explicitly (settings version 11, default System). Opening
 never falls back to another backend. The Credential Storage tab probes the
 system store on a background task (D-Bus may be slow) and offers the local file
