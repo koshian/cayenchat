@@ -25,10 +25,6 @@ case ${name%-test} in
     desc="CayenChat is a compact native IRC desktop client written in Rust and GPUI."
     category=irc
     chmod 755 "$root/usr/local/bin/cayenchat"
-    # The translation daemon (D125); a ref from before it has none.
-    if [ -f "$root/usr/local/bin/cayenslated" ]; then
-      chmod 755 "$root/usr/local/bin/cayenslated"
-    fi
     message="CayenChat runs on X11 and needs a Vulkan driver for your GPU.
 Optional: libheif, to convert HEIC images for upload, and xdg-desktop-portal
 with a backend (for example xdg-desktop-portal-gtk) and a D-Bus session bus,

@@ -43,7 +43,7 @@ Add a server in the settings window that opens at startup (`Cmd+,` / `Ctrl+,`), 
 
 ## Windows
 
-The releases include `cayenchat-<version>-windows-x86_64.zip` and `cayenchat-<version>-windows-arm64.zip`. Unpack the whole ZIP and run `cayenchat.exe`; keep the files beside it (`locales/` and, with the translation, its DLLs and `backends/`).
+The releases include `cayenchat-<version>-windows-x86_64.zip` and `cayenchat-<version>-windows-arm64.zip`. Unpack the whole ZIP and run `cayenchat.exe`; keep the files beside it (`locales/` and `webui/`).
 
 The program needs the Microsoft Visual C++ runtime (`VCRUNTIME140.dll`, `MSVCP140.dll`; the x64 build also `VCRUNTIME140_1.dll`). Windows does not always include it; without it, starting the program fails with a message about a missing DLL. Install the latest "Microsoft Visual C++ Redistributable" for your architecture (x64 or ARM64) from [Microsoft's download page](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). An older runtime may also be too old, so update it the same way.
 
@@ -51,7 +51,7 @@ A WinGet package (`Koshian.CayenChat`, which would install the runtime too) is b
 
 ## FreeBSD
 
-The releases include `cayenchat-<version>-freebsd14-x86_64.pkg` and `cayenchat-<version>-freebsd15-x86_64.pkg` (the beta: `cayenchat-freebsd14-x86_64.pkg` and `cayenchat-freebsd15-x86_64.pkg`), one binary built for FreeBSD 14 on 14.4 and packaged for each release series. The packaging workflow installs them on 14.4 and 15.1 VMs and runs the program through argument parsing, but they have not been confirmed to work on a real FreeBSD machine, so please report what you find in an issue. They include the experimental local translation (on the CPU) and run on X11 only.
+The releases include `cayenchat-<version>-freebsd14-x86_64.pkg` and `cayenchat-<version>-freebsd15-x86_64.pkg` (the beta: `cayenchat-freebsd14-x86_64.pkg` and `cayenchat-freebsd15-x86_64.pkg`), one binary built for FreeBSD 14 on 14.4 and packaged for each release series. The packaging workflow installs them on 14.4 and 15.1 VMs and runs the program through argument parsing, but they have not been confirmed to work on a real FreeBSD machine, so please report what you find in an issue. They run on X11 only.
 
 Download the file for your FreeBSD version and install it as root. `pkg` installs the libraries it needs; you also need a Vulkan driver for your GPU:
 
@@ -64,6 +64,8 @@ A newer file installed the same way upgrades it, and `pkg delete cayenchat` remo
 ## Cayenslate
 
 Cayenslate is the translator of CayenChat as a program of its own, with its own releases: the tags are `cayenslate-v<version>` (CayenChat's are `v<version>`) and the files `cayenslate-<version>-linux-x86_64.deb`, `-windows-x86_64.zip`, `-windows-arm64.zip`, `-macos-arm64.zip` (`Cayenslate.app`), `-freebsd14-x86_64.pkg` and `-freebsd15-x86_64.pkg`. Find them in the [Cayenslate releases](https://github.com/koshian/cayenchat/releases?q=cayenslate). The `cayenslate-beta` release there is a test version, updated at most once a day. It has its own version and settings, can be installed, updated and removed beside CayenChat, and shares with it only the translation daemon's socket and the downloaded models. It has no About window or in-app version display yet; third-party license notices are included in the packages. The Linux, Windows and FreeBSD x86_64 packages can also translate on an NVIDIA, AMD or Intel GPU through Vulkan: choose it in the settings (the CPU is the default) and install the GPU driver; it has not yet been tried on a real GPU. Windows ARM64 uses the CPU, and macOS uses Metal. Its releases are never marked "latest", which stays CayenChat's. See [packaging and releasing Cayenslate](spec/development.md).
+
+CayenChat's packages contain no translation engine: the experimental translation in CayenChat needs Cayenslate, installed and started once.
 
 On FreeBSD, install the file for your version as root with `pkg install ./cayenslate-<version>-freebsd14-x86_64.pkg` (`pkg delete cayenslate` removes it). If CayenChat is installed, update it first: its older FreeBSD packages also own `/usr/local/bin/cayenslate`, and `cayenslate` is now Cayenslate's command alone (CayenChat's is `cayenchat translate`). A Test Build is the package `cayenslate-test`, which cannot be installed beside `cayenslate`. The window needs X11 and a Vulkan driver; the command needs neither, unless you choose a GPU. The packages are installed and run on 14.4 and 15.1 VMs, but neither the window nor translation on a GPU has been confirmed on a real FreeBSD. If you try the beta there, please report in an [issue](https://github.com/koshian/cayenchat/issues) whether the window shows and works, and, with your GPU and driver, whether translation on the GPU does.
 

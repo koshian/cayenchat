@@ -138,6 +138,10 @@ irc-proto = { path = "vendor/irc-proto" }
 # in an error path of a function that cannot unwind); AVIF previews decode
 # untrusted files with it (D018).
 rav1d = { path = "vendor/rav1d" }
+# The published 5.19.0 stops reading D-Bus on an unknown header field or flag
+# (RUSTSEC-2026-0724), and the fix is only in zbus 6, which the crates that use
+# zbus do not accept yet; see vendor/zbus/PATCHES.md.
+zbus = { path = "vendor/zbus" }
 
 [profile.dev]
 debug = 1
