@@ -112,6 +112,8 @@ CayenChat loads the packaged `locales/ja.json` and `locales/en.json` at runtime.
 
 ## Documentation
 
+See [GPUI downstream fixes and extensions](vendor/README.md#gpui-downstream-fixes-and-extensions) for keyboard navigation, IME, clipboard and window behavior in GPUI, GPUI Kit and XIM. Each entry links to the patch notes for the affected crate.
+
 The specifications under [`spec/`](spec/) are authoritative; start with [architecture](spec/architecture.md) and [feature parity](spec/feature-parity.md). To run the tests and view their coverage, see [How to test](HOW_TO_TEST.md). To retake Linux, macOS or Windows screenshots, see the [screenshot capture guide](scripts/screenshots/README.md).
 
 ## License
