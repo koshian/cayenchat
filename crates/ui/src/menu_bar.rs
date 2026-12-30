@@ -537,9 +537,11 @@ fn wrap_in_window<V: 'static>(
         .into_any_element()
 }
 
-/// Pointer height relative to the top of the menu area.
-fn pointer_depth(window: &Window) -> Pixels {
-    window.mouse_position().y - crate::decorations::content_origin(window).y
+/// Pointer height relative to the top of the menu area; `None` while the
+/// pointer is outside the window (a negative position, as after it left).
+fn pointer_depth(window: &Window) -> Option<Pixels> {
+    let at = window.mouse_position();
+    (at.x >= px(0.) && at.y >= px(0.)).then(|| at.y - crate::decorations::content_origin(window).y)
 }
 
 /// Reveals the bar if the pointer is still resting in the hot zone after the
@@ -556,7 +558,7 @@ fn reveal_on_hover<V: 'static>(
             let state = access(this);
             if state.hover_generation != generation
                 || state.visible
-                || pointer_depth(window) >= px(HOT_ZONE)
+                || pointer_depth(window).is_none_or(|depth| depth >= px(HOT_ZONE))
             {
                 return false;
             }
@@ -574,7 +576,9 @@ fn reveal_on_hover<V: 'static>(
                 if !state.visible || !state.hover_reveal {
                     return false;
                 }
-                if state.open || pointer_depth(window) <= px(HEIGHT + HOVER_SLACK) {
+                if state.open
+                    || pointer_depth(window).is_some_and(|depth| depth <= px(HEIGHT + HOVER_SLACK))
+                {
                     return true;
                 }
                 state.close();
@@ -912,6 +916,22 @@ mod tests {
         cx.simulate_mouse_move(gpui::point(px(40.), px(200.)), None, Modifiers::default());
         cx.executor().advance_clock(super::HOVER_POLL * 2);
         assert!(!view.read_with(cx, |view, _| view.menu.visible));
+
+        // Leaving the window hides it too: upward, or from below the bar before
+        // the next poll saw the pointer there (#2105).
+        for (x, y) in [(40., -5.), (40., 200.)] {
+            cx.simulate_mouse_move(gpui::point(px(40.), px(2.)), None, Modifiers::default());
+            cx.executor().advance_clock(super::HOVER_REVEAL_DELAY * 2);
+            assert!(view.read_with(cx, |view, _| view.menu.visible));
+            cx.simulate_event(gpui::MouseExitEvent {
+                position: gpui::point(px(x), px(y)),
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            });
+            cx.executor().advance_clock(super::HOVER_POLL * 2);
+            assert!(!view.read_with(cx, |view, _| view.menu.visible));
+            cx.simulate_mouse_move(gpui::point(px(40.), px(80.)), None, Modifiers::default());
+        }
 
         // Passing through the hot zone without resting does not reveal it.
         cx.simulate_mouse_move(gpui::point(px(40.), px(2.)), None, Modifiers::default());

@@ -226,3 +226,16 @@ would keep requesting frames. `crates/ui/src/main_tests/hover_state_tests.rs`
 and `keyboard_hover_tests.rs` exercise this. Zed's `main` (read 2026-12-05)
 registers the listener only with a hover style and does not read the pointer
 again. Candidate for an upstream proposal (#265).
+
+## A pointer outside the window hovers nothing (CayenChat #2105)
+
+Upstream keeps the last position after `MouseExited`, so what the pointer
+crossed on the way out stayed lit, and `Window::bounds_changed` (which an
+activation change also runs) asks the platform for the position even when the
+window does not have the pointer. Wayland then answered the top-left corner and
+lit the menu bar's first heading. Now `MouseExited` without a pressed button
+moves the position outside the window (`OFF_WINDOW`, `src/window.rs`), and
+`bounds_changed` asks only while `is_window_hovered`. Windows is left asking: it
+sends no `MouseExited` and reports the real cursor. Test:
+`crates/ui/src/main_tests/hover_state_tests.rs`. Candidate for an upstream
+proposal.

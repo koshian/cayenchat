@@ -217,3 +217,12 @@ are dropped only when they arrive with their press, as upstream does, and a
 repeat split from its release is taken as a new press. Unit tests are in
 `key_repeat.rs`; with `xdotool keydown` longer than the repeat delay (660 ms
 on Xvfb), a held Escape or Ctrl+W acts once.
+
+## Pointer position without the pointer on Wayland (CayenChat #2105)
+
+`WaylandWindow::mouse_position` answered (0, 0) when the pointer was on no
+window, and another window's coordinates when it was on that one; a new window
+takes this as its first position. It now answers (-1, -1) unless this window
+has the pointer. Needs `WaylandClientState::mouse_focused_window` visible to
+`wayland/window.rs`. Check on Wayland: open the main window with the pointer
+elsewhere and the menu bar shown; no heading is lit.
