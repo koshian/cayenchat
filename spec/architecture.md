@@ -4627,7 +4627,10 @@ Kit's inputs report none, so theirs come from the patched gpui's
 `Window::focused_bounds` (`vendor/gpui-pre/PATCHES.md`). A field the list has
 not painted is approached a view at a time, and the page's own title is assumed
 to cover the top 72 px. The auto-join dialog scrolls its list through its own
-handle. The font size rows are the Kit's `number_input`:
+handle. Where the page is painted comes from the patched Kit's
+`Settings::on_page_prepaint` (`vendor/gpui-component/PATCHES.md`): a field left
+of it is in the sidebar, which may be resized, and Tab onto one never scrolls
+the page. The font size rows are the Kit's `number_input`:
 an empty box is left alone by the Kit (nothing is saved until a number is
 typed), so the description does not promise a default for it.
 

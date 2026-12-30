@@ -4926,14 +4926,7 @@ impl SettingsWindow {
                         ),
                 )
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .map(|area| page_focus::track(area, cx.entity().downgrade()))
-                    .child(settings),
-            )
+            .child(div().flex_1().min_h_0().w_full().child(settings))
             // Outside the scrolling page too, so why a change was refused is
             // seen wherever it was made (#1904). Below the page: a line that
             // appears does not move the rows under the pointer.

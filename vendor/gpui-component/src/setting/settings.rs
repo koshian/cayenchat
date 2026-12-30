@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 use crate::{
     Icon, IconName, Sizable, Size, StyledExt,
@@ -11,7 +11,7 @@ use crate::{
     sidebar::{Sidebar, SidebarMenu, SidebarMenuItem},
 };
 use gpui::{
-    App, AppContext as _, Axis, ElementId, Entity, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Axis, Bounds, ElementId, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, RenderOnce, StyleRefinement, Styled, Window, container_query, div,
     prelude::FluentBuilder as _, px, relative,
 };
@@ -42,7 +42,10 @@ pub struct Settings {
     sidebar_style: StyleRefinement,
     default_selected_index: SelectIndex,
     header_style: StyleRefinement,
+    on_page_prepaint: Option<PagePrepaint>,
 }
+
+type PagePrepaint = Rc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App)>;
 
 impl Settings {
     /// Create a new settings with the given ID.
@@ -57,7 +60,18 @@ impl Settings {
             sidebar_style: StyleRefinement::default(),
             default_selected_index: SelectIndex::default(),
             header_style: StyleRefinement::default(),
+            on_page_prepaint: None,
         }
+    }
+
+    /// Calls `listener` with where the page beside the sidebar is painted
+    /// (CayenChat patch, #2101).
+    pub fn on_page_prepaint(
+        mut self,
+        listener: impl Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_page_prepaint = Some(Rc::new(listener));
+        self
     }
 
     /// Set the width of the sidebar, default is `250px`.
@@ -469,6 +483,7 @@ impl RenderOnce for Settings {
             .render_sidebar(&state, &filter, window, cx)
             .into_any_element();
 
+        let on_page_prepaint = self.on_page_prepaint.clone();
         h_resizable(self.id.clone())
             .child(
                 resizable_panel()
@@ -477,14 +492,26 @@ impl RenderOnce for Settings {
                     .child(sidebar),
             )
             .child(
-                resizable_panel().child(container_query(move |size, window, cx| {
-                    let options = options.with_layout(if size.width <= STACKED_LAYOUT_MAX_WIDTH {
-                        Axis::Vertical
-                    } else {
-                        Axis::Horizontal
-                    });
-                    self.render_active_page(&state, &filter, &options, window, cx)
-                })),
+                resizable_panel().child(
+                    div()
+                        .size_full()
+                        .when_some(on_page_prepaint, |area, listener| {
+                            area.on_children_prepainted(move |bounds, window, cx| {
+                                if let Some(&page) = bounds.first() {
+                                    listener(page, window, cx);
+                                }
+                            })
+                        })
+                        .child(container_query(move |size, window, cx| {
+                            let stacked = size.width <= STACKED_LAYOUT_MAX_WIDTH;
+                            let options = options.with_layout(if stacked {
+                                Axis::Vertical
+                            } else {
+                                Axis::Horizontal
+                            });
+                            self.render_active_page(&state, &filter, &options, window, cx)
+                        })),
+                ),
             )
     }
 }

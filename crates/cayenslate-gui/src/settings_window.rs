@@ -25,7 +25,7 @@ use cayenchat_translate_ui::settings::{
 use cayenchat_ui_common::input::TextInput;
 use cayenchat_ui_common::key_recorder::{self, Recorded, Rejection};
 use cayenchat_ui_common::login_item::Status;
-use cayenchat_ui_common::page_focus::{self, KIT_SIDEBAR_MAX, PageFocus, PageFocusHost};
+use cayenchat_ui_common::page_focus::{self, PageFocus, PageFocusHost};
 use cayenchat_ui_common::theme;
 use cayenslate::{Settings, backend};
 use gpui::{prelude::*, *};
@@ -1412,10 +1412,11 @@ impl Render for SettingsView {
                     .text_size(px(native.defaults.font.size))
             })
             .child(
-                page_focus::track(div().size_full(), this).child(
+                div().size_full().child(
                     KitSettings::new("cayenslate-settings-pages")
                         .sidebar_width(px(170.))
-                        .sidebar_size_range(px(120.)..KIT_SIDEBAR_MAX)
+                        .sidebar_size_range(px(120.)..px(300.))
+                        .on_page_prepaint(page_focus::page_painted(this))
                         .pages(pages),
                 ),
             )
@@ -1654,6 +1655,28 @@ mod tests {
         let before = top(cx);
         press("tab", cx);
         assert_eq!(top(cx), before, "a field in view moved the page");
+
+        // Tab within the sidebar leaves a page scrolled part of the way
+        // where it is.
+        cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(420.)));
+        cx.run_until_parked();
+        cx.simulate_event(gpui::ScrollEvent {
+            position: gpui::point(gpui::px(600.), gpui::px(200.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-40.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        // The search box of the sidebar.
+        cx.simulate_click(
+            gpui::point(gpui::px(85.), gpui::px(24.)),
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+        let before = top(cx);
+        for keys in ["tab", "shift-tab", "tab", "shift-tab"] {
+            press(keys, cx);
+            assert_eq!(top(cx), before, "{keys} in the sidebar moved the page");
+        }
     }
 
     /// Searching for a model and pressing its "Download…" button still shows

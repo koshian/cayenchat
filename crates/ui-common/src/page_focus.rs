@@ -10,16 +10,13 @@
 //! and ends in the sidebar is therefore undone, the page scrolled by part of a
 //! view and the Tab made again (see `TabWrap`).
 //!
-//! The host window keeps a [`PageFocus`], wraps its `Settings` in [`track`],
-//! calls [`reveal`] while drawing and [`traverse`] for the two keys.
+//! The host window keeps a [`PageFocus`], gives its `Settings` the
+//! [`page_painted`] listener, calls [`reveal`] while drawing and [`traverse`]
+//! for the two keys.
 
-use gpui::{prelude::*, *};
+use gpui::*;
 
 use crate::focus_reveal::{self, another_frame};
-
-/// The widest the Kit's sidebar can be dragged; what lies to the right of it
-/// is the page. Hosts give this as the sidebar's upper bound.
-pub const KIT_SIDEBAR_MAX: Pixels = px(300.);
 
 /// Frames the Kit's page may take to scroll to a field Tab moved to: the list
 /// paints only the rows near its view, so a far field is approached a view at
@@ -45,8 +42,8 @@ pub trait PageFocusHost: Sized + 'static {
 pub struct PageFocus {
     /// Frames still allowed to scroll to the field Tab moved to.
     frames: u8,
-    /// Where the Kit's `Settings` was last painted.
-    bounds: Option<Bounds<Pixels>>,
+    /// Where the Kit's page was last painted.
+    page: Option<Bounds<Pixels>>,
     forward: bool,
     wrap: Option<TabWrap>,
 }
@@ -72,18 +69,18 @@ impl PageFocus {
 
     /// Whether `bounds` lie in the Kit's page and not in its sidebar.
     fn in_page(&self, bounds: Bounds<Pixels>) -> bool {
-        self.bounds
-            .is_some_and(|view| bounds.right() > view.left() + KIT_SIDEBAR_MAX)
+        self.page.is_some_and(|page| bounds.left() >= page.left())
     }
 }
 
-/// Records where `area`'s child, the Kit's `Settings`, is painted.
-pub fn track<V: PageFocusHost>(area: Div, this: WeakEntity<V>) -> Div {
-    area.on_children_prepainted(move |bounds, _, cx| {
-        let _ = this.update(cx, |this, _| {
-            this.page_focus().bounds = bounds.first().copied()
-        });
-    })
+/// Records where the Kit's page is painted: the listener for its
+/// `Settings::on_page_prepaint`.
+pub fn page_painted<V: PageFocusHost>(
+    this: WeakEntity<V>,
+) -> impl Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static {
+    move |page, _, cx| {
+        let _ = this.update(cx, |this, _| this.page_focus().page = Some(page));
+    }
 }
 
 /// Tab / Shift+Tab: moves the focus and follows it with the page. `rest` is
@@ -144,17 +141,22 @@ pub fn reveal<V: PageFocusHost>(host: &mut V, window: &mut Window, cx: &mut Cont
     if target.is_none() && page.frames > 0 {
         another_frame(window, cx);
     }
-    let Some(mut view) = page.bounds else {
+    let Some(mut view) = page.page else {
         page.frames = 0;
         return;
     };
     view.origin.y += PAGE_HEADER;
     view.size.height = (view.size.height - PAGE_HEADER).max(px(0.));
     let delta = match target {
-        // The Tab started in the page and reached the sidebar, which is where
-        // the order wraps to when the next field of the page is not painted.
-        Some(target) if page.wrap.is_some() && !page.in_page(target) => {
-            undo_tab_wrap(page, view, window, cx);
+        // The sidebar does not scroll with the page. A Tab that started in
+        // the page and reached it has wrapped, which is where the order goes
+        // when the next field of the page is not painted.
+        Some(target) if !page.in_page(target) => {
+            if page.wrap.is_some() {
+                undo_tab_wrap(page, view, window, cx);
+            } else {
+                page.frames = 0;
+            }
             return;
         }
         Some(target) => {
@@ -254,4 +256,22 @@ fn scroll_page<V: 'static>(
     window.defer(cx, move |window, cx| {
         window.dispatch_event(PlatformInput::Scroll(event), cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Bounds, PageFocus, point, px, size};
+
+    /// A narrow control at the left of the page belongs to the page, and a
+    /// row at the right end of the sidebar does not (#2101).
+    #[test]
+    fn the_page_is_told_from_the_sidebar_by_where_it_is_painted() {
+        let at = |x, width| Bounds::new(point(px(x), px(100.)), size(px(width), px(34.)));
+        let page = PageFocus {
+            page: Some(at(171., 469.)),
+            ..PageFocus::default()
+        };
+        assert!(page.in_page(at(187., 64.)));
+        assert!(!page.in_page(at(140., 20.)));
+    }
 }
