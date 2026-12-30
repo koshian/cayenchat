@@ -325,6 +325,9 @@ temporary directory (printed to stderr, `$TMPDIR/cayenchat-test-*`) for
 `settings.json` and the local credential file, files system-store secrets
 under the service `CayenChat Test Build`, and shows `[test build]` in the
 window title. Settings made in one launch are gone at the next.
+A `cayenslated` that the build starts is given the same directory, so its
+settings and the external server's key outlast a restart of the daemon
+within that launch (#2016).
 
 Image previews fetch from the network in normal builds. To check them
 without contacting any host, build with the `preview-fixture` feature and
@@ -862,6 +865,24 @@ wait for the beta. In this order, every time:
    only after that review has passed too). An LLM reviewer never merges a PR
    that needs this check before the report arrives; only a person may decide
    to merge without one.
+
+When a check needs settings that survive a restart, or two isolated products
+that share them, write the steps of the request in three separate blocks: make
+the directory once, start the apps (repeatable, from any new terminal), and
+clean up at the end (#2016). One block that both makes the directory and starts
+the apps gives a new, empty one each time it is run again. On macOS:
+
+```sh
+# Once.
+mkdir -m 700 "$HOME/cayenchat-test-<issue>"
+# Each start, in the folder of the unzipped apps, with both apps quit.
+launchctl setenv CAYENCHAT_TEST_DIR "$HOME/cayenchat-test-<issue>"
+open "Cayenslate Test.app" --args --settings
+open "CayenChat Test.app"
+# At the end, with both apps quit.
+launchctl unsetenv CAYENCHAT_TEST_DIR
+rm -r "$HOME/cayenchat-test-<issue>"
+```
 
 The project license is GPL-3.0-only; the adapted GPUI input file retains Apache-2.0.
 Review `THIRD_PARTY_NOTICES.md` and dependency licenses before distributing binaries.

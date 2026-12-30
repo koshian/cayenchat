@@ -640,11 +640,8 @@ fn start_server_service(cx: &mut TestAppContext, settings: &Settings, key: Optio
     let client = crate::translate_daemon::daemon().unwrap().0;
     let url = settings.experimental.translation_server_url.trim();
     let model = settings.experimental.translation_server_model.trim();
-    let applied = client.apply_server(
-        url,
-        model,
-        key.map(|key| (key, CredentialBackendKind::System)),
-    );
+    let shown = client.server().unwrap().server.key_revision;
+    let applied = client.apply_server(url, model, key.map(|key| (key, shown)));
     assert!(applied.is_ok() || key.is_none());
     cx.update(|cx| cx.set_global(Service(service)));
 }
@@ -825,6 +822,9 @@ fn open_server_settings(
     let settings = settings.clone();
     let form =
         cx.add_window(move |window, cx| crate::SettingsWindow::new(owner, settings, window, cx));
+    // Coming to the translation settings reads the service's server.
+    form.update(cx, |form, _, cx| form.sync_translation_models(cx))
+        .unwrap();
     cx.run_until_parked();
     form
 }
@@ -878,6 +878,138 @@ fn a_key_saved_in_the_settings_is_used_from_the_next_request(cx: &mut TestAppCon
     cx.run_until_parked();
     translate_request(&chat, "四", cx).unwrap();
     assert!(!server.last().0.contains("Authorization"));
+}
+
+/// The service alone says where its key is kept (#2016): this app's own
+/// credential choice does not move it, and the plain file is asked about.
+#[gpui::test]
+fn the_keys_place_is_the_services_and_the_plain_file_is_asked_about(cx: &mut TestAppContext) {
+    use cayenchat_storage::{
+        CredentialBackendKind, CredentialStore, SecretKey, credentials::MemoryBackend,
+    };
+    use std::sync::Arc;
+
+    let mut settings = server_settings("http://127.0.0.1:9");
+    settings.credential_backend = CredentialBackendKind::LocalFile;
+    let _file = crate::settings_file::TestFile::with(&settings);
+    let system = Arc::new(MemoryBackend::new(CredentialBackendKind::System));
+    let file = Arc::new(MemoryBackend::new(CredentialBackendKind::LocalFile));
+    let (one, two) = (system.clone(), file.clone());
+    let (_chat, cx) = crate::support::window(&settings, cx);
+    cx.executor().allow_parking();
+    let service = crate::support::daemon_with_credentials(
+        |_, _| Err(Error::NoModel),
+        Arc::new(move |kind| {
+            CredentialStore::with_backend(match kind {
+                CredentialBackendKind::System => one.clone(),
+                CredentialBackendKind::LocalFile => two.clone(),
+            })
+        }),
+    );
+    cx.update(|_, cx| cx.set_global(Service(service)));
+    let holds = |backend: &Arc<MemoryBackend>| {
+        CredentialStore::with_backend(backend.clone())
+            .contains(&SecretKey::TranslationServiceKey)
+            .unwrap()
+    };
+
+    let form = open_server_settings(&settings, cx);
+    save_key_in_settings(form, "http://127.0.0.1:9", "sk-kept", cx);
+    assert!(holds(&system) && !holds(&file));
+
+    let choose = |to, cx: &mut VisualTestContext| {
+        form.update(cx, |form, _, cx| form.choose_key_store(to, cx))
+            .unwrap();
+        cx.run_until_parked();
+    };
+    let answer = |yes, cx: &mut VisualTestContext| {
+        form.update(cx, |form, _, cx| form.answer_key_store(yes, cx))
+            .unwrap();
+        cx.run_until_parked();
+    };
+    choose(CredentialBackendKind::LocalFile, cx);
+    assert!(holds(&system) && !holds(&file), "asked first");
+    answer(false, cx);
+    answer(true, cx);
+    assert!(holds(&system) && !holds(&file), "declined");
+    choose(CredentialBackendKind::LocalFile, cx);
+    answer(true, cx);
+    assert!(!holds(&system) && holds(&file));
+    choose(CredentialBackendKind::System, cx);
+    assert!(holds(&system) && !holds(&file));
+}
+
+/// A failed save says why, and the whole of it can be copied to report it
+/// (#2016); the typed key is not part of it.
+#[gpui::test]
+fn a_failed_key_save_says_why_and_can_be_copied(cx: &mut TestAppContext) {
+    let server = FakeServer::start();
+    let settings = server_settings(&server.url);
+    let _file = crate::settings_file::TestFile::with(&settings);
+    let (_chat, cx) = open_server_chat(cx, settings.clone(), Some("sk-first"));
+    let form = open_server_settings(&settings, cx);
+    // The other product saves a key after this window read the server.
+    let client = crate::translate_daemon::daemon().unwrap().0;
+    let shown = client.server().unwrap().server.key_revision;
+    client
+        .apply_server(&server.url, "m", Some(("sk-other", shown)))
+        .unwrap();
+
+    let said = save_key_in_settings(form, &server.url, "sk-typed", cx).unwrap();
+    let i18n = form.update(cx, |form, _, _| form.i18n.clone()).unwrap();
+    for part in [
+        "translation_server_apply_failed",
+        "translation_server_failure_changed",
+    ] {
+        assert!(said.contains(&i18n.text_named(part)), "{said}");
+    }
+    assert!(!said.contains("sk-typed"));
+
+    let mut window = VisualTestContext::from_window(form.into(), cx);
+    window.run_until_parked();
+    let button = window.debug_bounds("copy-error").expect("a copy button");
+    window.simulate_click(button.center(), gpui::Modifiers::default());
+    let copied = window.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied, Some(said));
+}
+
+/// A window that never read the server sends no key and says that the service
+/// could not be reached, not that the key changed.
+#[cfg(unix)]
+#[gpui::test]
+fn a_key_save_without_the_service_is_not_called_a_change(cx: &mut TestAppContext) {
+    let settings = server_settings("http://127.0.0.1:9");
+    let _file = crate::settings_file::TestFile::with(&settings);
+    let (_chat, cx) = crate::support::window(&settings, cx);
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let client = cayenchat_translate::daemon::Client::new(
+        directory.path().join("s.sock"),
+        "/nonexistent/cayenslated",
+        "/nonexistent",
+    );
+    crate::translate_daemon::set_daemon(Some((
+        std::sync::Arc::new(client),
+        directory.path().to_owned(),
+    )));
+    let form = open_server_settings(&settings, cx);
+
+    let said = save_key_in_settings(form, "http://127.0.0.1:9", "sk-typed", cx).unwrap();
+    let i18n = form.update(cx, |form, _, _| form.i18n.clone()).unwrap();
+    assert!(
+        said.contains(&i18n.text_named("translation_server_failure_service")),
+        "{said}"
+    );
+    assert!(!said.contains(&i18n.text_named("translation_server_failure_changed")));
+    assert!(!said.contains("sk-typed"));
+
+    let mut window = VisualTestContext::from_window(form.into(), cx);
+    window.run_until_parked();
+    let button = window.debug_bounds("copy-error").expect("a copy button");
+    window.simulate_click(button.center(), gpui::Modifiers::default());
+    let copied = window.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied, Some(said));
+    crate::translate_daemon::set_daemon(None);
 }
 
 #[gpui::test]

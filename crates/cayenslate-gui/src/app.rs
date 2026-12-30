@@ -42,6 +42,8 @@ pub struct Cayenslate {
     /// Why the settings file could not be read. Nothing is saved then, so the
     /// file is not replaced by what this process has made of it.
     pub unreadable: Option<String>,
+    /// Why CayenChat will not find this install's daemon (#2016).
+    pub note_failure: Option<String>,
     pub i18n: Text,
     translator: Option<Arc<Translator>>,
     installed: HashSet<ModelId>,
@@ -108,6 +110,7 @@ impl Cayenslate {
         let mut this = Self {
             settings,
             unreadable,
+            note_failure: None,
             i18n: Text::new(),
             translator: None,
             installed: models_on_disk(),
@@ -149,6 +152,7 @@ impl Cayenslate {
         Self {
             settings,
             unreadable: Some("test".into()),
+            note_failure: None,
             i18n: Text::new(),
             translator: None,
             installed: HashSet::new(),

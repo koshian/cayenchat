@@ -88,12 +88,26 @@ pub struct ServerSettings {
     /// The address as typed (trimmed); empty when none is set.
     pub url: String,
     pub model: String,
-    /// The credential store the saved key is in; `None` without a key. The
-    /// daemon's own note: it is not in the answer to a client.
+    /// The credential store the saved key is in; `None` without a key, when
+    /// no store is opened. The daemon's own note.
     pub(super) key_store: Option<CredentialBackendKind>,
-    /// Counts the keys saved, so that a client can name the one it was
-    /// shown when it deletes it. It says nothing about the key itself.
+    /// The store the user chose, kept while there is no key; `None` before
+    /// any choice. See [`ServerSettings::store`].
+    pub(super) chosen_store: Option<CredentialBackendKind>,
+    /// A store that may still hold a copy of a key that was moved out of it.
+    pub(super) left_store: Option<CredentialBackendKind>,
+    /// Counts the keys saved, moved and deleted, so that a client can name
+    /// the one it was shown when it saves, deletes or moves one. It says
+    /// nothing about the key itself.
     pub key_revision: u64,
+}
+
+impl ServerSettings {
+    /// Where a key is kept: with the saved one, else where the user chose,
+    /// else the operating system's store, never the plain file unasked.
+    pub(super) fn store(&self) -> CredentialBackendKind {
+        self.key_store.or(self.chosen_store).unwrap_or_default()
+    }
 }
 
 /// The address and model of an apply, trimmed; `None` unless both are there
@@ -171,23 +185,43 @@ impl KeyStatus {
     }
 }
 
-/// What `server` answers.
+/// What `server-store` answers, and `server` without the two stores.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServerState {
     /// The address and model the service holds.
     pub server: ServerSettings,
     pub key: KeyStatus,
+    /// Where the service keeps the key; `None` from a daemon of an earlier
+    /// version, which does not say.
+    pub store: Option<CredentialBackendKind>,
+    /// A store that may still hold a copy of a key moved out of it.
+    pub left: Option<CredentialBackendKind>,
 }
 
 impl ServerState {
+    /// The answer to `server-store`: the one to `server`, which clients of an
+    /// earlier version read and take no other line in, and the stores.
+    pub(super) fn to_text_with_stores(&self) -> String {
+        format!(
+            "{}store={}\nleft={}\n",
+            self.server.to_text(self.key),
+            super::store_code(self.server.store()),
+            self.left.map_or("-", super::store_code),
+        )
+    }
+
     pub(super) fn from_text(text: &str) -> Option<Self> {
         let (mut url, mut model, mut key, mut revision) = (None, None, None, None);
+        let (mut store, mut left) = (None, None);
         for line in text.lines() {
             match line.split_once('=')? {
                 ("url", value) => url = Some(value.to_owned()),
                 ("model", value) => model = Some(value.to_owned()),
                 ("key", value) => key = Some(KeyStatus::from_code(value)?),
                 ("revision", value) => revision = Some(value.parse().ok()?),
+                ("store", value) => store = Some(super::store_from_code(value)?),
+                ("left", "-") => {}
+                ("left", value) => left = Some(super::store_from_code(value)?),
                 _ => return None,
             }
         }
@@ -195,10 +229,12 @@ impl ServerState {
             server: ServerSettings {
                 url: url?,
                 model: model?,
-                key_store: None,
                 key_revision: revision?,
+                ..ServerSettings::default()
             },
             key: key?,
+            store,
+            left,
         })
     }
 }
@@ -300,7 +336,11 @@ impl Store {
         if let Some(model) = text("server_model").filter(|model| usable_model(model)) {
             server.model = model.to_owned();
         }
-        server.key_store = text("server_key_store").and_then(super::store_from_code);
+        let store = |name: &str| text(name).and_then(super::store_from_code);
+        server.key_store = store("server_key_store");
+        server.chosen_store = store("server_store");
+        // Where the key is in use now is no leftover.
+        server.left_store = store("server_key_left").filter(|left| Some(*left) != server.key_store);
         server.key_revision = map
             .get("server_key_revision")
             .and_then(Value::as_u64)
@@ -336,17 +376,49 @@ impl Store {
                 url,
                 model,
                 key_store: key_store.or(server.key_store),
+                chosen_store: key_store.or(server.chosen_store),
                 key_revision,
+                ..server
             };
             (settings, server)
         })
         .map(drop)
     }
 
-    /// Notes that there is no saved key any more.
+    /// Notes that there is no saved key any more; its store stays chosen.
     pub(super) fn forget_key_store(&self) -> io::Result<()> {
         self.modify(|settings, mut server| {
+            server.chosen_store = Some(server.store());
             server.key_store = None;
+            // An apply from a screen that still shows the key is out of date.
+            server.key_revision = server.key_revision.wrapping_add(1);
+            (settings, server)
+        })
+        .map(drop)
+    }
+
+    /// Makes `store` the chosen one, holding the key when `has_key`, and
+    /// notes `left` as a store that may still have a copy of it.
+    pub(super) fn move_store(
+        &self,
+        store: CredentialBackendKind,
+        has_key: bool,
+        left: Option<CredentialBackendKind>,
+    ) -> io::Result<()> {
+        self.modify(|settings, mut server| {
+            server.chosen_store = Some(store);
+            server.key_store = has_key.then_some(store);
+            server.left_store = left.or(server.left_store);
+            server.key_revision = server.key_revision.wrapping_add(1);
+            (settings, server)
+        })
+        .map(drop)
+    }
+
+    /// Notes that the leftover copy is gone.
+    pub(super) fn forget_left_store(&self) -> io::Result<()> {
+        self.modify(|settings, mut server| {
+            server.left_store = None;
             (settings, server)
         })
         .map(drop)
@@ -387,6 +459,8 @@ impl Store {
             "server_url": server.url,
             "server_model": server.model,
             "server_key_store": server.key_store.map(super::store_code),
+            "server_store": server.chosen_store.map(super::store_code),
+            "server_key_left": server.left_store.map(super::store_code),
             "server_key_revision": server.key_revision,
         })
         .to_string();

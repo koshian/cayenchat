@@ -238,6 +238,11 @@ pub trait CredentialBackend: Send + Sync {
         false
     }
     fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError>;
+    /// What the store itself holds now, past anything this process remembers
+    /// of it, such as what it has just written.
+    fn read_back(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+        self.get(key)
+    }
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError>;
     /// Removes the secret; a missing secret is not an error.
     fn delete(&self, key: &SecretKey) -> Result<(), CredentialError>;
@@ -364,6 +369,11 @@ impl CredentialStore {
 
     pub fn get(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
         self.backend.get(key)
+    }
+
+    /// [`CredentialBackend::read_back`]: what to check a write by.
+    pub fn read_back(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+        self.backend.read_back(key)
     }
 
     pub fn contains(&self, key: &SecretKey) -> Result<bool, CredentialError> {
@@ -623,7 +633,7 @@ impl EntryStore for KeyringEntries {
     #[cfg(target_os = "macos")]
     fn write(&self, name: &str, value: &str) -> Result<(), CredentialError> {
         security_framework::passwords::set_generic_password(SERVICE, name, value.as_bytes())
-            .map_err(|error| CredentialError::Access(error.to_string()))
+            .map_err(|error| CredentialError::Access(with_os_status(&error)))
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -695,6 +705,21 @@ fn system_entry(name: &str) -> Result<keyring::Entry, CredentialError> {
     keyring::Entry::new(SERVICE, name).map_err(map_keyring_error)
 }
 
+/// What the system said, with its error code where the text has none (macOS),
+/// for the user to report (#2016).
+fn platform_detail(error: &(dyn std::error::Error + Send + Sync + 'static)) -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(error) = error.downcast_ref::<security_framework::base::Error>() {
+        return with_os_status(error);
+    }
+    error.to_string()
+}
+
+#[cfg(target_os = "macos")]
+fn with_os_status(error: &security_framework::base::Error) -> String {
+    format!("{error} (OSStatus {})", error.code())
+}
+
 /// Keeps platform detail but drops any payload, which may hold secret bytes.
 fn map_keyring_error(error: keyring::Error) -> CredentialError {
     use keyring::Error as E;
@@ -703,8 +728,8 @@ fn map_keyring_error(error: keyring::Error) -> CredentialError {
             CredentialError::Unavailable("no system credential store was found".into())
         }
         E::NotSupportedByStore(detail) => CredentialError::Unavailable(detail),
-        E::PlatformFailure(detail) => CredentialError::Unavailable(detail.to_string()),
-        E::NoStorageAccess(detail) => CredentialError::Access(detail.to_string()),
+        E::PlatformFailure(detail) => CredentialError::Unavailable(platform_detail(&*detail)),
+        E::NoStorageAccess(detail) => CredentialError::Access(platform_detail(&*detail)),
         E::BadEncoding(_) | E::BadDataFormat(..) => {
             CredentialError::Format("the stored value is not valid text".into())
         }
@@ -1042,6 +1067,13 @@ impl CredentialBackend for VaultBackend {
             self.clear_separate(&mut state, &name);
         }
         Ok(Some(Secret::new(value)))
+    }
+
+    fn read_back(&self, key: &SecretKey) -> Result<Option<Secret>, CredentialError> {
+        let mut state = self.lock();
+        let _programs = ProgramsLock::take(self.lock_path.as_deref())?;
+        let secrets = self.reload(&mut state)?;
+        Ok(secrets.get(&key.name()).cloned().map(Secret::new))
     }
 
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
