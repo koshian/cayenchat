@@ -3,8 +3,8 @@
 //! (#1261), as when an item of the settings sidebar is deselected.
 
 use gpui::{
-    Context, Hsla, IntoElement, Modifiers, MouseButton, MouseExitEvent, Render, TestAppContext,
-    VisualTestContext, Window, canvas, div, point, prelude::*, px,
+    Context, Hsla, IntoElement, Modifiers, MouseButton, Render, TestAppContext, VisualTestContext,
+    Window, canvas, div, point, prelude::*, px,
 };
 use std::{cell::Cell, rc::Rc};
 
@@ -153,7 +153,7 @@ fn a_pointer_outside_the_window_hovers_nothing(cx: &mut TestAppContext) {
     settle(cx);
     assert_eq!(clickable.get(), gpui::white(), "hovered");
 
-    cx.simulate_event(MouseExitEvent {
+    cx.simulate_event(gpui::MouseExitEvent {
         position: at,
         pressed_button: None,
         modifiers: Modifiers::none(),
