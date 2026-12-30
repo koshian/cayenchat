@@ -2859,6 +2859,11 @@ pub fn translation_daemon_record_path() -> Result<PathBuf, String> {
     if std::env::var_os("CAYENCHAT_TEST_DIR").is_some_and(|value| !value.is_empty()) {
         return Ok(test_build_directory()?.join("cayenslated-path"));
     }
+    default_translation_daemon_record_path()
+}
+
+/// [`translation_daemon_record_path`] as it is without `CAYENCHAT_TEST_DIR`.
+pub fn default_translation_daemon_record_path() -> Result<PathBuf, String> {
     let directory = if TEST_BUILD {
         "CayenChat Test Build"
     } else {

@@ -913,6 +913,27 @@ impl SettingsView {
                 true,
             ));
         }
+        let note_failure = self
+            .app
+            .read_with(cx, |app, _| app.note_failure.clone())
+            .ok()
+            .flatten();
+        if let Some(why) = note_failure {
+            let message = i18n.format("cayenslate_note_failed", &[("error", &why)]);
+            let copy: SharedString = i18n.text("copy_error").into();
+            intro.push(kit::element_item(this, move |_, _, cx| {
+                let theme = theme::current(cx);
+                div()
+                    .text_color(theme.warning)
+                    .child(kit::copyable_error(
+                        message.clone(),
+                        copy.clone(),
+                        &theme,
+                        cx,
+                    ))
+                    .into_any_element()
+            }));
+        }
         if service::incompatible(
             settings.backend == TranslationBackend::External,
             &self.service,

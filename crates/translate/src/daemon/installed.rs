@@ -33,27 +33,106 @@ fn name() -> String {
 
 /// The daemon's executable as it is now.
 fn locate() -> Option<PathBuf> {
+    search().ok()
+}
+
+/// The daemon, or what each place had instead, one line each.
+fn search() -> Result<PathBuf, Vec<String>> {
     // A test build never uses the installed Cayenslate, whose daemon would
     // open the user's own credential store.
     let standard = (!cayenchat_storage::TEST_BUILD)
         .then(standard_program)
         .flatten();
     find(
-        std::env::current_exe().ok(),
-        cayenchat_storage::translation_daemon_record_path().ok(),
+        std::env::current_exe(),
+        cayenchat_storage::translation_daemon_record_path(),
         standard,
     )
 }
 
 fn find(
-    executable: Option<PathBuf>,
-    record: Option<PathBuf>,
+    executable: std::io::Result<PathBuf>,
+    record: Result<PathBuf, String>,
     standard: Option<PathBuf>,
-) -> Option<PathBuf> {
-    executable
-        .and_then(program_beside)
-        .or_else(|| record.as_deref().and_then(recorded))
-        .or_else(|| standard.filter(|program| program.is_file()))
+) -> Result<PathBuf, Vec<String>> {
+    let beside = match executable {
+        Ok(executable) => program_beside(executable),
+        Err(error) => Err(error.to_string()),
+    };
+    let beside = match beside {
+        Ok(program) => return Ok(program),
+        Err(why) => why,
+    };
+    let noted = match record.and_then(|record| recorded(&record)) {
+        Ok(program) => return Ok(program),
+        Err(why) => why,
+    };
+    let usual = match standard {
+        Some(program) => match a_file(&program) {
+            Ok(()) => return Ok(program),
+            Err(why) => why,
+        },
+        None => "not looked in".to_owned(),
+    };
+    Err(vec![
+        format!("beside this program: {beside}"),
+        format!("Cayenslate's note: {noted}"),
+        format!("usual place: {usual}"),
+    ])
+}
+
+/// Whether there is a file at `path`, or why not. Says no path.
+fn a_file(path: &Path) -> Result<(), String> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Err("not a file".to_owned()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Whether macOS runs or ran this from a temporary copy of a downloaded app,
+/// which is gone once that app quits.
+fn translocated(path: &Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str() == "AppTranslocation")
+}
+
+/// The text a person reports when no daemon is found: what each place had,
+/// and how this program was started as far as it matters. It names no path.
+/// `None` in a release build where Cayenslate never noted a daemon, which is
+/// only that it is not installed.
+fn report(places: &[String]) -> Option<String> {
+    let test = cayenchat_storage::TEST_BUILD;
+    let record = cayenchat_storage::translation_daemon_record_path();
+    let noted = record.as_deref().is_ok_and(|record| {
+        !matches!(fs::metadata(record), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    });
+    if !test && !noted {
+        return None;
+    }
+    let mut lines = vec!["cayenslated not found".to_owned()];
+    lines.extend_from_slice(places);
+    if std::env::current_exe().is_ok_and(|program| translocated(&program)) {
+        lines.push("this program: a translocated copy".to_owned());
+    }
+    if test {
+        // Both products have to be given the same directory, or neither.
+        let given =
+            std::env::var_os("CAYENCHAT_TEST_DIR").is_some_and(|directory| !directory.is_empty());
+        lines.push(format!(
+            "test build, CAYENCHAT_TEST_DIR: {}",
+            if given { "set" } else { "not set" }
+        ));
+        if given {
+            let other = cayenchat_storage::default_translation_daemon_record_path()
+                .and_then(|record| recorded(&record));
+            lines.push(format!(
+                "note made without CAYENCHAT_TEST_DIR: {}",
+                other.map_or_else(|why| why, |_| "found".to_owned())
+            ));
+        }
+    }
+    Some(lines.join("\n"))
 }
 
 /// Where the system's Cayenslate package keeps the daemon.
@@ -72,72 +151,103 @@ fn standard_program() -> Option<PathBuf> {
 
 /// The daemon beside `executable`, wherever a link to it is (the `cayenslate`
 /// of macOS).
-fn program_beside(executable: PathBuf) -> Option<PathBuf> {
+fn program_beside(executable: PathBuf) -> Result<PathBuf, String> {
     // Not on Windows, where it would make a `\\?\` path.
     #[cfg(unix)]
     let executable = executable.canonicalize().unwrap_or(executable);
-    let program = executable.parent()?.join(name());
-    program.is_file().then_some(program)
+    let program = executable
+        .parent()
+        .ok_or("this program's directory is unknown")?
+        .join(name());
+    a_file(&program).map(|()| program)
 }
 
 /// The daemon the record at `record` names: only an absolute path of an
-/// existing file with the daemon's name.
-fn recorded(record: &Path) -> Option<PathBuf> {
+/// existing file with the daemon's name. Or why there is none, naming no path.
+fn recorded(record: &Path) -> Result<PathBuf, String> {
+    let failed = |error: std::io::Error| error.to_string();
     // Not opened unless it is a file: opening a pipe would wait.
-    if !fs::metadata(record).ok()?.is_file() {
-        return None;
-    }
+    a_file(record)?;
     let mut text = String::new();
     fs::File::open(record)
-        .ok()?
+        .map_err(failed)?
         .take(MAX_RECORD_BYTES + 1)
         .read_to_string(&mut text)
-        .ok()?;
+        .map_err(failed)?;
     if text.len() as u64 > MAX_RECORD_BYTES {
-        return None;
+        return Err("too long".to_owned());
     }
     let program = PathBuf::from(text);
-    (program.is_absolute()
-        && program.file_name().is_some_and(|file| *file == *name())
-        && program.is_file())
-    .then_some(program)
+    if !program.is_absolute() || program.file_name().is_none_or(|file| *file != *name()) {
+        return Err("does not name a daemon".to_owned());
+    }
+    match a_file(&program) {
+        Ok(()) => Ok(program),
+        Err(why) => {
+            let copy = if translocated(&program) {
+                ", in a translocated copy"
+            } else {
+                ""
+            };
+            Err(format!("names a daemon that cannot be used: {why}{copy}"))
+        }
+    }
 }
 
 /// Notes the daemon beside this program for the other products. Cayenslate
-/// calls it when it starts; without a daemon beside it nothing changes.
-pub fn record() {
-    let Some(program) = std::env::current_exe().ok().and_then(program_beside) else {
-        return;
-    };
-    let written = cayenchat_storage::translation_daemon_record_path()
-        .and_then(|record| write_record(&record, &program));
-    if let Err(error) = written {
+/// calls it when it starts. The error says why they will not find it, and
+/// names no path.
+pub fn record() -> Result<(), String> {
+    let noted = std::env::current_exe()
+        .map_err(|error| error.to_string())
+        .and_then(program_beside)
+        .map_err(|why| format!("cayenslated beside this program: {why}"))
+        .and_then(|program| {
+            let record = cayenchat_storage::translation_daemon_record_path()?;
+            write_record(&record, &program)
+        });
+    if let Err(error) = &noted {
         log::warn!("translation daemon: {error}");
     }
+    noted
 }
 
 fn write_record(record: &Path, program: &Path) -> Result<(), String> {
     let text = program
         .to_str()
         .ok_or("the daemon's path is not Unicode and was not noted")?;
-    if recorded(record).as_deref() == Some(program) {
+    if recorded(record).is_ok_and(|noted| noted == program) {
         return Ok(());
     }
     cayenchat_storage::write_private_file(record, text.as_bytes())
+        .map_err(|error| error.replace(&record.display().to_string(), "the note"))
+}
+
+/// Calls `read` with the last look for the daemon, `Err` with the report when
+/// none was found.
+fn look<T>(read: impl FnOnce(&Result<(), Option<String>>) -> T) -> T {
+    type Look = (Instant, Result<(), Option<String>>);
+    static LOOKED: Mutex<Option<Look>> = Mutex::new(None);
+    let mut looked = LOOKED.lock().unwrap_or_else(|e| e.into_inner());
+    if looked
+        .as_ref()
+        .is_none_or(|(at, _)| at.elapsed() >= LOOK_AGAIN)
+    {
+        let found = search().map(drop).map_err(|places| report(&places));
+        *looked = Some((Instant::now(), found));
+    }
+    let (_, found) = looked.as_ref().expect("looked above");
+    read(found)
 }
 
 /// Whether this program can translate: it finds a daemon. Starts nothing.
 pub fn available() -> bool {
-    static LOOKED: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
-    let mut looked = LOOKED.lock().unwrap_or_else(|e| e.into_inner());
-    match *looked {
-        Some((at, found)) if at.elapsed() < LOOK_AGAIN => found,
-        _ => {
-            let found = locate().is_some();
-            *looked = Some((Instant::now(), found));
-            found
-        }
-    }
+    look(Result::is_ok)
+}
+
+/// Why [`available`] says no, to show and report; see [`report`].
+pub fn missing_report() -> Option<String> {
+    look(|found| found.as_ref().err().cloned().flatten())
 }
 
 /// This user's daemon; `None` without its executable or the directories it
@@ -190,17 +300,17 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         // A path that cannot be resolved is used as it is.
         let executable = directory.path().join("missing");
-        assert_eq!(program_beside(executable.clone()), None);
+        assert!(program_beside(executable.clone()).is_err());
         // Not a directory of that name.
         let program = directory.path().join(name());
         fs::create_dir(&program).unwrap();
-        assert_eq!(program_beside(executable.clone()), None);
+        assert_eq!(program_beside(executable.clone()), Err("not a file".into()));
         fs::remove_dir(&program).unwrap();
         fs::write(&program, "").unwrap();
         let found = program_beside(executable).unwrap();
         assert_eq!(found.file_name(), program.file_name());
         assert!(found.is_file());
-        assert_eq!(program_beside(PathBuf::new()), None);
+        assert!(program_beside(PathBuf::new()).is_err());
     }
 
     #[cfg(unix)]
@@ -215,7 +325,7 @@ mod tests {
         fs::write(bundle.join(name()), "").unwrap();
         let link = links.join("cayenslate");
         std::os::unix::fs::symlink(bundle.join("cayenslate"), &link).unwrap();
-        assert_eq!(program_beside(link), Some(bundle.join(name())));
+        assert_eq!(program_beside(link), Ok(bundle.join(name())));
     }
 
     #[test]
@@ -230,19 +340,59 @@ mod tests {
         let executable = beside.with_file_name("cayenchat");
         let look = || {
             find(
-                Some(executable.clone()),
-                Some(record.clone()),
+                Ok(executable.clone()),
+                Ok(record.clone()),
                 Some(standard.clone()),
             )
         };
-        assert_eq!(look(), Some(beside.clone()));
+        assert_eq!(look(), Ok(beside.clone()));
         fs::remove_file(&beside).unwrap();
-        assert_eq!(look(), Some(noted.clone()));
+        assert_eq!(look(), Ok(noted.clone()));
         // Cayenslate moved or removed: the old record is passed over.
         fs::remove_file(&noted).unwrap();
-        assert_eq!(look(), Some(standard.clone()));
+        assert_eq!(look(), Ok(standard.clone()));
         fs::remove_file(&standard).unwrap();
-        assert_eq!(look(), None);
+        // Each place says what it had, without a path.
+        let places = look().unwrap_err();
+        let [beside, note, usual] = &places[..] else {
+            panic!("{places:?}");
+        };
+        assert!(beside.starts_with("beside this program: "), "{beside}");
+        assert!(
+            note.starts_with("Cayenslate's note: names a daemon that cannot be used: "),
+            "{note}"
+        );
+        assert!(usual.starts_with("usual place: "), "{usual}");
+        let root = root.to_str().unwrap();
+        assert!(places.iter().all(|line| !line.contains(root)), "{places:?}");
+    }
+
+    #[test]
+    fn a_note_in_a_translocated_copy_is_said_to_be_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let program = directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("AppTranslocation/x")
+            .join(name());
+        let record = directory.path().join("record");
+        fs::write(&record, program.to_str().unwrap()).unwrap();
+        let why = recorded(&record).unwrap_err();
+        assert!(why.ends_with(", in a translocated copy"), "{why}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_note_that_cannot_be_written_is_said_without_its_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let program = installation(&root, "install");
+        // The record's directory is a file.
+        let record = program.join("record");
+        let error = write_record(&record, &program).unwrap_err();
+        assert!(error.contains("the note"), "{error}");
+        assert!(!error.contains(root.to_str().unwrap()), "{error}");
     }
 
     #[test]
@@ -251,9 +401,9 @@ mod tests {
         let root = directory.path().canonicalize().unwrap();
         let program = installation(&root, "install");
         let record = root.join("shared").join("record");
-        assert_eq!(recorded(&record), None);
+        assert!(recorded(&record).is_err());
         write_record(&record, &program).unwrap();
-        assert_eq!(recorded(&record), Some(program.clone()));
+        assert_eq!(recorded(&record), Ok(program.clone()));
         let other = program.with_file_name("other");
         fs::write(&other, "").unwrap();
         let folder = root.join("folder").join(name());
@@ -261,16 +411,16 @@ mod tests {
         let relative = Path::new("install").join(name());
         for wrong in [other, folder, relative, root.join(name()), PathBuf::new()] {
             fs::write(&record, wrong.to_str().unwrap()).unwrap();
-            assert_eq!(recorded(&record), None, "{wrong:?}");
+            assert!(recorded(&record).is_err(), "{wrong:?}");
         }
         fs::write(&record, vec![b'a'; MAX_RECORD_BYTES as usize + 1]).unwrap();
-        assert_eq!(recorded(&record), None);
+        assert_eq!(recorded(&record), Err("too long".into()));
         fs::write(&record, [0xff, 0xfe]).unwrap();
-        assert_eq!(recorded(&record), None);
+        assert!(recorded(&record).is_err());
         // Cayenslate's next start puts it right.
         write_record(&record, &program).unwrap();
-        assert_eq!(recorded(&record), Some(program));
-        assert_eq!(recorded(&root), None);
+        assert_eq!(recorded(&record), Ok(program));
+        assert_eq!(recorded(&root), Err("not a file".into()));
     }
 
     #[test]

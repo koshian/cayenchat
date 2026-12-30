@@ -8,9 +8,11 @@ use std::thread;
 use cayenchat_translate::{ModelId, Translator};
 
 #[cfg(not(test))]
-pub(crate) use cayenchat_translate::daemon::installed::{available, daemon};
+pub(crate) use cayenchat_translate::daemon::installed::{available, daemon, missing_report};
 #[cfg(test)]
-pub(crate) use testing::{available, daemon, models, set_available, set_daemon, set_models};
+pub(crate) use testing::{
+    available, daemon, missing_report, models, set_available, set_daemon, set_models,
+};
 
 /// The daemon's end of the model files (D131): it gets, checks and removes
 /// them. `None` without a daemon.
@@ -76,6 +78,10 @@ mod testing {
 
     pub(crate) fn available() -> bool {
         AVAILABLE.get()
+    }
+
+    pub(crate) fn missing_report() -> Option<String> {
+        (!AVAILABLE.get()).then(|| "cayenslated not found".to_owned())
     }
 
     /// The stand-in for the daemon's model files in the running test.

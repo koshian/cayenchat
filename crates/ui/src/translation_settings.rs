@@ -38,7 +38,7 @@ use crate::{
     secrets,
     settings_kit::{EnglishSearch as _, element_item, field_item},
     settings_theme::{self, switch_field},
-    translate_daemon,
+    theme, translate_daemon,
     translation::{model_id, model_key, model_setting, models_on_disk},
 };
 
@@ -524,6 +524,17 @@ impl SettingsWindow {
                             .child(this.i18n.text(Key::TranslationGetEngine))
                             .on_click(|_, _, cx| cx.open_url(ENGINE_URL)),
                     )
+                    // Why none was found, to report (#2016).
+                    .children(translate_daemon::missing_report().map(|report| {
+                        let copy = this.i18n.text(Key::CopyError).into();
+                        let ui_theme = theme::current(cx);
+                        div()
+                            .w_full()
+                            .text_color(settings_theme::palette(cx).text_secondary)
+                            .child(cayenchat_translate_ui::kit::copyable_error(
+                                report, copy, &ui_theme, cx,
+                            ))
+                    }))
                     .into_any_element()
             }));
             return items;
