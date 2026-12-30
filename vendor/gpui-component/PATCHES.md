@@ -36,3 +36,14 @@ window. The column now has `min_w_0`, so the title wraps and the field stays
 whole.
 
 Switch back when a `gpui-component` release lets this column shrink itself.
+
+## Where the settings page is painted (#2101)
+
+`Settings::on_page_prepaint` (`src/setting/settings.rs`) reports the bounds of
+the page beside the sidebar. `ui-common::page_focus` uses them to scroll the
+page to the field Tab moved to and to tell the page's fields from the
+sidebar's: the sidebar can be resized, and a narrow control at the left of the
+page cannot be told from a sidebar row by a fixed width.
+
+Switch back when a `gpui-component` release gives the page's bounds or a
+scroll handle that follows the focus.

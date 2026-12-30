@@ -12,5 +12,6 @@ pub mod list_keys;
 pub mod localization;
 pub mod log_list;
 pub mod login_item;
+pub mod page_focus;
 pub mod splitter;
 pub mod theme;

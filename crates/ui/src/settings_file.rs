@@ -783,7 +783,7 @@ mod tests {
         let state = |form: &gpui::Entity<SettingsWindow>, cx: &mut gpui::VisualTestContext| {
             form.update_in(cx, |form, window, cx| {
                 let dialog = form.auto_join.as_ref().unwrap();
-                let focused = crate::focus_reveal::focused_bounds(window, cx);
+                let focused = cayenchat_ui_common::focus_reveal::focused_bounds(window, cx);
                 (
                     dialog.scroll.offset().y,
                     dialog.scroll.bounds(),

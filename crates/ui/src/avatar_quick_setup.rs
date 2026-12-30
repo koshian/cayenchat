@@ -282,7 +282,7 @@ impl SettingsWindow {
                     let focus = self.avatar_toggle_focus.clone();
                     canvas(
                         move |bounds, window, cx| {
-                            crate::focus_reveal::note(&focus, bounds, window, cx)
+                            cayenchat_ui_common::focus_reveal::note(&focus, bounds, window, cx)
                         },
                         |_, _, _, _| {},
                     )
