@@ -144,21 +144,6 @@ fn refusal_key(error: &ModelError) -> Key {
     }
 }
 
-/// What keeps the external server of `settings` from being used, if
-/// anything: the same check the chat window and the backend make
-/// (`translation::Server::is_set_up`, `openai::check_server_url`).
-/// What is wrong with the address first, so it can be fixed before the
-/// model ID is typed.
-fn server_problem(settings: &cayenchat_storage::Experimental) -> Option<Key> {
-    url_problem(&settings.translation_server_url).or_else(|| {
-        settings
-            .translation_server_model
-            .trim()
-            .is_empty()
-            .then_some(Key::TranslationServerNotSetUp)
-    })
-}
-
 /// What keeps the server address `url` from being used, if anything.
 fn url_problem(url: &str) -> Option<Key> {
     let url = url.trim();
@@ -680,6 +665,24 @@ impl SettingsWindow {
         items
     }
 
+    /// What is wrong with the typed address, first so that it can be fixed;
+    /// otherwise what is left before this app sends to the shared server.
+    fn server_warning(&self) -> Option<String> {
+        let experimental = &self.saved.experimental;
+        let typed = experimental.translation_server_url.trim();
+        (!typed.is_empty())
+            .then(|| url_problem(typed))
+            .flatten()
+            .map(|key| self.i18n.text(key))
+            .or_else(|| {
+                service::server_unready(
+                    &self.translation.server,
+                    &experimental.translation_server_allowed_url,
+                )
+                .map(|key| self.i18n.text_named(key))
+            })
+    }
+
     /// The external server (#1390): its address and model, what is wrong
     /// with them, its API key, and that the text goes to it.
     fn translation_server_items(&self, this: &WeakEntity<Self>) -> Vec<SettingItem> {
@@ -875,8 +878,7 @@ impl SettingsWindow {
                     settings: ServerSettings {
                         key: this.translation.server.key(),
                     },
-                    warning: server_problem(&this.saved.experimental)
-                        .map(|key| this.i18n.text(key).into()),
+                    warning: this.server_warning().map(Into::into),
                 }),
                 key_controls: Rc::new(|this, settings, _, cx| this.server_key_row(settings, cx)),
             },
@@ -2423,29 +2425,52 @@ mod tests {
     }
 
     #[test]
-    fn what_keeps_the_server_from_being_used_is_named() {
+    fn what_is_wrong_with_the_address_is_named() {
         use crate::localization::Key;
-        use cayenchat_storage::Experimental;
-        let server = |url: &str, model: &str| Experimental {
-            translation_server_url: url.into(),
-            translation_server_model: model.into(),
-            ..Experimental::default()
-        };
-        let problem = |url, model| super::server_problem(&server(url, model));
-        assert_eq!(problem("https://translate.example/v1", "m"), None);
-        assert_eq!(problem("http://127.0.0.1:8080", "m"), None);
+        let problem = super::url_problem;
+        assert_eq!(problem("https://translate.example/v1"), None);
+        assert_eq!(problem("http://127.0.0.1:8080"), None);
         assert_eq!(
-            problem("http://translate.example", "m"),
+            problem("http://translate.example"),
             Some(Key::TranslationServerUrlInsecure)
         );
         assert_eq!(
-            problem("https://user:key@translate.example", "m"),
+            problem("https://user:key@translate.example"),
             Some(Key::TranslationServerUrlInvalid)
         );
-        assert_eq!(problem("", "m"), Some(Key::TranslationServerNotSetUp));
-        assert_eq!(
-            problem("https://translate.example", " "),
-            Some(Key::TranslationServerNotSetUp)
-        );
+        assert_eq!(problem(" "), Some(Key::TranslationServerNotSetUp));
+    }
+
+    /// The server another product set up is not called unset here: this app
+    /// has only not allowed it yet (#2016).
+    #[gpui::test]
+    fn a_server_set_up_elsewhere_is_said_to_need_this_apps_permission(cx: &mut TestAppContext) {
+        let service = crate::support::daemon(|_, _| Err(cayenchat_translate::Error::NoModel));
+        let client = crate::translate_daemon::daemon().unwrap().0;
+        let (form, cx) = open(cx, M::Plamo0_8b, None, true);
+        cx.executor().allow_parking();
+        let warning = |form: &gpui::Entity<crate::SettingsWindow>,
+                       cx: &mut gpui::VisualTestContext| {
+            form.update(cx, |form, cx| form.refresh_translation_server(cx));
+            cx.run_until_parked();
+            form.update(cx, |form, _| {
+                let said = form.server_warning();
+                let text = |key| Some(form.i18n.text_named(key));
+                [
+                    said == text("translation_server_shared_not_set"),
+                    said == text("translation_server_not_allowed"),
+                    said.is_none(),
+                ]
+            })
+        };
+        assert_eq!(warning(&form, cx), [true, false, false]);
+        let url = "https://translate.example/v1";
+        client.apply_server(url, "m", None).unwrap();
+        assert_eq!(warning(&form, cx), [false, true, false]);
+        form.update(cx, |form, _| {
+            form.saved.experimental.translation_server_allowed_url = url.into();
+        });
+        assert_eq!(warning(&form, cx), [false, false, true]);
+        drop(service);
     }
 }

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use cayenchat_model::display::shown_line;
 use cayenchat_storage::CredentialBackendKind;
 use cayenchat_translate::daemon::{Client, DeviceChoice, KeyStatus, ServerState, Settings, Update};
-use cayenchat_translate::{Device, Error, ModelId};
+use cayenchat_translate::{Device, Error, ModelId, openai};
 use gpui::{App, AppContext as _, Context, SharedString};
 use gpui_component::setting::SettingItem;
 
@@ -123,6 +123,21 @@ pub fn shown_server(state: &ServerState) -> Option<[String; 2]> {
     let server = &state.server;
     (!server.url.is_empty())
         .then(|| [&server.url, &server.model].map(|value| shown_line(value, None)))
+}
+
+/// What is still to be done before a product that allows `allowed` sends to
+/// the service's server, as the key of its text: set the shared server up, or
+/// allow it in this product (#2016). `None` while the service has not
+/// answered, which the window says by itself.
+pub fn server_unready(view: &ServerView, allowed: &str) -> Option<&'static str> {
+    let server = &view.state()?.server;
+    if server.url.is_empty() || server.model.is_empty() {
+        return Some("translation_server_shared_not_set");
+    }
+    let destination = |url| openai::destination(url).ok();
+    let is_allowed =
+        destination(allowed).is_some() && destination(allowed) == destination(&server.url);
+    (!is_allowed).then_some("translation_server_not_allowed")
 }
 
 /// What a window knows of the service's external server: an answer not read
@@ -485,6 +500,32 @@ mod tests {
             model: None,
             device: Some(device),
         }
+    }
+
+    #[test]
+    fn an_unset_shared_server_is_told_apart_from_one_not_allowed_here() {
+        let url = "https://translate.example/v1";
+        let read = |url: &str, model: &str| {
+            let mut state = ServerState::default();
+            state.server.url = url.into();
+            state.server.model = model.into();
+            ServerView::Read(state)
+        };
+        let not_set = Some("translation_server_shared_not_set");
+        let not_allowed = Some("translation_server_not_allowed");
+        assert_eq!(server_unready(&read("", ""), url), not_set);
+        assert_eq!(server_unready(&read(url, ""), url), not_set);
+        assert_eq!(server_unready(&read(url, "m"), ""), not_allowed);
+        assert_eq!(
+            server_unready(&read(url, "m"), "https://other.example"),
+            not_allowed
+        );
+        // One destination written two ways, as the daemon compares them.
+        assert_eq!(
+            server_unready(&read(url, "m"), "HTTPS://Translate.example:443/v1"),
+            None
+        );
+        assert_eq!(server_unready(&ServerView::Reading, ""), None);
     }
 
     #[test]

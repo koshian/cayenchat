@@ -1159,14 +1159,15 @@ impl SettingsView {
                 state: Rc::new(|this, cx| {
                     let i18n = this.i18n(cx);
                     let key = this.server.key();
-                    let warning = url_problem(this.url.read(cx).text()).or_else(|| {
-                        this.server_model
-                            .read(cx)
-                            .text()
-                            .trim()
-                            .is_empty()
-                            .then_some("translation_server_not_set_up")
-                    });
+                    // What is wrong with the typed address first; otherwise
+                    // what is left before this app sends to the shared server.
+                    let typed = this.url.read(cx).text().trim().to_owned();
+                    let warning = (!typed.is_empty())
+                        .then(|| url_problem(&typed))
+                        .flatten()
+                        .or_else(|| {
+                            service::server_unready(&this.server, &this.settings(cx).server_url)
+                        });
                     ServerState {
                         settings: ServerSettings { key },
                         warning: warning.map(|key| i18n.text(key).into()),
