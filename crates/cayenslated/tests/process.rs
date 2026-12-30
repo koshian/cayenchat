@@ -257,6 +257,81 @@ fn settings_outlive_the_daemon() {
     assert_eq!(other.settings().unwrap(), set);
 }
 
+/// The shared server, its key and where that is kept are still there for the
+/// daemon started after the one that was told, over the same directory
+/// (#2016). The key is in the plain file, which only Linux lets a test keep in
+/// its own directory; the system's store is not touched.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_server_and_its_key_outlive_the_daemon() {
+    use cayenchat_storage::CredentialBackendKind::LocalFile;
+    use cayenchat_translate::daemon::KeyStatus;
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempdir();
+    // A test build refuses a directory other users can read.
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Never starts a daemon, which would not have the directory's environment.
+    let reach = Client::new(
+        endpoint(directory.path()),
+        "/nonexistent/cayenslated",
+        directory.path(),
+    );
+    let start = || {
+        let child = Command::new(PROGRAM)
+            .arg("--endpoint")
+            .arg(endpoint(directory.path()))
+            .arg("--models")
+            .arg(directory.path())
+            // So that one a failed assertion leaves behind goes by itself.
+            .arg("--idle-ms")
+            .arg("60000")
+            .env("XDG_CONFIG_HOME", directory.path())
+            .env("CAYENCHAT_TEST_DIR", directory.path())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_until_listening(directory.path(), Instant::now() + Duration::from_secs(20));
+        child
+    };
+    let restart = |mut child: Child| {
+        child.kill().unwrap();
+        child.wait().unwrap();
+        start()
+    };
+
+    let daemon = start();
+    let shown = reach.server().unwrap().server.key_revision;
+    let shown = reach
+        .move_server_key(LocalFile, shown, false)
+        .unwrap()
+        .server
+        .key_revision;
+    let url = "https://translate.example/v1";
+    reach
+        .apply_server(url, "m", Some(("dummy-2016", shown)))
+        .unwrap();
+
+    let daemon = restart(daemon);
+    let state = reach.server().unwrap();
+    assert_eq!(
+        (state.server.url.as_str(), state.server.model.as_str()),
+        (url, "m")
+    );
+    assert_eq!(
+        (state.key, state.store),
+        (KeyStatus::ForCurrentUrl, Some(LocalFile))
+    );
+    reach.delete_server_key(state.server.key_revision).unwrap();
+
+    let mut daemon = restart(daemon);
+    let state = reach.server().unwrap();
+    assert_eq!(state.server.url, url);
+    assert_eq!((state.key, state.store), (KeyStatus::None, Some(LocalFile)));
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+}
+
 /// Daemons at two endpoints that read one model directory share its settings.
 #[test]
 fn daemons_that_share_a_model_directory_share_the_settings() {
