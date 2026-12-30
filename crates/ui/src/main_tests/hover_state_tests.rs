@@ -3,8 +3,8 @@
 //! (#1261), as when an item of the settings sidebar is deselected.
 
 use gpui::{
-    Context, Hsla, IntoElement, Modifiers, MouseButton, Render, TestAppContext, VisualTestContext,
-    Window, canvas, div, point, prelude::*, px,
+    Context, Hsla, IntoElement, Modifiers, MouseButton, MouseExitEvent, Render, TestAppContext,
+    VisualTestContext, Window, canvas, div, point, prelude::*, px,
 };
 use std::{cell::Cell, rc::Rc};
 
@@ -132,4 +132,43 @@ fn a_returning_hover_style_agrees_with_where_the_pointer_is(cx: &mut TestAppCont
         move_to(200., cx);
         assert_eq!(color.get(), gpui::black(), "left");
     }
+}
+
+/// A pointer that left the window hovers nothing: neither what it crossed on
+/// the way out, nor the top-left corner the platform answers when it does not
+/// know the position, as Wayland did (#2105). The test platform answers that
+/// corner too.
+#[cfg(not(target_os = "windows"))]
+#[gpui::test]
+fn a_pointer_outside_the_window_hovers_nothing(cx: &mut TestAppContext) {
+    let (rows, cx) = cx.add_window_view(|_, _| Rows {
+        selected: false,
+        top: 0.,
+        clickable: Rc::default(),
+        bare: Rc::default(),
+    });
+    let clickable = rows.read_with(cx, |rows, _| rows.clickable.clone());
+    let at = point(px(10.), px(5.));
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    settle(cx);
+    assert_eq!(clickable.get(), gpui::white(), "hovered");
+
+    cx.simulate_event(MouseExitEvent {
+        position: at,
+        pressed_button: None,
+        modifiers: Modifiers::none(),
+    });
+    // The platforms then report the hover change, which draws again.
+    cx.update(|window, _| window.refresh());
+    settle(cx);
+    assert_eq!(clickable.get(), gpui::black(), "left the window");
+
+    // Losing the focus asks for the bounds, and draws again.
+    cx.deactivate_window();
+    settle(cx);
+    assert_eq!(clickable.get(), gpui::black(), "deactivated");
+
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    settle(cx);
+    assert_eq!(clickable.get(), gpui::white(), "back");
 }
