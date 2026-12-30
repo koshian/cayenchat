@@ -1005,7 +1005,6 @@ impl SettingsView {
                     .flex()
                     .child(
                         kit::native_button("server-apply", true, kit::current(cx), &theme)
-                            .debug_selector(|| "server-apply".into())
                             .tab_index(0)
                             .focus(move |style| style.border_color(focus_border))
                             .child(apply.clone())
