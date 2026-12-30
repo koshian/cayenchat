@@ -112,6 +112,8 @@ CayenChat は、同梱の `locales/ja.json` と `locales/en.json` を実行時�
 
 ## ドキュメント
 
+[GPUI の不具合修正と機能拡張の一覧（英語）](vendor/README.md#gpui-downstream-fixes-and-extensions)から、キー操作、IME、クリップボード、ウィンドウ表示などの症状別に、GPUI・GPUI Kit・XIM に適用しているパッチの詳細を参照できます。
+
 [`spec/`](spec/) 以下の仕様書が基準です。まず[アーキテクチャ](spec/architecture.md)と[機能の実装状況](spec/feature-parity.md)を参照してください。テストの実行とカバレッジの確認は[テストの方法](HOW_TO_TEST.ja.md)を参照してください。Linux・macOS・Windowsでのスクリーンショット再撮影手順は[撮影ガイド](scripts/screenshots/README.ja.md)にまとめています。
 
 ## ライセンス
