@@ -43,7 +43,7 @@ use gpui::{
     WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
-    px, size,
+    point, px, size,
 };
 use gpui_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 
@@ -1832,12 +1832,19 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        self.borrow()
-            .client
-            .get_client()
-            .borrow()
+        let client = self.borrow().client.get_client();
+        let client = client.borrow();
+        // The client's location belongs to the window holding the pointer. For
+        // any other, answer a point outside rather than the top-left corner.
+        client
             .mouse_location
-            .unwrap_or_default()
+            .filter(|_| {
+                client
+                    .mouse_focused_window
+                    .as_ref()
+                    .is_some_and(|window| window.ptr_eq(&self.0))
+            })
+            .unwrap_or(point(px(-1.), px(-1.)))
     }
 
     fn modifiers(&self) -> Modifiers {

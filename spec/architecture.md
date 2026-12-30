@@ -2019,8 +2019,8 @@ Alt+menu access key, or by resting the pointer for 0.4 s in a 6 px strip at the
 top of the content. Alt alone is not inferred as a menu request because it can
 be an IME or OS key. A
 hover-revealed bar slides in and hides again once the pointer moves more than
-12 px below it, unless a menu is open. Hover reveal is not a Windows/GNOME
-convention (it resembles macOS full-screen menus). A bar that is always shown
+12 px below it or leaves the window, unless a menu is open. Hover reveal is not
+a Windows/GNOME convention (it resembles macOS full-screen menus). A bar that is always shown
 has no slide-in animation (a frozen animation was one suspected cause of a
 half-drawn bar, issue #87); Alt only underlines access keys. F10 is the keyboard shortcut of the
 View → Hide/Show Menu Bar item (same action, same saved setting, #578); it

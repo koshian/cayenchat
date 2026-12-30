@@ -91,6 +91,10 @@ pub const DEFAULT_ADDITIONAL_WINDOW_SIZE: Size<Pixels> = Size {
     height: Pixels(750.),
 };
 
+/// The pointer position after the pointer left the window: a point no hitbox
+/// contains.
+const OFF_WINDOW: Point<Pixels> = point(px(-1.), px(-1.));
+
 /// Represents the two different phases when dispatching events.
 #[derive(Default, Copy, Clone, Debug, Eq, PartialEq)]
 pub enum DispatchPhase {
@@ -3073,7 +3077,12 @@ impl Window {
     pub fn bounds_changed(&mut self, cx: &mut App) {
         self.scale_factor = self.platform_window.scale_factor();
         self.viewport_size = self.platform_window.content_size();
-        self.mouse_position = self.platform_window.mouse_position();
+        // Without the pointer the platform's answer can be made up or old
+        // (Wayland, XWayland), so what the last input left is kept. Windows asks
+        // the system for the real cursor and sends no `MouseExited`.
+        if cfg!(target_os = "windows") || self.is_window_hovered() {
+            self.mouse_position = self.platform_window.mouse_position();
+        }
 
         self.refresh();
 
@@ -6005,6 +6014,12 @@ impl Window {
             }
             PlatformInput::MouseExited(mouse_exited) => {
                 self.modifiers = mouse_exited.modifiers;
+                // Nothing is hovered once the pointer is gone, rather than what
+                // it crossed on the way out. With a button held the pointer is
+                // still captured and the position still drives the drag.
+                if mouse_exited.pressed_button.is_none() {
+                    self.mouse_position = OFF_WINDOW;
+                }
                 PlatformInput::MouseExited(mouse_exited)
             }
             PlatformInput::ModifiersChanged(modifiers_changed) => {
