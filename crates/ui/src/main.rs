@@ -45,7 +45,6 @@ mod draft_input;
 mod experimental_settings;
 mod failure_reason;
 mod file_dialog;
-mod focus_reveal;
 mod heic;
 mod image_upload;
 mod input;

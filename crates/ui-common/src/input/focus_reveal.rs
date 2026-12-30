@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Reports focused editor bounds to the host so its scroll container can keep
-//! the editor visible during keyboard navigation.
+//! Keeps the field reached with Tab visible: a focused field reports its
+//! painted bounds here (one slot, rewritten only when they change), and the
+//! host's scroll container moves by the least amount that shows them. A field
+//! that is already visible leaves the container alone.
 
-use gpui::{App, Bounds, FocusHandle, Global, Pixels, Window};
+use gpui::{App, Bounds, Context, FocusHandle, Global, Pixels, Window, px};
+
+/// Room kept between the field and the pane edge when it has to scroll.
+const MARGIN: Pixels = px(8.);
 
 #[derive(Default)]
 struct FocusedBounds(Option<(FocusHandle, Bounds<Pixels>)>);
 
 impl Global for FocusedBounds {}
 
+/// Records `bounds` as the painted place of `handle` while it has the focus.
 pub fn note(handle: &FocusHandle, bounds: Bounds<Pixels>, window: &Window, cx: &mut App) {
     if !handle.is_focused(window) {
         return;
@@ -19,6 +25,9 @@ pub fn note(handle: &FocusHandle, bounds: Bounds<Pixels>, window: &Window, cx: &
     }
 }
 
+/// Forgets the recorded bounds, so that only bounds painted after this call
+/// can be used. A field the focus left and came back to would otherwise
+/// still report where it was painted before.
 pub fn clear(window: &mut Window, cx: &mut App) {
     window.clear_focused_bounds();
     if cx
@@ -29,6 +38,7 @@ pub fn clear(window: &mut Window, cx: &mut App) {
     }
 }
 
+/// The painted bounds of the focused field.
 pub fn focused_bounds(window: &Window, cx: &App) -> Option<Bounds<Pixels>> {
     let focused = window.focused(cx)?;
     if let Some((handle, bounds)) = cx
@@ -38,5 +48,99 @@ pub fn focused_bounds(window: &Window, cx: &App) -> Option<Bounds<Pixels>> {
     {
         return Some(*bounds);
     }
+    // Fields that do not report (the Kit's own inputs) are found by the
+    // window, which notes the bounds of any focused element it painted.
     window.focused_bounds()
+}
+
+/// Asks for one more frame of the view being drawn. Notifying while drawing
+/// does not schedule one.
+pub fn another_frame<V: 'static>(window: &mut Window, cx: &mut Context<V>) {
+    let this = cx.entity();
+    window.on_next_frame(move |_, cx| cx.notify(this.entity_id()));
+}
+
+/// The scroll offset (zero or negative, `max` the most it can scroll) that
+/// shows `target` inside `viewport` with the least movement. A target taller
+/// than the viewport is aligned to its top.
+pub fn offset_to_reveal(
+    viewport: Bounds<Pixels>,
+    target: Bounds<Pixels>,
+    offset: Pixels,
+    max: Pixels,
+) -> Pixels {
+    let delta = delta_to_reveal(viewport, target);
+    if delta == px(0.) {
+        return offset;
+    }
+    (offset + delta).clamp(-max.max(px(0.)), px(0.))
+}
+
+/// How far the content has to move down (negative: up) to show `target`
+/// inside `viewport`; zero when it is already shown.
+pub fn delta_to_reveal(viewport: Bounds<Pixels>, target: Bounds<Pixels>) -> Pixels {
+    let top = viewport.top() + MARGIN;
+    let bottom = viewport.bottom() - MARGIN;
+    if target.top() < top {
+        top - target.top()
+    } else if target.bottom() > bottom {
+        (bottom - target.bottom()).max(top - target.top())
+    } else {
+        px(0.)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, size};
+
+    fn bounds(top: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(0.), px(top)), size(px(100.), px(height)))
+    }
+
+    #[test]
+    fn visible_target_does_not_scroll() {
+        let offset = offset_to_reveal(bounds(0., 400.), bounds(100., 30.), px(-50.), px(500.));
+        assert_eq!(offset, px(-50.));
+    }
+
+    #[test]
+    fn target_below_scrolls_just_enough() {
+        let offset = offset_to_reveal(bounds(0., 400.), bounds(390., 30.), px(0.), px(500.));
+        assert_eq!(offset, px(-28.));
+    }
+
+    #[test]
+    fn target_above_scrolls_just_enough() {
+        let offset = offset_to_reveal(bounds(0., 400.), bounds(-20., 30.), px(-100.), px(500.));
+        assert_eq!(offset, px(-72.));
+    }
+
+    #[test]
+    fn offset_stays_within_the_scrollable_range() {
+        let offset = offset_to_reveal(bounds(0., 400.), bounds(-20., 30.), px(-4.), px(500.));
+        assert_eq!(offset, px(0.));
+        let offset = offset_to_reveal(bounds(0., 400.), bounds(390., 30.), px(-490.), px(500.));
+        assert_eq!(offset, px(-500.));
+    }
+
+    #[test]
+    fn delta_is_zero_when_shown_and_signed_otherwise() {
+        assert_eq!(delta_to_reveal(bounds(0., 400.), bounds(100., 30.)), px(0.));
+        assert_eq!(
+            delta_to_reveal(bounds(0., 400.), bounds(390., 30.)),
+            px(-28.)
+        );
+        assert_eq!(
+            delta_to_reveal(bounds(0., 400.), bounds(-20., 30.)),
+            px(28.)
+        );
+    }
+
+    #[test]
+    fn tall_target_aligns_to_its_top() {
+        let offset = offset_to_reveal(bounds(0., 100.), bounds(50., 300.), px(0.), px(500.));
+        assert_eq!(offset, px(-42.));
+    }
 }
