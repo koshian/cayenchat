@@ -1010,11 +1010,13 @@ impl SettingsView {
         items.push(
             kit::element_item(this, move |_, _, cx| {
                 let theme = theme::current(cx);
+                let focus_border = theme.text;
                 div()
                     .flex()
                     .child(
                         kit::native_button("server-apply", true, kit::current(cx), &theme)
                             .tab_index(0)
+                            .focus(move |style| style.border_color(focus_border))
                             .child(apply.clone())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.apply_server(None, cx);

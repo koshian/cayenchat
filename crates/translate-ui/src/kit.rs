@@ -34,6 +34,7 @@ pub fn color(value: native_theme_gpui::Rgba) -> Rgba {
 
 /// A button in the OS's look when the native theme is known, else in the
 /// colors of `fallback`. Callers keep their click handlers, labels and ids.
+/// There is always a border, so a caller's focus border color shows.
 pub fn native_button(
     id: impl Into<ElementId>,
     primary: bool,
@@ -91,6 +92,22 @@ pub fn native_button(
         } else {
             color(b.active_text_color)
         };
+        // A theme may give buttons no border (Adwaita), which would leave the
+        // focus color nothing to draw on (#2103): a clear one as wide as the
+        // focus ring then, taken out of the padding.
+        let line = b.border.line_width;
+        let (width, line_color): (f32, Hsla) = if line > 0.0 {
+            let shown = if primary {
+                background
+            } else {
+                color(b.border.color)
+            };
+            (line, shown.into())
+        } else {
+            let ring = native.defaults.focus_ring_width.max(1.0);
+            (ring, transparent_black())
+        };
+        let inset = move |padding: f32| px((padding - (width - line)).max(0.0));
         button = button
             .bg(background)
             .text_color(foreground)
@@ -99,16 +116,12 @@ pub fn native_button(
             .min_w(px(b.min_width))
             .min_h(px(b.min_height))
             .rounded(px(b.border.corner_radius))
-            .border(px(b.border.line_width))
-            .border_color(if primary {
-                background
-            } else {
-                color(b.border.color)
-            })
-            .when_some(b.border.padding.left, |d, left| d.pl(px(left)))
-            .when_some(b.border.padding.right, |d, right| d.pr(px(right)))
-            .when_some(b.border.padding.top, |d, top| d.pt(px(top)))
-            .when_some(b.border.padding.bottom, |d, bottom| d.pb(px(bottom)))
+            .border(px(width))
+            .border_color(line_color)
+            .when_some(b.border.padding.left, |d, left| d.pl(inset(left)))
+            .when_some(b.border.padding.right, |d, right| d.pr(inset(right)))
+            .when_some(b.border.padding.top, |d, top| d.pt(inset(top)))
+            .when_some(b.border.padding.bottom, |d, bottom| d.pb(inset(bottom)))
             .hover(move |d| d.bg(hover).text_color(hover_text))
             .active(move |d| d.bg(active).text_color(active_text));
     }
@@ -569,4 +582,28 @@ fn finish(result: native_theme::Result<SystemTheme>, cx: &mut App) {
         }
     };
     cx.refresh_windows();
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: `gpui::*` would shadow `#[test]` with GPUI's own.
+    use super::native_button;
+    use gpui::{Styled as _, px};
+    use native_theme::AccessibilityPreferences;
+
+    /// A focus color on a button needs a border to draw on, also where the
+    /// theme has none (Adwaita, #2103).
+    #[gpui::test]
+    fn buttons_keep_a_border_for_the_focus_color(cx: &mut gpui::TestAppContext) {
+        let prefs = AccessibilityPreferences::DEFAULT;
+        let theme = cx.update(|cx| cayenchat_ui_common::theme::current(cx));
+        for name in ["adwaita", "kde-breeze", "windows-11", "macos-tahoe"] {
+            let (_, native) = native_theme_gpui::from_preset(name, false, &prefs).unwrap();
+            for primary in [false, true] {
+                let mut button = native_button("button", primary, Some(&native), &theme);
+                let width = button.style().border_widths.left;
+                assert!(width.is_some_and(|width| width != px(0.).into()), "{name}");
+            }
+        }
+    }
 }
