@@ -1296,7 +1296,8 @@ Reusable GPUI presentation primitives shared by CayenChat and Cayenslate
 (D127). It owns generic dialog frames and buttons, common theme tokens, locale
 catalog loading and placeholder formatting, list navigation, the list of
 measured rows, pane splitters, the key recorder, the login registration (D136),
-and the reusable `TextInput`, including text editing, selection, wrapping and GPUI IME
+keeping the focused field of a settings page visible (`focus_reveal`,
+`page_focus`), and the reusable `TextInput`, including text editing, selection, wrapping and GPUI IME
 handling. Product adapters provide their own
 bundled English and Japanese catalogs, locale directories, and mapping from
 saved language preferences to `UiLanguage`. Locale directories are tried in
@@ -4618,13 +4619,15 @@ wallpapers) the order is channel log, combined log, member list, channel tree,
 the panes by how much people look at them; an alternate row color follows its
 log.
 
-Tab follows the focus in the Kit's pages: the Kit gives no scroll handle, so
-`reveal_in_kit_page` sends the page the wheel event it listens to, by the least
-amount that shows the field. The field's bounds come from the patched gpui's
-`Window::focused_bounds` (`vendor/gpui-pre/PATCHES.md`), since the Kit's inputs
-report none; a field the list has not painted is approached a view at a time
-(`KIT_REVEAL_FRAMES`). The page's own title is assumed to cover
-`KIT_PAGE_HEADER` of its top. The font size rows are the Kit's `number_input`:
+Tab follows the focus in the Kit's pages, in both products' settings windows,
+through `ui-common::page_focus` (#2101): the Kit gives no scroll handle, so it
+sends the page the wheel event it listens to, by the least amount that shows
+the field. A `TextInput` reports its bounds to `ui-common::focus_reveal`; the
+Kit's inputs report none, so theirs come from the patched gpui's
+`Window::focused_bounds` (`vendor/gpui-pre/PATCHES.md`). A field the list has
+not painted is approached a view at a time, and the page's own title is assumed
+to cover the top 72 px. The auto-join dialog scrolls its list through its own
+handle. The font size rows are the Kit's `number_input`:
 an empty box is left alone by the Kit (nothing is saved until a number is
 typed), so the description does not promise a default for it.
 

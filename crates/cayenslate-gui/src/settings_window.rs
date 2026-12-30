@@ -25,6 +25,7 @@ use cayenchat_translate_ui::settings::{
 use cayenchat_ui_common::input::TextInput;
 use cayenchat_ui_common::key_recorder::{self, Recorded, Rejection};
 use cayenchat_ui_common::login_item::Status;
+use cayenchat_ui_common::page_focus::{self, KIT_SIDEBAR_MAX, PageFocus, PageFocusHost};
 use cayenchat_ui_common::theme;
 use cayenslate::{Settings, backend};
 use gpui::{prelude::*, *};
@@ -67,7 +68,15 @@ pub struct SettingsView {
     following: Follow,
     /// The window's own focus, so Tab has somewhere to start from.
     focus: FocusHandle,
+    /// The Tab being followed on the Kit's page.
+    page_focus: PageFocus,
     _activation: Subscription,
+}
+
+impl PageFocusHost for SettingsView {
+    fn page_focus(&mut self) -> &mut PageFocus {
+        &mut self.page_focus
+    }
 }
 
 pub(crate) struct KeyRecording {
@@ -230,6 +239,7 @@ impl SettingsView {
             server: ServerView::default(),
             following: Follow::default(),
             focus,
+            page_focus: PageFocus::default(),
             app,
         };
         view.reading_service(cx);
@@ -1368,8 +1378,9 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         kit::sync(cx);
+        page_focus::reveal(self, window, cx);
         let this = cx.entity().downgrade();
         let i18n = self.i18n(cx);
         let mut pages = vec![self.translation_page(&this, &i18n, cx)];
@@ -1383,8 +1394,14 @@ impl Render for SettingsView {
             .id("cayenslate-settings")
             .key_context("CayenslateSettings")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
-            .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
+            .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
+                let rest = this.focus.clone();
+                page_focus::traverse(this, true, &rest, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
+                let rest = this.focus.clone();
+                page_focus::traverse(this, false, &rest, window, cx)
+            }))
             .on_key_down(crate::close_window_on_key)
             .on_key_down(cx.listener(Self::escape))
             .size_full()
@@ -1395,10 +1412,12 @@ impl Render for SettingsView {
                     .text_size(px(native.defaults.font.size))
             })
             .child(
-                KitSettings::new("cayenslate-settings-pages")
-                    .sidebar_width(px(170.))
-                    .sidebar_size_range(px(120.)..px(300.))
-                    .pages(pages),
+                page_focus::track(div().size_full(), this).child(
+                    KitSettings::new("cayenslate-settings-pages")
+                        .sidebar_width(px(170.))
+                        .sidebar_size_range(px(120.)..KIT_SIDEBAR_MAX)
+                        .pages(pages),
+                ),
             )
     }
 }
@@ -1570,6 +1589,71 @@ mod tests {
         assert!(std::fs::symlink_metadata(&paths.link).is_err());
         press("command-install", cx);
         assert_eq!(std::fs::read_link(&paths.link).unwrap(), paths.command);
+    }
+
+    /// Tab and Shift+Tab on a window too small for the page scroll it to the
+    /// field they reach, into groups the Kit had not painted and back, and a
+    /// field already in view does not move the page (#2101).
+    #[gpui::test]
+    fn tab_scrolls_the_page_to_the_focused_field(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(crate::bind_keys);
+        let saved = cayenslate::Settings {
+            backend: cayenchat_storage::TranslationBackend::External,
+            ..Default::default()
+        };
+        let app = gpui::AppContext::new(cx, |_| crate::app::Cayenslate::for_test(saved));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| SettingsView::new(app.downgrade(), window, cx));
+        cx.update(|window, _| window.activate_window());
+        const HEIGHT: f32 = 260.;
+        cx.simulate_resize(gpui::size(gpui::px(700.), gpui::px(HEIGHT)));
+        cx.run_until_parked();
+        let (url, key) = view.read_with(cx, |view, cx| {
+            (view.url.focus_handle(cx), view.key.focus_handle(cx))
+        });
+
+        // Draws frames until the Tab being followed has settled.
+        let press = |keys: &str, cx: &mut gpui::VisualTestContext| {
+            cx.simulate_keystrokes(keys);
+            for _ in 0..40 {
+                // The test platform asks for no further frame; the app does.
+                cx.update(|window, _| window.refresh());
+                cx.run_until_parked();
+            }
+        };
+        let reach = |keys: &str, to: &gpui::FocusHandle, cx: &mut gpui::VisualTestContext| {
+            for _ in 0..40 {
+                press(keys, cx);
+                if cx.update(|window, _| to.is_focused(window)) {
+                    let at = cx
+                        .update(|window, cx| {
+                            cayenchat_ui_common::focus_reveal::focused_bounds(window, cx)
+                        })
+                        .expect("the focused field is painted");
+                    assert!(
+                        at.top() >= gpui::px(0.) && at.bottom() <= gpui::px(HEIGHT),
+                        "{keys} left the field out of view: {at:?}"
+                    );
+                    return;
+                }
+            }
+            panic!("{keys} never reached the field");
+        };
+        reach("tab", &key, cx);
+        reach("shift-tab", &url, cx);
+
+        // The model field follows the URL field and fits beside it.
+        cx.simulate_resize(gpui::size(gpui::px(700.), gpui::px(900.)));
+        cx.run_until_parked();
+        let top = |cx: &mut gpui::VisualTestContext| {
+            cx.debug_bounds("translation-server-url-field")
+                .expect("the URL field is shown")
+                .top()
+        };
+        let before = top(cx);
+        press("tab", cx);
+        assert_eq!(top(cx), before, "a field in view moved the page");
     }
 
     /// Searching for a model and pressing its "Download…" button still shows

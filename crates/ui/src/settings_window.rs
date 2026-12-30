@@ -7,9 +7,9 @@ use crate::os_text::WindowOsText;
 use crate::{
     ChatWindow, Connect, Disconnect, FocusNextField, FocusPreviousField, OpenSettings, Reconnect,
     ShortcutPrefs, ToggleDebug, apply_shortcuts, autostart, avatar_editor, color_picker,
-    decorations, delete_secrets, diagnostics, file_dialog, focus_reveal, i18n_error,
-    input::TextInput, ircv3_settings, localization::Localizer, notification_rules,
-    removed_secret_keys, secrets, settings_file, settings_theme, shortcut_settings, theme,
+    decorations, delete_secrets, diagnostics, file_dialog, i18n_error, input::TextInput,
+    ircv3_settings, localization::Localizer, notification_rules, removed_secret_keys, secrets,
+    settings_file, settings_theme, shortcut_settings, theme,
 };
 use cayenchat_app::attachments::AttachmentFlow;
 use cayenchat_irc_core::{ConnectionConfig, KeyError};
@@ -21,6 +21,8 @@ use cayenchat_storage::{
     FontSet, Language, NickCollision, SaslMechanism, Secret, SecretKey, ServerProfile, Settings,
     TextEncoding, color_value,
 };
+use cayenchat_ui_common::focus_reveal;
+use cayenchat_ui_common::page_focus::{self, PageFocus, PageFocusHost};
 use gpui::{prelude::*, *};
 
 use std::{collections::HashMap, time::Duration};
@@ -1481,6 +1483,9 @@ pub(crate) struct AutoJoinDialog {
     pub(crate) focus: FocusHandle,
     /// Scroll position of the row list, which follows Tab like the pane does.
     pub(crate) scroll: ScrollHandle,
+    /// Frames still allowed to scroll to the field Tab moved to: the first
+    /// renders before the field is painted at its new place, the second after.
+    reveal: u8,
 }
 
 pub(crate) struct AutoJoinRow {
@@ -1500,6 +1505,12 @@ impl AutoJoinDialog {
             })
             .collect();
         cayenchat_storage::format_auto_join(&entries)
+    }
+}
+
+impl PageFocusHost for SettingsWindow {
+    fn page_focus(&mut self) -> &mut PageFocus {
+        &mut self.page_focus
     }
 }
 
@@ -1525,14 +1536,8 @@ pub(crate) struct SettingsWindow {
     /// Counts the times the tab was changed from outside the Kit's sidebar;
     /// a new value gives the Kit's `Settings` a new state that opens on `tab`.
     pub(crate) kit_generation: u32,
-    /// Frames still allowed to scroll to the field Tab moved to: the first
-    /// renders before the field is painted at its new place, the second after.
-    reveal_focus: u8,
-    /// Where the Kit's `Settings` was last painted, and the direction of the
-    /// Tab being followed there (see `reveal_focused`).
-    kit_bounds: Option<Bounds<Pixels>>,
-    reveal_forward: bool,
-    tab_wrap: Option<TabWrap>,
+    /// The Tab being followed on the Kit's page (see `page_focus`).
+    page_focus: PageFocus,
     /// Imported themes and the state of the theme actions (#962).
     pub(crate) themes: crate::theme_settings::ThemeUi,
     /// Whether this window's platform can blur what lies behind it, read
@@ -1676,38 +1681,8 @@ enum SaveMode {
     Explicit,
 }
 
-/// See `SettingsWindow::reveal_focus`.
+/// See `AutoJoinDialog::reveal`.
 const REVEAL_FRAMES: u8 = 2;
-
-/// Frames the Kit's page may take to scroll to a field Tab moved to: the list
-/// paints only the rows near its view, so a far field is approached a view at
-/// a time.
-const KIT_REVEAL_FRAMES: u8 = 12;
-
-/// The top of the Kit's page that its title covers, which is not the view of
-/// the rows below it.
-const KIT_PAGE_HEADER: Pixels = px(72.);
-
-/// The widest the Kit's sidebar can be dragged (see `settings_kit`); what
-/// lies to the right of it is the page.
-pub(crate) const KIT_SIDEBAR_MAX: Pixels = px(300.);
-
-/// How often a Tab that wrapped out of the page is tried again after the page
-/// scrolled, and the frames each try waits for the scrolled page to paint.
-const TAB_WRAP_RETRIES: u8 = 8;
-const TAB_WRAP_FRAMES: u8 = 3;
-
-/// A Tab that started in the Kit's page, followed until it lands in the page
-/// again or the page cannot scroll any further.
-struct TabWrap {
-    /// The field the Tab started at, and where its top was painted.
-    from: FocusHandle,
-    from_top: Pixels,
-    forward: bool,
-    left: u8,
-    /// Frames still to wait for the page to paint after a scroll.
-    wait: u8,
-}
 
 /// Pause after the last edit before settings are written.
 pub(crate) const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
@@ -1889,10 +1864,7 @@ impl SettingsWindow {
             tab: SettingsTab::Connection,
             nav_focus: cx.focus_handle(),
             kit_generation: 0,
-            reveal_focus: 0,
-            kit_bounds: None,
-            reveal_forward: true,
-            tab_wrap: None,
+            page_focus: PageFocus::default(),
             themes: crate::theme_settings::ThemeUi::new(crate::theme::current(cx).dark, cx),
             blur_supported: true,
             blur_radius_supported: false,
@@ -4306,7 +4278,9 @@ impl SettingsWindow {
             error: None,
             focus,
             scroll: ScrollHandle::new(),
+            reveal: 0,
         });
+        self.page_focus.cancel();
         cx.notify();
     }
 
@@ -4333,116 +4307,37 @@ impl SettingsWindow {
         }
         // Only the dialog's own list follows; the panes behind stay put.
         focus_reveal::clear(window, cx);
-        self.reveal_focus = REVEAL_FRAMES;
+        if let Some(dialog) = &mut self.auto_join {
+            dialog.reveal = REVEAL_FRAMES;
+        }
         cx.notify();
     }
 
-    /// Tab / Shift+Tab on the settings screen: moves the focus, then scrolls
-    /// whichever pane holds the new target by the least amount that shows it.
-    ///
-    /// The Kit's page paints only the groups near its view, so the next field
-    /// of a lower group is not in the tab order yet and Tab from the last
-    /// painted field wraps to the sidebar. A Tab that starts in the page and
-    /// ends in the sidebar is therefore undone, the page scrolled by part of
-    /// a view and the Tab made again (see `TabWrap`).
+    /// Tab / Shift+Tab on the settings screen.
     fn traverse(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // The page's own handle (where the focus waits while no field has
-        // it) covers the whole window and is no field of the page.
-        self.tab_wrap = focus_reveal::focused_bounds(window, cx)
-            .filter(|bounds| self.in_kit_page(*bounds) && !self.nav_focus.is_focused(window))
-            .zip(window.focused(cx))
-            .map(|(bounds, from)| TabWrap {
-                from,
-                from_top: bounds.top(),
-                forward,
-                left: TAB_WRAP_RETRIES,
-                wait: 0,
-            });
-        self.traverse_step(forward, window, cx);
-    }
-
-    fn traverse_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if forward {
-            window.focus_next(cx);
-        } else {
-            window.focus_prev(cx);
-        }
-        focus_reveal::clear(window, cx);
-        self.reveal_focus = KIT_REVEAL_FRAMES;
-        self.reveal_forward = forward;
-        cx.notify();
-    }
-
-    /// Whether `bounds` lie in the Kit's page and not in its sidebar.
-    fn in_kit_page(&self, bounds: Bounds<Pixels>) -> bool {
-        self.kit_bounds
-            .is_some_and(|view| bounds.right() > view.left() + KIT_SIDEBAR_MAX)
-    }
-
-    /// Asks for one more frame, which `reveal_focused` finds as it draws.
-    fn another_frame(window: &mut Window, cx: &mut Context<Self>) {
-        let this = cx.entity();
-        window.on_next_frame(move |_, cx| cx.notify(this.entity_id()));
-    }
-
-    /// One frame of a Tab that wrapped out of the page. While the page scrolls
-    /// it waits; when it has, the Tab is made again from the field it started
-    /// at, unless that field did not move (the page is at its end, and the
-    /// wrap to the sidebar stands).
-    fn follow_tab_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(wrap) = self.tab_wrap.as_mut().filter(|wrap| wrap.wait > 0) else {
-            return false;
-        };
-        wrap.wait -= 1;
-        if wrap.wait > 0 {
-            Self::another_frame(window, cx);
-            return true;
-        }
-        let forward = wrap.forward;
-        let at = focus_reveal::focused_bounds(window, cx);
-        let moved = at.is_none_or(|at| (at.top() - wrap.from_top).abs() > px(1.));
-        if let Some(at) = at {
-            wrap.from_top = at.top();
-        }
-        if !moved {
-            self.tab_wrap = None;
-        }
-        let this = cx.entity();
-        window.defer(cx, move |window, cx| {
-            this.update(cx, |this, cx| this.traverse_step(forward, window, cx));
-        });
-        true
+        let rest = self.nav_focus.clone();
+        page_focus::traverse(self, forward, &rest, window, cx);
     }
 
     /// While a Tab is being followed, scrolls to the field that has the focus
-    /// unless it is already in view. The bounds are those the field painted at
-    /// its new place, so the frame right after the Tab finds none and asks for
-    /// one more. The auto-join dialog's list is scrolled through its handle.
-    /// The Kit's pages give no handle, so they are scrolled by the wheel
-    /// events the page itself listens to; a field the list has not painted
-    /// yet is approached a view at a time.
+    /// unless it is already in view: in the auto-join dialog's list, which is
+    /// scrolled through its handle, while it is open, else in the Kit's page.
     fn reveal_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.follow_tab_wrap(window, cx) || self.reveal_focus == 0 {
-            return;
-        }
-        self.reveal_focus -= 1;
-        let target = focus_reveal::focused_bounds(window, cx);
-        if target.is_none() && self.reveal_focus > 0 {
-            // Notifying while drawing does not schedule another frame.
-            let this = cx.entity();
-            window.on_next_frame(move |_, cx| cx.notify(this.entity_id()));
-        }
-        if self.auto_join.is_none() {
-            self.reveal_in_kit_page(target, window, cx);
-            return;
-        }
-        let Some(target) = target else {
+        let Some(dialog) = &mut self.auto_join else {
+            page_focus::reveal(self, window, cx);
             return;
         };
-        self.reveal_focus = 0;
-        let Some(dialog) = &self.auto_join else {
+        if dialog.reveal == 0 {
+            return;
+        }
+        dialog.reveal -= 1;
+        let Some(target) = focus_reveal::focused_bounds(window, cx) else {
+            if dialog.reveal > 0 {
+                focus_reveal::another_frame(window, cx);
+            }
             return;
         };
+        dialog.reveal = 0;
         let scroll = &dialog.scroll;
         let offset = scroll.offset();
         let y = focus_reveal::offset_to_reveal(
@@ -4454,95 +4349,6 @@ impl SettingsWindow {
         if y != offset.y {
             scroll.set_offset(point(offset.x, y));
         }
-    }
-
-    /// One step of `reveal_focused` on a Kit page: scrolls by what shows
-    /// `target`, or, while the field is not painted, by most of a view
-    /// towards where Tab is going.
-    fn reveal_in_kit_page(
-        &mut self,
-        target: Option<Bounds<Pixels>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(mut view) = self.kit_bounds else {
-            self.reveal_focus = 0;
-            return;
-        };
-        view.origin.y += KIT_PAGE_HEADER;
-        view.size.height = (view.size.height - KIT_PAGE_HEADER).max(px(0.));
-        let delta = match target {
-            Some(target) if self.tab_wrapped_to_sidebar(target) => {
-                self.undo_tab_wrap(view, window, cx);
-                return;
-            }
-            Some(target) => {
-                self.reveal_focus = 0;
-                self.tab_wrap = None;
-                focus_reveal::delta_to_reveal(view, target)
-            }
-            // The frame right after the Tab has not painted the field yet.
-            None if self.reveal_focus + 1 == KIT_REVEAL_FRAMES => return,
-            None if self.reveal_forward => -view.size.height * 0.8,
-            None => view.size.height * 0.8,
-        };
-        if delta == px(0.) {
-            return;
-        }
-        Self::scroll_kit_page(view, delta, window, cx);
-    }
-
-    /// Scrolls the Kit's page (shown in `view`) by `delta` through the wheel
-    /// event it listens to.
-    fn scroll_kit_page(
-        view: Bounds<Pixels>,
-        delta: Pixels,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let event = ScrollEvent {
-            position: point(view.right() - px(24.), view.center().y),
-            delta: ScrollDelta::Pixels(point(px(0.), delta)),
-            modifiers: Modifiers::default(),
-            touch_phase: TouchPhase::Moved,
-            source: ScrollSource::Pointer,
-        };
-        window.defer(cx, move |window, cx| {
-            window.dispatch_event(PlatformInput::Scroll(event), cx);
-        });
-    }
-
-    /// Whether the Tab being followed started in the page and reached the
-    /// sidebar, which is where the order wraps to when the next field of the
-    /// page is not painted.
-    fn tab_wrapped_to_sidebar(&self, target: Bounds<Pixels>) -> bool {
-        self.tab_wrap.is_some() && !self.in_kit_page(target)
-    }
-
-    /// Puts the focus back where the Tab started and scrolls the page by part
-    /// of a view in the Tab's direction; `follow_tab_wrap` makes the Tab again
-    /// once that is painted. After `TAB_WRAP_RETRIES` tries the wrap stands.
-    fn undo_tab_wrap(&mut self, view: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        self.reveal_focus = 0;
-        let Some(wrap) = self.tab_wrap.as_mut() else {
-            return;
-        };
-        if wrap.left == 0 {
-            self.tab_wrap = None;
-            return;
-        }
-        wrap.left -= 1;
-        wrap.wait = TAB_WRAP_FRAMES;
-        let from = wrap.from.clone();
-        let delta = if wrap.forward {
-            -view.size.height * 0.6
-        } else {
-            view.size.height * 0.6
-        };
-        window.focus(&from, cx);
-        focus_reveal::clear(window, cx);
-        Self::scroll_kit_page(view, delta, window, cx);
-        Self::another_frame(window, cx);
     }
 
     /// Puts `channels` in the `channels` field and in the shown server.
@@ -5125,13 +4931,7 @@ impl SettingsWindow {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .on_children_prepainted({
-                        let this = cx.entity().downgrade();
-                        move |bounds, _, cx| {
-                            let _ = this
-                                .update(cx, |this, _| this.kit_bounds = bounds.first().copied());
-                        }
-                    })
+                    .map(|area| page_focus::track(area, cx.entity().downgrade()))
                     .child(settings),
             )
             // Outside the scrolling page too, so why a change was refused is
