@@ -6,11 +6,11 @@
 # and REGULAR_RELEASE and RELEASE_NUMBER are what it was asked to publish.
 #
 # DIR comes from a job that ran the built source, so only the set
-# (BACKEND.tar.gz) is taken from it. The release is made here, by
-# addon-release.sh, from the set and from the regular package that this job
-# downloads itself: the set must have that package's key and be built by this
-# run from the commit REGULAR_RELEASE is at. An existing release is never
-# replaced.
+# (BACKEND.tar.gz, checked against its .sha256) is taken from it. The release
+# is made here, by addon-release.sh, from the set and from the regular package
+# that this job downloads itself: the set must have that package's key and be
+# built by this run from the commit REGULAR_RELEASE is at. An existing release
+# is never replaced.
 set -euo pipefail
 [ "$#" -eq 2 ] || { echo "usage: addon-publish.sh BACKEND DIR" >&2; exit 2; }
 backend=$1 dir=$2
@@ -23,6 +23,9 @@ trap 'rm -rf "$work"' EXIT
 source=$("$here/regular-release.sh" "$REGULAR_RELEASE")
 "$here/regular-release.sh" "$REGULAR_RELEASE" "$source" "$work/regular" >/dev/null
 mkdir "$work/set"
+# The .sha256 the build wrote must name this archive and match it.
+(cd "$dir/addon" && sha256sum "$backend.tar.gz" | cmp -s - "$backend.tar.gz.sha256") \
+  || fail "$backend.tar.gz does not match its checksum, or one of them is missing"
 tar -xzf "$dir/addon/$backend.tar.gz" -C "$work/set"
 set_dir="$work/set/backends.d/$backend"
 [ "$(jq -r .package.build "$set_dir/manifest.json")" = "$BUILD_URL" ] || fail "the set was not built by this run"

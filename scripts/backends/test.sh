@@ -598,6 +598,7 @@ EOF_GH
     mkdir -p "$REL/artifact/addon" "$REL/pack/backends.d"
     cp -r "$1" "$REL/pack/backends.d/$2"
     tar -C "$REL/pack" -czf "$REL/artifact/addon/$2.tar.gz" backends.d
+    (cd "$REL/artifact/addon" && sha256sum "$2.tar.gz" > "$2.tar.gz.sha256")
   }
   publish() { # [VAR=VALUE]... -> addon-publish.sh of $REL/artifact
     rm -rf "$REL/created" "$REL/created.assets"
@@ -644,6 +645,16 @@ EOF_GH
   spoil; echo x >> "$REL/spoilt/libggml-hip.so"
   artifact "$REL/spoilt" hip
   refused "publish a changed module"
+  # Damage after the build: nothing but the archive's checksum sees it.
+  artifact "$REL/set" hip
+  cp "$REL/artifact/addon/hip.tar.gz.sha256" "$REL/sum"
+  spoil; : > "$REL/spoilt/LICENSE-SDK.txt"
+  artifact "$REL/spoilt" hip
+  cp "$REL/sum" "$REL/artifact/addon/hip.tar.gz.sha256"
+  refused "publish a damaged archive"
+  artifact "$REL/set" hip
+  rm "$REL/artifact/addon/hip.tar.gz.sha256"
+  refused "publish an archive without its checksum"
 fi
 
 [ "$FAILED" = 0 ] && echo "backend script tests passed"
