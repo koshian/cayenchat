@@ -402,7 +402,7 @@ scripts/backends/addon-build.sh cuda "$REGULAR" target/tmp/cuda
 | 利用者の runtime の版をそろえられない | llama.cpp は `amdhip64_7.dll`、`rocm_kpack.dll`、`amd_comgr.dll` を同梱する。Adrenalin driver が System32 に置く版の違う DLL を避けるため（[llama.cpp #26929](https://github.com/ggml-org/llama.cpp/issues/26929)）。本体の探索制限は `PATH` を見ないので、`rocblas.dll` / `hipblas.dll` と rocBLAS の kernel file の置き場所も別に要る |
 | 再配布条件と固定できる入手先が未確認 | HIP SDK の installer は license への同意が先で、固定 URL が公式の資料にない。runtime DLL の再配布条件は読めた公式資料になかった（[HIP SDK の download page](https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html) は接続できなかった）。llama.cpp が使う [ROCm の wheel](https://stable.repo.amd.com/rocm/whl-next/) の条件も未確認 |
 
-参考: [HIP SDK for Windows の system requirements](https://rocm.docs.amd.com/projects/install-on-windows/en/latest/reference/system-requirements.html)（7.2.0 の資料）が対応とする GPU は Radeon RX 7000 / 9000、Radeon PRO W7700〜W7900、R9700、Ryzen AI 300 / 400 / Max の内蔵 GPU、OS は Windows 11 22H2。対象外の AMD GPU は Vulkan を使う。
+参考: [HIP SDK for Windows の system requirements](https://rocm.docs.amd.com/projects/install-on-windows/en/latest/reference/system-requirements.html)（7.2.0 の資料）が対応とする GPU は Radeon RX 7000 / 9000、Radeon PRO W7700〜W7900、R9700、Ryzen AI 300 / 400 / Max の内蔵 GPU、OS は Windows 11 22H2。対象外の AMD GPU は Vulkan を使う。AMD の追加分は配らないので、導入・削除するものはなく、SDK の有無で通常版の動作は変わらない。実機では何も確かめていない。
 
 再確認の方法: (1) 固定版の llama.cpp で CMake の HIP 言語が Windows に対応するか、MSVC で build した本体に clang で build した `ggml-hip.dll` を足せることを AMD の実機で確かめる。後者は key に module の compiler を持たない今の形式の扱いをメンテナーが決める。(2) 使う SDK の版と固定 URL、runtime DLL の再配布条件を AMD の license で確認する。(3) 揃ったら `addon-build.sh hip` の Windows の拒否を外し、`verify-windows-addon.ps1` と同じ検査を足す。
 
@@ -426,17 +426,34 @@ scripts/backends/addon-build.sh cuda "$REGULAR" target/tmp/cuda
 - 入手: 利用者が [CUDA Toolkit 13.5 以降の 13.x](https://developer.nvidia.com/cuda-downloads) を導入し、`bin\x64` から 2 つを copy する。
 - 導入先: `cuda.tar.gz` を Cayenslate の folder で展開して `backends.d\cuda\` を作り、2 つの DLL を同じ folder の直下に置く。
 - 削除: daemon を止め、`backends.d\cuda\` と 2 つの DLL を消す。通常版の file は変わらない。
-- SDK も DLL もないとき、または追加分がないとき: `ggml-cuda.dll` の読込だけが失敗し、通常版は Vulkan / CPU で動く（#2110 の読込側。Windows の daemon での確認はしていない）。
+- SDK も DLL もないとき、または追加分がないとき: `ggml-cuda.dll` の読込だけが失敗し、通常版は Vulkan / CPU で動く（#2110 の読込側。daemon の確認は下の「実ビルドの結果」、CPU までで、Vulkan が使える端末では未確認）。
 
 2 つの DLL は [EULA](https://docs.nvidia.com/cuda/eula/index.html) の Attachment A（`cublas.dll`、`cublasLt.dll` の版つきの名前）で再配布できるが、同梱しない。同梱すれば利用者の SDK 導入は不要になるので、公開前にメンテナーが判断する。module に組み込まれる `cudart.lib` の code は、Attachment A が名前で挙げる `cudart.dll`、`cudart_static.lib`、`cudadevrt.lib` のどれでもない。この扱いも公開前にメンテナーが確認する。
 
 ### 検査
 
 - `addon-build.sh cuda`（Git Bash、x64 の Visual Studio 環境）。`check-module.sh` は `dumpbin -dependents` が示す依存が `ggml-base.dll`、cuBLAS の上の DLL、Visual C++ runtime と Windows だけであること、`cuobjdump` の対象が指定と一致することを確かめる。
-- `verify-windows-addon.ps1` は本体と同じ探索制限の process で、CUDA 未導入の runner で読込を試す。cuBLAS の DLL なし、`PATH` にだけある、`backends.d\cuda\` にある、の 3 つは失敗し、実行ファイルの folder にあるときだけ成功することを要求する。
+- `verify-windows-addon.ps1` は本体と同じ探索制限の process で、CUDA 未導入の runner で読込を試す。cuBLAS の DLL なし、`PATH` にだけある、`backends.d\cuda\` にある、の 3 つは失敗し、実行ファイルの folder にあるときだけ成功することを要求する。同じ script が通常版の `cayenslated.exe` を追加分を入れた folder で起動し、GPU 指定の `--check-engine` が追加分なしと同じ結果になること（cuBLAS の DLL がない場合と、あって driver がない場合）、CPU 指定は追加分を読まないことを要求する。
 - 手動 workflow は `gpu-modules.yml` の `backend: cuda`、`platform: windows-x86_64`。Actions の artifact にするだけで公開しない。
 - 通常版と同じ runner image でないと key が一致せず、SDK の取得前に失敗する（「追加 package を公開する前に要る変更」と同じ制約。Windows には固定できる container image の手段を用意していない）。
-- 公開中の `cayenslate-beta`（`99abdb7`）は #2110 より前で追加分を読まない。追加 package を使えるのは次の版から。
+- 追加分を読むのは #2110 を含む版から（2026-12-31 時点の `cayenslate-beta`、`1f69d70` は含む）。
 
 ### 実ビルドの結果
 
+GitHub の `windows-latest`（image `win25-vs2026` 20261213.340.1、MSVC 14.52.37025）、通常版は公開中の `cayenslate-beta`（`1f69d70`、`cayenslate-windows-x86_64.zip` の SHA-256 `2377d5137a842ecc7196f8891af3f251c17a0b7181dbbd71ddf540ad9ff5a064`）。key は全体が一致した（[run 52950913771](https://github.com/koshian/cayenchat/actions/runs/52950913771)、既定の全 GPU）。
+
+| 項目 | 結果 |
+|---|---|
+| 所要時間（`addon-build.sh cuda` 全体） | 7644 秒（約 2 時間 7 分）。workflow の上限は 240 分 |
+| `ggml-cuda.dll` | 189,388,288 bytes |
+| `cuda.tar.gz` | 172,269,988 bytes |
+| 依存（import） | `ggml-base.dll`、`cublas64_13.dll`、`cublasLt64_13.dll`、`kernel32.dll`、`msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`、UCRT |
+| 機械語 / PTX の対象 | `sm_75`・`80`・`86`・`89`・`90`・`120a` / `sm_90`（指定と一致） |
+| cuBLAS の DLL なし / `PATH` だけ / `backends.d\cuda\` にある | `ggml-cuda.dll` は読み込めない（error 203） |
+| cuBLAS の DLL が実行ファイルの folder にある | 読み込める |
+| 通常版の `--check-engine gpu`、追加分なし（GPU も Vulkan driver もない runner） | exit 0。同梱の Vulkan は拒否され、CPU だけ |
+| 同、追加分あり・cuBLAS の DLL なし | 追加分だけを拒否（`LoadLibraryExW failed`）し、他は追加分なしと同じ |
+| 同、追加分あり・cuBLAS の DLL あり・NVIDIA driver なし | module は読み込めて `found no device`、他は追加分なしと同じ |
+| CPU 指定の `--check-engine` | 追加分を読み込まない |
+
+下の 4 行は対象 GPU を `90` に絞った build（[run 52969079987](https://github.com/koshian/cayenchat/actions/runs/52969079987)）。GPU のある端末、Vulkan が使える端末への追加、model を使う翻訳は確かめていない。
