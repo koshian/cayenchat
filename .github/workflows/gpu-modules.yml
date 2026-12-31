@@ -24,9 +24,9 @@ name: GPU modules
 # nothing is published and no release is changed. The vendor's runtime and
 # driver are the user's to install; nothing of them is bundled.
 #
-# Only Linux x86_64 is set up. Hosted runners have no GPU: the result is
-# `build-only` until somebody has run it on a real GPU, and a stored Vulkan set
-# is published as a pre-release.
+# Linux x86_64 is set up, and `cuda` for Windows x86_64 (`platform`). Hosted
+# runners have no GPU: the result is `build-only` until somebody has run it on
+# a real GPU, and a stored Vulkan set is published as a pre-release.
 
 on:
   workflow_dispatch:
@@ -40,6 +40,14 @@ on:
           - cuda
           - rocm
         default: vulkan
+      platform:
+        description: "Target; windows-x86_64 only with cuda"
+        required: false
+        type: choice
+        options:
+          - linux-x86_64
+          - windows-x86_64
+        default: linux-x86_64
       regular_release:
         description: "cuda, rocm: the Cayenslate release the add-on is for"
         required: false
@@ -60,7 +68,7 @@ env:
 jobs:
   addon:
     name: Add-on ${{ inputs.backend }} Linux x86_64
-    if: inputs.backend == 'cuda' || inputs.backend == 'rocm'
+    if: inputs.platform != 'windows-x86_64' && (inputs.backend == 'cuda' || inputs.backend == 'rocm')
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
@@ -142,9 +150,127 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+  addon-windows:
+    name: Add-on ${{ inputs.backend }} Windows x86_64
+    if: inputs.platform == 'windows-x86_64'
+    runs-on: windows-latest
+    timeout-minutes: 240
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check the backend
+        shell: bash
+        env:
+          BACKEND: ${{ inputs.backend }}
+        run: |
+          [ "$BACKEND" = cuda ] || { echo "::error::only cuda is built for Windows (see the spec)"; exit 1; }
+
+      # The git dependency's llama.cpp submodule has paths over 260 characters.
+      - name: Allow long paths in git
+        shell: pwsh
+        run: git config --global core.longpaths true
+
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the source of the regular release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.regular_release }}
+          path: regular-source
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+
+      - name: Get the regular package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.regular_release }}
+        run: |
+          set -euo pipefail
+          mkdir regular
+          gh release download "$TAG" --dir regular --pattern '*-windows-x86_64.zip'
+          packages=(regular/*.zip)
+          [ "${#packages[@]}" -eq 1 ] || { echo "::error::$TAG has no single Windows x86_64 package"; exit 1; }
+          # Git Bash has no unzip; Windows' tar reads zip.
+          mkdir regular/root
+          "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "${packages[0]}" -C regular/root
+          (cd regular && sha256sum ./*.zip) | tee regular/sha256.txt
+
+      # The key is checked before the SDK is downloaded.
+      - name: Check the compatibility key
+        shell: bash
+        working-directory: regular-source
+        run: ../scripts/backends/addon-build.sh cuda --check-key ../regular/root
+
+      - name: Unpack the CUDA SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/backends/install-cuda-windows.sh "$(cygpath -u "$RUNNER_TEMP")/cuda"
+          echo "CUDA_PATH=$(cygpath -m "$RUNNER_TEMP")/cuda" >> "$GITHUB_ENV"
+
+      # nvcc and dumpbin need the x64 developer environment.
+      - name: Set up the Visual Studio environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $after = cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw 'vcvars64.bat failed' }
+          foreach ($line in $after) {
+            $name, $value = $line -split '=', 2
+            if ($name -and $before[$name] -cne $value) { "$name=$value" >> $env:GITHUB_ENV }
+          }
+
+      - name: Build and check the add-on
+        shell: bash
+        working-directory: regular-source
+        env:
+          CUDA_GPU_TARGETS: ${{ inputs.gpu_targets }}
+          BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # Short, for the deep build tree of the modules.
+          CARGO_TARGET_DIR: C:/t
+        run: ../scripts/backends/addon-build.sh cuda ../regular/root ../addon
+
+      - name: Check where the add-on finds its DLLs
+        shell: pwsh
+        run: ./scripts/backends/verify-windows-addon.ps1 -Regular regular/root -AddOn addon/backends.d/cuda -Cuda $env:CUDA_PATH
+
+      - name: Upload the add-on
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cayenslate-cuda-windows-x86_64-build-only
+          path: |
+            addon/cuda.tar.gz
+            addon/cuda.tar.gz.sha256
+            addon/report.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Summary
+        shell: bash
+        run: |
+          {
+            echo "### cuda add-on, Windows x86_64 (build-only: not run on a GPU)"
+            echo '```'
+            cat regular/sha256.txt addon/report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   build:
     name: GPU modules Linux x86_64
-    if: inputs.backend == 'vulkan'
+    if: inputs.platform != 'windows-x86_64' && inputs.backend == 'vulkan'
     runs-on: ubuntu-24.04
     permissions:
       contents: read

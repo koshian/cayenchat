@@ -29,9 +29,10 @@ case $verification in build-only | same-build | software-vulkan | real-gpu) ;; *
 [ -f "$notice" ] || { echo "stage.sh: $notice is missing" >&2; exit 1; }
 addon="" package=""
 if [ -n "${STAGE_PACKAGE:-}" ]; then
-  addon=$(jq -er '.backend | select(test("^[a-z0-9_]+$"))' <<<"$STAGE_PACKAGE") \
+  # jq on Windows ends its lines with CRLF.
+  addon=$(jq -er '.backend | select(test("^[a-z0-9_]+$"))' <<<"$STAGE_PACKAGE" | tr -d '\r') \
     || { echo "stage.sh: STAGE_PACKAGE names no backend" >&2; exit 2; }
-  package=$(jq -c . <<<"$STAGE_PACKAGE")
+  package=$(jq -c . <<<"$STAGE_PACKAGE" | tr -d '\r')
   [ "$#" -eq 1 ] || { echo "stage.sh: an add-on set has one module" >&2; exit 1; }
 fi
 
