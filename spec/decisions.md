@@ -6795,9 +6795,8 @@ takes effect on the next request; an already running request is not
 interrupted. The user setting is D122 (#1468); platform specific GPU build
 enablement remains follow-up work (#1393). Both fallbacks, at load and at a
 request's context, log a warning with the GPU's error, never the text (#2119).
-`cayenslated` writes CayenChat's warnings to standard error. The clients that
-start it discard that, so they are read by running the daemon by hand; it
-keeps no log file.
+The clients that start `cayenslated` discard its standard error, so its warning
+is read by running the daemon by hand; it keeps no log file.
 
 ## D121 — Backend modules are loaded only from a verified manifest (#1467)
 
