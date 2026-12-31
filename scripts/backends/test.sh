@@ -103,6 +103,29 @@ expect fail "no reuse with a malformed checksum" ./select.sh "$KEY1" "$WORK/bads
 printf 'not json' > "$WORK/nomanifest/manifest.json"
 expect fail "no reuse with a broken manifest" ./select.sh "$KEY1" "$WORK/nomanifest"
 
+# An add-on set (#2110): its own module only, without a CPU module.
+mkdir "$WORK/addon"
+cp "$WORK/set/LICENSE-llama.cpp-MIT.txt" "$WORK/addon/"
+echo cuda > "$WORK/addon/libggml-cuda.so"
+jq --arg sum "$(./sha256.sh "$WORK/addon/libggml-cuda.so")" \
+  '.modules = [{"backend":"cuda","path":"libggml-cuda.so","sha256":$sum}]' \
+  "$WORK/set/manifest.json" > "$WORK/addon/manifest.json"
+expect pass "reuse an add-on set" ./select.sh "$KEY1" "$WORK/addon" cuda
+expect fail "no reuse of an add-on set for another key" ./select.sh "$KEY2" "$WORK/addon" cuda
+expect fail "an add-on set is not a complete set" ./select.sh "$KEY1" "$WORK/addon"
+expect fail "an add-on set of another backend" ./select.sh "$KEY1" "$WORK/addon" hip
+# Only the file name of the key's target, as the app takes it.
+cp -r "$WORK/addon" "$WORK/addon-windows"
+cp "$WORK/addon/libggml-cuda.so" "$WORK/addon-windows/ggml-cuda.dll"
+jq '.modules += [.modules[0] | .path = "ggml-cuda.dll"]' "$WORK/addon/manifest.json" > "$WORK/addon-windows/manifest.json"
+expect fail "an add-on set with both file names" ./select.sh "$KEY1" "$WORK/addon-windows" cuda
+WKEY=${KEY1/x86_64-unknown-linux-gnu/x86_64-pc-windows-msvc}
+jq --arg key "$WKEY" '.key = $key | .modules[0].path = "ggml-cuda.dll"' "$WORK/addon/manifest.json" > "$WORK/addon-windows/manifest.json"
+expect pass "reuse a Windows add-on set" ./select.sh "$WKEY" "$WORK/addon-windows" cuda
+jq --arg key "$KEY1" '.key = $key' "$WORK/addon-windows/manifest.json" > "$WORK/addon-windows/linux.json"
+mv "$WORK/addon-windows/linux.json" "$WORK/addon-windows/manifest.json"
+expect fail "a Windows file in a Linux add-on set" ./select.sh "$KEY1" "$WORK/addon-windows" cuda
+
 # --- collect.sh: the libraries and CPU modules of one build
 OUT="$WORK/out"
 mkdir -p "$OUT/lib" "$OUT/backends"
