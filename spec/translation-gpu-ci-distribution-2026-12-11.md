@@ -364,3 +364,30 @@ set は `backends.d/cuda/` の `libggml-cuda.so`、`manifest.json`、license 文
 
 - `scripts/backends/addon-build.sh cuda REGULAR_DIR OUT_DIR`。key の照合、SDK と指定ごとの出力先（`$CARGO_TARGET_DIR/cuda-<hash>`）、収集は ROCm/HIP と同じ。build 後に `check-module.sh cuda`（依存が system の C/C++ runtime、CUDA runtime / cuBLAS / cuBLASLt / driver、通常版の `ggml-base` だけ、RPATH なし、未解決 symbol なし（driver の symbol は SDK の stub で解決）、`cuobjdump` が示す機械語と PTX の対象が指定と一致）と `check-addon.sh` を通し、`cuda.tar.gz`、SHA-256、`report.txt` を出す。
 - 手動 workflow は `gpu-modules.yml` の `backend: cuda`。扱いは `rocm` と同じで、Actions の artifact にするだけ。`.deb` 化と公開手順は #2114。
+
+### 実ビルドの結果
+
+`ubuntu:24.04` のコンテナー（g++ 13.3.0、CMake 3.28.3、`libvulkan-dev` 1.3.275.0、glslc 2023.8、llama-cpp-rs `8540b18e`、llama.cpp `1579b025`、profile `release`、12 論理 CPU、`CARGO_BUILD_JOBS=8`）。通常版相当（A）と追加 build（B、CUDA を足した image、別の clone・path・`CARGO_HOME`・`target`）の key は全体が一致した。
+
+| 項目 | 結果 |
+|---|---|
+| 所要時間（`addon-build.sh cuda` 全体） | 2453 秒（約 41 分）。Rust の依存と一部の object は直前の失敗した build のものを再利用 |
+| `libggml-cuda.so` | 206,667,824 bytes |
+| `cuda.tar.gz` | 172,621,542 bytes |
+| 依存（NEEDED） | `libggml-base.so.1`、`libcudart.so.13`、`libcublas.so.13`、`libcublasLt.so.13`、`libcuda.so.1`、`libstdc++`、`libgcc_s`、`libm`、`libc`、`ld-linux` |
+| RPATH / RUNPATH、`ldd -r`（driver は stub） | なし、未解決 symbol なし |
+| 機械語 / PTX の対象 | `sm_75`・`80`・`86`・`89`・`90`・`120a` / `sm_90`（指定と一致） |
+| A と B の `libggml-base` の定義 symbol | 一致（731 個） |
+| 本体（#2110 の読込側）、CUDA runtime あり・driver なし | `libcuda.so.1` がなく追加分だけを拒否し、CPU |
+| 同、SDK の stub を driver の代わりに置く（GPU なし） | module を読み込み、`found no device` で CPU |
+| 同、CUDA なし | `libcudart.so.13` がなく追加分だけを拒否し、CPU |
+| 同、CPU 指定（上の 3 つとも） | 追加分を読み込まない |
+
+再現は repository の root で行う。`REGULAR` は対象の通常版 `.deb` を `dpkg-deb -x` した `usr/lib/cayenslate`、image は通常版の build と同じもの（`ImageOS` / `ImageVersion` も同じ値を渡す）。
+
+```sh
+sudo apt-get install -y libvulkan-dev glslc spirv-headers
+scripts/backends/addon-build.sh cuda --check-key "$REGULAR"
+sudo scripts/backends/install-cuda.sh
+scripts/backends/addon-build.sh cuda "$REGULAR" target/tmp/cuda
+```
