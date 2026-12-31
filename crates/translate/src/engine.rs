@@ -74,16 +74,21 @@ fn backend_for(device: Device) -> Result<&'static LlamaBackend, Error> {
 /// they registered, as `backend: description`.
 pub(crate) fn devices(device: Device) -> Result<Vec<String>, Error> {
     backend_for(device)?;
+    // Logs which of them a translation on the GPU would use.
+    if device == Device::Gpu {
+        gpus();
+    }
     Ok(list_llama_ggml_backend_devices()
         .into_iter()
         .map(|device| format!("{}: {}", device.backend, device.description))
         .collect())
 }
 
-/// The GPUs (discrete or integrated) of the backends this build has. Empty in
-/// a build without a GPU backend or on a machine without a usable GPU.
+/// The GPUs (discrete or integrated) to translate on, of the backends
+/// registered ([`prefer_dedicated`]); they are logged. Empty in a build
+/// without a GPU backend or on a machine without a usable GPU.
 fn gpus() -> Vec<usize> {
-    list_llama_ggml_backend_devices()
+    let found: Vec<_> = list_llama_ggml_backend_devices()
         .into_iter()
         .filter(|device| {
             matches!(
@@ -91,8 +96,28 @@ fn gpus() -> Vec<usize> {
                 LlamaBackendDeviceType::Gpu | LlamaBackendDeviceType::IntegratedGpu
             )
         })
-        .map(|device| device.index)
-        .collect()
+        .collect();
+    let used = prefer_dedicated(found, |device| &device.backend);
+    if used.is_empty() {
+        log::info!("no GPU device");
+    }
+    for device in &used {
+        log::info!("GPU device: {}: {}", device.backend, device.description);
+    }
+    used.into_iter().map(|device| device.index).collect()
+}
+
+/// A card appears once for every backend that drives it, and llama.cpp splits
+/// a model over all the devices it is given (it drops the duplicates only when
+/// it chooses the devices itself): with a device of a vendor backend (the
+/// add-ons, #2110), only those are used and Vulkan's are left out.
+fn prefer_dedicated<T>(mut devices: Vec<T>, backend: impl Fn(&T) -> &str) -> Vec<T> {
+    // ggml's names; its HIP backend calls itself ROCm.
+    let dedicated = |device: &T| matches!(backend(device), "CUDA" | "ROCm");
+    if devices.iter().any(dedicated) {
+        devices.retain(dedicated);
+    }
+    devices
 }
 
 /// The pinned binding writes a NULL terminator after its 16-entry device
@@ -258,6 +283,18 @@ mod tests {
         std::fs::write(&path, []).unwrap();
         let result = load(&path, Device::Gpu);
         assert!(matches!(result, Err(Error::Engine(_))));
+    }
+
+    #[test]
+    fn a_dedicated_backend_replaces_the_other_views_of_the_gpus() {
+        let prefer = |list: &[&'static str]| prefer_dedicated(list.to_vec(), |b| b);
+        assert_eq!(prefer(&["Vulkan", "CUDA"]), ["CUDA"]);
+        assert_eq!(
+            prefer(&["Vulkan", "ROCm", "Vulkan", "ROCm"]),
+            ["ROCm", "ROCm"]
+        );
+        assert_eq!(prefer(&["Vulkan", "Vulkan"]), ["Vulkan", "Vulkan"]);
+        assert_eq!(prefer(&["MTL"]), ["MTL"]);
     }
 
     #[test]

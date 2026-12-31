@@ -17,6 +17,7 @@ test-build = ["cayenchat-storage/test-build"]
 [dependencies]
 cayenchat-translate.workspace = true
 cayenchat-storage.workspace = true
+log.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

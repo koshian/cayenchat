@@ -24,6 +24,12 @@
 //! a device and a GPU is asked for, so a GPU library's code never runs in a
 //! process that translates on the CPU or cannot translate at all.
 //!
+//! Add-on packages (#2110) put one GPU module each in `backends.d/<name>/`
+//! beside the trusted directory, with a manifest of their own. Each is checked
+//! against the same key on its own (`verify_addons`), so a stale or broken
+//! add-on is left out alone. Only the names of `ADDONS` are looked at, and
+//! only for their one module file.
+//!
 //! This is not a defence against someone who can write to the trusted
 //! directory between the check and the load: the directory belongs to the
 //! installation, like the executable.
@@ -45,6 +51,11 @@ const SCHEMA: u64 = 1;
 const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 const MAX_MODULES: usize = 64;
 pub(crate) const CPU: &str = "cpu";
+/// The directory of the add-on packages, a sibling of the trusted directory.
+const ADDON_DIRECTORY: &str = "backends.d";
+/// The add-on backends there are: the name of the directory, of the manifest
+/// entry and in the module's file name.
+const ADDONS: [&str; 2] = ["cuda", "hip"];
 
 /// The key a manifest must carry to be used by this build. Modules built
 /// for another llama.cpp, target, ABI or CMake configuration are not
@@ -125,6 +136,21 @@ impl Module {
 /// means nothing may be loaded: the manifest is missing, broken or for
 /// another build, or no CPU module matched.
 pub(crate) fn verify(directory: &Path, key: &str) -> Result<Vec<Module>, String> {
+    let mut modules = matching(directory, listed(directory, key)?);
+    if !modules.iter().any(|m| m.backend == CPU) {
+        return Err("no verified CPU module".into());
+    }
+    // Stable: the CPU first, the others in manifest order.
+    modules.sort_by_key(|m| m.backend != CPU);
+    Ok(modules)
+}
+
+/// A manifest entry: backend, file name and SHA-256.
+type Entry = (String, PathBuf, String);
+
+/// What the manifest of `directory` lists, when the whole of it is well formed
+/// and it is for the build of `key`. No listed file has been looked at yet.
+fn listed(directory: &Path, key: &str) -> Result<Vec<Entry>, String> {
     let manifest = read_manifest(directory)?;
     if manifest.get("schema").and_then(Value::as_u64) != Some(SCHEMA) {
         return Err("unsupported manifest schema".into());
@@ -139,9 +165,13 @@ pub(crate) fn verify(directory: &Path, key: &str) -> Result<Vec<Module>, String>
     if entries.len() > MAX_MODULES {
         return Err("manifest lists too many modules".into());
     }
+    entries.iter().map(parse_entry).collect()
+}
+
+/// The listed files that are regular files with the listed SHA-256, each once.
+fn matching(directory: &Path, entries: Vec<Entry>) -> Vec<Module> {
     let mut modules: Vec<Module> = Vec::new();
-    for entry in entries {
-        let (backend, relative, sha256) = parse_entry(entry)?;
+    for (backend, relative, sha256) in entries {
         let path = directory.join(&relative);
         if modules.iter().any(|m| m.path == path) {
             continue;
@@ -152,12 +182,62 @@ pub(crate) fn verify(directory: &Path, key: &str) -> Result<Vec<Module>, String>
             Err(error) => log::warn!("backend module {relative:?} cannot be read: {error}"),
         }
     }
-    if !modules.iter().any(|m| m.backend == CPU) {
-        return Err("no verified CPU module".into());
+    modules
+}
+
+/// The modules of the installed add-ons beside the trusted `directory`, at
+/// most one of each of `ADDONS`. An add-on that does not verify is logged and
+/// left out; one whose backend `bundled` already has is not registered twice.
+pub(crate) fn verify_addons(directory: &Path, key: &str, bundled: &[Module]) -> Vec<Module> {
+    let Some(root) = directory.parent().map(|p| p.join(ADDON_DIRECTORY)) else {
+        return Vec::new();
+    };
+    ADDONS
+        .iter()
+        .filter(|name| !bundled.iter().any(|m| m.backend == **name))
+        .filter_map(|name| {
+            verify_addon(&root, name, key).unwrap_or_else(|why| {
+                log::warn!("add-on backend {name} is not used: {why}");
+                None
+            })
+        })
+        .collect()
+}
+
+/// The module of the add-on `name` under `root`, `None` when it is not
+/// installed.
+fn verify_addon(root: &Path, name: &str, key: &str) -> Result<Option<Module>, String> {
+    let directory = root.join(name);
+    // A link could lead out of the installation, so neither level may be one.
+    for part in [root, &directory] {
+        match std::fs::symlink_metadata(part) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(format!("{part:?} is not a directory (links are refused)")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("{part:?}: {error}")),
+        }
     }
-    // Stable: the CPU first, the others in manifest order.
-    modules.sort_by_key(|m| m.backend != CPU);
-    Ok(modules)
+    let entries = listed(&directory, key)?;
+    let file = module_file(name);
+    if entries
+        .iter()
+        .any(|(backend, path, _)| backend != name || path.as_os_str() != file.as_str())
+    {
+        return Err(format!(
+            "its manifest lists something other than {file} of {name}"
+        ));
+    }
+    matching(&directory, entries)
+        .pop()
+        .map(Some)
+        .ok_or_else(|| format!("no {file} that matches its manifest"))
+}
+
+/// The file name ggml gives the module of a backend: `libggml-cuda.so`,
+/// `ggml-cuda.dll`.
+fn module_file(backend: &str) -> String {
+    use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+    format!("{DLL_PREFIX}ggml-{backend}{DLL_SUFFIX}")
 }
 
 fn read_manifest(directory: &Path) -> Result<Value, String> {
@@ -460,6 +540,154 @@ mod tests {
             &[("vulkan", "libggml-vulkan.so")],
         );
         assert!(verify(only_gpu.path(), KEY).is_err());
+    }
+
+    /// An installation: the bundled CPU and Vulkan in `backends`, and the
+    /// trusted directory's path.
+    fn installation() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let bundled = root.path().join("backends");
+        write_modules(
+            &bundled,
+            KEY,
+            &[("cpu", "libggml-cpu-x.so"), ("vulkan", "libggml-vulkan.so")],
+        );
+        (root, bundled)
+    }
+
+    fn write_modules(directory: &Path, key: &str, listed: &[(&str, &str)]) {
+        std::fs::create_dir_all(directory).unwrap();
+        let modules: Vec<Value> = listed
+            .iter()
+            .map(|(backend, name)| {
+                std::fs::write(directory.join(name), name).unwrap();
+                serde_json::json!(
+                    {"backend": backend, "path": name, "sha256": sha(name.as_bytes())})
+            })
+            .collect();
+        let manifest = serde_json::json!(
+            {"schema": 1, "key": key, "package": {"backend": "x"}, "modules": modules});
+        std::fs::write(directory.join(MANIFEST_FILE), manifest.to_string()).unwrap();
+    }
+
+    fn addon(root: &tempfile::TempDir, name: &str) -> PathBuf {
+        root.path().join(ADDON_DIRECTORY).join(name)
+    }
+
+    fn install(root: &tempfile::TempDir, name: &str, key: &str) {
+        let file = module_file(name);
+        write_modules(&addon(root, name), key, &[(name, &file)]);
+    }
+
+    /// The bundled modules (which must verify whatever the add-ons are) and
+    /// the files of the add-ons that are used.
+    fn addons_of(bundled: &Path) -> Vec<String> {
+        let modules = verify(bundled, KEY).unwrap();
+        assert_eq!(names(&modules), ["libggml-cpu-x.so", "libggml-vulkan.so"]);
+        names(&verify_addons(bundled, KEY, &modules))
+    }
+
+    #[test]
+    fn installed_add_ons_join_the_bundled_modules() {
+        let (root, bundled) = installation();
+        assert!(addons_of(&bundled).is_empty());
+        install(&root, "hip", KEY);
+        assert_eq!(addons_of(&bundled), [module_file("hip")]);
+        install(&root, "cuda", KEY);
+        assert_eq!(
+            addons_of(&bundled),
+            [module_file("cuda"), module_file("hip")]
+        );
+        // A directory the engine does not know is never looked at.
+        install(&root, "rpc", KEY);
+        assert_eq!(addons_of(&bundled).len(), 2);
+    }
+
+    #[test]
+    fn a_stale_or_broken_add_on_is_left_out_alone() {
+        let (root, bundled) = installation();
+        install(&root, "hip", KEY);
+        let directory = addon(&root, "cuda");
+        let manifest = directory.join(MANIFEST_FILE);
+        let file = directory.join(module_file("cuda"));
+        let only_hip = [module_file("hip")];
+
+        install(&root, "cuda", "another-build");
+        assert_eq!(addons_of(&bundled), only_hip);
+
+        install(&root, "cuda", KEY);
+        std::fs::write(&file, b"tampered").unwrap();
+        assert_eq!(addons_of(&bundled), only_hip);
+
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(addons_of(&bundled), only_hip);
+
+        std::fs::write(&manifest, "{").unwrap();
+        assert_eq!(addons_of(&bundled), only_hip);
+
+        std::fs::remove_file(&manifest).unwrap();
+        assert_eq!(addons_of(&bundled), only_hip);
+    }
+
+    #[test]
+    fn an_add_on_may_list_only_its_own_module() {
+        let cuda = module_file("cuda");
+        let vulkan = module_file("vulkan");
+        let lists: [&[(&str, &str)]; 5] = [
+            &[("cpu", &cuda)],
+            &[("vulkan", &vulkan)],
+            &[("cuda", "libcudart.so")],
+            &[("cuda", &cuda), ("cpu", "libggml-cpu-x.so")],
+            &[],
+        ];
+        for listed in lists {
+            let (root, bundled) = installation();
+            write_modules(&addon(&root, "cuda"), KEY, listed);
+            assert!(addons_of(&bundled).is_empty(), "{listed:?}");
+        }
+        // Listed twice, it is still one module.
+        let (root, bundled) = installation();
+        write_modules(
+            &addon(&root, "cuda"),
+            KEY,
+            &[("cuda", &cuda), ("cuda", &cuda)],
+        );
+        assert_eq!(addons_of(&bundled), [cuda]);
+    }
+
+    #[test]
+    fn a_backend_the_bundled_set_has_is_not_added_again() {
+        let (root, bundled) = installation();
+        install(&root, "cuda", KEY);
+        let have = [module("cuda", "libggml-cuda.so")];
+        assert!(verify_addons(&bundled, KEY, &have).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_add_on_directory_or_module_is_refused() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        let file = module_file("cuda");
+        write_modules(outside.path(), KEY, &[("cuda", &file)]);
+
+        let (root, bundled) = installation();
+        std::fs::create_dir(root.path().join(ADDON_DIRECTORY)).unwrap();
+        symlink(outside.path(), addon(&root, "cuda")).unwrap();
+        assert!(addons_of(&bundled).is_empty());
+
+        let (root, bundled) = installation();
+        let parent = tempfile::tempdir().unwrap();
+        write_modules(&parent.path().join("cuda"), KEY, &[("cuda", &file)]);
+        symlink(parent.path(), root.path().join(ADDON_DIRECTORY)).unwrap();
+        assert!(addons_of(&bundled).is_empty());
+
+        let (root, bundled) = installation();
+        install(&root, "cuda", KEY);
+        let module = addon(&root, "cuda").join(&file);
+        std::fs::remove_file(&module).unwrap();
+        symlink(outside.path().join(&file), &module).unwrap();
+        assert!(addons_of(&bundled).is_empty());
     }
 
     #[cfg(unix)]
