@@ -404,6 +404,27 @@ needed cuda
 expect fail "PTX that was not asked for" check_module cuda '75-real;90-real;120a-real'
 expect fail "no PTX that was asked for" check_module cuda '75;90;120a-real'
 
+# A ggml-cuda.dll, with dumpbin faked too.
+printf '#!/bin/sh\ncat "$3.imports"\n' > "$MOD/bin/dumpbin"
+chmod +x "$MOD/bin/dumpbin"
+cp "$MOD/module.so.elf" "$MOD/ggml-cuda.dll.elf"
+cp "$MOD/module.so.ptx" "$MOD/ggml-cuda.dll.ptx"
+imports() { # DLL... -> what dumpbin lists
+  { echo '  Image has the following dependencies:'; printf '\n'; printf '    %s\r\n' "$@"; printf '\n  Summary\n'; } \
+    > "$MOD/ggml-cuda.dll.imports"
+}
+check_dll() { # BACKEND
+  PATH="$MOD/bin:$PATH" CUDA_PATH="$MOD/cuda" ./check-module.sh "$1" "$MOD/ggml-cuda.dll" "$MOD/libs" '75-real;90;120a-real'
+}
+listed=(ggml-base.dll cudart64_13.dll cublas64_13.dll nvcuda.dll KERNEL32.dll MSVCP140.dll VCRUNTIME140.dll api-ms-win-crt-heap-l1-1-0.dll)
+imports "${listed[@]}"
+expect pass "a ggml-cuda.dll with the listed imports and GPUs" check_dll cuda
+expect fail "no Windows hip module" check_dll hip
+imports "${listed[@]}" zlib1.dll
+expect fail "a DLL that is not listed" check_dll cuda
+imports ggml-base.dll cublas64_13.dll KERNEL32.dll
+expect fail "a ggml-cuda.dll without the CUDA runtime" check_dll cuda
+
 # The add-on is built with the regular Linux package's GGML_* values, so that
 # its key can be the same.
 for flag in $(sed -n 's/^export \(GGML_SSE42=.*\)$/\1/p' addon-build.sh); do
