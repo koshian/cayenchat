@@ -412,26 +412,28 @@ scripts/backends/addon-build.sh cuda "$REGULAR" target/tmp/cuda
 
 ### 組み合わせと条件
 
-- CUDA Toolkit 13.2.2。通常版の Windows x64 package は Visual Studio 2026（MSVC 14.5x）で build され、VS 2026 に対応する最初の系列が 13.2（[13.2 の release notes](https://docs.nvidia.com/cuda/archive/13.2.0/cuda-toolkit-release-notes/index.html)）。Linux の 13.0 は使えない。NVIDIA の redist archive のうち `scripts/backends/cuda-windows-packages.txt` のものだけを SHA-256 を照合して `install-cuda-windows.sh` が展開する（system への導入はしない）。
+- CUDA Toolkit 13.5.1。通常版の Windows x64 package は Visual Studio 2026（MSVC 14.5x）で build され、VS 2026 に対応するのは 13.2 以降（[Windows の導入手順](https://docs.nvidia.com/cuda/cuda-installation-guide-microsoft-windows/index.html)は 13.5 の対応に MSVC 195x を挙げる）。13.2.2 は runner の MSVC 14.52 で `cudafe++` が異常終了した。Linux の 13.0 は使えない。NVIDIA の redist archive のうち `scripts/backends/cuda-windows-packages.txt` のものだけを SHA-256 を照合して `install-cuda-windows.sh` が展開する（system への導入はしない）。
 - build は通常版と同じ binding の `cargo build`（Ninja、同じ `GGML_*`）に、Linux と同じ `GGML_CUDA`、`CMAKE_CUDA_*` を足す。key の `vulkan=` は通常版の source の `cayenslate-package.yml` が固定する Vulkan SDK の版を使う（SDK は導入しない）。
 - 対象 GPU は Linux の表と同じ。Maxwell、Pascal、Volta は含めない。
-- ドライバー: CUDA 13.x の minor version compatibility は driver 580 以降。ただし新しい toolkit の PTX（90 より新しい GPU 向け）は古い driver で compile できないことがある。13.2 の Windows 版の最低 build 番号は公式の表にない（`N/A`）。実機で確かめるまで、580 以降を必要条件として案内し、動作は保証しない。
+- ドライバー: CUDA 13.x の minor version compatibility は driver 580 以降で、13.5 の新機能には R620 以降が要る（[release notes](https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html)）。新しい toolkit の PTX（90 より新しい GPU 向け）は古い driver で compile できないことがある。Windows 版の build 番号での下限は公式の表にない。実機で確かめるまで、580 以降を必要条件として案内し、動作は保証しない。
 
 ### 依存 DLL の解決と利用者の事前導入
 
-`modules.rs` の探索制限（`LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`）で DLL を探すのは、実行ファイルの folder、System32、`backends/` だけ。`PATH`、current directory、`backends.d\cuda\` は探さない。このため CUDA Toolkit を導入しただけでは `ggml-cuda.dll` は読み込めない。**利用者は `cudart64_13.dll`、`cublas64_13.dll`、`cublasLt64_13.dll` の 3 つを Cayenslate の folder（`cayenslated.exe` の隣）に置く。** 本体の探索先は変えていない。`nvcuda.dll` はドライバーが System32 に置く。Visual C++ 再頒布可能パッケージは通常版と同じく必要。
+`modules.rs` の探索制限（`LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`）で DLL を探すのは、実行ファイルの folder、System32、`backends/` だけ。`PATH`、current directory、`backends.d\cuda\` は探さない。このため CUDA Toolkit を導入しただけでは `ggml-cuda.dll` は読み込めない。**利用者は `cublas64_13.dll`、`cublasLt64_13.dll` の 2 つを Cayenslate の folder（`cayenslated.exe` の隣）に置く。** 本体の探索先は変えていない。ドライバーの DLL（`nvcuda.dll` 等）は、module が import せず実行時に名前で読む。Visual C++ 再頒布可能パッケージは通常版と同じく必要。
 
-- 入手: 利用者が [CUDA Toolkit 13.2 以降の 13.x](https://developer.nvidia.com/cuda-downloads) を導入し、`bin\x64` から 3 つを copy する。
-- 導入先: `cuda.tar.gz` を Cayenslate の folder で展開して `backends.d\cuda\` を作り、3 つの DLL を同じ folder の直下に置く。
-- 削除: daemon を止め、`backends.d\cuda\` と 3 つの DLL を消す。通常版の file は変わらない。
+`cudart64_13.dll` は要らない。Linux と同じく `CMAKE_CUDA_RUNTIME_LIBRARY=Shared` で build しても、13.5 の Windows の `cudart.lib` は import library ではなく runtime を module に組み込み、実行時に `nvcuda.dll` と `nvcudart_hybrid64.dll` を名前で読む（`cudart.lib` の中身と build した module の import で確認した。公式資料の説明は見つからなかった）。後者がどこから読まれるかは driver のある実機でしか確かめられない。
+
+- 入手: 利用者が [CUDA Toolkit 13.5 以降の 13.x](https://developer.nvidia.com/cuda-downloads) を導入し、`bin\x64` から 2 つを copy する。
+- 導入先: `cuda.tar.gz` を Cayenslate の folder で展開して `backends.d\cuda\` を作り、2 つの DLL を同じ folder の直下に置く。
+- 削除: daemon を止め、`backends.d\cuda\` と 2 つの DLL を消す。通常版の file は変わらない。
 - SDK も DLL もないとき、または追加分がないとき: `ggml-cuda.dll` の読込だけが失敗し、通常版は Vulkan / CPU で動く（#2110 の読込側。Windows の daemon での確認はしていない）。
 
-3 つの DLL は [EULA](https://docs.nvidia.com/cuda/eula/index.html) の Attachment A（`cudart.dll`、`cublas.dll`、`cublasLt.dll` の版つきの名前）で再配布できるが、同梱しない。同梱すれば利用者の SDK 導入は不要になるので、公開前にメンテナーが判断する。
+2 つの DLL は [EULA](https://docs.nvidia.com/cuda/eula/index.html) の Attachment A（`cublas.dll`、`cublasLt.dll` の版つきの名前）で再配布できるが、同梱しない。同梱すれば利用者の SDK 導入は不要になるので、公開前にメンテナーが判断する。module に組み込まれる `cudart.lib` の code は、Attachment A が名前で挙げる `cudart.dll`、`cudart_static.lib`、`cudadevrt.lib` のどれでもない。この扱いも公開前にメンテナーが確認する。
 
 ### 検査
 
-- `addon-build.sh cuda`（Git Bash、x64 の Visual Studio 環境）。`check-module.sh` は `dumpbin -dependents` が示す依存が `ggml-base.dll`、CUDA の上の DLL、`nvcuda.dll`、Visual C++ runtime と Windows だけであること、`cuobjdump` の対象が指定と一致することを確かめる。
-- `verify-windows-addon.ps1` は本体と同じ探索制限の process で、CUDA 未導入の runner で読込を試す（driver は `ggml-cuda.dll` が import する名前の stub）。runtime なし、`PATH` にだけある、`backends.d\cuda\` にある、の 3 つは失敗し、実行ファイルの folder にあるときだけ成功することを要求する。
+- `addon-build.sh cuda`（Git Bash、x64 の Visual Studio 環境）。`check-module.sh` は `dumpbin -dependents` が示す依存が `ggml-base.dll`、cuBLAS の上の DLL、Visual C++ runtime と Windows だけであること、`cuobjdump` の対象が指定と一致することを確かめる。
+- `verify-windows-addon.ps1` は本体と同じ探索制限の process で、CUDA 未導入の runner で読込を試す。cuBLAS の DLL なし、`PATH` にだけある、`backends.d\cuda\` にある、の 3 つは失敗し、実行ファイルの folder にあるときだけ成功することを要求する。
 - 手動 workflow は `gpu-modules.yml` の `backend: cuda`、`platform: windows-x86_64`。Actions の artifact にするだけで公開しない。
 - 通常版と同じ runner image でないと key が一致せず、SDK の取得前に失敗する（「追加 package を公開する前に要る変更」と同じ制約。Windows には固定できる container image の手段を用意していない）。
 - 公開中の `cayenslate-beta`（`99abdb7`）は #2110 より前で追加分を読まない。追加 package を使えるのは次の版から。

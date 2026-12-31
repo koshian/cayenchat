@@ -1,12 +1,11 @@
 # Checks where the CUDA add-on's ggml-cuda.dll finds its DLLs under the app's
 # search restriction (crates/translate/src/modules.rs), on a machine with no
 # CUDA installed and no NVIDIA driver. Run after addon-build.sh, in an x64
-# Visual Studio developer environment (dumpbin, cl). Each case loads in a
+# Visual Studio developer environment (dumpbin). Each case loads in a
 # process of its own: the restriction is process-wide and loaded DLLs stay.
 #
-# The driver's nvcuda.dll is stood in for by a stub built from the names
-# ggml-cuda.dll imports: this checks that the DLLs resolve, not that a GPU
-# works.
+# ggml-cuda.dll loads the driver's DLLs by name when CUDA is first used, so
+# this checks that the imported DLLs resolve, not that a GPU works.
 param(
   # The unpacked regular Cayenslate package.
   [string]$Regular,
@@ -51,26 +50,7 @@ public static class AddOnLoadCheck {
 $runtime = @('cublas64_13.dll', 'cublasLt64_13.dll')
 $sdkBin = Join-Path (Resolve-Path $Cuda).Path 'bin/x64'
 $work = Join-Path (Get-Location) ('target/tmp/addon-load-' + [guid]::NewGuid().ToString('N'))
-$driver = Join-Path $work 'driver'
-New-Item -ItemType Directory -Force -Path $driver | Out-Null
-$module = Join-Path (Resolve-Path $AddOn).Path 'ggml-cuda.dll'
-
-# The stand-in for the driver.
-$imports = @()
-$inDriver = $false
-foreach ($line in (dumpbin -nologo -imports $module)) {
-  if ($line -match '^ {4}(\S+\.dll)\s*$') { $inDriver = $Matches[1] -ieq 'nvcuda.dll'; continue }
-  if ($inDriver -and $line -match '^\s+[0-9A-F]+ (cu\w+)\s*$') { $imports += $Matches[1] }
-}
-if ($imports.Count) {
-  $source = Join-Path $driver 'nvcuda.c'
-  $imports | ForEach-Object { "__declspec(dllexport) int $_(void) { return 1; }" } | Set-Content $source
-  Push-Location $driver
-  cl -nologo -LD nvcuda.c -Fe:nvcuda.dll | Out-Host
-  if ($LASTEXITCODE -ne 0) { throw 'the driver stub did not build' }
-  Pop-Location
-}
-Write-Host "nvcuda.dll stub: $($imports.Count) functions"
+New-Item -ItemType Directory -Force -Path $work | Out-Null
 foreach ($name in $runtime) {
   Write-Host "$name imports:"
   dumpbin -nologo -dependents (Join-Path $sdkBin $name) | Where-Object { $_ -match '^ {4}\S+\.dll\s*$' } | Out-Host
@@ -88,7 +68,7 @@ function New-Install([string]$Name) {
 function Test-Case([string]$Name, [string]$Root, [bool]$Loads) {
   $file = Join-Path $work "$Name.json"
   @{
-    directories = @($Root, (Join-Path $Root 'backends'), $driver)
+    directories = @($Root, (Join-Path $Root 'backends'))
     libraries = @((Join-Path $Root 'ggml-base.dll'), (Join-Path $Root 'backends.d/cuda/ggml-cuda.dll'))
   } | ConvertTo-Json | Set-Content -LiteralPath $file
   & (Get-Process -Id $PID).Path -NoProfile -File $PSCommandPath -Probe $file

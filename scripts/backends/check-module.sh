@@ -27,7 +27,6 @@ windows_dependencies() {
   for library in $needed; do
     case $library in
       ggml-base.dll | cublas64_13.dll | cublaslt64_13.dll) ;;
-      nvcuda.dll) ;; # comes with the driver, in System32
       kernel32.dll | advapi32.dll | msvcp140.dll | vcruntime140.dll | vcruntime140_1.dll | vcomp140.dll | api-ms-win-*.dll) ;;
       *) fail "$module needs $library, which is neither the system's nor listed for $backend" ;;
     esac

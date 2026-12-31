@@ -167,7 +167,7 @@ case $backend in
 esac
 
 if [ "$windows" = 1 ]; then
-  needs=$(sed -n 's/^needed: //p' <<<"$found" | tr ' ' '\n' | grep -E '^(cudart|cublas|nvcuda)') || true
+  needs=$(sed -n 's/^needed: //p' <<<"$found" | tr ' ' '\n' | grep '^cublas') || true
 else
   needs=$(readelf -d "$module" | sed -n "s/.*(NEEDED).*\[\(lib\($(sed 's/|/\\|/g' <<<"$runtime")\)\.so[.0-9]*\)\]$/\1/p")
 fi
