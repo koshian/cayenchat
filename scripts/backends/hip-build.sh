@@ -58,7 +58,12 @@ export GGML_HIP=ON CMAKE_HIP_ARCHITECTURES=$targets
 # AMD's clang would add a RUNPATH to the builder's ROCm, after an empty entry
 # (the current directory). The user's loader configuration finds ROCm instead.
 export CMAKE_HIP_FLAGS=-fno-rtlib-add-rpath
-target_dir=${CARGO_TARGET_DIR:-$PWD/target}
+# cargo does not rerun the binding's build script when only these change, and
+# CMake keeps what it has cached: each ROCm and GPU list builds apart.
+sdk=$(cat "$ROCM_PATH/.info/version")
+configuration=$(printf '%s\n' "$sdk" "$CMAKE_HIP_ARCHITECTURES" "$CMAKE_HIP_FLAGS" | "$here/sha256.sh")
+target_dir=${CARGO_TARGET_DIR:-$PWD/target}/hip-${configuration:0:16}
+export CARGO_TARGET_DIR=$target_dir
 mkdir -p "$target_dir/$profile/build/deps"
 cargo build --profile "$profile" --locked -p cayenslated --features cayenslated/llama \
   --message-format=json-render-diagnostics > "$out/build-messages.json"
@@ -83,7 +88,7 @@ for entry in HIP:hip ROCm-Device-Libs:rocm-device-libs rocBLAS:rocblas hipBLAS:h
 done
 
 package=$(jq -cn \
-  --arg sdk "rocm-$(cat "$ROCM_PATH/.info/version")" \
+  --arg sdk "rocm-$sdk" \
   --arg gpu_arch "$targets" \
   --argjson runtime "$(readelf -d "$module" | sed -n 's/.*(NEEDED).*\[\(lib\(amdhip64\|rocblas\|hipblas\)\.so[.0-9]*\)\]$/\1/p' | jq -Rsc 'split("\n") - [""]')" \
   --arg source "$(git rev-parse HEAD)" \

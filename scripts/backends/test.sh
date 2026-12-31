@@ -377,5 +377,27 @@ for flag in $(sed -n 's/^export \(GGML_SSE42=.*\)$/\1/p' hip-build.sh); do
 done
 grep -q '^export GGML_SSE42=' hip-build.sh || { echo "FAIL: hip-build.sh sets no GGML flags"; FAILED=1; }
 
+# Another GPU list or ROCm builds in another cargo directory, the same one in
+# the same. cargo is faked: it records the directory and stops the build.
+RE="$WORK/rebuild"
+mkdir -p "$RE/bin" "$RE/scripts/backends" "$RE/regular/backends" "$RE/rocm/.info"
+printf '#!/bin/sh\necho "profile=release"\n' > "$RE/scripts/backends/build-key.sh"
+printf '#!/bin/sh\necho "$CARGO_TARGET_DIR" > "%s"\nexit 1\n' "$RE/target-dir" > "$RE/bin/cargo"
+printf '#!/bin/sh\necho 1\n' > "$RE/bin/dpkg-query"
+chmod +x "$RE/scripts/backends/build-key.sh" "$RE/bin/cargo" "$RE/bin/dpkg-query"
+echo '{"key":"profile=release"}' > "$RE/regular/backends/manifest.json"
+HIP_BUILD="$PWD/hip-build.sh"
+build_dir() { # ROCM_VERSION GPU_TARGETS -> where cargo was told to build
+  echo "$1" > "$RE/rocm/.info/version"
+  rm -f "$RE/target-dir"
+  (cd "$RE" && PATH="$RE/bin:$PATH" ROCM_PATH="$RE/rocm" CARGO_TARGET_DIR="$RE/target" HIP_GPU_TARGETS="$2" \
+    "$HIP_BUILD" regular out >/dev/null 2>&1) || true
+  cat "$RE/target-dir"
+}
+FIRST=$(build_dir 7.2.4 gfx1100)
+[ -n "$FIRST" ] && [ "$(build_dir 7.2.4 gfx1100)" = "$FIRST" ] || { echo "FAIL: the same HIP build is not reused"; FAILED=1; }
+[ "$(build_dir 7.2.4 gfx90a)" != "$FIRST" ] || { echo "FAIL: another GPU list reuses the HIP build"; FAILED=1; }
+[ "$(build_dir 7.3.0 gfx1100)" != "$FIRST" ] || { echo "FAIL: another ROCm reuses the HIP build"; FAILED=1; }
+
 [ "$FAILED" = 0 ] && echo "backend script tests passed"
 exit "$FAILED"
