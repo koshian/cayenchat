@@ -70,7 +70,7 @@ manifest を検証してから module をロードする部分は、`cayenchat-t
 - **依存関係の解決**: cargo-deb は `dpkg-shlibdeps` に引数を渡せず、`$ORIGIN` の RPATH の先にある package 自身のライブラリを見つけられないと、警告だけで `Depends` が空の deb を作る。`package.yml` は `scripts/backends/shlibdeps/dpkg-shlibdeps` を PATH の先頭に置いて場所を渡し、できた deb の `Depends` に `libc6` と `libxkbcommon0` がなければ失敗する。
 - **古い ref の Test Build**: `scripts/backends` がない ref は、従来どおり静的リンクで package する。#1481 より前の ref は module を実行ファイルの隣に探すため、`/usr/bin/backends/` に置く（ref の `crates/ui/Cargo.toml` の配置で判別する）。
 - **GPU module との key**: 手動 workflow の module は素の CMake（`cmake-options.txt`）で作るため、通常 package（binding の CMake 設定）とは key が一致せず、現時点では通常 package に読み込まれない。両者の構成を揃える作業は GPU の選択 UI と一緒に扱う。
-- **手動 GPU module workflow**: `.github/workflows/gpu-modules.yml`（`workflow_dispatch` のみ）。Linux x86_64 の Vulkan だけを設定してある。CUDA と ROCm は SDK と再配布条件の確認後に足す。runtime DLL と driver は同梱しない。
+- **手動 GPU module workflow**: `.github/workflows/gpu-modules.yml`（`workflow_dispatch` のみ）。Linux x86_64 の Vulkan だけを設定してある。CUDA は SDK と再配布条件の確認後に足す。ROCm の追加 module は別の job で、下の「ROCm/HIP 追加 module」。runtime DLL と driver は同梱しない。
   - key は `scripts/backends/linux-key.sh`（`key.sh`）が `NAME=VALUE` の一覧を 1 行にしたもので、llama-cpp-rs の rev、llama.cpp の commit、target、runner image、C++ compiler・CMake・glslc・Vulkan header の版、backend、GPU architecture、profile、CMake options を含む。CMake options は `scripts/backends/cmake-options.txt` の SHA-256 で、build の configure も同じ一覧から作る（`cmake-args.sh`）ので、設定を変えれば key が変わる（OpenMP は OFF）。key の id（SHA-256 の先頭 32 桁）は保管名にだけ使い、再利用は key 全体の完全一致で決める。
   - 成果物（CPU module 全 variant、GPU module、`manifest.json`、各 SHA-256、llama.cpp の MIT notice）は `gpu-modules-linux-x86_64-<id>` という GitHub Release（pre-release）に `modules.tar.gz` として置く。同じ key の release があれば、まず `modules.tar.gz.sha256` で archive 全体を照合してから展開し、`scripts/backends/select.sh` が manifest 全体の解析、key の完全一致、CPU module と要求 backend の存在、全ファイルの SHA-256、notice の一致を確かめ、通れば build せず再利用する。通らなければ上書きせず失敗する。release の有無は「release not found」だけを未作成とし、API 障害は失敗にする。build job は読み取り権限だけで、`contents: write` は build を実行しない publish job にだけあり（key ごとに直列化、公開前に再照合）。
   - module の RUNPATH に build ディレクトリが残っていないことを build 後に確かめる。manifest の `verification` は `build-only`（GPU のない hosted runner）で、実 GPU での確認後に別途更新する。
@@ -250,3 +250,77 @@ LD_DEBUG=libs GGML_VK_VISIBLE_DEVICES=0 /test/app/cayenslated --check-engine gpu
 通常版の Linux x86_64 job と追加 build を、**同じ固定した toolchain image**（apt の package まで固定し、digest で指定して保存する）の中で実行し、`ImageOS` / `ImageVersion` にその digest を明示して渡す（コンテナー内で未設定だと `image=unknown-unknown` になる）。key の構成と比較方法は変わらず、通常版の作り直しは次の版の build からになる。image の保存先はメンテナーが決める。apt まで固定した image を作り直して同じ key になることと、hosted runner 上のコンテナー build は確かめていない。
 
 通常版を変えない代案は、通常版と同じ workflow run で追加分も作り、key が違えば失敗させること。rollout 中は job ごとに image が違うことがあり、公開済みの版に後から追加分を作れないので、第一案にしない。
+
+## ROCm/HIP 追加 module（#2111、Linux x86_64）
+
+手動でだけ作る。通常の CI と package は ROCm を導入しない。**GPU では一度も動かしていない（`build-only`）。**
+
+### 組み合わせと条件
+
+- ROCm 7.2.4（AMD の apt repository、Ubuntu 24.04。`scripts/backends/rocm-version.txt` と `install-rocm.sh`。repository の鍵は SHA-256 を固定）。HIP 7.2.53211、AMD clang 22（rocm-llvm）、rocBLAS 5.2.0、hipBLAS 3.2.0。
+- 固定版の llama.cpp（`1579b025`）の `ggml/src/ggml-hip/CMakeLists.txt` は HIP 6.3 以上、`hip`・`hipblas`・`rocblas` を求める。HIP の compiler は `hipconfig` が指す ROCm の clang で、host の C/C++ compiler は通常版と同じ。
+- build は通常版と同じ binding の `cargo build` に、環境変数 `GGML_HIP=ON`、`CMAKE_HIP_ARCHITECTURES`（固定版では `GPU_TARGETS` もこれに写される）、`CMAKE_HIP_FLAGS=-fno-rtlib-add-rpath` を足す（binding の `rocm` feature がするのは `GGML_HIP=ON` だけ）。最後の指定がないと module の RUNPATH が空の要素（カレントディレクトリ）と build 機の ROCm になる。どれも key には入らない（key は通常版の構成を表す）。
+- 対象 gfx は AMD が ROCm 7.2.4 で正式に対応する次の 9 種。`HIP_GPU_TARGETS`（workflow の `gpu_targets`）で変えられる。
+
+| gfx | 正式対応の GPU（[system requirements](https://rocm.docs.amd.com/projects/install-on-linux/en/docs-7.2.4/reference/system-requirements.html)） |
+|---|---|
+| gfx908 | Instinct MI100 |
+| gfx90a | Instinct MI210、MI250、MI250X |
+| gfx942 | Instinct MI300A、MI300X、MI325X |
+| gfx950 | Instinct MI350X、MI355X |
+| gfx1030 | Radeon PRO W6800、V620 |
+| gfx1100 | Radeon RX 7900 XTX / XT / GRE、PRO W7900、W7800 |
+| gfx1101 | Radeon RX 7800 XT、7700 XT、7700、PRO W7700、V710 |
+| gfx1200 | Radeon RX 9060 系 |
+| gfx1201 | Radeon RX 9070 系 |
+
+- **内蔵 GPU（Radeon 780M の gfx1103、gfx1150 / 1151 など）は含めない。** ROCm 7.2.4 の対応表にない。Vulkan で動くことは HIP の対応を意味しない。
+- 利用者の環境に要るもの: ROCm 7.2 系の runtime（`libamdhip64.so.7`、`librocblas.so.5`、`libhipblas.so.3` と、それが要る rocSOLVER 等）、amdgpu driver（[対応表](https://rocm.docs.amd.com/projects/install-on-linux/en/docs-7.2.4/reference/user-kernel-space-compat-matrix.html)では 30.10 以降の系列と 6.4.x）。module に RPATH/RUNPATH はないので、AMD の[導入後の手順](https://rocm.docs.amd.com/projects/install-on-linux/en/docs-7.2.4/install/post-install.html)どおり `/opt/rocm/lib` を loader の設定（`/etc/ld.so.conf.d/`）に入れる。満たさなければ追加分だけが使われない。
+
+### 同梱するものと再配布条件
+
+set は `backends.d/hip/` の `libggml-hip.so`、`manifest.json`、license 文書だけ。ROCm の library・SDK・driver、model、CPU / Vulkan module、`ggml-base` は入れない（`check-addon.sh` が manifest にないファイルを拒否する）。module に取り込まれるコードの license を、build に使った ROCm の `share/doc` から同梱し、1 つでも見つからなければ失敗する（[ROCm の license 一覧](https://rocm.docs.amd.com/en/docs-7.2.4/about/license.html)）。
+
+| 取り込まれるもの | license | 同梱する文書 |
+|---|---|---|
+| HIP の header | MIT | `LICENSE-HIP.txt` |
+| ROCm-Device-Libs（GPU code に link される） | University of Illinois/NCSA | `LICENSE-ROCm-Device-Libs.txt` |
+| rocBLAS / hipBLAS の header | MIT | `LICENSE-rocBLAS.txt`、`LICENSE-hipBLAS.txt` |
+| LLVM の header と compiler の support code | Apache-2.0 WITH LLVM-exception | `LICENSE-LLVM.txt` |
+| llama.cpp / ggml | MIT | `LICENSE-llama.cpp-MIT.txt` |
+
+公開前の再配布条件の最終判断はメンテナーが行う。
+
+### 手順
+
+- `scripts/backends/hip-build.sh REGULAR_DIR OUT_DIR`。`REGULAR_DIR` は対象の通常版 `.deb` の `usr/lib/cayenslate`。通常版の manifest の key を要求値として、自分で計算した key が違えば build せず失敗する。build 後に `check-hip-module.sh`（依存が system の C/C++ runtime、HIP / rocBLAS / hipBLAS、通常版の `ggml-base` だけ、RPATH なし、未解決 symbol なし、code のある gfx が指定と一致）と `check-addon.sh`（key、SHA-256、ファイルの過不足）を通し、`hip.tar.gz`、SHA-256、`report.txt` を出す。
+- cargo は `CMAKE_HIP_ARCHITECTURES` 等の変更では binding の build script を再実行しないので、`hip-build.sh` は ROCm の版、対象 gfx、`CMAKE_HIP_FLAGS` ごとの出力先（`$CARGO_TARGET_DIR/hip-<hash>`）で build する。同じ指定の再実行だけが cache を使う。
+- 手動 workflow は `gpu-modules.yml` の `backend: rocm`。`regular_release`（既定 `cayenslate-beta`）の tag の source を、その release の `.deb` に合わせて build し、Actions の artifact にするだけで、Release は作らず更新もしない。hosted runner の image が通常版の build から更新されていれば key が合わず、ROCm を入れる前に失敗する（上の「追加 package を公開する前に要る変更」が残っている）。
+- `.deb` 化と公開手順は #2114。
+
+### 実ビルドの結果
+
+`ubuntu:24.04` のコンテナー（g++ 13.3.0、CMake 3.28.3、`libvulkan-dev` 1.3.275.0、glslc 2023.8、llama-cpp-rs `8540b18e`、llama.cpp `1579b025`、profile `release`、12 論理 CPU）。通常版相当（A）と追加 build（B、ROCm を足した image、別の clone・path・`CARGO_HOME`・`target`）の key は全体が一致した。
+
+| 項目 | 結果 |
+|---|---|
+| 所要時間（`hip-build.sh` 全体、cargo の依存を含む clean build） | 1895 秒（約 32 分） |
+| `libggml-hip.so`（9 gfx） | 703,705,648 bytes |
+| `hip.tar.gz` | 130,777,108 bytes |
+| 依存（NEEDED） | `libggml-base.so.1`、`libamdhip64.so.7`、`librocblas.so.5`、`libhipblas.so.3`、`libstdc++`、`libgcc_s`、`libm`、`libc`、`ld-linux` |
+| RPATH / RUNPATH、`ldd -r` | なし、未解決 symbol なし |
+| code のある gfx | 指定した 9 種と一致 |
+| A と B の `libggml-base` の定義 symbol | 一致（731 個） |
+| #2110 の読込側の本体、ROCm あり（GPU なし） | `--check-engine gpu` で module を読み込み、`found no device` で CPU。CPU 指定では読み込まない |
+| 同、ROCm なし | `libhipblas.so.3` がなく追加分だけを拒否し、CPU |
+
+手動 workflow でも、公開中の `cayenslate-beta`（`99abdb73`、image `ubuntu24-20261129.29.1`）を対象に key が一致し、build と検査を通った（[実行結果](https://github.com/koshian/cayenchat/actions/runs/52901703713)、2026-12-31）。`hip-build.sh` は 2805 秒（約 47 分）、`libggml-hip.so` は 703,700,600 bytes、`hip.tar.gz` は 130,781,969 bytes、依存と対象 gfx は上の表と同じ。
+
+再現は repository の root で行う。`REGULAR` は対象の通常版 `.deb` を `dpkg-deb -x` した `usr/lib/cayenslate`、image は通常版の build と同じもの（`ImageOS` / `ImageVersion` も同じ値を渡す）。
+
+```sh
+sudo apt-get install -y libvulkan-dev glslc spirv-headers
+scripts/backends/hip-build.sh --check-key "$REGULAR"
+sudo scripts/backends/install-rocm.sh
+scripts/backends/hip-build.sh "$REGULAR" target/tmp/hip
+```

@@ -16,9 +16,17 @@ name: GPU modules
 # The job that runs the downloaded or built code only reads; a second job that
 # runs no build script is the only one that may write a release.
 #
-# Only Vulkan on Linux x86_64 is set up. CUDA and ROCm/HIP need their SDKs and
-# runtime redistribution terms checked first, and no runtime DLL or driver is
-# ever bundled. Hosted runners have no GPU: the result is `build-only` until
+# `rocm` is another thing: the ROCm/HIP add-on module for one regular
+# Cayenslate release (`regular_release`), built the way that package is built
+# and refused when this runner's compatibility key is not the package's
+# (scripts/backends/hip-build.sh). Its source is that release's tag, its
+# scripts the workflow's. It only uploads an artifact of this run: nothing is
+# published and no release is changed. The ROCm runtime and driver are the
+# user's to install; nothing of them is bundled.
+#
+# Only Linux x86_64 is set up. CUDA needs its SDK and redistribution terms
+# checked first, and no runtime DLL or driver is ever bundled. Hosted runners
+# have no GPU: the result is `build-only` until
 # somebody has run it on a real GPU, and is published as a pre-release.
 
 on:
@@ -30,7 +38,18 @@ on:
         type: choice
         options:
           - vulkan
+          - rocm
         default: vulkan
+      regular_release:
+        description: "rocm: the Cayenslate release the add-on is for"
+        required: false
+        type: string
+        default: cayenslate-beta
+      gpu_targets:
+        description: "rocm: gfx targets joined with ';' (empty: those ROCm supports)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -39,8 +58,88 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  hip:
+    name: ROCm/HIP add-on Linux x86_64
+    if: inputs.backend == 'rocm'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the source of the regular release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.regular_release }}
+          path: regular-source
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+
+      - name: Get the regular package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.regular_release }}
+        run: |
+          set -euo pipefail
+          mkdir regular
+          gh release download "$TAG" --dir regular --pattern '*-linux-x86_64.deb'
+          packages=(regular/*.deb)
+          [ "${#packages[@]}" -eq 1 ] || { echo "::error::$TAG has no single Linux package"; exit 1; }
+          dpkg-deb -x "${packages[0]}" regular/root
+          (cd regular && sha256sum ./*.deb) | tee regular/sha256.txt
+
+      # What the regular build installs (libvulkan-dev and glslc are part of
+      # its key). The key is checked before the large SDK is installed.
+      - name: Check the compatibility key
+        working-directory: regular-source
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev glslc spirv-headers
+          ../scripts/backends/hip-build.sh --check-key ../regular/root/usr/lib/cayenslate
+
+      - name: Install ROCm
+        run: sudo ./scripts/backends/install-rocm.sh
+
+      - name: Build and check the add-on
+        working-directory: regular-source
+        env:
+          HIP_GPU_TARGETS: ${{ inputs.gpu_targets }}
+          BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: ../scripts/backends/hip-build.sh ../regular/root/usr/lib/cayenslate ../hip
+
+      - name: Upload the add-on
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cayenslate-hip-linux-x86_64-build-only
+          path: |
+            hip/hip.tar.gz
+            hip/hip.tar.gz.sha256
+            hip/report.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Summary
+        run: |
+          {
+            echo "### ROCm/HIP add-on (build-only: not run on a GPU)"
+            echo '```'
+            cat regular/sha256.txt hip/report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   build:
     name: GPU modules Linux x86_64
+    if: inputs.backend == 'vulkan'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
