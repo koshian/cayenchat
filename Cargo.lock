@@ -1261,6 +1261,7 @@ version = "1.3.0"
 dependencies = [
  "cayenchat-storage",
  "cayenchat-translate",
+ "log",
  "tempfile",
 ]
 

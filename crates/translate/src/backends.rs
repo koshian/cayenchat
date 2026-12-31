@@ -24,6 +24,13 @@
 //! a device and a GPU is asked for, so a GPU library's code never runs in a
 //! process that translates on the CPU or cannot translate at all.
 //!
+//! Add-on packages (#2110) put one GPU module each in `backends.d/<name>/`
+//! beside the installation's own directory, with a manifest of their own. Each
+//! is checked against the same key on its own (`verify_addons`), so a stale or
+//! broken add-on is left out alone. Only the names of `ADDONS` are looked at,
+//! and only for their one module file. A directory set by `set_directory` is
+//! trusted alone: nothing beside it is.
+//!
 //! This is not a defence against someone who can write to the trusted
 //! directory between the check and the load: the directory belongs to the
 //! installation, like the executable.
@@ -45,6 +52,12 @@ const SCHEMA: u64 = 1;
 const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 const MAX_MODULES: usize = 64;
 pub(crate) const CPU: &str = "cpu";
+/// The directory of the add-on packages, a sibling of the trusted directory.
+const ADDON_DIRECTORY: &str = "backends.d";
+/// The add-on backends there are: (the name of the directory, of the manifest
+/// entry and in the module's file name; the name ggml's registry has once the
+/// module is loaded). The HIP backend calls itself ROCm.
+const ADDONS: [(&str, &str); 2] = [("cuda", "CUDA"), ("hip", "ROCm")];
 
 /// The key a manifest must carry to be used by this build. Modules built
 /// for another llama.cpp, target, ABI or CMake configuration are not
@@ -59,7 +72,8 @@ pub(crate) fn expected_key() -> Option<&'static str> {
 static DIRECTORY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Sets the trusted directory instead of the default (`default_directory`).
-/// Only the first call before the engine starts counts.
+/// Only the first call before the engine starts counts. No add-on beside it is
+/// loaded.
 pub fn set_directory(directory: PathBuf) {
     let _ = DIRECTORY.set(directory);
 }
@@ -83,23 +97,38 @@ fn default_directory(exe: &Path) -> Option<PathBuf> {
     Some(parent.join("backends"))
 }
 
-/// The one directory modules are loaded from: never the current directory,
-/// and no search path.
-pub(crate) fn directory() -> Result<PathBuf, String> {
-    let directory = match DIRECTORY.get() {
-        Some(directory) => directory.clone(),
+/// The directories modules are loaded from: never the current directory, and
+/// no search path.
+pub(crate) fn directories() -> Result<Directories, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("executable path: {e}"));
+    resolve(DIRECTORY.get().map(PathBuf::as_path), exe)
+}
+
+/// Where modules may be loaded from.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Directories {
+    pub trusted: PathBuf,
+    /// The add-on packages' directory: only an installation has one. Whoever
+    /// sets a directory vouches for it, not for what lies beside it.
+    pub addons: Option<PathBuf>,
+}
+
+fn resolve(set: Option<&Path>, exe: Result<PathBuf, String>) -> Result<Directories, String> {
+    let (trusted, addons) = match set {
+        Some(directory) => (directory.to_owned(), None),
         None => {
-            let exe = std::env::current_exe().map_err(|e| format!("executable path: {e}"))?;
-            default_directory(&exe).ok_or("executable has no directory")?
+            let trusted = default_directory(&exe?).ok_or("executable has no directory")?;
+            let addons = trusted.parent().map(|p| p.join(ADDON_DIRECTORY));
+            (trusted, addons)
         }
     };
     // The files are checked and then handed to the loader by this very path;
     // a relative one (or an empty one, which would pass a bare file name to
     // `dlopen`'s library search) could name different files to the two.
-    if !directory.is_absolute() {
+    if !trusted.is_absolute() {
         return Err("backend directory is not an absolute path".into());
     }
-    Ok(directory)
+    Ok(Directories { trusted, addons })
 }
 
 /// A module whose file matched the manifest.
@@ -125,6 +154,21 @@ impl Module {
 /// means nothing may be loaded: the manifest is missing, broken or for
 /// another build, or no CPU module matched.
 pub(crate) fn verify(directory: &Path, key: &str) -> Result<Vec<Module>, String> {
+    let mut modules = matching(directory, listed(directory, key)?);
+    if !modules.iter().any(|m| m.backend == CPU) {
+        return Err("no verified CPU module".into());
+    }
+    // Stable: the CPU first, the others in manifest order.
+    modules.sort_by_key(|m| m.backend != CPU);
+    Ok(modules)
+}
+
+/// A manifest entry: backend, file name and SHA-256.
+type Entry = (String, PathBuf, String);
+
+/// What the manifest of `directory` lists, when the whole of it is well formed
+/// and it is for the build of `key`. No listed file has been looked at yet.
+fn listed(directory: &Path, key: &str) -> Result<Vec<Entry>, String> {
     let manifest = read_manifest(directory)?;
     if manifest.get("schema").and_then(Value::as_u64) != Some(SCHEMA) {
         return Err("unsupported manifest schema".into());
@@ -139,9 +183,13 @@ pub(crate) fn verify(directory: &Path, key: &str) -> Result<Vec<Module>, String>
     if entries.len() > MAX_MODULES {
         return Err("manifest lists too many modules".into());
     }
+    entries.iter().map(parse_entry).collect()
+}
+
+/// The listed files that are regular files with the listed SHA-256, each once.
+fn matching(directory: &Path, entries: Vec<Entry>) -> Vec<Module> {
     let mut modules: Vec<Module> = Vec::new();
-    for entry in entries {
-        let (backend, relative, sha256) = parse_entry(entry)?;
+    for (backend, relative, sha256) in entries {
         let path = directory.join(&relative);
         if modules.iter().any(|m| m.path == path) {
             continue;
@@ -152,12 +200,64 @@ pub(crate) fn verify(directory: &Path, key: &str) -> Result<Vec<Module>, String>
             Err(error) => log::warn!("backend module {relative:?} cannot be read: {error}"),
         }
     }
-    if !modules.iter().any(|m| m.backend == CPU) {
-        return Err("no verified CPU module".into());
+    modules
+}
+
+/// The modules of the add-ons installed under `root`, at most one of each of
+/// `ADDONS`. An add-on that does not verify is logged and left out; one whose
+/// backend `bundled` already has is not registered twice.
+pub(crate) fn verify_addons(root: &Path, key: &str, bundled: &[Module]) -> Vec<Module> {
+    ADDONS
+        .iter()
+        .filter(|(name, _)| !bundled.iter().any(|m| m.backend == *name))
+        .filter_map(|(name, _)| {
+            verify_addon(root, name, key).unwrap_or_else(|why| {
+                log::warn!("add-on backend {name} is not used: {why}");
+                None
+            })
+        })
+        .collect()
+}
+
+/// The module of the add-on `name` under `root`, `None` when it is not
+/// installed.
+fn verify_addon(root: &Path, name: &str, key: &str) -> Result<Option<Module>, String> {
+    let directory = root.join(name);
+    // A link could lead out of the installation, so neither level may be one.
+    for part in [root, &directory] {
+        match std::fs::symlink_metadata(part) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(format!("{part:?} is not a directory (links are refused)")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("{part:?}: {error}")),
+        }
     }
-    // Stable: the CPU first, the others in manifest order.
-    modules.sort_by_key(|m| m.backend != CPU);
-    Ok(modules)
+    let entries = listed(&directory, key)?;
+    let file = module_file(name);
+    if entries
+        .iter()
+        .any(|(backend, path, _)| backend != name || path.as_os_str() != file.as_str())
+    {
+        return Err(format!(
+            "its manifest lists something other than {file} of {name}"
+        ));
+    }
+    matching(&directory, entries)
+        .pop()
+        .map(Some)
+        .ok_or_else(|| format!("no {file} that matches its manifest"))
+}
+
+/// Whether `registry` is the name of an add-on's backend in ggml.
+pub(crate) fn is_addon_registry(registry: &str) -> bool {
+    ADDONS.iter().any(|(_, name)| *name == registry)
+}
+
+/// The file name ggml gives the module of a backend: `libggml-cuda.so`,
+/// `ggml-cuda.dll`.
+fn module_file(backend: &str) -> String {
+    use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+    format!("{DLL_PREFIX}ggml-{backend}{DLL_SUFFIX}")
 }
 
 fn read_manifest(directory: &Path) -> Result<Value, String> {
@@ -232,9 +332,18 @@ fn file_sha256(path: &Path) -> std::io::Result<String> {
 /// What the registration asks of the loader, so the order of its calls can be
 /// tested without a real library.
 pub(crate) trait Loader {
-    /// The CPU module's `ggml_backend_score`, `None` where it has none
-    /// (0: the processor cannot run it).
+    /// What a module's `ggml_backend_init` returns.
+    type Registry;
+    /// The module's `ggml_backend_score`, `None` where it has none
+    /// (0: this system cannot run it).
     fn score(&mut self, module: &Module) -> Option<i32>;
+    /// Initialises the module's backend without registering it.
+    fn init(&mut self, module: &Module) -> Result<Self::Registry, String>;
+    /// Whether the registry has this ggml's backend API version. No function
+    /// of one that has not may be called.
+    fn is_compatible(&mut self, registry: &Self::Registry) -> bool;
+    /// The backend's name, from the registry's own function.
+    fn name(&mut self, registry: &Self::Registry) -> Vec<u8>;
     /// Registers the module; false when it could not be loaded.
     fn register(&mut self, module: &Module) -> bool;
     /// Whether the registry has a CPU device now.
@@ -283,12 +392,49 @@ pub(crate) fn register_cpu(modules: &[Module], loader: &mut impl Loader) -> Resu
 /// [`register_cpu`] succeeded; one that fails is left out and the CPU
 /// translates. Not before: a driver that crashes must not take down a process
 /// that was asked to translate on the CPU.
+///
+/// The manifest only says what an add-on's file holds (a copy of the Vulkan
+/// module under its name would register Vulkan's devices a second time), so
+/// an add-on is asked for its backend's name first and registered only when it
+/// is its own. Never registered and then taken out: another thread may be
+/// listing ggml's devices, which aborts if their number drops meanwhile.
 pub(crate) fn register_gpus(modules: &[Module], loader: &mut impl Loader) {
     for module in modules.iter().filter(|m| m.backend != CPU) {
-        if !loader.register(module) {
-            log::warn!("backend module {:?} could not be loaded", module.path);
+        if let Some((_, expected)) = ADDONS.iter().find(|(name, _)| *name == module.backend) {
+            match backend_name(module, loader) {
+                Ok(name) if name == expected.as_bytes() => {}
+                Ok(name) => {
+                    let name = String::from_utf8_lossy(&name);
+                    log::warn!(
+                        "backend module {:?} is not used: it holds {name}",
+                        module.path
+                    );
+                    continue;
+                }
+                Err(why) => {
+                    log::warn!("backend module {:?} was refused: {why}", module.path);
+                    continue;
+                }
+            }
         }
+        // The loader logs why one fails.
+        loader.register(module);
     }
+}
+
+/// The name of the backend in a module, asked without registering it, after
+/// the checks `ggml_backend_load` makes and in its order: a module built for
+/// another processor crashes in its initialiser, and a registry of another API
+/// version in its functions.
+fn backend_name<L: Loader>(module: &Module, loader: &mut L) -> Result<Vec<u8>, String> {
+    if loader.score(module) == Some(0) {
+        return Err("this system cannot run it".into());
+    }
+    let registry = loader.init(module)?;
+    if !loader.is_compatible(&registry) {
+        return Err("its backend API version differs".into());
+    }
+    Ok(loader.name(&registry))
 }
 
 #[cfg(test)]
@@ -462,6 +608,236 @@ mod tests {
         assert!(verify(only_gpu.path(), KEY).is_err());
     }
 
+    /// An installation: the bundled CPU and Vulkan in `backends`, and the
+    /// trusted directory's path.
+    fn installation() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let bundled = root.path().join("backends");
+        write_modules(
+            &bundled,
+            KEY,
+            &[("cpu", "libggml-cpu-x.so"), ("vulkan", "libggml-vulkan.so")],
+        );
+        (root, bundled)
+    }
+
+    fn write_modules(directory: &Path, key: &str, listed: &[(&str, &str)]) {
+        std::fs::create_dir_all(directory).unwrap();
+        let modules: Vec<Value> = listed
+            .iter()
+            .map(|(backend, name)| {
+                std::fs::write(directory.join(name), name).unwrap();
+                serde_json::json!(
+                    {"backend": backend, "path": name, "sha256": sha(name.as_bytes())})
+            })
+            .collect();
+        let manifest = serde_json::json!(
+            {"schema": 1, "key": key, "package": {"backend": "x"}, "modules": modules});
+        std::fs::write(directory.join(MANIFEST_FILE), manifest.to_string()).unwrap();
+    }
+
+    fn addon(root: &tempfile::TempDir, name: &str) -> PathBuf {
+        root.path().join(ADDON_DIRECTORY).join(name)
+    }
+
+    fn install(root: &tempfile::TempDir, name: &str, key: &str) {
+        let file = module_file(name);
+        write_modules(&addon(root, name), key, &[(name, &file)]);
+    }
+
+    /// The bundled modules (which must verify whatever the add-ons are) and
+    /// the files of the add-ons that are used.
+    fn addons_of(bundled: &Path) -> Vec<String> {
+        let modules = verify(bundled, KEY).unwrap();
+        assert_eq!(names(&modules), ["libggml-cpu-x.so", "libggml-vulkan.so"]);
+        let root = bundled.parent().unwrap().join(ADDON_DIRECTORY);
+        names(&verify_addons(&root, KEY, &modules))
+    }
+
+    #[test]
+    fn installed_add_ons_join_the_bundled_modules() {
+        let (root, bundled) = installation();
+        assert!(addons_of(&bundled).is_empty());
+        install(&root, "hip", KEY);
+        assert_eq!(addons_of(&bundled), [module_file("hip")]);
+        install(&root, "cuda", KEY);
+        assert_eq!(
+            addons_of(&bundled),
+            [module_file("cuda"), module_file("hip")]
+        );
+        // A directory the engine does not know is never looked at.
+        install(&root, "rpc", KEY);
+        assert_eq!(addons_of(&bundled).len(), 2);
+    }
+
+    #[test]
+    fn a_stale_or_broken_add_on_is_left_out_alone() {
+        let (root, bundled) = installation();
+        install(&root, "hip", KEY);
+        let directory = addon(&root, "cuda");
+        let manifest = directory.join(MANIFEST_FILE);
+        let file = directory.join(module_file("cuda"));
+        let only_hip = [module_file("hip")];
+
+        install(&root, "cuda", "another-build");
+        assert_eq!(addons_of(&bundled), only_hip);
+
+        install(&root, "cuda", KEY);
+        std::fs::write(&file, b"tampered").unwrap();
+        assert_eq!(addons_of(&bundled), only_hip);
+
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(addons_of(&bundled), only_hip);
+
+        std::fs::write(&manifest, "{").unwrap();
+        assert_eq!(addons_of(&bundled), only_hip);
+
+        std::fs::remove_file(&manifest).unwrap();
+        assert_eq!(addons_of(&bundled), only_hip);
+    }
+
+    #[test]
+    fn an_add_on_may_list_only_its_own_module() {
+        let cuda = module_file("cuda");
+        let vulkan = module_file("vulkan");
+        let lists: [&[(&str, &str)]; 5] = [
+            &[("cpu", &cuda)],
+            &[("vulkan", &vulkan)],
+            &[("cuda", "libcudart.so")],
+            &[("cuda", &cuda), ("cpu", "libggml-cpu-x.so")],
+            &[],
+        ];
+        for listed in lists {
+            let (root, bundled) = installation();
+            write_modules(&addon(&root, "cuda"), KEY, listed);
+            assert!(addons_of(&bundled).is_empty(), "{listed:?}");
+        }
+        // Listed twice, it is still one module.
+        let (root, bundled) = installation();
+        write_modules(
+            &addon(&root, "cuda"),
+            KEY,
+            &[("cuda", &cuda), ("cuda", &cuda)],
+        );
+        assert_eq!(addons_of(&bundled), [cuda]);
+    }
+
+    #[test]
+    fn a_backend_the_bundled_set_has_is_not_added_again() {
+        let (root, _bundled) = installation();
+        install(&root, "cuda", KEY);
+        let have = [module("cuda", "libggml-cuda.so")];
+        assert!(verify_addons(&root.path().join(ADDON_DIRECTORY), KEY, &have).is_empty());
+    }
+
+    #[test]
+    fn only_an_installation_has_add_ons_beside_its_directory() {
+        let (root, bundled) = installation();
+        install(&root, "cuda", KEY);
+        // A set directory is trusted alone, though a valid add-on lies beside.
+        let set = resolve(Some(&bundled), Err("not needed".into())).unwrap();
+        assert_eq!(set.trusted, bundled);
+        assert_eq!(set.addons, None);
+
+        let exe = root.path().join("cayenslated");
+        let installed = resolve(None, Ok(exe)).unwrap();
+        assert_eq!(installed.trusted, bundled);
+        assert_eq!(installed.addons, Some(root.path().join(ADDON_DIRECTORY)));
+
+        assert!(resolve(Some(Path::new("backends")), Err("unused".into())).is_err());
+        assert!(resolve(None, Err("unknown".into())).is_err());
+    }
+
+    #[test]
+    fn an_add_on_holding_another_backend_is_never_registered() {
+        let modules = [
+            module("vulkan", "libggml-vulkan.so"),
+            // A copy of the Vulkan module under the add-on's name.
+            module("cuda", "libggml-cuda.so"),
+            module("hip", "libggml-hip.so"),
+        ];
+        let mut fake = Fake {
+            names: vec![("libggml-cuda.so", "Vulkan"), ("libggml-hip.so", "ROCm")],
+            ..Fake::default()
+        };
+        register_gpus(&modules, &mut fake);
+        // The bundled module is not asked for a name.
+        assert_eq!(
+            fake.calls,
+            [
+                "register libggml-vulkan.so",
+                "score libggml-cuda.so",
+                "init libggml-cuda.so",
+                "version libggml-cuda.so",
+                "name libggml-cuda.so",
+                "score libggml-hip.so",
+                "init libggml-hip.so",
+                "version libggml-hip.so",
+                "name libggml-hip.so",
+                "register libggml-hip.so",
+            ]
+        );
+        // One that cannot be initialised is not registered either.
+        let mut unopened = Fake::default();
+        register_gpus(&modules[1..2], &mut unopened);
+        assert_eq!(
+            unopened.calls,
+            ["score libggml-cuda.so", "init libggml-cuda.so"]
+        );
+    }
+
+    #[test]
+    fn an_incompatible_add_on_is_neither_run_further_nor_registered() {
+        let modules = [
+            module("cuda", "libggml-cuda.so"),
+            module("hip", "libggml-hip.so"),
+        ];
+        let mut fake = Fake {
+            // CUDA's cannot run here; HIP's is of another API version.
+            scores: vec![("libggml-cuda.so", 0), ("libggml-hip.so", 1)],
+            names: vec![("libggml-cuda.so", "CUDA"), ("libggml-hip.so", "ROCm")],
+            other_version: vec!["libggml-hip.so"],
+            ..Fake::default()
+        };
+        register_gpus(&modules, &mut fake);
+        assert_eq!(
+            fake.calls,
+            [
+                "score libggml-cuda.so",
+                "score libggml-hip.so",
+                "init libggml-hip.so",
+                "version libggml-hip.so",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_add_on_directory_or_module_is_refused() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        let file = module_file("cuda");
+        write_modules(outside.path(), KEY, &[("cuda", &file)]);
+
+        let (root, bundled) = installation();
+        std::fs::create_dir(root.path().join(ADDON_DIRECTORY)).unwrap();
+        symlink(outside.path(), addon(&root, "cuda")).unwrap();
+        assert!(addons_of(&bundled).is_empty());
+
+        let (root, bundled) = installation();
+        let parent = tempfile::tempdir().unwrap();
+        write_modules(&parent.path().join("cuda"), KEY, &[("cuda", &file)]);
+        symlink(parent.path(), root.path().join(ADDON_DIRECTORY)).unwrap();
+        assert!(addons_of(&bundled).is_empty());
+
+        let (root, bundled) = installation();
+        install(&root, "cuda", KEY);
+        let module = addon(&root, "cuda").join(&file);
+        std::fs::remove_file(&module).unwrap();
+        symlink(outside.path().join(&file), &module).unwrap();
+        assert!(addons_of(&bundled).is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_symlinked_module_is_left_out() {
@@ -511,20 +887,44 @@ mod tests {
     }
 
     /// Records what was asked; `scores` by file name, `fail` names that do not
-    /// register, `device` whether a CPU device exists after the CPU.
+    /// register, `device` whether a CPU device exists after the CPU, `names`
+    /// the backend each file holds.
     #[derive(Default)]
     struct Fake {
         scores: Vec<(&'static str, i32)>,
+        names: Vec<(&'static str, &'static str)>,
         fail: Vec<&'static str>,
+        other_version: Vec<&'static str>,
         device: bool,
         calls: Vec<String>,
     }
 
     impl Loader for Fake {
+        /// The file name of the module.
+        type Registry = String;
         fn score(&mut self, module: &Module) -> Option<i32> {
             let name = module.path.to_str().unwrap();
             self.calls.push(format!("score {name}"));
             self.scores.iter().find(|s| s.0 == name).map(|s| s.1)
+        }
+        /// Fails for a module with no name given.
+        fn init(&mut self, module: &Module) -> Result<String, String> {
+            let name = module.path.to_str().unwrap();
+            self.calls.push(format!("init {name}"));
+            self.names
+                .iter()
+                .find(|n| n.0 == name)
+                .map(|n| n.0.to_owned())
+                .ok_or_else(|| "cannot be opened".into())
+        }
+        fn is_compatible(&mut self, registry: &String) -> bool {
+            self.calls.push(format!("version {registry}"));
+            !self.other_version.contains(&registry.as_str())
+        }
+        fn name(&mut self, registry: &String) -> Vec<u8> {
+            self.calls.push(format!("name {registry}"));
+            let name = self.names.iter().find(|n| n.0 == registry).unwrap().1;
+            name.as_bytes().to_vec()
         }
         fn register(&mut self, module: &Module) -> bool {
             let name = module.path.to_str().unwrap();
