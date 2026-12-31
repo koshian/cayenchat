@@ -16,22 +16,22 @@ name: GPU modules
 # The job that runs the downloaded or built code only reads; a second job that
 # runs no build script is the only one that may write a release.
 #
-# `rocm` is another thing: the ROCm/HIP add-on module for one regular
-# Cayenslate release (`regular_release`), built the way that package is built
-# and refused when this runner's compatibility key is not the package's
-# (scripts/backends/hip-build.sh). Its source is that release's tag, its
-# scripts the workflow's. It uploads an artifact of this run holding the
-# release as it would be published (addon-release.sh). Only with `publish` set,
-# on master, does a second job create that release (addon-publish.sh): a
-# pre-release with its own `cayenslate-addon-*` tag, never "Latest", and no
-# existing release is changed. The procedure is in
-# spec/translation-gpu-ci-distribution-2026-12-11.md. The ROCm runtime and driver are the
-# user's to install; nothing of them is bundled.
+# `cuda` and `rocm` are another thing: the NVIDIA CUDA or ROCm/HIP add-on
+# module for one regular Cayenslate release (`regular_release`), built the way
+# that package is built and refused when this runner's compatibility key is not
+# the package's (scripts/backends/addon-build.sh). Its source is the commit
+# that release is at (regular-release.sh), its scripts the workflow's. It
+# uploads an artifact of this run holding the release as it would be published
+# (addon-release.sh). Only with `publish` set, on master, does a second job
+# create that release (addon-publish.sh): a pre-release with its own
+# `cayenslate-addon-*` tag, never "Latest", and no existing release is changed.
+# The procedure is in spec/translation-gpu-ci-distribution-2026-12-11.md. The
+# vendor's runtime and driver are the user's to install; nothing of them is
+# bundled.
 #
-# Only Linux x86_64 is set up. CUDA needs its SDK and redistribution terms
-# checked first, and no runtime DLL or driver is ever bundled. Hosted runners
-# have no GPU: the result is `build-only` until
-# somebody has run it on a real GPU, and is published as a pre-release.
+# Only Linux x86_64 is set up. Hosted runners have no GPU: the result is
+# `build-only` until somebody has run it on a real GPU, and a stored Vulkan set
+# is published as a pre-release.
 
 on:
   workflow_dispatch:
@@ -42,20 +42,21 @@ on:
         type: choice
         options:
           - vulkan
+          - cuda
           - rocm
         default: vulkan
       regular_release:
-        description: "rocm: the Cayenslate release the add-on is for"
+        description: "cuda, rocm: the Cayenslate release the add-on is for"
         required: false
         type: string
         default: cayenslate-beta
       gpu_targets:
-        description: "rocm: gfx targets joined with ';' (empty: those ROCm supports)"
+        description: "cuda: CMAKE_CUDA_ARCHITECTURES; rocm: gfx targets (joined with ';'; empty: the pinned list)"
         required: false
         type: string
         default: ""
       publish:
-        description: "rocm: publish the add-on as a pre-release (master only; off: rehearse)"
+        description: "cuda, rocm: publish the add-on as a pre-release (master only; off: rehearse)"
         required: false
         type: boolean
         default: false
@@ -67,11 +68,13 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  hip:
-    name: ROCm/HIP add-on Linux x86_64
-    if: inputs.backend == 'rocm'
+  addon:
+    name: Add-on ${{ inputs.backend }} Linux x86_64
+    if: inputs.backend == 'cuda' || inputs.backend == 'rocm'
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 240
+    env:
+      ADDON: ${{ inputs.backend == 'rocm' && 'hip' || inputs.backend }}
     permissions:
       contents: read
 
@@ -85,12 +88,24 @@ jobs:
       - name: Check out the scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The history: the regular release must be a commit of master.
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Find the commit of the regular release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.regular_release }}
+        run: |
+          set -euo pipefail
+          sha=$(./scripts/backends/regular-release.sh "$TAG")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Check out the source of the regular release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ inputs.regular_release }}
+          ref: ${{ steps.release.outputs.sha }}
           path: regular-source
           persist-credentials: false
 
@@ -106,10 +121,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.regular_release }}
+          SHA: ${{ steps.release.outputs.sha }}
         run: |
           set -euo pipefail
           mkdir regular
           gh release download "$TAG" --dir regular --pattern '*-linux-x86_64.deb'
+          # The release may have been updated between the source and here.
+          ./scripts/backends/regular-release.sh "$TAG" "$SHA" >/dev/null
           packages=(regular/*.deb)
           [ "${#packages[@]}" -eq 1 ] || { echo "::error::$TAG has no single Linux package"; exit 1; }
           dpkg-deb -x "${packages[0]}" regular/root
@@ -123,17 +141,20 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y libvulkan-dev glslc spirv-headers
-          ../scripts/backends/hip-build.sh --check-key ../regular/root/usr/lib/cayenslate
+          ../scripts/backends/addon-build.sh "$ADDON" --check-key ../regular/root/usr/lib/cayenslate
 
-      - name: Install ROCm
-        run: sudo ./scripts/backends/install-rocm.sh
+      - name: Install the SDK
+        env:
+          SDK: ${{ inputs.backend }}
+        run: sudo "./scripts/backends/install-$SDK.sh"
 
       - name: Build and check the add-on
         working-directory: regular-source
         env:
+          CUDA_GPU_TARGETS: ${{ inputs.gpu_targets }}
           HIP_GPU_TARGETS: ${{ inputs.gpu_targets }}
           BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: ../scripts/backends/hip-build.sh ../regular/root/usr/lib/cayenslate ../hip
+        run: ../scripts/backends/addon-build.sh "$ADDON" ../regular/root/usr/lib/cayenslate ../addon
 
       - name: Prepare the release
         env:
@@ -141,16 +162,18 @@ jobs:
           RELEASE_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
-          ./scripts/backends/addon-release.sh hip hip/backends.d/hip regular/*.deb regular-source release \
+          ./scripts/backends/addon-release.sh "$ADDON" "addon/backends.d/$ADDON" regular/*.deb regular-source release \
             | tee release.txt
 
       - name: Upload the add-on
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cayenslate-hip-linux-x86_64-build-only
+          name: cayenslate-${{ env.ADDON }}-linux-x86_64-build-only
           path: |
             release/
-            hip/report.txt
+            addon/${{ env.ADDON }}.tar.gz
+            addon/${{ env.ADDON }}.tar.gz.sha256
+            addon/report.txt
           if-no-files-found: error
           retention-days: 7
 
@@ -159,9 +182,9 @@ jobs:
           PUBLISH: ${{ inputs.publish }}
         run: |
           {
-            echo "### ROCm/HIP add-on (build-only: not run on a GPU)"
+            echo "### $ADDON add-on (build-only: not run on a GPU)"
             echo '```'
-            cat regular/sha256.txt hip/report.txt release.txt
+            cat regular/sha256.txt addon/report.txt release.txt
             echo '```'
             [ "$PUBLISH" = true ] || echo "Rehearsal: nothing is published. The release would read:"
             echo
@@ -172,9 +195,11 @@ jobs:
   # release this run prepared, checks it again and creates it.
   publish-addon:
     name: Publish the add-on
-    needs: hip
+    needs: addon
     if: inputs.publish && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
+    env:
+      ADDON: ${{ inputs.backend == 'rocm' && 'hip' || inputs.backend }}
     permissions:
       contents: write
 
@@ -189,7 +214,7 @@ jobs:
       - name: Download the prepared release
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: cayenslate-hip-linux-x86_64-build-only
+          name: cayenslate-${{ env.ADDON }}-linux-x86_64-build-only
           path: ${{ runner.temp }}/addon
 
       - name: Publish
@@ -197,10 +222,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REGULAR_RELEASE: ${{ inputs.regular_release }}
+          RELEASE_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
           git merge-base --is-ancestor "$GITHUB_SHA" origin/master
-          ./scripts/backends/addon-publish.sh "$RUNNER_TEMP/addon/release"
+          ./scripts/backends/addon-publish.sh "$ADDON" "$RUNNER_TEMP/addon/release"
 
   build:
     name: GPU modules Linux x86_64

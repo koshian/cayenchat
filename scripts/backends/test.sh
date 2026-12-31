@@ -324,40 +324,179 @@ grep -q 'backends/shlibdeps' "$cayenslate" && [ -x shlibdeps/dpkg-shlibdeps ] \
 grep -qF "if: inputs.publish && github.ref == 'refs/heads/master'" ../../.github/workflows/gpu-modules.yml \
   || { echo "FAIL: the add-on is published without being asked to"; FAILED=1; }
 
-# --- the ROCm/HIP add-on set (#2111): staged and checked as it is shipped
-echo hip > "$WORK/libggml-hip.so"
-echo licence > "$WORK/LICENSE-HIP.txt"
-stage_hip() { # OUT MODULE...
-  local out=$1
-  shift
-  STAGE_PACKAGE='{"backend":"hip","sdk":"rocm-x","gpu_arch":"gfx1100"}' STAGE_NOTICES="$WORK/LICENSE-HIP.txt" \
+# --- the CUDA and ROCm/HIP add-on sets (#2111, #2112): staged and checked as
+# they are shipped
+echo licence > "$WORK/LICENSE-SDK.txt"
+stage_addon() { # BACKEND OUT MODULE...
+  local backend=$1 out=$2
+  shift 2
+  STAGE_PACKAGE="{\"backend\":\"$backend\",\"sdk\":\"x\",\"gpu_arch\":\"a\"}" STAGE_NOTICES="$WORK/LICENSE-SDK.txt" \
     ./stage.sh "$KEY1" "$out" build-only "$@"
 }
-expect pass "stage an add-on set" stage_hip "$WORK/hip" "$WORK/libggml-hip.so"
-expect pass "check an add-on set" ./check-addon.sh "$KEY1" "$WORK/hip" hip
-[ "$(jq -r '[.package.backend, .package.gpu_arch, .notices[1]] | join(",")' "$WORK/hip/manifest.json")" = hip,gfx1100,LICENSE-HIP.txt ] \
-  || { echo "FAIL: add-on manifest"; FAILED=1; }
-expect fail "no add-on set with a CPU module" stage_hip "$WORK/hip2" "$WORK/in/libggml-cpu-x64.so"
-expect fail "no add-on set with a second module" stage_hip "$WORK/hip3" "$WORK/libggml-hip.so" "$WORK/in/libggml-vulkan.so"
-expect fail "no add-on set with another backend's module" stage_hip "$WORK/hip4" "$WORK/in/libggml-vulkan.so"
-expect fail "an add-on set for another regular package" ./check-addon.sh "$KEY2" "$WORK/hip" hip
-for extra in libggml-base.so.1 librocblas.so.5 model.gguf .hidden; do
-  cp -r "$WORK/hip" "$WORK/extra"
-  echo extra > "$WORK/extra/$extra"
-  expect fail "an add-on set with $extra" ./check-addon.sh "$KEY1" "$WORK/extra" hip
-  rm -r "$WORK/extra"
+for backend in cuda hip; do
+  set_dir="$WORK/$backend"
+  echo "$backend" > "$WORK/libggml-$backend.so"
+  expect pass "stage a $backend add-on set" stage_addon "$backend" "$set_dir" "$WORK/libggml-$backend.so"
+  expect pass "check a $backend add-on set" ./check-addon.sh "$KEY1" "$set_dir" "$backend"
+  [ "$(jq -r '[.package.backend, .package.gpu_arch, .notices[1]] | join(",")' "$set_dir/manifest.json")" = "$backend,a,LICENSE-SDK.txt" ] \
+    || { echo "FAIL: $backend add-on manifest"; FAILED=1; }
+  expect fail "no $backend set with a CPU module" stage_addon "$backend" "$set_dir-cpu" "$WORK/in/libggml-cpu-x64.so"
+  expect fail "no $backend set with a second module" stage_addon "$backend" "$set_dir-two" "$WORK/libggml-$backend.so" "$WORK/in/libggml-vulkan.so"
+  expect fail "no $backend set with another backend's module" stage_addon "$backend" "$set_dir-other" "$WORK/in/libggml-vulkan.so"
+  expect fail "a $backend set for another regular package" ./check-addon.sh "$KEY2" "$set_dir" "$backend"
+  for extra in libggml-base.so.1 libcudart.so.13 librocblas.so.5 model.gguf .hidden; do
+    cp -r "$set_dir" "$WORK/extra"
+    echo extra > "$WORK/extra/$extra"
+    expect fail "a $backend set with $extra" ./check-addon.sh "$KEY1" "$WORK/extra" "$backend"
+    rm -r "$WORK/extra"
+  done
 done
+expect fail "a hip set is not a cuda set" ./check-addon.sh "$KEY1" "$WORK/hip" cuda
 cp -r "$WORK/set" "$WORK/nopackage"
 expect fail "a regular set is not an add-on set" ./check-addon.sh "$KEY1" "$WORK/nopackage" hip
 
-# --- the add-on release (#2114): prepared, installed and published, with a
-# small fake regular package and a fake gh.
+# check-module.sh, with readelf, ldd and cuobjdump faked: they print what the
+# module file's neighbours say.
+MOD="$WORK/modcheck"
+mkdir -p "$MOD/bin" "$MOD/libs" "$MOD/cuda/bin"
+printf '#!/bin/sh\ncat "$2.dynamic"\n' > "$MOD/bin/readelf"
+printf '#!/bin/sh\ncat "$2.ldd"\n' > "$MOD/bin/ldd"
+printf '#!/bin/sh\ncat "$2.${1#--list-}"\n' > "$MOD/cuda/bin/cuobjdump"
+chmod +x "$MOD/bin/readelf" "$MOD/bin/ldd" "$MOD/cuda/bin/cuobjdump"
+printf 'amdgcn-amd-amdhsa--gfx1100\0amdgcn-amd-amdhsa--gfx90a\0' > "$MOD/module.so"
+printf 'ELF file    1: m.1.sm_75.cubin\nELF file    2: m.2.sm_90.cubin\nELF file    3: m.3.sm_120a.cubin\n' > "$MOD/module.so.elf"
+printf 'PTX file    1: m.1.sm_90.ptx\n' > "$MOD/module.so.ptx"
+needed() { # BACKEND NEEDED... -> the dynamic section of the module
+  local library libraries
+  case $1 in
+    cuda) libraries="libcudart.so.13 libcublas.so.13 libcublasLt.so.13 libcuda.so.1" ;;
+    hip) libraries="libamdhip64.so.7 librocblas.so.5 libhipblas.so.3" ;;
+  esac
+  shift
+  for library in libggml-base.so.0 $libraries libstdc++.so.6 "$@"; do
+    echo " 0x0001 (NEEDED) Shared library: [$library]"
+  done > "$MOD/module.so.dynamic"
+  echo "	libggml-base.so.0 => $MOD/libs/libggml-base.so.0 (0x0)" > "$MOD/module.so.ldd"
+}
+check_module() { # BACKEND TARGETS
+  PATH="$MOD/bin:$PATH" CUDA_PATH="$MOD/cuda" ./check-module.sh "$1" "$MOD/module.so" "$MOD/libs" "$2"
+}
+for backend in cuda hip; do
+  case $backend in
+    cuda) gpus='75-real;90;120a-real' ;;
+    hip) gpus='gfx90a;gfx1100' ;;
+  esac
+  needed "$backend"
+  expect pass "a $backend module with the listed dependencies and GPUs" check_module "$backend" "$gpus"
+  expect fail "$backend code for a GPU that was not asked for" check_module "$backend" "${gpus%;*}"
+  expect fail "no $backend code for a GPU that was asked for" check_module "$backend" "$gpus;$([ "$backend" = cuda ] && echo 80-real || echo gfx1200)"
+  needed "$backend" libamd_comgr.so.3
+  expect fail "a $backend dependency that is not listed" check_module "$backend" "$gpus"
+  needed "$backend"
+  echo " 0x001d (RUNPATH) Library runpath: [/opt/sdk/lib]" >> "$MOD/module.so.dynamic"
+  expect fail "a $backend module with a RUNPATH" check_module "$backend" "$gpus"
+  needed "$backend"
+  echo "undefined symbol: ggml_missing	($MOD/module.so)" >> "$MOD/module.so.ldd"
+  expect fail "an unresolved $backend symbol" check_module "$backend" "$gpus"
+  needed "$backend"
+  echo "	libggml-base.so.0 => /usr/lib/libggml-base.so.0 (0x0)" > "$MOD/module.so.ldd"
+  expect fail "another ggml-base for $backend" check_module "$backend" "$gpus"
+done
+needed cuda
+expect fail "PTX that was not asked for" check_module cuda '75-real;90-real;120a-real'
+expect fail "no PTX that was asked for" check_module cuda '75;90;120a-real'
+
+# The add-on is built with the regular Linux package's GGML_* values, so that
+# its key can be the same.
+for flag in $(sed -n 's/^export \(GGML_SSE42=.*\)$/\1/p' addon-build.sh); do
+  grep -q "^ *${flag%=*}: \"${flag#*=}\"$" ../../.github/workflows/cayenslate-package.yml \
+    || { echo "FAIL: cayenslate-package.yml does not build with $flag"; FAILED=1; }
+done
+grep -q '^export GGML_SSE42=' addon-build.sh || { echo "FAIL: addon-build.sh sets no GGML flags"; FAILED=1; }
+
+# Another GPU list or SDK builds in another cargo directory, the same one in
+# the same. cargo is faked: it records the directory and stops the build.
+RE="$WORK/rebuild"
+mkdir -p "$RE/bin" "$RE/scripts/backends" "$RE/regular/backends" "$RE/rocm/.info"
+printf '#!/bin/sh\necho "profile=release"\n' > "$RE/scripts/backends/build-key.sh"
+printf '#!/bin/sh\necho "$CARGO_TARGET_DIR" > "%s"\nexit 1\n' "$RE/target-dir" > "$RE/bin/cargo"
+printf '#!/bin/sh\necho 1\n' > "$RE/bin/dpkg-query"
+printf '#!/bin/sh\necho "Cuda compilation tools, release 1, V$(cat "%s")"\n' "$RE/rocm/.info/version" > "$RE/bin/nvcc"
+chmod +x "$RE/scripts/backends/build-key.sh" "$RE/bin/cargo" "$RE/bin/dpkg-query" "$RE/bin/nvcc"
+echo '{"key":"profile=release"}' > "$RE/regular/backends/manifest.json"
+ADDON_BUILD="$PWD/addon-build.sh"
+build_dir() { # BACKEND SDK_VERSION GPU_TARGETS -> where cargo was told to build
+  echo "$2" > "$RE/rocm/.info/version"
+  rm -f "$RE/target-dir"
+  (cd "$RE" && PATH="$RE/bin:$PATH" ROCM_PATH="$RE/rocm" CUDA_PATH="$RE/nocuda" CARGO_TARGET_DIR="$RE/target" \
+    HIP_GPU_TARGETS="$3" CUDA_GPU_TARGETS="$3" "$ADDON_BUILD" "$1" regular out >/dev/null 2>&1) || true
+  cat "$RE/target-dir"
+}
+for backend in cuda hip; do
+  case $backend in
+    cuda) gpu=80-real other=90 ;;
+    hip) gpu=gfx1100 other=gfx90a ;;
+  esac
+  FIRST=$(build_dir "$backend" 7.2.4 "$gpu")
+  [ -n "$FIRST" ] && [ "$(build_dir "$backend" 7.2.4 "$gpu")" = "$FIRST" ] || { echo "FAIL: the same $backend build is not reused"; FAILED=1; }
+  [ "$(build_dir "$backend" 7.2.4 "$other")" != "$FIRST" ] || { echo "FAIL: another GPU list reuses the $backend build"; FAILED=1; }
+  [ "$(build_dir "$backend" 7.3.0 "$gpu")" != "$FIRST" ] || { echo "FAIL: another SDK reuses the $backend build"; FAILED=1; }
+done
+# The pinned CUDA packages are versions, not whatever is newest.
+grep -qv '^[a-z0-9-]*=[0-9.]*-1$' cuda-packages.txt && { echo "FAIL: an unpinned CUDA package"; FAILED=1; }
+
+# --- the add-on release (#2114): bound to the regular release, prepared,
+# installed and published, with a small fake regular package and a fake gh.
 if command -v dpkg-deb >/dev/null; then
   REL="$WORK/release"
   LINUXKEY="llama_cpp=abc123;target=x86_64-unknown-linux-gnu;profile=dist"
-  mkdir -p "$REL/source/crates/translate/src" "$REL/old/crates/translate/src" "$REL/bin"
+  mkdir -p "$REL/bin"
+  export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
+  export GIT_CONFIG_GLOBAL=/dev/null
+  # A history with two commits of master and one that is not on it.
+  git init -qb master "$REL/source"
+  mkdir -p "$REL/source/crates/translate/src"
   echo 'const ADDON_DIRECTORY: &str = "backends.d";' > "$REL/source/crates/translate/src/backends.rs"
+  git -C "$REL/source" add .
+  git -C "$REL/source" commit -qm one
+  SHA=$(git -C "$REL/source" rev-parse HEAD)
+  git -C "$REL/source" commit -qm two --allow-empty
+  SHA2=$(git -C "$REL/source" rev-parse HEAD)
+  git -C "$REL/source" update-ref refs/remotes/origin/master HEAD
+  git -C "$REL/source" commit -qm side --allow-empty
+  SIDE=$(git -C "$REL/source" rev-parse HEAD)
+  git -C "$REL/source" checkout -q "$SHA"
+  git clone -q "$REL/source" "$REL/old"
   : > "$REL/old/crates/translate/src/backends.rs"
+
+  # gh: the tag $GH_TAG_SHA (annotated but for the beta), the beta release's
+  # target, no add-on release yet.
+  cat > "$REL/bin/gh" <<'EOF_GH'
+#!/bin/sh
+case "$1 $2" in
+  "api repos/o/r/git/ref/tags/cayenslate-beta") echo "{\"object\":{\"type\":\"commit\",\"sha\":\"$GH_TAG_SHA\"}}" ;;
+  "api repos/o/r/git/ref/tags/"*) echo "{\"object\":{\"type\":\"${GH_TAG_TYPE:-tag}\",\"sha\":\"$GH_TAG_SHA\"}}" ;;
+  "api repos/o/r/git/tags/"*) echo "$GH_TAG_SHA" ;;
+  "api repos/o/r/releases/tags/"*) echo "${GH_TARGET:-$GH_TAG_SHA}" ;;
+  "release view") [ -n "${GH_EXISTS:-}" ] && exit 0; echo "${GH_ERROR:-release not found}" >&2; exit 1 ;;
+  "release create") echo "$@" > "$GH_CREATED" ;;
+  *) exit 2 ;;
+esac
+EOF_GH
+  chmod +x "$REL/bin/gh"
+  BACKENDS=$PWD
+  regular() { # [VAR=VALUE]... TAG [SHA] -> regular-release.sh in the history
+    (cd "$REL/source" && env PATH="$REL/bin:$PATH" GITHUB_REPOSITORY=o/r GH_TAG_SHA="$SHA" "$@")
+  }
+  script="$BACKENDS/regular-release.sh"
+  [ "$(regular "$script" cayenslate-v1.0.0)" = "$SHA" ] || { echo "FAIL: the commit of a release"; FAILED=1; }
+  expect pass "the commit of the rolling beta" regular "$script" cayenslate-beta "$SHA"
+  expect fail "a beta being updated" regular GH_TARGET="$SHA2" "$script" cayenslate-beta
+  expect fail "a release that has moved on" regular "$script" cayenslate-beta "$SHA2"
+  expect fail "a release outside master" regular GH_TAG_SHA="$SIDE" "$script" cayenslate-v1.0.0
+  expect fail "a versioned release with a lightweight tag" regular GH_TAG_TYPE=commit "$script" cayenslate-v1.0.0
+  expect fail "another product's release" regular "$script" v1.0.0
+
   regular_deb() { # PACKAGE KEY VERSION -> $REL/PACKAGE-VERSION.deb
     local root="$REL/root-$1-$3"
     mkdir -p "$root/DEBIAN" "$root/usr/lib/cayenslate/backends"
@@ -371,19 +510,26 @@ if command -v dpkg-deb >/dev/null; then
   regular_deb cayenslate "$KEY2" 2.0.0-1
   regular_deb cayenslate-test "$LINUXKEY" 1.0.0-1
 
-  SHA=0123456789012345678901234567890123456789
-  STAGE_PACKAGE=$(jq -cn --arg source "$SHA" \
-    '{backend: "hip", sdk: "rocm-x", gpu_arch: "gfx1100", runtime: ["libamdhip64.so.7"], source: $source, build: "run/1"}') \
-    ./stage.sh "$LINUXKEY" "$REL/set" build-only "$WORK/libggml-hip.so" >/dev/null
-  prepare() { # OUT NUMBER [SET [DEB [SOURCE [RELEASE]]]]
-    REGULAR_RELEASE=${6:-cayenslate-v1.0.0} RELEASE_NUMBER=$2 ./addon-release.sh hip "${3:-$REL/set}" \
+  release_set() { # BACKEND OUT
+    STAGE_PACKAGE=$(jq -cn --arg backend "$1" --arg source "$SHA" \
+      '{backend: $backend, sdk: "x", gpu_arch: "a", runtime: ["libx.so"], source: $source, build: "run/1"}') \
+      STAGE_NOTICES="$WORK/LICENSE-SDK.txt" ./stage.sh "$LINUXKEY" "$2" build-only "$WORK/libggml-$1.so" >/dev/null
+  }
+  release_set hip "$REL/set"
+  release_set cuda "$REL/set-cuda"
+  prepare() { # OUT NUMBER [SET [DEB [SOURCE [RELEASE [BACKEND]]]]]
+    REGULAR_RELEASE=${6:-cayenslate-v1.0.0} RELEASE_NUMBER=$2 ./addon-release.sh "${7:-hip}" "${3:-$REL/set}" \
       "${4:-$REL/cayenslate-1.0.0-1.deb}" "${5:-$REL/source}" "$1"
   }
   expect pass "prepare an add-on release" prepare "$REL/out" 7
+  expect pass "prepare a CUDA add-on release" prepare "$REL/out-cuda" 7 "$REL/set-cuda" "" "" "" cuda
   [ "$(cat "$REL/out/tag")" = cayenslate-addon-rocm-v1.0.0-7 ] || { echo "FAIL: add-on tag"; FAILED=1; }
-  grep -qF "= '$LINUXKEY' ] && echo match" "$REL/out/notes.md" && grep -q 'apt remove cayenslate-rocm' "$REL/out/notes.md" \
+  grep -qF "= '$LINUXKEY' ] && echo match" "$REL/out/notes.md" && grep -q 'apt remove cayenslate-<backend>' "$REL/out/notes.md" \
     && grep -q 'build-only' "$REL/out/notes.md" || { echo "FAIL: add-on release notes"; FAILED=1; }
   expect fail "an add-on for a regular release that reads none" prepare "$REL/no" 7 "" "" "$REL/old"
+  git clone -q "$REL/source" "$REL/other"
+  git -C "$REL/other" checkout -q "$SHA2"
+  expect fail "a set built from another source than the release" prepare "$REL/no" 7 "" "" "$REL/other"
   expect fail "an add-on for another build's package" prepare "$REL/no" 7 "" "$REL/cayenslate-2.0.0-1.deb"
   expect fail "an add-on for the test package" prepare "$REL/no" 7 "" "$REL/cayenslate-test-1.0.0-1.deb"
   expect fail "an add-on tagged for another product" prepare "$REL/no" 7 "" "" "" v1.2.0
@@ -416,100 +562,42 @@ if command -v dpkg-deb >/dev/null; then
       || { echo "FAIL: removing the add-on leaves the regular package as it was"; FAILED=1; }
   fi
 
-  # Publishing: only what was prepared by this run, whole, and never over an
-  # existing release.
-  cat > "$REL/bin/gh" <<'EOF_GH'
-#!/bin/sh
-case "$2" in
-  view) [ -n "${GH_EXISTS:-}" ] && exit 0; echo "${GH_ERROR:-release not found}" >&2; exit 1 ;;
-  create) echo "$@" > "$GH_CREATED" ;;
-esac
-EOF_GH
-  printf '#!/bin/sh\n[ "$3" = %s ]\n' "$SHA" > "$REL/bin/git"
-  chmod +x "$REL/bin/gh" "$REL/bin/git"
-  publish() { # DIR [BUILD_URL]
+  # Publishing: only what this run was asked for, whole, from the commit the
+  # regular release is still at, and never over an existing release.
+  publish() { # [VAR=VALUE]... DIR
     rm -f "$REL/created"
-    PATH="$REL/bin:$PATH" GH_CREATED="$REL/created" BUILD_URL=${2:-run/1} GITHUB_SHA=$SHA ./addon-publish.sh "$1"
+    local dir=${!#}
+    regular GH_CREATED="$REL/created" BUILD_URL=run/1 GITHUB_SHA="$SHA2" REGULAR_RELEASE=cayenslate-v1.0.0 \
+      RELEASE_NUMBER=7 "${@:1:$#-1}" "$BACKENDS/addon-publish.sh" "${BACKEND:-hip}" "$dir"
   }
   expect pass "publish the prepared release" publish "$REL/out"
   grep -q 'release create cayenslate-addon-rocm-v1.0.0-7 --prerelease --latest=false' "$REL/created" \
     || { echo "FAIL: how the add-on is published"; FAILED=1; }
+  BACKEND=cuda expect pass "publish a CUDA add-on" publish "$REL/out-cuda"
   GH_EXISTS=1 expect fail "publish over an existing release" publish "$REL/out"
   GH_ERROR="HTTP 500" expect fail "publish when the release cannot be looked up" publish "$REL/out"
-  expect fail "publish a set of another run" publish "$REL/out" run/2
+  expect fail "publish a set of another run" publish BUILD_URL=run/2 "$REL/out"
+  expect fail "publish when the regular release has moved on" publish GH_TAG_SHA="$SHA2" "$REL/out"
+  BACKEND=cuda expect fail "publish another backend than asked for" publish "$REL/out"
+  expect fail "publish for another regular release" publish REGULAR_RELEASE=cayenslate-v9.9.9 "$REL/out"
   spoil() { rm -rf "$REL/spoilt"; cp -r "$REL/out" "$REL/spoilt"; }
-  spoil; echo x > "$REL/spoilt/assets/extra"
-  expect fail "publish an unlisted asset" publish "$REL/spoilt"
-  spoil; rm "$REL/spoilt/assets/manifest.json"
-  expect fail "publish with a missing asset" publish "$REL/spoilt"
+  resum() { (cd "$REL/spoilt/assets" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | xargs sha256sum -- > ../sums && mv ../sums SHA256SUMS); }
+  for other in cayenslate-addon-cuda-v9.9.9-7 cayenslate-addon-rocm-v9.9.9-7 v1.2.0; do
+    spoil; echo "$other" > "$REL/spoilt/tag"
+    expect fail "publish under the tag $other" publish "$REL/spoilt"
+  done
+  spoil; echo x > "$REL/spoilt/assets/extra"; resum
+  expect fail "publish another asset" publish "$REL/spoilt"
+  for required in "$HIP_DEB" manifest.json LICENSE-SDK.txt LICENSE-llama.cpp-MIT.txt; do
+    spoil; rm "$REL/spoilt/assets/$required"; resum
+    expect fail "publish without $required, unlisted too" publish "$REL/spoilt"
+  done
   spoil; echo x >> "$REL/spoilt/assets/LICENSE-llama.cpp-MIT.txt"
   expect fail "publish a changed asset" publish "$REL/spoilt"
-  spoil; echo v1.2.0 > "$REL/spoilt/tag"
-  expect fail "publish under another tag" publish "$REL/spoilt"
+  spoil; echo ' ' >> "$REL/spoilt/assets/manifest.json"; resum
+  expect fail "publish a manifest that is not the package's" publish "$REL/spoilt"
   [ ! -e "$REL/created" ] || { echo "FAIL: a refused release was created"; FAILED=1; }
 fi
-
-# check-hip-module.sh, with readelf and ldd faked: they print what the module
-# file's neighbours say.
-HIP="$WORK/hipcheck"
-mkdir -p "$HIP/bin" "$HIP/libs"
-printf '#!/bin/sh\ncat "$2.dynamic"\n' > "$HIP/bin/readelf"
-printf '#!/bin/sh\ncat "$2.ldd"\n' > "$HIP/bin/ldd"
-chmod +x "$HIP/bin/readelf" "$HIP/bin/ldd"
-printf 'amdgcn-amd-amdhsa--gfx1100\0amdgcn-amd-amdhsa--gfx90a\0' > "$HIP/module.so"
-needed() { # NEEDED... -> the dynamic section of the module
-  local library
-  for library in libggml-base.so.0 libamdhip64.so.7 librocblas.so.5 libhipblas.so.3 libstdc++.so.6 "$@"; do
-    echo " 0x0001 (NEEDED) Shared library: [$library]"
-  done > "$HIP/module.so.dynamic"
-  echo "	libggml-base.so.0 => $HIP/libs/libggml-base.so.0 (0x0)" > "$HIP/module.so.ldd"
-}
-check_hip() { PATH="$HIP/bin:$PATH" ./check-hip-module.sh "$HIP/module.so" "$HIP/libs" "${1:-gfx90a;gfx1100}"; }
-needed
-expect pass "a HIP module with the listed dependencies and GPUs" check_hip
-expect fail "code for a GPU that was not asked for" check_hip gfx1100
-expect fail "no code for a GPU that was asked for" check_hip "gfx90a;gfx1100;gfx1200"
-needed libamd_comgr.so.3
-expect fail "a dependency that is not listed" check_hip
-needed
-echo " 0x001d (RUNPATH) Library runpath: [/opt/rocm/lib]" >> "$HIP/module.so.dynamic"
-expect fail "a HIP module with a RUNPATH" check_hip
-needed
-echo "undefined symbol: ggml_missing	($HIP/module.so)" >> "$HIP/module.so.ldd"
-expect fail "an unresolved symbol" check_hip
-needed
-echo "	libggml-base.so.0 => /usr/lib/libggml-base.so.0 (0x0)" > "$HIP/module.so.ldd"
-expect fail "another ggml-base" check_hip
-
-# The add-on is built with the regular Linux package's GGML_* values, so that
-# its key can be the same.
-for flag in $(sed -n 's/^export \(GGML_SSE42=.*\)$/\1/p' hip-build.sh); do
-  grep -q "^ *${flag%=*}: \"${flag#*=}\"$" ../../.github/workflows/cayenslate-package.yml \
-    || { echo "FAIL: cayenslate-package.yml does not build with $flag"; FAILED=1; }
-done
-grep -q '^export GGML_SSE42=' hip-build.sh || { echo "FAIL: hip-build.sh sets no GGML flags"; FAILED=1; }
-
-# Another GPU list or ROCm builds in another cargo directory, the same one in
-# the same. cargo is faked: it records the directory and stops the build.
-RE="$WORK/rebuild"
-mkdir -p "$RE/bin" "$RE/scripts/backends" "$RE/regular/backends" "$RE/rocm/.info"
-printf '#!/bin/sh\necho "profile=release"\n' > "$RE/scripts/backends/build-key.sh"
-printf '#!/bin/sh\necho "$CARGO_TARGET_DIR" > "%s"\nexit 1\n' "$RE/target-dir" > "$RE/bin/cargo"
-printf '#!/bin/sh\necho 1\n' > "$RE/bin/dpkg-query"
-chmod +x "$RE/scripts/backends/build-key.sh" "$RE/bin/cargo" "$RE/bin/dpkg-query"
-echo '{"key":"profile=release"}' > "$RE/regular/backends/manifest.json"
-HIP_BUILD="$PWD/hip-build.sh"
-build_dir() { # ROCM_VERSION GPU_TARGETS -> where cargo was told to build
-  echo "$1" > "$RE/rocm/.info/version"
-  rm -f "$RE/target-dir"
-  (cd "$RE" && PATH="$RE/bin:$PATH" ROCM_PATH="$RE/rocm" CARGO_TARGET_DIR="$RE/target" HIP_GPU_TARGETS="$2" \
-    "$HIP_BUILD" regular out >/dev/null 2>&1) || true
-  cat "$RE/target-dir"
-}
-FIRST=$(build_dir 7.2.4 gfx1100)
-[ -n "$FIRST" ] && [ "$(build_dir 7.2.4 gfx1100)" = "$FIRST" ] || { echo "FAIL: the same HIP build is not reused"; FAILED=1; }
-[ "$(build_dir 7.2.4 gfx90a)" != "$FIRST" ] || { echo "FAIL: another GPU list reuses the HIP build"; FAILED=1; }
-[ "$(build_dir 7.3.0 gfx1100)" != "$FIRST" ] || { echo "FAIL: another ROCm reuses the HIP build"; FAILED=1; }
 
 [ "$FAILED" = 0 ] && echo "backend script tests passed"
 exit "$FAILED"

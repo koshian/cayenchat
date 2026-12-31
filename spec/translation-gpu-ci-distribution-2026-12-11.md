@@ -70,7 +70,7 @@ manifest を検証してから module をロードする部分は、`cayenchat-t
 - **依存関係の解決**: cargo-deb は `dpkg-shlibdeps` に引数を渡せず、`$ORIGIN` の RPATH の先にある package 自身のライブラリを見つけられないと、警告だけで `Depends` が空の deb を作る。`package.yml` は `scripts/backends/shlibdeps/dpkg-shlibdeps` を PATH の先頭に置いて場所を渡し、できた deb の `Depends` に `libc6` と `libxkbcommon0` がなければ失敗する。
 - **古い ref の Test Build**: `scripts/backends` がない ref は、従来どおり静的リンクで package する。#1481 より前の ref は module を実行ファイルの隣に探すため、`/usr/bin/backends/` に置く（ref の `crates/ui/Cargo.toml` の配置で判別する）。
 - **GPU module との key**: 手動 workflow の module は素の CMake（`cmake-options.txt`）で作るため、通常 package（binding の CMake 設定）とは key が一致せず、現時点では通常 package に読み込まれない。両者の構成を揃える作業は GPU の選択 UI と一緒に扱う。
-- **手動 GPU module workflow**: `.github/workflows/gpu-modules.yml`（`workflow_dispatch` のみ）。Linux x86_64 の Vulkan だけを設定してある。CUDA は SDK と再配布条件の確認後に足す。ROCm の追加 module は別の job で、下の「ROCm/HIP 追加 module」。runtime DLL と driver は同梱しない。
+- **手動 GPU module workflow**: `.github/workflows/gpu-modules.yml`（`workflow_dispatch` のみ）。保管する一式は Linux x86_64 の Vulkan だけ。CUDA と ROCm の追加 module は別の job で、下の「CUDA 追加 module」「ROCm/HIP 追加 module」。runtime DLL と driver は同梱しない。
   - key は `scripts/backends/linux-key.sh`（`key.sh`）が `NAME=VALUE` の一覧を 1 行にしたもので、llama-cpp-rs の rev、llama.cpp の commit、target、runner image、C++ compiler・CMake・glslc・Vulkan header の版、backend、GPU architecture、profile、CMake options を含む。CMake options は `scripts/backends/cmake-options.txt` の SHA-256 で、build の configure も同じ一覧から作る（`cmake-args.sh`）ので、設定を変えれば key が変わる（OpenMP は OFF）。key の id（SHA-256 の先頭 32 桁）は保管名にだけ使い、再利用は key 全体の完全一致で決める。
   - 成果物（CPU module 全 variant、GPU module、`manifest.json`、各 SHA-256、llama.cpp の MIT notice）は `gpu-modules-linux-x86_64-<id>` という GitHub Release（pre-release）に `modules.tar.gz` として置く。同じ key の release があれば、まず `modules.tar.gz.sha256` で archive 全体を照合してから展開し、`scripts/backends/select.sh` が manifest 全体の解析、key の完全一致、CPU module と要求 backend の存在、全ファイルの SHA-256、notice の一致を確かめ、通れば build せず再利用する。通らなければ上書きせず失敗する。release の有無は「release not found」だけを未作成とし、API 障害は失敗にする。build job は読み取り権限だけで、`contents: write` は build を実行しない publish job にだけあり（key ごとに直列化、公開前に再照合）。
   - module の RUNPATH に build ディレクトリが残っていないことを build 後に確かめる。manifest の `verification` は `build-only`（GPU のない hosted runner）で、実 GPU での確認後に別途更新する。
@@ -196,7 +196,7 @@ LD_DEBUG=libs GGML_VK_VISIBLE_DEVICES=0 /test/app/cayenslated --check-engine gpu
 
 - **互換条件**は通常版の `CAYENCHAT_BACKEND_KEY` 全体の完全一致だけ。構成は変えない。`vulkan=` を含むので、CUDA/ROCm の追加 build も `libvulkan-dev` と `glslc` を入れて同じ値を probe する（Vulkan module を作る必要はない）。
 - **package の識別情報**（backend、SDK と版、対象 GPU architecture、必要な runtime、source commit、build run）は key に入れず、追加 manifest の `package` に書く。
-- `build-key.sh` は**すべての `GGML_*` 環境変数**を key に入れる。追加 build だけの指定を `GGML_*` で渡すと通常版と一致しなくなる。対象 GPU は `CMAKE_CUDA_ARCHITECTURES` / `CMAKE_HIP_ARCHITECTURES`（固定版の `build.rs` は `CMAKE_*` も CMake に渡し、key には入らない）で指定する。`CMAKE_*` は ABI を変えうるので、追加 build は対象 GPU の指定以外を足さない。binding の `cuda` / `rocm` feature が `ggml-base` を変えないことは、固定版の `ggml` の CMake を読んだ範囲の判断で、SDK を使った確認は #2111 / #2112 で行う。
+- `build-key.sh` は**すべての `GGML_*` 環境変数**を key に入れる。追加 build だけの指定を `GGML_*` で渡すと通常版と一致しなくなる。対象 GPU は `CMAKE_CUDA_ARCHITECTURES` / `CMAKE_HIP_ARCHITECTURES`（固定版の `build.rs` は `CMAKE_*` も CMake に渡し、key には入らない）で指定する。`CMAKE_*` は ABI を変えうるので、追加 build は対象 GPU の指定と、module の依存のしかた（RPATH、CUDA runtime の link 方法）の指定以外を足さない。binding の `cuda` / `rocm` feature が `ggml-base` を変えないことは、固定版の `ggml` の CMake を読んだ範囲の判断で、SDK を使った確認は #2111 / #2112 で行う。
 
 ### ディレクトリと manifest
 
@@ -293,8 +293,8 @@ set は `backends.d/hip/` の `libggml-hip.so`、`manifest.json`、license 文�
 
 ### 手順
 
-- `scripts/backends/hip-build.sh REGULAR_DIR OUT_DIR`。`REGULAR_DIR` は対象の通常版 `.deb` の `usr/lib/cayenslate`。通常版の manifest の key を要求値として、自分で計算した key が違えば build せず失敗する。build 後に `check-hip-module.sh`（依存が system の C/C++ runtime、HIP / rocBLAS / hipBLAS、通常版の `ggml-base` だけ、RPATH なし、未解決 symbol なし、code のある gfx が指定と一致）と `check-addon.sh`（key、SHA-256、ファイルの過不足）を通し、`hip.tar.gz`、SHA-256、`report.txt` を出す。
-- cargo は `CMAKE_HIP_ARCHITECTURES` 等の変更では binding の build script を再実行しないので、`hip-build.sh` は ROCm の版、対象 gfx、`CMAKE_HIP_FLAGS` ごとの出力先（`$CARGO_TARGET_DIR/hip-<hash>`）で build する。同じ指定の再実行だけが cache を使う。
+- `scripts/backends/addon-build.sh hip REGULAR_DIR OUT_DIR`（CUDA と共通）。`REGULAR_DIR` は対象の通常版 `.deb` の `usr/lib/cayenslate`。通常版の manifest の key を要求値として、自分で計算した key が違えば build せず失敗する。build 後に `check-module.sh hip`（依存が system の C/C++ runtime、HIP / rocBLAS / hipBLAS、通常版の `ggml-base` だけ、RPATH なし、未解決 symbol なし、code のある gfx が指定と一致）と `check-addon.sh`（key、SHA-256、ファイルの過不足）を通し、`hip.tar.gz`、SHA-256、`report.txt` を出す。
+- cargo は `CMAKE_HIP_ARCHITECTURES` 等の変更では binding の build script を再実行しないので、`addon-build.sh` は ROCm の版、対象 gfx、`CMAKE_HIP_FLAGS` ごとの出力先（`$CARGO_TARGET_DIR/hip-<hash>`）で build する。同じ指定の再実行だけが cache を使う。
 - 手動 workflow は `gpu-modules.yml` の `backend: rocm`。`regular_release`（既定 `cayenslate-beta`）の tag の source を、その release の `.deb` に合わせて build し、Actions の artifact にするだけで、Release は作らず更新もしない。hosted runner の image が通常版の build から更新されていれば key が合わず、ROCm を入れる前に失敗する（上の「追加 package を公開する前に要る変更」が残っている）。
 - `.deb` 化と公開手順は下の「追加 package の公開手順」。
 
@@ -320,9 +320,76 @@ set は `backends.d/hip/` の `libggml-hip.so`、`manifest.json`、license 文�
 
 ```sh
 sudo apt-get install -y libvulkan-dev glslc spirv-headers
-scripts/backends/hip-build.sh --check-key "$REGULAR"
+scripts/backends/addon-build.sh hip --check-key "$REGULAR"
 sudo scripts/backends/install-rocm.sh
-scripts/backends/hip-build.sh "$REGULAR" target/tmp/hip
+scripts/backends/addon-build.sh hip "$REGULAR" target/tmp/hip
+```
+
+## CUDA 追加 module（#2112、Linux x86_64）
+
+手動でだけ作る。通常の CI と package は CUDA を導入しない。**GPU では一度も動かしていない（`build-only`）。**
+
+### 組み合わせと条件
+
+- CUDA Toolkit 13.0（nvcc 13.0.88、CUDA runtime 13.0.96、cuBLAS 13.1.1.3、NVML header 13.0.87）。NVIDIA の apt repository（Ubuntu 24.04）から `scripts/backends/cuda-packages.txt` の版だけを `install-cuda.sh` が導入する（repository を設定する `cuda-keyring` は SHA-256 を固定）。13 系の最初の系列を選んだのは、必要なドライバーが 13 系で最も低いため。
+- host compiler は通常版と同じ g++ 13.3.0（[13.0 の導入手順](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-installation-guide-linux/index.html)は x86_64 の GCC 6〜15 に対応）。
+- build は通常版と同じ binding の `cargo build` に、環境変数 `GGML_CUDA=ON`、`GGML_CUDA_NCCL=OFF`（binding の `cuda` feature と同じ）、`CMAKE_CUDA_ARCHITECTURES`、`CMAKE_CUDA_RUNTIME_LIBRARY=Shared`（CUDA runtime を動的 link だけにする）、`CMAKE_SKIP_RPATH=ON`（module に build 機の CUDA の path を残さない）を足す。どれも key には入らない。
+- 対象は `75-real;80-real;86-real;89-real;90;120a-real`。`CUDA_GPU_TARGETS`（workflow の `gpu_targets`）で変えられる。
+
+| 指定 | 主な対象 |
+|---|---|
+| 75-real | GeForce RTX 20 / GTX 16、T4 |
+| 80-real | A100、A30 |
+| 86-real | GeForce RTX 30、A2、A10、A40（87、89 でも動く） |
+| 89-real | GeForce RTX 40、L4、L40 |
+| 90（機械語と PTX） | H100、H200。PTX は 90 より新しい GPU（100、103 など）で driver が初回に compile する |
+| 120a-real | GeForce RTX 50、RTX PRO Blackwell |
+
+- **Maxwell、Pascal、Volta（GTX 10 系、V100 など）は含めない。** CUDA 13.0 が対応を削除した（[release notes](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-toolkit-release-notes/index.html)）。これらは Vulkan を使う。
+- 利用者の環境に要るもの: NVIDIA driver 580.65.06 以降（13.0 の[release notes](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-toolkit-release-notes/index.html)）と、CUDA 13 の `libcudart.so.13`、`libcublas.so.13`、`libcublasLt.so.13`（`libcuda.so.1` は driver が持つ。`ggml-cuda` は driver の `libnvidia-ml.so.1` も実行時に `dlopen` し、なくても動く）。module に RPATH/RUNPATH はないので、CUDA の library が loader の設定にあること（NVIDIA の package は `/etc/ld.so.conf.d/` に登録する）。満たさなければ追加分だけが使われない。
+
+### 同梱するものと再配布条件
+
+set は `backends.d/cuda/` の `libggml-cuda.so`、`manifest.json`、license 文書だけ。CUDA の library・SDK・driver、model、CPU / Vulkan module、`ggml-base` は入れない（`check-addon.sh` が manifest にないファイルを拒否する）。`libcudart`、`libcublas`、`libcublasLt` は [EULA](https://docs.nvidia.com/cuda/eula/index.html) の Attachment A で再配布できるが、同梱しない（利用者が導入する）。
+
+| 取り込まれるもの | 条件 | 同梱する文書 |
+|---|---|---|
+| CUDA の header（crt 等）、nvcc が生成して足すコード | CUDA Toolkit EULA | `LICENSE-CUDA-EULA.txt`（build に使った `cuda-cudart` の copyright） |
+| CUB（`ggml-cuda` が kernel を compile する）と CCCL の header | BSD-3-Clause、Apache-2.0 WITH LLVM-exception 等 | `LICENSE-CCCL.txt`（`scripts/backends/CCCL-LICENSE.txt`。CCCL v3.0.1 の `LICENSE` の写しで、CUDA の package には含まれない） |
+| llama.cpp / ggml | MIT | `LICENSE-llama.cpp-MIT.txt` |
+
+公開前の再配布条件の最終判断はメンテナーが行う。
+
+### 手順
+
+- `scripts/backends/addon-build.sh cuda REGULAR_DIR OUT_DIR`。key の照合、SDK と指定ごとの出力先（`$CARGO_TARGET_DIR/cuda-<hash>`）、収集は ROCm/HIP と同じ。build 後に `check-module.sh cuda`（依存が system の C/C++ runtime、CUDA runtime / cuBLAS / cuBLASLt / driver、通常版の `ggml-base` だけ、RPATH なし、未解決 symbol なし（driver の symbol は SDK の stub で解決）、`cuobjdump` が示す機械語と PTX の対象が指定と一致）と `check-addon.sh` を通し、`cuda.tar.gz`、SHA-256、`report.txt` を出す。
+- 手動 workflow は `gpu-modules.yml` の `backend: cuda`。扱いは `rocm` と同じで、Actions の artifact にするだけ。`.deb` 化と公開手順は #2114。
+
+### 実ビルドの結果
+
+`ubuntu:24.04` のコンテナー（g++ 13.3.0、CMake 3.28.3、`libvulkan-dev` 1.3.275.0、glslc 2023.8、llama-cpp-rs `8540b18e`、llama.cpp `1579b025`、profile `release`、12 論理 CPU、`CARGO_BUILD_JOBS=8`）。通常版相当（A）と追加 build（B、CUDA を足した image、別の clone・path・`CARGO_HOME`・`target`）の key は全体が一致した。
+
+| 項目 | 結果 |
+|---|---|
+| 所要時間（`addon-build.sh cuda` 全体） | 2453 秒（約 41 分）。Rust の依存と一部の object は直前の失敗した build のものを再利用 |
+| `libggml-cuda.so` | 206,667,824 bytes |
+| `cuda.tar.gz` | 172,621,542 bytes |
+| 依存（NEEDED） | `libggml-base.so.1`、`libcudart.so.13`、`libcublas.so.13`、`libcublasLt.so.13`、`libcuda.so.1`、`libstdc++`、`libgcc_s`、`libm`、`libc`、`ld-linux` |
+| RPATH / RUNPATH、`ldd -r`（driver は stub） | なし、未解決 symbol なし |
+| 機械語 / PTX の対象 | `sm_75`・`80`・`86`・`89`・`90`・`120a` / `sm_90`（指定と一致） |
+| A と B の `libggml-base` の定義 symbol | 一致（731 個） |
+| 本体（#2110 の読込側）、CUDA runtime あり・driver なし | `libcuda.so.1` がなく追加分だけを拒否し、CPU |
+| 同、SDK の stub を driver の代わりに置く（GPU なし） | module を読み込み、`found no device` で CPU |
+| 同、CUDA なし | `libcudart.so.13` がなく追加分だけを拒否し、CPU |
+| 同、CPU 指定（上の 3 つとも） | 追加分を読み込まない |
+
+再現は repository の root で行う。`REGULAR` は対象の通常版 `.deb` を `dpkg-deb -x` した `usr/lib/cayenslate`、image は通常版の build と同じもの（`ImageOS` / `ImageVersion` も同じ値を渡す）。
+
+```sh
+sudo apt-get install -y libvulkan-dev glslc spirv-headers
+scripts/backends/addon-build.sh cuda --check-key "$REGULAR"
+sudo scripts/backends/install-cuda.sh
+scripts/backends/addon-build.sh cuda "$REGULAR" target/tmp/cuda
 ```
 
 ## 追加 package の公開手順（#2114）

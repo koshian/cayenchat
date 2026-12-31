@@ -29,14 +29,8 @@ fi
 [ "$#" -eq 5 ] || fail "usage: addon-release.sh BACKEND SET_DIR REGULAR_DEB SOURCE_DIR OUT_DIR"
 backend=$1 set_dir=$2 regular=$3 source_dir=$4 out=$5
 release=${REGULAR_RELEASE:?} number=${RELEASE_NUMBER:?}
-[[ $release =~ ^cayenslate-(beta|v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]] \
-  || fail "'$release' is not a Cayenslate release"
-[[ $number =~ ^[0-9]+$ ]] || fail "bad RELEASE_NUMBER '$number'"
-case $backend in
-  cuda) name=cuda label=CUDA ;;
-  hip) name=rocm label=ROCm/HIP ;;
-  *) fail "no add-on backend '$backend'" ;;
-esac
+. "$here/addon-target.sh"
+addon_target "$backend" "$release" "$number" || fail "no such add-on"
 check_source "$source_dir"
 
 work=$(mktemp -d)
@@ -53,10 +47,12 @@ key=$(jq -er .key "$work/regular/usr/lib/cayenslate/backends/manifest.json" | tr
 field() { jq -er ".package.$1 | if type == \"array\" then join(\", \") else . end" "$set_dir/manifest.json" | tr -d '\r'; }
 sdk=$(field sdk) gpu_arch=$(field gpu_arch) runtime=$(field runtime)
 source=$(field source) build=$(field build)
+# SOURCE_DIR is checked out at the regular release's commit (regular-release.sh).
+[ "$source" = "$(git -C "$source_dir" rev-parse HEAD)" ] \
+  || fail "the set was built from $source, not from the source of $release"
 regular_version=$(dpkg-deb -f "$regular" Version)
 version="$regular_version+addon$number"
 package="cayenslate-$name"
-tag="cayenslate-addon-$name-${release#cayenslate-}-$number"
 title="Cayenslate $label add-on for $release, $regular_version (Linux x86_64, not run on a GPU)"
 
 rm -rf "$out"
