@@ -11,6 +11,7 @@ use cayenchat_translate::{Device, Translator};
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    log_to_stderr();
     // For package checks and bug reports: starts the engine as a translation on
     // the CPU (or with `gpu`, on the GPU) does, names its devices and exits,
     // without listening or reading a model.
@@ -59,5 +60,29 @@ fn main() -> ExitCode {
             eprintln!("cayenslated: could not listen: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The engine's own warnings and notes (which modules were left out and why,
+/// which GPU is used) on stderr, for `--check-engine` and a daemon run by
+/// hand. No other crate's: theirs are not written with the chat in mind.
+fn log_to_stderr() {
+    struct Stderr;
+    impl log::Log for Stderr {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Info
+                && metadata.target().starts_with("cayenchat_translate")
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                // Not `eprintln!`, which panics when there is no one to read.
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "cayenslated: {}", record.args());
+            }
+        }
+        fn flush(&self) {}
+    }
+    if log::set_logger(&Stderr).is_ok() {
+        log::set_max_level(log::LevelFilter::Info);
     }
 }
