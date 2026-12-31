@@ -322,5 +322,93 @@ grep -q 'backends/shlibdeps' "$cayenslate" && [ -x shlibdeps/dpkg-shlibdeps ] \
 awk '/^  [a-z-]+:$/ {job=$1} /contents: write/ {print job}' ../../.github/workflows/gpu-modules.yml | grep -qx 'publish:' \
   && [ "$(grep -c 'contents: write' ../../.github/workflows/gpu-modules.yml)" = 1 ] || { echo "FAIL: write permission outside the publish job"; FAILED=1; }
 
+# --- the ROCm/HIP add-on set (#2111): staged and checked as it is shipped
+echo hip > "$WORK/libggml-hip.so"
+echo licence > "$WORK/LICENSE-HIP.txt"
+stage_hip() { # OUT MODULE...
+  local out=$1
+  shift
+  STAGE_PACKAGE='{"backend":"hip","sdk":"rocm-x","gpu_arch":"gfx1100"}' STAGE_NOTICES="$WORK/LICENSE-HIP.txt" \
+    ./stage.sh "$KEY1" "$out" build-only "$@"
+}
+expect pass "stage an add-on set" stage_hip "$WORK/hip" "$WORK/libggml-hip.so"
+expect pass "check an add-on set" ./check-addon.sh "$KEY1" "$WORK/hip" hip
+[ "$(jq -r '[.package.backend, .package.gpu_arch, .notices[1]] | join(",")' "$WORK/hip/manifest.json")" = hip,gfx1100,LICENSE-HIP.txt ] \
+  || { echo "FAIL: add-on manifest"; FAILED=1; }
+expect fail "no add-on set with a CPU module" stage_hip "$WORK/hip2" "$WORK/in/libggml-cpu-x64.so"
+expect fail "no add-on set with a second module" stage_hip "$WORK/hip3" "$WORK/libggml-hip.so" "$WORK/in/libggml-vulkan.so"
+expect fail "no add-on set with another backend's module" stage_hip "$WORK/hip4" "$WORK/in/libggml-vulkan.so"
+expect fail "an add-on set for another regular package" ./check-addon.sh "$KEY2" "$WORK/hip" hip
+for extra in libggml-base.so.1 librocblas.so.5 model.gguf .hidden; do
+  cp -r "$WORK/hip" "$WORK/extra"
+  echo extra > "$WORK/extra/$extra"
+  expect fail "an add-on set with $extra" ./check-addon.sh "$KEY1" "$WORK/extra" hip
+  rm -r "$WORK/extra"
+done
+cp -r "$WORK/set" "$WORK/nopackage"
+expect fail "a regular set is not an add-on set" ./check-addon.sh "$KEY1" "$WORK/nopackage" hip
+
+# check-hip-module.sh, with readelf and ldd faked: they print what the module
+# file's neighbours say.
+HIP="$WORK/hipcheck"
+mkdir -p "$HIP/bin" "$HIP/libs"
+printf '#!/bin/sh\ncat "$2.dynamic"\n' > "$HIP/bin/readelf"
+printf '#!/bin/sh\ncat "$2.ldd"\n' > "$HIP/bin/ldd"
+chmod +x "$HIP/bin/readelf" "$HIP/bin/ldd"
+printf 'amdgcn-amd-amdhsa--gfx1100\0amdgcn-amd-amdhsa--gfx90a\0' > "$HIP/module.so"
+needed() { # NEEDED... -> the dynamic section of the module
+  local library
+  for library in libggml-base.so.0 libamdhip64.so.7 librocblas.so.5 libhipblas.so.3 libstdc++.so.6 "$@"; do
+    echo " 0x0001 (NEEDED) Shared library: [$library]"
+  done > "$HIP/module.so.dynamic"
+  echo "	libggml-base.so.0 => $HIP/libs/libggml-base.so.0 (0x0)" > "$HIP/module.so.ldd"
+}
+check_hip() { PATH="$HIP/bin:$PATH" ./check-hip-module.sh "$HIP/module.so" "$HIP/libs" "${1:-gfx90a;gfx1100}"; }
+needed
+expect pass "a HIP module with the listed dependencies and GPUs" check_hip
+expect fail "code for a GPU that was not asked for" check_hip gfx1100
+expect fail "no code for a GPU that was asked for" check_hip "gfx90a;gfx1100;gfx1200"
+needed libamd_comgr.so.3
+expect fail "a dependency that is not listed" check_hip
+needed
+echo " 0x001d (RUNPATH) Library runpath: [/opt/rocm/lib]" >> "$HIP/module.so.dynamic"
+expect fail "a HIP module with a RUNPATH" check_hip
+needed
+echo "undefined symbol: ggml_missing	($HIP/module.so)" >> "$HIP/module.so.ldd"
+expect fail "an unresolved symbol" check_hip
+needed
+echo "	libggml-base.so.0 => /usr/lib/libggml-base.so.0 (0x0)" > "$HIP/module.so.ldd"
+expect fail "another ggml-base" check_hip
+
+# The add-on is built with the regular Linux package's GGML_* values, so that
+# its key can be the same.
+for flag in $(sed -n 's/^export \(GGML_SSE42=.*\)$/\1/p' hip-build.sh); do
+  grep -q "^ *${flag%=*}: \"${flag#*=}\"$" ../../.github/workflows/cayenslate-package.yml \
+    || { echo "FAIL: cayenslate-package.yml does not build with $flag"; FAILED=1; }
+done
+grep -q '^export GGML_SSE42=' hip-build.sh || { echo "FAIL: hip-build.sh sets no GGML flags"; FAILED=1; }
+
+# Another GPU list or ROCm builds in another cargo directory, the same one in
+# the same. cargo is faked: it records the directory and stops the build.
+RE="$WORK/rebuild"
+mkdir -p "$RE/bin" "$RE/scripts/backends" "$RE/regular/backends" "$RE/rocm/.info"
+printf '#!/bin/sh\necho "profile=release"\n' > "$RE/scripts/backends/build-key.sh"
+printf '#!/bin/sh\necho "$CARGO_TARGET_DIR" > "%s"\nexit 1\n' "$RE/target-dir" > "$RE/bin/cargo"
+printf '#!/bin/sh\necho 1\n' > "$RE/bin/dpkg-query"
+chmod +x "$RE/scripts/backends/build-key.sh" "$RE/bin/cargo" "$RE/bin/dpkg-query"
+echo '{"key":"profile=release"}' > "$RE/regular/backends/manifest.json"
+HIP_BUILD="$PWD/hip-build.sh"
+build_dir() { # ROCM_VERSION GPU_TARGETS -> where cargo was told to build
+  echo "$1" > "$RE/rocm/.info/version"
+  rm -f "$RE/target-dir"
+  (cd "$RE" && PATH="$RE/bin:$PATH" ROCM_PATH="$RE/rocm" CARGO_TARGET_DIR="$RE/target" HIP_GPU_TARGETS="$2" \
+    "$HIP_BUILD" regular out >/dev/null 2>&1) || true
+  cat "$RE/target-dir"
+}
+FIRST=$(build_dir 7.2.4 gfx1100)
+[ -n "$FIRST" ] && [ "$(build_dir 7.2.4 gfx1100)" = "$FIRST" ] || { echo "FAIL: the same HIP build is not reused"; FAILED=1; }
+[ "$(build_dir 7.2.4 gfx90a)" != "$FIRST" ] || { echo "FAIL: another GPU list reuses the HIP build"; FAILED=1; }
+[ "$(build_dir 7.3.0 gfx1100)" != "$FIRST" ] || { echo "FAIL: another ROCm reuses the HIP build"; FAILED=1; }
+
 [ "$FAILED" = 0 ] && echo "backend script tests passed"
 exit "$FAILED"
