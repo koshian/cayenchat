@@ -103,6 +103,18 @@ expect fail "no reuse with a malformed checksum" ./select.sh "$KEY1" "$WORK/bads
 printf 'not json' > "$WORK/nomanifest/manifest.json"
 expect fail "no reuse with a broken manifest" ./select.sh "$KEY1" "$WORK/nomanifest"
 
+# An add-on set (#2110): its own module only, without a CPU module.
+mkdir "$WORK/addon"
+cp "$WORK/set/LICENSE-llama.cpp-MIT.txt" "$WORK/addon/"
+echo cuda > "$WORK/addon/libggml-cuda.so"
+jq --arg sum "$(./sha256.sh "$WORK/addon/libggml-cuda.so")" \
+  '.modules = [{"backend":"cuda","path":"libggml-cuda.so","sha256":$sum}]' \
+  "$WORK/set/manifest.json" > "$WORK/addon/manifest.json"
+expect pass "reuse an add-on set" ./select.sh "$KEY1" "$WORK/addon" cuda
+expect fail "no reuse of an add-on set for another key" ./select.sh "$KEY2" "$WORK/addon" cuda
+expect fail "an add-on set is not a complete set" ./select.sh "$KEY1" "$WORK/addon"
+expect fail "an add-on set of another backend" ./select.sh "$KEY1" "$WORK/addon" hip
+
 # --- collect.sh: the libraries and CPU modules of one build
 OUT="$WORK/out"
 mkdir -p "$OUT/lib" "$OUT/backends"

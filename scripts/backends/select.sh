@@ -7,6 +7,9 @@
 # listed file exists as a regular file with the listed SHA-256, and the
 # llama.cpp notice is present and identical to the repository's. Otherwise
 # the modules have to be built again. Run before anything of DIR is used.
+#
+# With an add-on BACKEND (cuda, hip; #2110) DIR is an add-on set, which the app
+# loads only when it lists nothing but that backend's own module: no CPU.
 set -euo pipefail
 
 [ "$#" -ge 2 ] && [ "$#" -le 3 ] || { echo "usage: select.sh KEY DIR [BACKEND]" >&2; exit 2; }
@@ -36,7 +39,9 @@ safe_file() { # a plain file name directly in DIR
   [[ $1 =~ ^[A-Za-z0-9._-]+$ && $1 != .* ]] && [ -f "$dir/$1" ] && [ ! -L "$dir/$1" ]
 }
 
-cpu=0 gpu=0 notice_ok=0
+addon=0
+case $want in cuda | hip) addon=1 ;; esac
+cpu=0 gpu=0 notice_ok=0 other=0
 while IFS=$'\t' read -r kind a b c; do
   case $kind in
     N)
@@ -48,10 +53,15 @@ while IFS=$'\t' read -r kind a b c; do
       [ "$("$here/sha256.sh" "$dir/$b")" = "$c" ] || { echo "$b does not match its checksum" >&2; exit 1; }
       [ "$a" = cpu ] && cpu=1
       [ -n "$want" ] && [ "$a" = "$want" ] && gpu=1
+      [[ $a = "$want" && ($b = "libggml-$want.so" || $b = "ggml-$want.dll") ]] || other=1
       ;;
   esac
 done < <(printf '%s\n' "$lines" | tail -n +2)
 
-[ "$cpu" = 1 ] || { echo "no CPU module" >&2; exit 1; }
+if [ "$addon" = 1 ]; then
+  [ "$other" = 0 ] || { echo "an add-on set lists only its own module" >&2; exit 1; }
+else
+  [ "$cpu" = 1 ] || { echo "no CPU module" >&2; exit 1; }
+fi
 [ -z "$want" ] || [ "$gpu" = 1 ] || { echo "no $want module" >&2; exit 1; }
 [ "$notice_ok" = 1 ] || { echo "the llama.cpp notice is missing or changed" >&2; exit 1; }
