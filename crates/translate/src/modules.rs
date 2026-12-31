@@ -4,11 +4,12 @@
 //! the native libraries, so it holds no policy beyond the order.
 
 use std::ffi::{CStr, CString};
+use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::Error;
-use crate::backends::{self, Directories, Loader, Module, Verdict};
+use crate::backends::{self, Directories, Loader, Module};
 
 /// Registers the CPU module before llama.cpp is initialised. When no backend
 /// is registered yet, `llama_backend_init` would load whatever modules it finds
@@ -77,6 +78,40 @@ impl Loader for Ggml {
         }
     }
 
+    fn registry_name(&mut self, module: &Module) -> Result<Vec<u8>, String> {
+        // Bound now, as ggml opens it: a missing symbol fails here instead of
+        // aborting at the call.
+        // SAFETY: the module matched its checksum; `ggml_backend_load` would
+        // run the same initialisers.
+        #[cfg(unix)]
+        let library = unsafe {
+            use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
+            Library::open(Some(&module.path), RTLD_NOW | RTLD_LOCAL)
+        };
+        // SAFETY: as above.
+        #[cfg(not(unix))]
+        let library = unsafe { libloading::Library::new(&module.path) };
+        // Never closed, as ggml never closes the backends it holds at exit:
+        // what the initialiser started may still run.
+        let library = ManuallyDrop::new(library.map_err(|error| error.to_string())?);
+        // SAFETY: the symbol has this signature, and returns null or a
+        // registry of the llama.cpp the manifest's key names, whose
+        // NUL-terminated name is read without registering it.
+        unsafe {
+            let init = library
+                .get::<unsafe extern "C" fn() -> llama_cpp_sys_2::ggml_backend_reg_t>(
+                    b"ggml_backend_init\0",
+                )
+                .map_err(|error| error.to_string())?;
+            let registry = init();
+            if registry.is_null() {
+                return Err("it found no usable driver or device".into());
+            }
+            let name = llama_cpp_sys_2::ggml_backend_reg_name(registry);
+            Ok(CStr::from_ptr(name).to_bytes().to_vec())
+        }
+    }
+
     fn register(&mut self, module: &Module) -> bool {
         #[cfg(windows)]
         let (_preloaded, target) = match preload(&module.path) {
@@ -95,33 +130,12 @@ impl Loader for Ggml {
             log::warn!("backend module {:?} has no usable path", module.path);
             return false;
         };
-        // SAFETY: plain query of ggml's registry.
-        let before = unsafe { llama_cpp_sys_2::ggml_backend_reg_count() };
         // SAFETY: `path` is NUL-terminated and names a file whose SHA-256
         // matched (on Windows, the copy of it opened just above).
         let registered = unsafe { llama_cpp_sys_2::ggml_backend_load(path.as_ptr()) };
         if registered.is_null() {
             let why = load_failure(&module.path);
             log::warn!("backend module {:?} was refused: {why}", module.path);
-            return false;
-        }
-        // SAFETY: a registry that `ggml_backend_load` just returned, and its
-        // NUL-terminated name, read before it can be unloaded.
-        let (name, added) = unsafe {
-            let name = CStr::from_ptr(llama_cpp_sys_2::ggml_backend_reg_name(registered));
-            let added = llama_cpp_sys_2::ggml_backend_reg_count() > before;
-            (name.to_bytes().to_vec(), added)
-        };
-        if let Verdict::Refuse { unload } = backends::verdict(&module.backend, &name, added) {
-            let name = String::from_utf8_lossy(&name);
-            log::warn!(
-                "backend module {:?} is not used: it holds {name}",
-                module.path
-            );
-            if unload {
-                // SAFETY: the registry this load added; nothing uses it yet.
-                unsafe { llama_cpp_sys_2::ggml_backend_unload(registered) };
-            }
             return false;
         }
         // A driver or a GPU may be missing though the module loads.

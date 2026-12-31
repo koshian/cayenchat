@@ -253,27 +253,6 @@ pub(crate) fn is_addon_registry(registry: &str) -> bool {
     ADDONS.iter().any(|(_, name)| *name == registry)
 }
 
-/// What to do with the registry ggml gave for a module of `backend`.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Verdict {
-    Keep,
-    /// An add-on's file holds another backend. `unload` only when loading it
-    /// added the registry: a file that is one already loaded (a hard link) is
-    /// given that one's, which must stay.
-    Refuse {
-        unload: bool,
-    },
-}
-
-/// The manifest only says what an add-on's file holds; a copy of the Vulkan
-/// module under another name would register its devices a second time.
-pub(crate) fn verdict(backend: &str, registry: &[u8], added: bool) -> Verdict {
-    match ADDONS.iter().find(|(name, _)| *name == backend) {
-        Some((_, expected)) if expected.as_bytes() != registry => Verdict::Refuse { unload: added },
-        _ => Verdict::Keep,
-    }
-}
-
 /// The file name ggml gives the module of a backend: `libggml-cuda.so`,
 /// `ggml-cuda.dll`.
 fn module_file(backend: &str) -> String {
@@ -356,6 +335,9 @@ pub(crate) trait Loader {
     /// The CPU module's `ggml_backend_score`, `None` where it has none
     /// (0: the processor cannot run it).
     fn score(&mut self, module: &Module) -> Option<i32>;
+    /// The name of the backend in a GPU module, asked of the module itself
+    /// without registering it.
+    fn registry_name(&mut self, module: &Module) -> Result<Vec<u8>, String>;
     /// Registers the module; false when it could not be loaded.
     fn register(&mut self, module: &Module) -> bool;
     /// Whether the registry has a CPU device now.
@@ -404,8 +386,31 @@ pub(crate) fn register_cpu(modules: &[Module], loader: &mut impl Loader) -> Resu
 /// [`register_cpu`] succeeded; one that fails is left out and the CPU
 /// translates. Not before: a driver that crashes must not take down a process
 /// that was asked to translate on the CPU.
+///
+/// The manifest only says what an add-on's file holds (a copy of the Vulkan
+/// module under its name would register Vulkan's devices a second time), so
+/// an add-on is asked for its backend's name first and registered only when it
+/// is its own. Never registered and then taken out: another thread may be
+/// listing ggml's devices, which aborts if their number drops meanwhile.
 pub(crate) fn register_gpus(modules: &[Module], loader: &mut impl Loader) {
     for module in modules.iter().filter(|m| m.backend != CPU) {
+        if let Some((_, expected)) = ADDONS.iter().find(|(name, _)| *name == module.backend) {
+            match loader.registry_name(module) {
+                Ok(name) if name == expected.as_bytes() => {}
+                Ok(name) => {
+                    let name = String::from_utf8_lossy(&name);
+                    log::warn!(
+                        "backend module {:?} is not used: it holds {name}",
+                        module.path
+                    );
+                    continue;
+                }
+                Err(why) => {
+                    log::warn!("backend module {:?} was refused: {why}", module.path);
+                    continue;
+                }
+            }
+        }
         // The loader logs why one fails.
         loader.register(module);
     }
@@ -723,21 +728,35 @@ mod tests {
     }
 
     #[test]
-    fn an_add_on_must_register_its_own_backend() {
-        assert_eq!(verdict("cuda", b"CUDA", true), Verdict::Keep);
-        assert_eq!(verdict("hip", b"ROCm", true), Verdict::Keep);
-        // A copy of the Vulkan module under the add-on's name.
+    fn an_add_on_holding_another_backend_is_never_registered() {
+        let modules = [
+            module("vulkan", "libggml-vulkan.so"),
+            // A copy of the Vulkan module under the add-on's name.
+            module("cuda", "libggml-cuda.so"),
+            module("hip", "libggml-hip.so"),
+        ];
+        let mut fake = Fake {
+            names: vec![("libggml-cuda.so", "Vulkan"), ("libggml-hip.so", "ROCm")],
+            ..Fake::default()
+        };
+        register_gpus(&modules, &mut fake);
+        // The bundled module is not asked for a name.
         assert_eq!(
-            verdict("cuda", b"Vulkan", true),
-            Verdict::Refuse { unload: true }
+            fake.calls,
+            [
+                "register libggml-vulkan.so",
+                "name libggml-cuda.so",
+                "name libggml-hip.so",
+                "register libggml-hip.so",
+            ]
         );
-        // The same file as the bundled one: its registry is not unloaded.
+        // One that cannot be asked is not registered either.
+        let mut unreadable = Fake::default();
+        register_gpus(&modules[1..], &mut unreadable);
         assert_eq!(
-            verdict("hip", b"Vulkan", false),
-            Verdict::Refuse { unload: false }
+            unreadable.calls,
+            ["name libggml-cuda.so", "name libggml-hip.so"]
         );
-        // The bundled modules are not held to a name.
-        assert_eq!(verdict("vulkan", b"Vulkan", true), Verdict::Keep);
     }
 
     #[cfg(unix)]
@@ -816,10 +835,12 @@ mod tests {
     }
 
     /// Records what was asked; `scores` by file name, `fail` names that do not
-    /// register, `device` whether a CPU device exists after the CPU.
+    /// register, `device` whether a CPU device exists after the CPU, `names`
+    /// the backend each file holds.
     #[derive(Default)]
     struct Fake {
         scores: Vec<(&'static str, i32)>,
+        names: Vec<(&'static str, &'static str)>,
         fail: Vec<&'static str>,
         device: bool,
         calls: Vec<String>,
@@ -830,6 +851,15 @@ mod tests {
             let name = module.path.to_str().unwrap();
             self.calls.push(format!("score {name}"));
             self.scores.iter().find(|s| s.0 == name).map(|s| s.1)
+        }
+        fn registry_name(&mut self, module: &Module) -> Result<Vec<u8>, String> {
+            let name = module.path.to_str().unwrap();
+            self.calls.push(format!("name {name}"));
+            self.names
+                .iter()
+                .find(|n| n.0 == name)
+                .map(|n| n.1.as_bytes().to_vec())
+                .ok_or_else(|| "cannot be opened".into())
         }
         fn register(&mut self, module: &Module) -> bool {
             let name = module.path.to_str().unwrap();
