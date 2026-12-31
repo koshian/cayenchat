@@ -103,6 +103,18 @@ expect fail "no reuse with a malformed checksum" ./select.sh "$KEY1" "$WORK/bads
 printf 'not json' > "$WORK/nomanifest/manifest.json"
 expect fail "no reuse with a broken manifest" ./select.sh "$KEY1" "$WORK/nomanifest"
 
+# An add-on set (#2110): its own module only, without a CPU module.
+mkdir "$WORK/addon"
+cp "$WORK/set/LICENSE-llama.cpp-MIT.txt" "$WORK/addon/"
+echo cuda > "$WORK/addon/libggml-cuda.so"
+jq --arg sum "$(./sha256.sh "$WORK/addon/libggml-cuda.so")" \
+  '.modules = [{"backend":"cuda","path":"libggml-cuda.so","sha256":$sum}]' \
+  "$WORK/set/manifest.json" > "$WORK/addon/manifest.json"
+expect pass "reuse an add-on set" ./select.sh "$KEY1" "$WORK/addon" cuda
+expect fail "no reuse of an add-on set for another key" ./select.sh "$KEY2" "$WORK/addon" cuda
+expect fail "an add-on set is not a complete set" ./select.sh "$KEY1" "$WORK/addon"
+expect fail "an add-on set of another backend" ./select.sh "$KEY1" "$WORK/addon" hip
+
 # --- collect.sh: the libraries and CPU modules of one build
 OUT="$WORK/out"
 mkdir -p "$OUT/lib" "$OUT/backends"
@@ -298,6 +310,72 @@ grep -q 'backends/shlibdeps' "$cayenslate" && [ -x shlibdeps/dpkg-shlibdeps ] \
 # The workflow that publishes holds the write permission alone.
 awk '/^  [a-z-]+:$/ {job=$1} /contents: write/ {print job}' ../../.github/workflows/gpu-modules.yml | grep -qx 'publish:' \
   && [ "$(grep -c 'contents: write' ../../.github/workflows/gpu-modules.yml)" = 1 ] || { echo "FAIL: write permission outside the publish job"; FAILED=1; }
+
+# --- the ROCm/HIP add-on set (#2111): staged and checked as it is shipped
+echo hip > "$WORK/libggml-hip.so"
+echo licence > "$WORK/LICENSE-HIP.txt"
+stage_hip() { # OUT MODULE...
+  local out=$1
+  shift
+  STAGE_PACKAGE='{"backend":"hip","sdk":"rocm-x","gpu_arch":"gfx1100"}' STAGE_NOTICES="$WORK/LICENSE-HIP.txt" \
+    ./stage.sh "$KEY1" "$out" build-only "$@"
+}
+expect pass "stage an add-on set" stage_hip "$WORK/hip" "$WORK/libggml-hip.so"
+expect pass "check an add-on set" ./check-addon.sh "$KEY1" "$WORK/hip" hip
+[ "$(jq -r '[.package.backend, .package.gpu_arch, .notices[1]] | join(",")' "$WORK/hip/manifest.json")" = hip,gfx1100,LICENSE-HIP.txt ] \
+  || { echo "FAIL: add-on manifest"; FAILED=1; }
+expect fail "no add-on set with a CPU module" stage_hip "$WORK/hip2" "$WORK/in/libggml-cpu-x64.so"
+expect fail "no add-on set with a second module" stage_hip "$WORK/hip3" "$WORK/libggml-hip.so" "$WORK/in/libggml-vulkan.so"
+expect fail "no add-on set with another backend's module" stage_hip "$WORK/hip4" "$WORK/in/libggml-vulkan.so"
+expect fail "an add-on set for another regular package" ./check-addon.sh "$KEY2" "$WORK/hip" hip
+for extra in libggml-base.so.1 librocblas.so.5 model.gguf .hidden; do
+  cp -r "$WORK/hip" "$WORK/extra"
+  echo extra > "$WORK/extra/$extra"
+  expect fail "an add-on set with $extra" ./check-addon.sh "$KEY1" "$WORK/extra" hip
+  rm -r "$WORK/extra"
+done
+cp -r "$WORK/set" "$WORK/nopackage"
+expect fail "a regular set is not an add-on set" ./check-addon.sh "$KEY1" "$WORK/nopackage" hip
+
+# check-hip-module.sh, with readelf and ldd faked: they print what the module
+# file's neighbours say.
+HIP="$WORK/hipcheck"
+mkdir -p "$HIP/bin" "$HIP/libs"
+printf '#!/bin/sh\ncat "$2.dynamic"\n' > "$HIP/bin/readelf"
+printf '#!/bin/sh\ncat "$2.ldd"\n' > "$HIP/bin/ldd"
+chmod +x "$HIP/bin/readelf" "$HIP/bin/ldd"
+printf 'amdgcn-amd-amdhsa--gfx1100\0amdgcn-amd-amdhsa--gfx90a\0' > "$HIP/module.so"
+needed() { # NEEDED... -> the dynamic section of the module
+  local library
+  for library in libggml-base.so.0 libamdhip64.so.7 librocblas.so.5 libhipblas.so.3 libstdc++.so.6 "$@"; do
+    echo " 0x0001 (NEEDED) Shared library: [$library]"
+  done > "$HIP/module.so.dynamic"
+  echo "	libggml-base.so.0 => $HIP/libs/libggml-base.so.0 (0x0)" > "$HIP/module.so.ldd"
+}
+check_hip() { PATH="$HIP/bin:$PATH" ./check-hip-module.sh "$HIP/module.so" "$HIP/libs" "${1:-gfx90a;gfx1100}"; }
+needed
+expect pass "a HIP module with the listed dependencies and GPUs" check_hip
+expect fail "code for a GPU that was not asked for" check_hip gfx1100
+expect fail "no code for a GPU that was asked for" check_hip "gfx90a;gfx1100;gfx1200"
+needed libamd_comgr.so.3
+expect fail "a dependency that is not listed" check_hip
+needed
+echo " 0x001d (RUNPATH) Library runpath: [/opt/rocm/lib]" >> "$HIP/module.so.dynamic"
+expect fail "a HIP module with a RUNPATH" check_hip
+needed
+echo "undefined symbol: ggml_missing	($HIP/module.so)" >> "$HIP/module.so.ldd"
+expect fail "an unresolved symbol" check_hip
+needed
+echo "	libggml-base.so.0 => /usr/lib/libggml-base.so.0 (0x0)" > "$HIP/module.so.ldd"
+expect fail "another ggml-base" check_hip
+
+# The add-on is built with the regular Linux package's GGML_* values, so that
+# its key can be the same.
+for flag in $(sed -n 's/^export \(GGML_SSE42=.*\)$/\1/p' hip-build.sh); do
+  grep -q "^ *${flag%=*}: \"${flag#*=}\"$" ../../.github/workflows/cayenslate-package.yml \
+    || { echo "FAIL: cayenslate-package.yml does not build with $flag"; FAILED=1; }
+done
+grep -q '^export GGML_SSE42=' hip-build.sh || { echo "FAIL: hip-build.sh sets no GGML flags"; FAILED=1; }
 
 [ "$FAILED" = 0 ] && echo "backend script tests passed"
 exit "$FAILED"

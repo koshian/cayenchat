@@ -8,6 +8,11 @@
 # them. A set without a CPU module is refused: with the dynamic backends the
 # CPU is a module too, and the app cannot translate without it.
 #
+# With STAGE_PACKAGE (a JSON object naming at least its "backend") the set is
+# an add-on package instead: the one module of that backend and no other, and
+# the object as the manifest's "package". STAGE_NOTICES names further licence
+# files (one per line) to put beside the module and list.
+#
 # VERIFICATION is what was checked about the modules: same-build (made with
 # the app that loads them), build-only,
 # software-vulkan or real-gpu.
@@ -22,6 +27,13 @@ notice="$here/../../licenses/LLAMA-CPP-MIT.txt"
 [[ $key =~ ^[A-Za-z0-9._:+/@,=\;-]+$ ]] || { echo "stage.sh: bad key" >&2; exit 2; }
 case $verification in build-only | same-build | software-vulkan | real-gpu) ;; *) echo "stage.sh: bad verification '$verification'" >&2; exit 2 ;; esac
 [ -f "$notice" ] || { echo "stage.sh: $notice is missing" >&2; exit 1; }
+addon="" package=""
+if [ -n "${STAGE_PACKAGE:-}" ]; then
+  addon=$(jq -er '.backend | select(test("^[a-z0-9_]+$"))' <<<"$STAGE_PACKAGE") \
+    || { echo "stage.sh: STAGE_PACKAGE names no backend" >&2; exit 2; }
+  package=$(jq -c . <<<"$STAGE_PACKAGE")
+  [ "$#" -eq 1 ] || { echo "stage.sh: an add-on set has one module" >&2; exit 1; }
+fi
 
 mkdir -p "$out"
 entries=""
@@ -35,12 +47,22 @@ for module in "$@"; do
   backend=${stem#ggml-}
   backend=${backend%%-*}
   [[ $backend =~ ^[a-z0-9_]+$ ]] || { echo "stage.sh: no backend name in $file" >&2; exit 1; }
+  [ -z "$addon" ] || [ "$stem" = "ggml-$addon" ] || { echo "stage.sh: $file is not the $addon module" >&2; exit 1; }
   [ "$backend" = cpu ] && cpu=1
   cp "$module" "$out/$file"
   entries+="${entries:+,}{\"backend\":\"$backend\",\"path\":\"$file\",\"sha256\":\"$("$here/sha256.sh" "$out/$file")\"}"
 done
-[ "$cpu" = 1 ] || { echo "stage.sh: no CPU module in the set" >&2; exit 1; }
+[ -n "$addon" ] || [ "$cpu" = 1 ] || { echo "stage.sh: no CPU module in the set" >&2; exit 1; }
 
 cp "$notice" "$out/LICENSE-llama.cpp-MIT.txt"
-printf '{"schema":1,"key":"%s","verification":"%s","notices":["LICENSE-llama.cpp-MIT.txt"],"modules":[%s]}\n' \
-  "$key" "$verification" "$entries" > "$out/manifest.json"
+notices='"LICENSE-llama.cpp-MIT.txt"'
+while IFS= read -r extra; do
+  [ -n "$extra" ] || continue
+  file=$(basename "$extra")
+  [[ $file =~ ^[A-Za-z0-9._-]+$ ]] || { echo "stage.sh: bad notice name '$file'" >&2; exit 1; }
+  [ -f "$extra" ] || { echo "stage.sh: $extra is missing" >&2; exit 1; }
+  cp "$extra" "$out/$file"
+  notices+=",\"$file\""
+done <<<"${STAGE_NOTICES:-}"
+printf '{"schema":1,"key":"%s",%s"verification":"%s","notices":[%s],"modules":[%s]}\n' \
+  "$key" "${package:+\"package\":$package,}" "$verification" "$notices" "$entries" > "$out/manifest.json"
