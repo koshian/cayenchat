@@ -295,7 +295,7 @@ set は `backends.d/hip/` の `libggml-hip.so`、`manifest.json`、license 文�
 
 - `scripts/backends/addon-build.sh hip REGULAR_DIR OUT_DIR`（CUDA と共通）。`REGULAR_DIR` は対象の通常版 `.deb` の `usr/lib/cayenslate`。通常版の manifest の key を要求値として、自分で計算した key が違えば build せず失敗する。build 後に `check-module.sh hip`（依存が system の C/C++ runtime、HIP / rocBLAS / hipBLAS、通常版の `ggml-base` だけ、RPATH なし、未解決 symbol なし、code のある gfx が指定と一致）と `check-addon.sh`（key、SHA-256、ファイルの過不足）を通し、`hip.tar.gz`、SHA-256、`report.txt` を出す。
 - cargo は `CMAKE_HIP_ARCHITECTURES` 等の変更では binding の build script を再実行しないので、`addon-build.sh` は ROCm の版、対象 gfx、`CMAKE_HIP_FLAGS` ごとの出力先（`$CARGO_TARGET_DIR/hip-<hash>`）で build する。同じ指定の再実行だけが cache を使う。
-- 手動 workflow は `gpu-modules.yml` の `backend: rocm`。`regular_release`（既定 `cayenslate-beta`）の tag の source を、その release の `.deb` に合わせて build し、Actions の artifact にするだけで、Release は作らず更新もしない。hosted runner の image が通常版の build から更新されていれば key が合わず、ROCm を入れる前に失敗する（上の「追加 package を公開する前に要る変更」が残っている）。
+- 手動 workflow は `gpu-modules.yml` の `backend: rocm`。`regular_release`（既定 `cayenslate-beta`）が指す commit の source を、その release の `.deb` に合わせて build し、Actions の artifact にする。既定の試行（`publish: false`）では Release を作らず更新もしない。hosted runner の image が通常版の build から更新されていれば key が合わず、ROCm を入れる前に失敗する（上の「追加 package を公開する前に要る変更」が残っている）。
 - `.deb` 化と公開手順は下の「追加 package の公開手順」。
 
 ### 実ビルドの結果
@@ -363,7 +363,7 @@ set は `backends.d/cuda/` の `libggml-cuda.so`、`manifest.json`、license 文
 ### 手順
 
 - `scripts/backends/addon-build.sh cuda REGULAR_DIR OUT_DIR`。key の照合、SDK と指定ごとの出力先（`$CARGO_TARGET_DIR/cuda-<hash>`）、収集は ROCm/HIP と同じ。build 後に `check-module.sh cuda`（依存が system の C/C++ runtime、CUDA runtime / cuBLAS / cuBLASLt / driver、通常版の `ggml-base` だけ、RPATH なし、未解決 symbol なし（driver の symbol は SDK の stub で解決）、`cuobjdump` が示す機械語と PTX の対象が指定と一致）と `check-addon.sh` を通し、`cuda.tar.gz`、SHA-256、`report.txt` を出す。
-- 手動 workflow は `gpu-modules.yml` の `backend: cuda`。扱いは `rocm` と同じで、Actions の artifact にするだけ。`.deb` 化と公開手順は #2114。
+- 手動 workflow は `gpu-modules.yml` の `backend: cuda`。扱いは `rocm` と同じ。`.deb` 化と公開手順は下の「追加 package の公開手順」。
 
 ### 実ビルドの結果
 
@@ -398,9 +398,10 @@ scripts/backends/addon-build.sh cuda "$REGULAR" target/tmp/cuda
 
 - **配布形式**は `.deb`（`cayenslate-rocm`、`cayenslate-cuda`）。中身は `usr/lib/cayenslate/backends.d/<backend>/` の一式だけで、`Depends: cayenslate`（版は指定しない）。版は `<本体の版>+addon<run 番号>`。
 - **release** はプレリリース（Latest にしない）で、tag は `cayenslate-addon-<rocm|cuda>-<対象の tag から cayenslate- を除いた名前>-<run 番号>`。`v*`、`cayenslate-v*`、`cayenslate-beta`、`beta`、`gpu-modules-*` と重ならない。添付物は `.deb`、`manifest.json`、ライセンス表示、`SHA256SUMS`。
-- **試行と公開**: `gpu-modules.yml` を `backend: rocm`、`regular_release: <tag>` で手動実行する。既定の `publish: false` では何も公開せず、job summary に tag・タイトル・添付物・本文を出し、同じ内容を artifact にする。確認したら master から `publish: true` で実行する。書き込み権限を持つのは、build をしない `publish-addon` job だけ。
+- **試行と公開**: `gpu-modules.yml` を `backend: rocm`（または `cuda`）、`regular_release: <tag>` で手動実行する。既定の `publish: false` では何も公開せず、job summary に tag・タイトル・添付物・本文を出し、同じ内容を artifact にする。確認したら master から `publish: true` で実行する。書き込み権限を持つのは、build をしない `publish-addon` job だけ。
 - **対象の確認**: 追加分を読まない版の本体（source に `backends.d` の読込がない）は、SDK を入れる前に拒否する。#2110 より前の `cayenslate-beta`（`99abdb73`）は対象にできない。runner の image が対象の本体の build から変わっていても key が合わず失敗するので、本体（beta または版）を出したら image が更新される前に実行する（上の「追加 package を公開する前に要る変更」の image 固定は未実施。下の手順は key が一致した一式しか作らないので誤った組み合わせは公開されないが、後から作れるとは限らない）。
-- **出所の確認**（`addon-publish.sh`）: manifest の `build` がこの run で、`source` が master の commit であること。**破損の検出**: 添付物が `SHA256SUMS` の一覧と過不足なく一致し、checksum が合うこと。利用者にとって `SHA256SUMS` は破損の検出だけである。
+- **本体との対応**（`regular-release.sh`）: 完全キーは製品の source commit を含まないので、通常版の tag が指す commit を別に照合する。`cayenslate-v*` は注釈付き tag、rolling の `cayenslate-beta` は tag と release の target が一致していること（`publish-beta.sh` は target、添付物、tag の順に更新するので、ずれは更新中）。commit は master にあること。この commit を build 前に確定して checkout し、本体の `.deb` を取得した後と公開の直前にもう一度照合する。`addon-release.sh` は manifest の `source` が checkout した commit であることを確かめる。
+- **公開対象の確認**（`addon-publish.sh`）: artifact は build した source を実行した job のものなので、期待値は artifact からではなく workflow の入力と run 番号から作る。tag が一致し、添付物がその backend の `.deb` 1 つと、その中の `manifest.json`・ライセンス表示（内容も一致）と `SHA256SUMS` だけで、`.deb` の中身が `check-addon.sh` を通ること。
+- **出所の確認**: manifest の `build` がこの run で、`source` が公開時点の通常版の commit であること。**破損の検出**: 添付物と `SHA256SUMS` の一覧が過不足なく一致し、checksum が合うこと。利用者にとって `SHA256SUMS` は破損の検出だけである。
 - 同じ tag の release があれば上書きせず失敗する。公開し直すときは新しい run（新しい番号）にする。
 - 正式対応は、実機で確かめてから release の本文と案内の「実機確認」を書き換える。script は `build-only` の一式しか扱わない。
-- CUDA（#2112）の追加時は、workflow の job から同じ 2 script を backend `cuda` で呼び、案内に CUDA の行と runtime の入手先を足す。
