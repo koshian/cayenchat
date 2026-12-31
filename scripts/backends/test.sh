@@ -354,7 +354,7 @@ mkdir "$WORK/crlf"
 printf '#!/bin/bash\nset -o pipefail\n%q "$@" | sed "s/$/\\r/"\n' "$(command -v jq)" > "$WORK/crlf/jq"
 chmod +x "$WORK/crlf/jq"
 PATH="$WORK/crlf:$PATH" expect pass "stage an add-on set with a CRLF jq" stage_addon cuda "$WORK/crlf-set" "$WORK/libggml-cuda.so"
-expect fail "a hip set is not a cuda set"./check-addon.sh "$KEY1" "$WORK/hip" cuda
+expect fail "a hip set is not a cuda set" ./check-addon.sh "$KEY1" "$WORK/hip" cuda
 cp -r "$WORK/set" "$WORK/nopackage"
 expect fail "a regular set is not an add-on set" ./check-addon.sh "$KEY1" "$WORK/nopackage" hip
 
