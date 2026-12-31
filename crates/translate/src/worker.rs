@@ -959,7 +959,7 @@ fn translate<'a>(
             loaded.translate(&job.request, &job.cancel)
         }))
     };
-    if matches!(&result, Ok(Err(Error::GpuContextInit(_))))
+    if let Ok(Err(Error::GpuContextInit(message))) = &result
         && backend
             .as_ref()
             .is_some_and(|loaded| loaded.device == Device::Gpu)
@@ -968,6 +968,7 @@ fn translate<'a>(
         if job.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        log::warn!("translation runs on the CPU, the GPU context failed: {message}");
         let slot_guard = slot.map(Slot::take);
         let (cpu_backend, active) =
             catch_unwind(AssertUnwindSafe(|| loader(model, Device::Cpu, &job.cancel)))
@@ -1025,6 +1026,7 @@ mod tests {
     use super::*;
     use crate::Language;
     use crate::model::ModelId;
+    use crate::openai::tests::{CAPTURED, capture_logs};
 
     struct Echo {
         gate: Option<Arc<(Mutex<bool>, Condvar)>>,
@@ -1711,7 +1713,7 @@ mod tests {
     impl Backend for ContextFailure {
         fn translate(&mut self, _: &Request, _: &CancelToken) -> Result<String, Error> {
             if self.0 == Device::Gpu {
-                Err(Error::GpuContextInit("context unavailable".into()))
+                Err(Error::GpuContextInit("synthetic context failure".into()))
             } else {
                 Ok("cpu fallback".into())
             }
@@ -1801,9 +1803,19 @@ mod tests {
         };
         let translator = Translator::with_loader(loader, IDLE_UNLOAD);
         translator.set_device(Device::Gpu);
-        assert_eq!(ask_model(&translator, "a", None), Ok("cpu fallback".into()));
+        capture_logs();
+        let text = "text that stays out of the log";
+        assert_eq!(
+            ask_model(&translator, text, None),
+            Ok("cpu fallback".into())
+        );
         assert_eq!(*attempts.lock().unwrap(), [Device::Gpu, Device::Cpu]);
         assert_eq!(translator.active_device(), Some((M, Device::Cpu)));
+        let logged = CAPTURED.lock().unwrap();
+        assert!(logged.contains(
+            "translation runs on the CPU, the GPU context failed: synthetic context failure"
+        ));
+        assert!(!logged.contains(text));
     }
 
     struct InferenceFailure;

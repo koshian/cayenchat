@@ -324,7 +324,7 @@ fn server_url_of(server_url: &str) -> Result<url::Url, ServerUrlError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fmt::Write as _;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -336,7 +336,7 @@ mod tests {
     use crate::Language;
 
     /// Everything the `log` and `tracing` facades emit while tests run.
-    static CAPTURED: Mutex<String> = Mutex::new(String::new());
+    pub(crate) static CAPTURED: Mutex<String> = Mutex::new(String::new());
 
     struct LogCapture;
 
@@ -404,7 +404,7 @@ mod tests {
     static LOG_CAPTURE: LogCapture = LogCapture;
 
     /// Install both captures at trace level and prove they record.
-    fn capture_logs() {
+    pub(crate) fn capture_logs() {
         static INSTALLED: OnceLock<()> = OnceLock::new();
         INSTALLED.get_or_init(|| {
             log::set_logger(&LOG_CAPTURE).expect("no other logger in this test binary");
