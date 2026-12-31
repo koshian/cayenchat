@@ -39,8 +39,18 @@ safe_file() { # a plain file name directly in DIR
   [[ $1 =~ ^[A-Za-z0-9._-]+$ && $1 != .* ]] && [ -f "$dir/$1" ] && [ ! -L "$dir/$1" ]
 }
 
-addon=0
-case $want in cuda | hip) addon=1 ;; esac
+addon=0 own=''
+case $want in
+  cuda | hip)
+    addon=1
+    # The one file name the app of the key's target accepts.
+    case ";$key;" in
+      *';target='*-windows-*) own="ggml-$want.dll" ;;
+      *';target='*-linux-* | *';target='*-freebsd*) own="libggml-$want.so" ;;
+      *) echo "the key names no target with add-ons" >&2; exit 1 ;;
+    esac
+    ;;
+esac
 cpu=0 gpu=0 notice_ok=0 other=0
 while IFS=$'\t' read -r kind a b c; do
   case $kind in
@@ -53,7 +63,7 @@ while IFS=$'\t' read -r kind a b c; do
       [ "$("$here/sha256.sh" "$dir/$b")" = "$c" ] || { echo "$b does not match its checksum" >&2; exit 1; }
       [ "$a" = cpu ] && cpu=1
       [ -n "$want" ] && [ "$a" = "$want" ] && gpu=1
-      [[ $a = "$want" && ($b = "libggml-$want.so" || $b = "ggml-$want.dll") ]] || other=1
+      [[ $a = "$want" && $b = "$own" ]] || other=1
       ;;
   esac
 done < <(printf '%s\n' "$lines" | tail -n +2)
