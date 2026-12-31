@@ -9,7 +9,7 @@ An add-on puts one vendor GPU module beside the regular Cayenslate. The regular 
 | `cayenslate-rocm` (AMD ROCm/HIP) | Linux x86_64 (`.deb`) | gfx908, gfx90a, gfx942, gfx950, gfx1030, gfx1100, gfx1101, gfx1200, gfx1201 (the GPUs ROCm 7.2.4 officially supports; no integrated GPU such as the Radeon 780M) | ROCm 7.2 runtime and the amdgpu driver | **No** (built and its dependencies checked only) |
 | `cayenslate-cuda` (NVIDIA CUDA) | Linux x86_64 (`.deb`) | GeForce RTX 20 / GTX 16 and newer, T4, A100, H100 and the like (not GTX 10, V100 or older) | NVIDIA driver 580.65.06 or newer and the CUDA 13 runtime | **No** (built and its dependencies checked only) |
 
-There is no add-on for Windows or macOS. The table at the top of each release is what that release really holds. Below, `<backend>` is `rocm` for `cayenslate-rocm` and `cuda` for `cayenslate-cuda`.
+No add-on is published for Windows or macOS. The table at the top of each release is what that release really holds. Below, `<backend>` is `rocm` for `cayenslate-rocm` and `cuda` for `cayenslate-cuda`.
 
 ### The vendor's runtime
 

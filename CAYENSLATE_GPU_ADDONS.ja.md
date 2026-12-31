@@ -9,7 +9,7 @@
 | `cayenslate-rocm`（AMD ROCm/HIP） | Linux x86_64（`.deb`） | gfx908、gfx90a、gfx942、gfx950、gfx1030、gfx1100、gfx1101、gfx1200、gfx1201（ROCm 7.2.4 の正式対応 GPU。Radeon 780M などの内蔵 GPU は含みません） | ROCm 7.2 系の runtime と amdgpu driver | **未確認**（ビルドと依存関係の検査のみ） |
 | `cayenslate-cuda`（NVIDIA CUDA） | Linux x86_64（`.deb`） | GeForce RTX 20 / GTX 16 以降、T4、A100、H100 など（GTX 10 系や V100 以前は含みません） | NVIDIA driver 580.65.06 以降と CUDA 13 の runtime | **未確認**（ビルドと依存関係の検査のみ） |
 
-Windows と macOS 向けの追加パッケージはありません。実際に公開しているものと対象 GPU は、各リリースの冒頭の表が正です。以下の `<backend>` は、`cayenslate-rocm` なら `rocm`、`cayenslate-cuda` なら `cuda` です。
+Windows と macOS 向けの追加パッケージは公開していません。実際に公開しているものと対象 GPU は、各リリースの冒頭の表が正です。以下の `<backend>` は、`cayenslate-rocm` なら `rocm`、`cayenslate-cuda` なら `cuda` です。
 
 ### 公式の runtime
 

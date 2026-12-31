@@ -351,6 +351,11 @@ for backend in cuda hip; do
     rm -r "$WORK/extra"
   done
 done
+# As on the Windows runner, whose jq ends its lines with CRLF.
+mkdir "$WORK/crlf"
+printf '#!/bin/bash\nset -o pipefail\n%q "$@" | sed "s/$/\\r/"\n' "$(command -v jq)" > "$WORK/crlf/jq"
+chmod +x "$WORK/crlf/jq"
+PATH="$WORK/crlf:$PATH" expect pass "stage an add-on set with a CRLF jq" stage_addon cuda "$WORK/crlf-set" "$WORK/libggml-cuda.so"
 expect fail "a hip set is not a cuda set" ./check-addon.sh "$KEY1" "$WORK/hip" cuda
 cp -r "$WORK/set" "$WORK/nopackage"
 expect fail "a regular set is not an add-on set" ./check-addon.sh "$KEY1" "$WORK/nopackage" hip
@@ -405,6 +410,27 @@ done
 needed cuda
 expect fail "PTX that was not asked for" check_module cuda '75-real;90-real;120a-real'
 expect fail "no PTX that was asked for" check_module cuda '75;90;120a-real'
+
+# A ggml-cuda.dll, with dumpbin faked too.
+printf '#!/bin/sh\ncat "$3.imports"\n' > "$MOD/bin/dumpbin"
+chmod +x "$MOD/bin/dumpbin"
+cp "$MOD/module.so.elf" "$MOD/ggml-cuda.dll.elf"
+cp "$MOD/module.so.ptx" "$MOD/ggml-cuda.dll.ptx"
+imports() { # DLL... -> what dumpbin lists
+  { echo '  Image has the following dependencies:'; printf '\n'; printf '    %s\r\n' "$@"; printf '\n  Summary\n'; } \
+    > "$MOD/ggml-cuda.dll.imports"
+}
+check_dll() { # BACKEND
+  PATH="$MOD/bin:$PATH" CUDA_PATH="$MOD/cuda" ./check-module.sh "$1" "$MOD/ggml-cuda.dll" "$MOD/libs" '75-real;90;120a-real'
+}
+listed=(ggml-base.dll cublas64_13.dll KERNEL32.dll MSVCP140.dll VCRUNTIME140.dll api-ms-win-crt-heap-l1-1-0.dll)
+imports "${listed[@]}"
+expect pass "a ggml-cuda.dll with the listed imports and GPUs" check_dll cuda
+expect fail "no Windows hip module" check_dll hip
+imports "${listed[@]}" zlib1.dll
+expect fail "a DLL that is not listed" check_dll cuda
+imports ggml-base.dll KERNEL32.dll
+expect fail "a ggml-cuda.dll without cuBLAS" check_dll cuda
 
 # The add-on is built with the regular Linux package's GGML_* values, so that
 # its key can be the same.

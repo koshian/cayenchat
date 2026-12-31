@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # Usage: addon-build.sh cuda|hip [--check-key] REGULAR_DIR [OUT_DIR]
 #
-# Builds the CUDA or ROCm/HIP add-on module for one regular Cayenslate Linux
-# x86_64 package, whose installed directory (usr/lib/cayenslate of the .deb) is
-# REGULAR_DIR. Run in the repository root of the source that package was built
-# from, on the same toolchain image (ImageOS, ImageVersion), with libvulkan-dev
-# and glslc (they are part of the key) and, to build, the SDK (install-cuda.sh
-# or install-rocm.sh). The build is the package's own (cargo through the pinned
-# binding) with GGML_CUDA or GGML_HIP on top; CPU and Vulkan modules it makes
-# are not collected.
+# Builds the CUDA or ROCm/HIP add-on module for one regular Cayenslate x86_64
+# package: Linux, whose installed directory (usr/lib/cayenslate of the .deb) is
+# REGULAR_DIR, or Windows (CUDA only; Git Bash), whose unpacked .zip is. Run in
+# the repository root of the source that package was built from, on the same
+# toolchain image (ImageOS, ImageVersion) and, to build, with the SDK
+# (install-cuda.sh, install-cuda-windows.sh or install-rocm.sh). Linux needs
+# libvulkan-dev and glslc (they are part of the key); Windows an x64 Visual
+# Studio developer environment and CUDA_PATH. The build is the package's own
+# (cargo through the pinned binding) with GGML_CUDA or GGML_HIP on top; CPU and
+# Vulkan modules it makes are not collected.
 #
 # The package's key is what is asked for: this build computes its own and
 # stops when they differ, before it builds anything. --check-key stops there.
@@ -22,6 +24,10 @@ usage() { echo "usage: addon-build.sh cuda|hip [--check-key] REGULAR_DIR [OUT_DI
 [ "$#" -ge 1 ] || usage
 backend=$1
 shift
+case $(uname -s) in
+  MINGW* | MSYS*) windows=1 module_name=ggml-$backend.dll ;;
+  *) windows=0 module_name=libggml-$backend.so ;;
+esac
 # The default GPUs: spec/translation-gpu-ci-distribution-2026-12-11.md.
 case $backend in
   cuda)
@@ -29,6 +35,7 @@ case $backend in
     target='[0-9]+a?(-real|-virtual)?'
     ;;
   hip)
+    [ "$windows" = 0 ] || { echo "addon-build.sh: no ROCm/HIP add-on for Windows (see the spec)" >&2; exit 2; }
     targets=${HIP_GPU_TARGETS:-gfx908;gfx90a;gfx942;gfx950;gfx1030;gfx1100;gfx1101;gfx1200;gfx1201}
     target='gfx[0-9a-f]+'
     ;;
@@ -41,13 +48,19 @@ regular=$(cd "$1" && pwd)
 [[ $targets =~ ^$target(\;$target)*$ ]] || { echo "addon-build.sh: bad GPU targets '$targets'" >&2; exit 2; }
 started=$SECONDS
 
-required=$(jq -er .key "$regular/backends/manifest.json")
+required=$(jq -er .key "$regular/backends/manifest.json" | tr -d '\r')
 profile=$(tr ';' '\n' <<<"$required" | sed -n 's/^profile=//p')
 [[ $profile =~ ^(release|dist)$ ]] || { echo "addon-build.sh: no profile in the package's key" >&2; exit 1; }
 # As cayenslate-package.yml builds the regular package.
 export GGML_SSE42=OFF GGML_AVX=OFF GGML_AVX2=OFF GGML_BMI2=OFF GGML_FMA=OFF GGML_F16C=OFF
 export BUILD_PROFILE=$profile
-VULKAN_VERSION="$(dpkg-query -W -f='${Version}' libvulkan-dev)+glslc-$(dpkg-query -W -f='${Version}' glslc)"
+if [ "$windows" = 1 ]; then
+  # The package's Vulkan SDK pin, which its build put in the key. The SDK
+  # itself is not needed: no Vulkan module is built.
+  VULKAN_VERSION=$(sed -n 's/^ *VERSION: \([0-9][0-9.]*\)\r*$/\1/p' .github/workflows/cayenslate-package.yml)
+else
+  VULKAN_VERSION="$(dpkg-query -W -f='${Version}' libvulkan-dev)+glslc-$(dpkg-query -W -f='${Version}' glslc)"
+fi
 export VULKAN_VERSION
 key=$(./scripts/backends/build-key.sh | sed -n 1p)
 if [ "$key" != "$required" ]; then
@@ -68,9 +81,18 @@ out=$(cd "$2" && pwd)
 # configuration, so nothing but the backend and what it needs is added.
 case $backend in
   cuda)
-    export CUDA_PATH=${CUDA_PATH:-/usr/local/cuda-13.0}
-    export PATH="$CUDA_PATH/bin:$PATH"
-    sdk=$(nvcc --version | sed -n 's/.*, V\([0-9][0-9.]*\)$/\1/p')
+    if [ "$windows" = 1 ]; then
+      : "${CUDA_PATH:?the SDK of install-cuda-windows.sh}"
+      cuda=$(cygpath -u "$CUDA_PATH")
+      export CUDA_PATH=$(cygpath -m "$CUDA_PATH")
+      # MSVC's link.exe before Git's, and the Ninja generator the package uses.
+      export PATH="$cuda/bin:$(dirname "$(command -v cl.exe)"):$PATH"
+      export CMAKE_GENERATOR=Ninja
+    else
+      export CUDA_PATH=${CUDA_PATH:-/usr/local/cuda-13.0}
+      export PATH="$CUDA_PATH/bin:$PATH"
+    fi
+    sdk=$(nvcc --version | tr -d '\r' | sed -n 's/.*, V\([0-9][0-9.]*\)$/\1/p')
     [ -n "$sdk" ] || { echo "addon-build.sh: nvcc names no version" >&2; exit 1; }
     sdk="cuda-$sdk"
     # NCCL off as with the binding's cuda feature. No RPATH to the builder's
@@ -94,17 +116,24 @@ case $backend in
 esac
 export "${settings[@]}"
 export CAYENCHAT_BACKEND_KEY=$key
-export RUSTFLAGS='--cfg cayenchat_dynamic_backends -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,$ORIGIN'
+if [ "$windows" = 1 ]; then
+  export RUSTFLAGS='--cfg cayenchat_dynamic_backends'
+  digits=8 # MSVC's paths are short
+else
+  export RUSTFLAGS='--cfg cayenchat_dynamic_backends -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,$ORIGIN'
+  digits=16
+fi
 # cargo does not rerun the binding's build script when only CMAKE_* change,
 # and CMake keeps what it has cached: each SDK and configuration builds apart.
 configuration=$(printf '%s\n' "$sdk" "${settings[@]}" | "$here/sha256.sh")
-target_dir=${CARGO_TARGET_DIR:-$PWD/target}/$backend-${configuration:0:16}
+target_dir=${CARGO_TARGET_DIR:-$PWD/target}/$backend-${configuration:0:digits}
 export CARGO_TARGET_DIR=$target_dir
 mkdir -p "$target_dir/$profile/build/deps"
 cargo build --profile "$profile" --locked -p cayenslated --features cayenslated/llama \
   --message-format=json-render-diagnostics > "$out/build-messages.json"
-built=$(jq -rs '[.[] | select(.reason == "build-script-executed" and (.package_id | test("llama-cpp-sys-2"))) | .out_dir] | last // empty' "$out/build-messages.json")
-module="$built/backends/libggml-$backend.so"
+built=$(jq -rs '[.[] | select(.reason == "build-script-executed" and (.package_id | test("llama-cpp-sys-2"))) | .out_dir] | last // empty' "$out/build-messages.json" | tr -d '\r')
+[ "$windows" = 0 ] || built=$(cygpath -u "$built")
+module="$built/backends/$module_name"
 [ -f "$module" ] || { echo "addon-build.sh: the build made no $module" >&2; exit 1; }
 rm "$out/build-messages.json"
 
@@ -122,7 +151,8 @@ case $backend in
   cuda)
     # The CUDA Toolkit EULA (crt headers, what nvcc adds), and CCCL's licences
     # (ggml-cuda compiles CUB's kernels in; its packages carry only the EULA).
-    notice CUDA-EULA "${CUDA_EULA:-/usr/share/doc/cuda-cudart-13-0/copyright}"
+    if [ "$windows" = 1 ]; then eula=$cuda/EULA.txt; else eula=/usr/share/doc/cuda-cudart-13-0/copyright; fi
+    notice CUDA-EULA "${CUDA_EULA:-$eula}"
     notice CCCL "$here/CCCL-LICENSE.txt"
     ;;
   hip)
@@ -136,14 +166,19 @@ case $backend in
     ;;
 esac
 
+if [ "$windows" = 1 ]; then
+  needs=$(sed -n 's/^needed: //p' <<<"$found" | tr ' ' '\n' | grep '^cublas') || true
+else
+  needs=$(readelf -d "$module" | sed -n "s/.*(NEEDED).*\[\(lib\($(sed 's/|/\\|/g' <<<"$runtime")\)\.so[.0-9]*\)\]$/\1/p")
+fi
 package=$(jq -cn \
   --arg backend "$backend" \
   --arg sdk "$sdk" \
   --arg gpu_arch "$targets" \
-  --argjson runtime "$(readelf -d "$module" | sed -n "s/.*(NEEDED).*\[\(lib\($(sed 's/|/\\|/g' <<<"$runtime")\)\.so[.0-9]*\)\]$/\1/p" | jq -Rsc 'split("\n") - [""]')" \
+  --argjson runtime "$(jq -Rsc 'split("\n") - [""]' <<<"$needs")" \
   --arg source "$(git rev-parse HEAD)" \
   --arg build "${BUILD_URL:-local}" \
-  '{backend: $backend, sdk: $sdk, gpu_arch: $gpu_arch, runtime: $runtime, source: $source, build: $build}')
+  '{backend: $backend, sdk: $sdk, gpu_arch: $gpu_arch, runtime: $runtime, source: $source, build: $build}' | tr -d '\r')
 set_dir="$out/backends.d/$backend"
 # No GPU on the builder: build-only until it has run on a real one.
 STAGE_PACKAGE=$package STAGE_NOTICES=$(find "$notices" -type f | LC_ALL=C sort) \
