@@ -1,38 +1,39 @@
 #!/usr/bin/env bash
 # Usage: addon-release.sh --check-source SOURCE_DIR
-#        addon-release.sh BACKEND SET_DIR REGULAR_DEB SOURCE_DIR OUT_DIR
+#        addon-release.sh BACKEND SET_DIR REGULAR_DEB SOURCE_SHA OUT_DIR
 #
-# Prepares the GitHub Release of one add-on (cuda, hip) without publishing it:
+# Makes the GitHub Release of one add-on (cuda, hip) without publishing it:
 # SET_DIR is the set addon-build.sh made, REGULAR_DEB the regular Cayenslate
-# Linux x86_64 package it is for and SOURCE_DIR the source that package was
-# built from. REGULAR_RELEASE is that package's release tag and RELEASE_NUMBER
-# the number of the run, which makes the add-on's version and tag new.
+# Linux x86_64 package it is for and SOURCE_SHA the commit that package was
+# built from. REGULAR_RELEASE is that package's release tag (checked by
+# regular-release.sh) and RELEASE_NUMBER the number of the run, which makes
+# the add-on's version and tag new.
 #
 # OUT_DIR gets tag, title, notes.md (the facts of this set followed by
 # CAYENSLATE_GPU_ADDONS*.md) and assets/: the .deb, manifest.json, the licence
-# notices and SHA256SUMS of them all. addon-publish.sh publishes exactly that.
+# notices and SHA256SUMS of them all. The build job shows it as a rehearsal;
+# addon-publish.sh makes it again and publishes it.
 #
-# --check-source only checks that the regular package of SOURCE_DIR reads
-# add-ons at all, before anything is built for it.
+# --check-source checks that the regular package of SOURCE_DIR reads add-ons
+# at all, before anything is built for it.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 fail() { echo "addon-release.sh: $*" >&2; exit 1; }
-check_source() {
-  grep -qF '"backends.d"' "$1/crates/translate/src/backends.rs" 2>/dev/null \
-    || fail "the regular release does not load add-ons: take a newer one"
-}
 if [ "${1:-}" = --check-source ]; then
   [ "$#" -eq 2 ] || fail "usage: addon-release.sh --check-source SOURCE_DIR"
-  check_source "$2"
+  grep -qF '"backends.d"' "$2/crates/translate/src/backends.rs" 2>/dev/null \
+    || fail "the regular release does not load add-ons: take a newer one"
   exit 0
 fi
-[ "$#" -eq 5 ] || fail "usage: addon-release.sh BACKEND SET_DIR REGULAR_DEB SOURCE_DIR OUT_DIR"
-backend=$1 set_dir=$2 regular=$3 source_dir=$4 out=$5
+[ "$#" -eq 5 ] || fail "usage: addon-release.sh BACKEND SET_DIR REGULAR_DEB SOURCE_SHA OUT_DIR"
+backend=$1 set_dir=$2 regular=$3 source_sha=$4 out=$5
 release=${REGULAR_RELEASE:?} number=${RELEASE_NUMBER:?}
-. "$here/addon-target.sh"
-addon_target "$backend" "$release" "$number" || fail "no such add-on"
-check_source "$source_dir"
-
+case $backend in
+  cuda) name=cuda label=CUDA ;;
+  hip) name=rocm label=ROCm/HIP ;;
+  *) fail "no add-on backend '$backend'" ;;
+esac
+tag="cayenslate-addon-$name-${release#cayenslate-}-$number"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 [ "$(dpkg-deb -f "$regular" Package)" = cayenslate ] || fail "$regular is not the regular Cayenslate package"
@@ -47,9 +48,7 @@ key=$(jq -er .key "$work/regular/usr/lib/cayenslate/backends/manifest.json" | tr
 field() { jq -er ".package.$1 | if type == \"array\" then join(\", \") else . end" "$set_dir/manifest.json" | tr -d '\r'; }
 sdk=$(field sdk) gpu_arch=$(field gpu_arch) runtime=$(field runtime)
 source=$(field source) build=$(field build)
-# SOURCE_DIR is checked out at the regular release's commit (regular-release.sh).
-[ "$source" = "$(git -C "$source_dir" rev-parse HEAD)" ] \
-  || fail "the set was built from $source, not from the source of $release"
+[ "$source" = "$source_sha" ] || fail "the set was built from $source, not from the source of $release"
 regular_version=$(dpkg-deb -f "$regular" Version)
 version="$regular_version+addon$number"
 package="cayenslate-$name"

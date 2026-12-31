@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Usage: regular-release.sh TAG [SHA] -> prints the commit the regular
+# Usage: regular-release.sh TAG [SHA [DIR]] -> prints the commit the regular
 # Cayenslate release TAG was built from, and fails unless it is a commit of
-# origin/master (and SHA, when given). The package's compatibility key does not
-# name its source, so an add-on is bound to it here: before building, after
-# downloading the package and again before publishing.
+# origin/master (and SHA, when given). With DIR, the release's Linux x86_64
+# .deb is first downloaded into it, so the check after it covers the package.
+# The package's compatibility key does not name its source, so an add-on is
+# bound to it here: before building, when downloading the package and when
+# publishing.
 #
 # A versioned release has an annotated tag that never moves. The rolling beta
 # is updated in steps (scripts/release/publish-beta.sh: the release's target,
@@ -12,12 +14,17 @@
 # Run in a checkout with history; needs GITHUB_REPOSITORY and an
 # authenticated `gh`.
 set -euo pipefail
-[ "$#" -ge 1 ] && [ "$#" -le 2 ] || { echo "usage: regular-release.sh TAG [SHA]" >&2; exit 2; }
+[ "$#" -ge 1 ] && [ "$#" -le 3 ] || { echo "usage: regular-release.sh TAG [SHA [DIR]]" >&2; exit 2; }
 tag=$1
 fail() { echo "regular-release.sh: $*" >&2; exit 1; }
 [[ $tag =~ ^cayenslate-(beta|v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]] \
   || fail "'$tag' is not a Cayenslate release"
 
+if [ "$#" -eq 3 ]; then
+  gh release download "$tag" --dir "$3" --pattern '*-linux-x86_64.deb'
+  packages=("$3"/*.deb)
+  [ "${#packages[@]}" -eq 1 ] && [ -f "${packages[0]}" ] || fail "$tag has no single Linux package"
+fi
 ref=$(gh api "repos/${GITHUB_REPOSITORY:?}/git/ref/tags/$tag")
 type=$(jq -r .object.type <<<"$ref")
 sha=$(jq -r .object.sha <<<"$ref")
