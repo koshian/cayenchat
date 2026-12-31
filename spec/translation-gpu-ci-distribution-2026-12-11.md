@@ -449,11 +449,11 @@ GitHub の `windows-latest`（image `win25-vs2026` 20261213.340.1、MSVC 14.52.3
 | `cuda.tar.gz` | 172,269,988 bytes |
 | 依存（import） | `ggml-base.dll`、`cublas64_13.dll`、`cublasLt64_13.dll`、`kernel32.dll`、`msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`、UCRT |
 | 機械語 / PTX の対象 | `sm_75`・`80`・`86`・`89`・`90`・`120a` / `sm_90`（指定と一致） |
-| cuBLAS の DLL なし / `PATH` だけ / `backends.d\cuda\` にある | `ggml-cuda.dll` は読み込めない（error 203） |
+| cuBLAS の DLL なし / `PATH` だけ / `backends.d\cuda\` にある | `ggml-cuda.dll` は読み込めない（error 126） |
 | cuBLAS の DLL が実行ファイルの folder にある | 読み込める |
 | 通常版の `--check-engine gpu`、追加分なし（GPU も Vulkan driver もない runner） | exit 0。同梱の Vulkan は拒否され、CPU だけ |
 | 同、追加分あり・cuBLAS の DLL なし | 追加分だけを拒否（`LoadLibraryExW failed`）し、他は追加分なしと同じ |
 | 同、追加分あり・cuBLAS の DLL あり・NVIDIA driver なし | module は読み込めて `found no device`、他は追加分なしと同じ |
 | CPU 指定の `--check-engine` | 追加分を読み込まない |
 
-表の下 4 行は対象 GPU を `90` に絞った build（[run 52969079987](https://github.com/koshian/cayenchat/actions/runs/52969079987)）。GPU のある端末、Vulkan が使える端末への追加、model を使う翻訳は確かめていない。
+DLL の読込（error 126 を含む 2 行）と daemon の確認（下 4 行）は対象 GPU を `90` に絞った build（[run 52975907309](https://github.com/koshian/cayenchat/actions/runs/52975907309)）。GPU のある端末、Vulkan が使える端末への追加、model を使う翻訳は確かめていない。
