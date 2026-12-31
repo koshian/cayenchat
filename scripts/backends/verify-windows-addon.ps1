@@ -89,4 +89,30 @@ Test-Case 'runtime-beside-the-module' $root $false
 $root = New-Install 'application'
 foreach ($name in $runtime) { Copy-Item -LiteralPath (Join-Path $sdkBin $name) -Destination $root }
 Test-Case 'runtime-in-the-application-folder' $root $true
+
+# The package's own daemon with the add-on installed: on this machine (no
+# GPU, no driver) it starts and names the same devices as without the add-on,
+# whether the add-on's DLLs are there or not.
+function Invoke-Engine([string]$Name, [string]$Root, [string[]]$Arguments) {
+  $errors = Join-Path $work "$Name.stderr"
+  $listed = (& (Join-Path $Root 'cayenslated.exe') --check-engine @Arguments 2>$errors) -join "`n"
+  $code = $LASTEXITCODE
+  $log = "$(Get-Content -Raw -LiteralPath $errors)"
+  Write-Host "${Name}: --check-engine $Arguments exit $code"
+  Write-Host $listed
+  Write-Host $log
+  @{ code = $code; listed = $listed; log = $log }
+}
+$plain = Join-Path $work 'plain'
+Copy-Item -LiteralPath (Resolve-Path $Regular).Path -Destination $plain -Recurse
+$without = Invoke-Engine 'daemon-without-add-on' $plain @('gpu')
+if ($without.code -ne 0) { throw 'the regular package does not start its engine here' }
+foreach ($case in @(@('daemon-no-runtime', 'none'), @('daemon-runtime-no-driver', 'application'))) {
+  $with = Invoke-Engine $case[0] (Join-Path $work $case[1]) @('gpu')
+  if ($with.code -ne 0 -or $with.listed -cne $without.listed) { throw "$($case[0]): not as without the add-on" }
+  # The add-on was looked at: a refusal or an empty registry is logged.
+  if ($with.log -notmatch 'ggml-cuda\.dll') { throw "$($case[0]): the add-on was not tried" }
+}
+$cpu = Invoke-Engine 'daemon-cpu' (Join-Path $work 'none') @()
+if ($cpu.code -ne 0 -or $cpu.log -match 'ggml-cuda') { throw 'a CPU engine reads the add-on' }
 Remove-Item -LiteralPath $work -Recurse -Force
