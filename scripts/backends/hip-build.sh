@@ -48,11 +48,16 @@ rm -rf "$2"
 mkdir -p "$2"
 out=$(cd "$2" && pwd)
 export ROCM_PATH=${ROCM_PATH:-/opt/rocm}
+# CMake finds AMD's clang through hipconfig.
+export PATH="$ROCM_PATH/bin:$PATH"
 export CAYENCHAT_BACKEND_KEY=$key
 export RUSTFLAGS='--cfg cayenchat_dynamic_backends -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,$ORIGIN'
 # Given to CMake by the binding's build script; not part of the key, which
 # names the regular package's configuration.
 export GGML_HIP=ON CMAKE_HIP_ARCHITECTURES=$targets
+# AMD's clang would add a RUNPATH to the builder's ROCm, after an empty entry
+# (the current directory). The user's loader configuration finds ROCm instead.
+export CMAKE_HIP_FLAGS=-fno-rtlib-add-rpath
 target_dir=${CARGO_TARGET_DIR:-$PWD/target}
 mkdir -p "$target_dir/$profile/build/deps"
 cargo build --profile "$profile" --locked -p cayenslated --features cayenslated/llama \
