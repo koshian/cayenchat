@@ -199,7 +199,9 @@ jobs:
           gh release download "$TAG" --dir regular --pattern '*-windows-x86_64.zip'
           packages=(regular/*.zip)
           [ "${#packages[@]}" -eq 1 ] || { echo "::error::$TAG has no single Windows x86_64 package"; exit 1; }
-          unzip -q "${packages[0]}" -d regular/root
+          # Git Bash has no unzip; Windows' tar reads zip.
+          mkdir regular/root
+          "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "${packages[0]}" -C regular/root
           (cd regular && sha256sum ./*.zip) | tee regular/sha256.txt
 
       # The key is checked before the SDK is downloaded.

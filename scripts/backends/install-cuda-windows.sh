@@ -18,8 +18,10 @@ grep -v '^#' "$here/cuda-windows-packages.txt" | tr -d '\r' | while read -r path
   curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
     "https://developer.download.nvidia.com/compute/cuda/redist/$path" -o "$archive"
   echo "$sha256  $archive" | sha256sum --check --strict >/dev/null
-  # Each archive holds one folder of its own name.
-  unzip -q "$archive" -d "$work/unpacked"
+  # Each archive holds one folder of its own name. Windows' tar reads zip;
+  # Git Bash has no unzip.
+  mkdir "$work/unpacked"
+  "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -m "$archive")" -C "$(cygpath -m "$work/unpacked")"
   cp -r "$work/unpacked/$(basename "$path" .zip)/." "$dest/"
   # Every archive has a LICENSE of its own; the runtime's is the EULA that goes
   # into the add-on's notices (addon-build.sh).
