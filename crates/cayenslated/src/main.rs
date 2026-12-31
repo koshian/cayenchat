@@ -4,12 +4,36 @@
 //! nobody has asked for a while. Everything it does is in
 //! `cayenchat_translate::daemon`.
 
+use std::io::Write;
 use std::process::ExitCode;
 
 use cayenchat_translate::daemon::{self, Arguments};
 use cayenchat_translate::{Device, Translator};
 
+/// Writes CayenChat's own warnings to standard error: read when the daemon is
+/// started by hand, as its clients discard it.
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        // Not other libraries': what they quote is not checked.
+        metadata.level() <= log::Level::Warn && metadata.target().starts_with("cayenchat")
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            // Not `eprintln!`, which panics when there is no one to read.
+            let _ = writeln!(std::io::stderr(), "cayenslated: {}", record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 fn main() -> ExitCode {
+    if log::set_logger(&StderrLogger).is_ok() {
+        log::set_max_level(log::LevelFilter::Warn);
+    }
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     // For package checks and bug reports: starts the engine as a translation on
     // the CPU (or with `gpu`, on the GPU) does, names its devices and exits,

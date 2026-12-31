@@ -6793,7 +6793,11 @@ load. The selected preference (`Translator::device`) and the loaded model's
 actual device (`Translator::active_device`) are separate. Changing preference
 takes effect on the next request; an already running request is not
 interrupted. The user setting is D122 (#1468); platform specific GPU build
-enablement remains follow-up work (#1393).
+enablement remains follow-up work (#1393). Both fallbacks, at load and at a
+request's context, log a warning with the GPU's error, never the text (#2119).
+`cayenslated` writes CayenChat's warnings to standard error. The clients that
+start it discard that, so they are read by running the daemon by hand; it
+keeps no log file.
 
 ## D121 — Backend modules are loaded only from a verified manifest (#1467)
 
