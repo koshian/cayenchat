@@ -19,10 +19,16 @@ name: GPU modules
 # `cuda` and `rocm` are another thing: the NVIDIA CUDA or ROCm/HIP add-on
 # module for one regular Cayenslate release (`regular_release`), built the way
 # that package is built and refused when this runner's compatibility key is not
-# the package's (scripts/backends/addon-build.sh). Its source is that release's
-# tag, its scripts the workflow's. It only uploads an artifact of this run:
-# nothing is published and no release is changed. The vendor's runtime and
-# driver are the user's to install; nothing of them is bundled.
+# the package's (scripts/backends/addon-build.sh). Its source is the commit
+# that release is at (regular-release.sh), its scripts the workflow's. It
+# uploads an artifact of this run holding the release as it would be published
+# (addon-release.sh). Only with `publish` set, on master, does a second job make
+# that release again from the built set and create it (addon-publish.sh): a
+# pre-release with its own `cayenslate-addon-*` tag, never "Latest", and no
+# existing release is changed.
+# The procedure is in spec/translation-gpu-ci-distribution-2026-12-11.md. The
+# vendor's runtime and driver are the user's to install; nothing of them is
+# bundled.
 #
 # Linux x86_64 is set up, and `cuda` for Windows x86_64 (`platform`). Hosted
 # runners have no GPU: the result is `build-only` until somebody has run it on
@@ -58,6 +64,11 @@ on:
         required: false
         type: string
         default: ""
+      publish:
+        description: "cuda, rocm: publish the add-on as a pre-release (master only; off: rehearse)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -77,17 +88,38 @@ jobs:
       contents: read
 
     steps:
+      - name: Check where to publish from
+        if: inputs.publish && github.ref != 'refs/heads/master'
+        run: |
+          echo "::error::publish only from master; run without publish to rehearse"
+          exit 1
+
       - name: Check out the scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The history: the regular release must be a commit of master.
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Find the commit of the regular release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.regular_release }}
+        run: |
+          set -euo pipefail
+          sha=$(./scripts/backends/regular-release.sh "$TAG")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Check out the source of the regular release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ inputs.regular_release }}
+          ref: ${{ steps.release.outputs.sha }}
           path: regular-source
           persist-credentials: false
+
+      - name: Check that the regular release loads add-ons
+        run: ./scripts/backends/addon-release.sh --check-source regular-source
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
@@ -98,13 +130,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.regular_release }}
+          SHA: ${{ steps.release.outputs.sha }}
         run: |
           set -euo pipefail
-          mkdir regular
-          gh release download "$TAG" --dir regular --pattern '*-linux-x86_64.deb'
-          packages=(regular/*.deb)
-          [ "${#packages[@]}" -eq 1 ] || { echo "::error::$TAG has no single Linux package"; exit 1; }
-          dpkg-deb -x "${packages[0]}" regular/root
+          ./scripts/backends/regular-release.sh "$TAG" "$SHA" regular >/dev/null
+          dpkg-deb -x regular/*.deb regular/root
           (cd regular && sha256sum ./*.deb) | tee regular/sha256.txt
 
       # What the regular build installs (libvulkan-dev and glslc are part of
@@ -130,11 +160,22 @@ jobs:
           BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: ../scripts/backends/addon-build.sh "$ADDON" ../regular/root/usr/lib/cayenslate ../addon
 
+      - name: Prepare the release
+        env:
+          REGULAR_RELEASE: ${{ inputs.regular_release }}
+          RELEASE_NUMBER: ${{ github.run_number }}
+          SHA: ${{ steps.release.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ./scripts/backends/addon-release.sh "$ADDON" "addon/backends.d/$ADDON" regular/*.deb "$SHA" release \
+            | tee release.txt
+
       - name: Upload the add-on
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cayenslate-${{ env.ADDON }}-linux-x86_64-build-only
           path: |
+            release/
             addon/${{ env.ADDON }}.tar.gz
             addon/${{ env.ADDON }}.tar.gz.sha256
             addon/report.txt
@@ -142,13 +183,56 @@ jobs:
           retention-days: 7
 
       - name: Summary
+        env:
+          PUBLISH: ${{ inputs.publish }}
         run: |
           {
             echo "### $ADDON add-on (build-only: not run on a GPU)"
             echo '```'
-            cat regular/sha256.txt addon/report.txt
+            cat regular/sha256.txt addon/report.txt release.txt
             echo '```'
+            [ "$PUBLISH" = true ] || echo "Rehearsal: nothing is published. The release would read:"
+            echo
+            cat release/notes.md
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # The only job of the add-on that may write. It runs no build: it makes the
+  # release from the set this run built and creates it.
+  publish-addon:
+    name: Publish the add-on
+    needs: addon
+    if: inputs.publish && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    env:
+      ADDON: ${{ inputs.backend == 'rocm' && 'hip' || inputs.backend }}
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The history: the source of the set must be a commit of master.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download the built set
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cayenslate-${{ env.ADDON }}-linux-x86_64-build-only
+          path: ${{ runner.temp }}/addon
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REGULAR_RELEASE: ${{ inputs.regular_release }}
+          RELEASE_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/master
+          ./scripts/backends/addon-publish.sh "$ADDON" "$RUNNER_TEMP/addon"
 
   addon-windows:
     name: Add-on ${{ inputs.backend }} Windows x86_64
@@ -163,8 +247,10 @@ jobs:
         shell: bash
         env:
           BACKEND: ${{ inputs.backend }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
           [ "$BACKEND" = cuda ] || { echo "::error::only cuda is built for Windows (see the spec)"; exit 1; }
+          [ "$PUBLISH" != true ] || { echo "::error::a Windows add-on cannot be published yet"; exit 1; }
 
       # The git dependency's llama.cpp submodule has paths over 260 characters.
       - name: Allow long paths in git
