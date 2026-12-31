@@ -456,4 +456,4 @@ GitHub の `windows-latest`（image `win25-vs2026` 20261213.340.1、MSVC 14.52.3
 | 同、追加分あり・cuBLAS の DLL あり・NVIDIA driver なし | module は読み込めて `found no device`、他は追加分なしと同じ |
 | CPU 指定の `--check-engine` | 追加分を読み込まない |
 
-下の 4 行は対象 GPU を `90` に絞った build（[run 52969079987](https://github.com/koshian/cayenchat/actions/runs/52969079987)）。GPU のある端末、Vulkan が使える端末への追加、model を使う翻訳は確かめていない。
+表の下 4 行は対象 GPU を `90` に絞った build（[run 52969079987](https://github.com/koshian/cayenchat/actions/runs/52969079987)）。GPU のある端末、Vulkan が使える端末への追加、model を使う翻訳は確かめていない。
