@@ -6854,7 +6854,9 @@ broken one is left out and the bundled CPU and Vulkan stay. Its manifest may
 list only that backend's module file, and neither directory level may be a
 link. Only an installation's own layout has add-ons: a directory set by the
 caller is trusted alone. An add-on is asked for its backend's name before it
-is registered, and one that is not CUDA / ROCm (a renamed copy of another
+is registered, after the score and API version checks ggml's loader makes (in
+its order: skipping them crashes on a module built for another processor or
+API), and one that is not CUDA / ROCm (a renamed copy of another
 backend) never is: taking a backend out of ggml's registry again would abort a
 thread that is listing devices. Add-ons are read
 only when a GPU is first asked for. When a CUDA or ROCm

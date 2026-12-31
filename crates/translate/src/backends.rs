@@ -332,12 +332,18 @@ fn file_sha256(path: &Path) -> std::io::Result<String> {
 /// What the registration asks of the loader, so the order of its calls can be
 /// tested without a real library.
 pub(crate) trait Loader {
-    /// The CPU module's `ggml_backend_score`, `None` where it has none
-    /// (0: the processor cannot run it).
+    /// What a module's `ggml_backend_init` returns.
+    type Registry;
+    /// The module's `ggml_backend_score`, `None` where it has none
+    /// (0: this system cannot run it).
     fn score(&mut self, module: &Module) -> Option<i32>;
-    /// The name of the backend in a GPU module, asked of the module itself
-    /// without registering it.
-    fn registry_name(&mut self, module: &Module) -> Result<Vec<u8>, String>;
+    /// Initialises the module's backend without registering it.
+    fn init(&mut self, module: &Module) -> Result<Self::Registry, String>;
+    /// Whether the registry has this ggml's backend API version. No function
+    /// of one that has not may be called.
+    fn is_compatible(&mut self, registry: &Self::Registry) -> bool;
+    /// The backend's name, from the registry's own function.
+    fn name(&mut self, registry: &Self::Registry) -> Vec<u8>;
     /// Registers the module; false when it could not be loaded.
     fn register(&mut self, module: &Module) -> bool;
     /// Whether the registry has a CPU device now.
@@ -395,7 +401,7 @@ pub(crate) fn register_cpu(modules: &[Module], loader: &mut impl Loader) -> Resu
 pub(crate) fn register_gpus(modules: &[Module], loader: &mut impl Loader) {
     for module in modules.iter().filter(|m| m.backend != CPU) {
         if let Some((_, expected)) = ADDONS.iter().find(|(name, _)| *name == module.backend) {
-            match loader.registry_name(module) {
+            match backend_name(module, loader) {
                 Ok(name) if name == expected.as_bytes() => {}
                 Ok(name) => {
                     let name = String::from_utf8_lossy(&name);
@@ -414,6 +420,21 @@ pub(crate) fn register_gpus(modules: &[Module], loader: &mut impl Loader) {
         // The loader logs why one fails.
         loader.register(module);
     }
+}
+
+/// The name of the backend in a module, asked without registering it, after
+/// the checks `ggml_backend_load` makes and in its order: a module built for
+/// another processor crashes in its initialiser, and a registry of another API
+/// version in its functions.
+fn backend_name<L: Loader>(module: &Module, loader: &mut L) -> Result<Vec<u8>, String> {
+    if loader.score(module) == Some(0) {
+        return Err("this system cannot run it".into());
+    }
+    let registry = loader.init(module)?;
+    if !loader.is_compatible(&registry) {
+        return Err("its backend API version differs".into());
+    }
+    Ok(loader.name(&registry))
 }
 
 #[cfg(test)]
@@ -745,17 +766,48 @@ mod tests {
             fake.calls,
             [
                 "register libggml-vulkan.so",
+                "score libggml-cuda.so",
+                "init libggml-cuda.so",
+                "version libggml-cuda.so",
                 "name libggml-cuda.so",
+                "score libggml-hip.so",
+                "init libggml-hip.so",
+                "version libggml-hip.so",
                 "name libggml-hip.so",
                 "register libggml-hip.so",
             ]
         );
-        // One that cannot be asked is not registered either.
-        let mut unreadable = Fake::default();
-        register_gpus(&modules[1..], &mut unreadable);
+        // One that cannot be initialised is not registered either.
+        let mut unopened = Fake::default();
+        register_gpus(&modules[1..2], &mut unopened);
         assert_eq!(
-            unreadable.calls,
-            ["name libggml-cuda.so", "name libggml-hip.so"]
+            unopened.calls,
+            ["score libggml-cuda.so", "init libggml-cuda.so"]
+        );
+    }
+
+    #[test]
+    fn an_incompatible_add_on_is_neither_run_further_nor_registered() {
+        let modules = [
+            module("cuda", "libggml-cuda.so"),
+            module("hip", "libggml-hip.so"),
+        ];
+        let mut fake = Fake {
+            // CUDA's cannot run here; HIP's is of another API version.
+            scores: vec![("libggml-cuda.so", 0), ("libggml-hip.so", 1)],
+            names: vec![("libggml-cuda.so", "CUDA"), ("libggml-hip.so", "ROCm")],
+            other_version: vec!["libggml-hip.so"],
+            ..Fake::default()
+        };
+        register_gpus(&modules, &mut fake);
+        assert_eq!(
+            fake.calls,
+            [
+                "score libggml-cuda.so",
+                "score libggml-hip.so",
+                "init libggml-hip.so",
+                "version libggml-hip.so",
+            ]
         );
     }
 
@@ -842,24 +894,37 @@ mod tests {
         scores: Vec<(&'static str, i32)>,
         names: Vec<(&'static str, &'static str)>,
         fail: Vec<&'static str>,
+        other_version: Vec<&'static str>,
         device: bool,
         calls: Vec<String>,
     }
 
     impl Loader for Fake {
+        /// The file name of the module.
+        type Registry = String;
         fn score(&mut self, module: &Module) -> Option<i32> {
             let name = module.path.to_str().unwrap();
             self.calls.push(format!("score {name}"));
             self.scores.iter().find(|s| s.0 == name).map(|s| s.1)
         }
-        fn registry_name(&mut self, module: &Module) -> Result<Vec<u8>, String> {
+        /// Fails for a module with no name given.
+        fn init(&mut self, module: &Module) -> Result<String, String> {
             let name = module.path.to_str().unwrap();
-            self.calls.push(format!("name {name}"));
+            self.calls.push(format!("init {name}"));
             self.names
                 .iter()
                 .find(|n| n.0 == name)
-                .map(|n| n.1.as_bytes().to_vec())
+                .map(|n| n.0.to_owned())
                 .ok_or_else(|| "cannot be opened".into())
+        }
+        fn is_compatible(&mut self, registry: &String) -> bool {
+            self.calls.push(format!("version {registry}"));
+            !self.other_version.contains(&registry.as_str())
+        }
+        fn name(&mut self, registry: &String) -> Vec<u8> {
+            self.calls.push(format!("name {registry}"));
+            let name = self.names.iter().find(|n| n.0 == registry).unwrap().1;
+            name.as_bytes().to_vec()
         }
         fn register(&mut self, module: &Module) -> bool {
             let name = module.path.to_str().unwrap();

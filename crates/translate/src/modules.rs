@@ -5,6 +5,7 @@
 
 use std::ffi::{CStr, CString};
 use std::mem::ManuallyDrop;
+use std::os::raw::c_int;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -68,48 +69,53 @@ fn verified() -> Result<(Directories, Vec<Module>), Error> {
 struct Ggml;
 
 impl Loader for Ggml {
+    type Registry = llama_cpp_sys_2::ggml_backend_reg_t;
+
     fn score(&mut self, module: &Module) -> Option<i32> {
+        let library = open(&module.path).ok()?;
         // SAFETY: the module matched its checksum; the symbol has this signature.
         unsafe {
-            let library = libloading::Library::new(&module.path).ok()?;
-            let score: libloading::Symbol<unsafe extern "C" fn() -> std::os::raw::c_int> =
+            let score: libloading::Symbol<unsafe extern "C" fn() -> c_int> =
                 library.get(b"ggml_backend_score\0").ok()?;
             Some(score())
         }
     }
 
-    fn registry_name(&mut self, module: &Module) -> Result<Vec<u8>, String> {
-        // Bound now, as ggml opens it: a missing symbol fails here instead of
-        // aborting at the call.
-        // SAFETY: the module matched its checksum; `ggml_backend_load` would
-        // run the same initialisers.
-        #[cfg(unix)]
-        let library = unsafe {
-            use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
-            Library::open(Some(&module.path), RTLD_NOW | RTLD_LOCAL)
-        };
-        // SAFETY: as above.
-        #[cfg(not(unix))]
-        let library = unsafe { libloading::Library::new(&module.path) };
+    fn init(&mut self, module: &Module) -> Result<Self::Registry, String> {
         // Never closed, as ggml never closes the backends it holds at exit:
         // what the initialiser started may still run.
-        let library = ManuallyDrop::new(library.map_err(|error| error.to_string())?);
-        // SAFETY: the symbol has this signature, and returns null or a
-        // registry of the llama.cpp the manifest's key names, whose
-        // NUL-terminated name is read without registering it.
-        unsafe {
+        let library = ManuallyDrop::new(open(&module.path)?);
+        // SAFETY: the symbol has this signature.
+        let registry = unsafe {
             let init = library
                 .get::<unsafe extern "C" fn() -> llama_cpp_sys_2::ggml_backend_reg_t>(
                     b"ggml_backend_init\0",
                 )
                 .map_err(|error| error.to_string())?;
-            let registry = init();
-            if registry.is_null() {
-                return Err("it found no usable driver or device".into());
-            }
-            let name = llama_cpp_sys_2::ggml_backend_reg_name(registry);
-            Ok(CStr::from_ptr(name).to_bytes().to_vec())
+            init()
+        };
+        if registry.is_null() {
+            return Err("it found no usable driver or device".into());
         }
+        Ok(registry)
+    }
+
+    fn is_compatible(&mut self, registry: &Self::Registry) -> bool {
+        // A registry starts with its `int api_version` in every version. The
+        // one to match is the CPU's, which `ggml_backend_load` accepted
+        // (`load_cpu` ran first); the bindings lack the constant.
+        // SAFETY: registry 0 exists then, and neither pointer is null.
+        unsafe {
+            let accepted = llama_cpp_sys_2::ggml_backend_reg_get(0);
+            *registry.cast::<c_int>() == *accepted.cast::<c_int>()
+        }
+    }
+
+    fn name(&mut self, registry: &Self::Registry) -> Vec<u8> {
+        // SAFETY: a compatible registry, whose name is NUL-terminated.
+        unsafe { CStr::from_ptr(llama_cpp_sys_2::ggml_backend_reg_name(*registry)) }
+            .to_bytes()
+            .to_vec()
     }
 
     fn register(&mut self, module: &Module) -> bool {
@@ -153,6 +159,22 @@ impl Loader for Ggml {
         }
         .is_null()
     }
+}
+
+/// Opens a verified module as ggml does, with every symbol bound now: a missing
+/// one fails here instead of aborting at the call.
+fn open(path: &Path) -> Result<libloading::Library, String> {
+    // SAFETY: the module matched its checksum; `ggml_backend_load` would run
+    // the same initialisers.
+    #[cfg(unix)]
+    let library = unsafe {
+        use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
+        Library::open(Some(path), RTLD_NOW | RTLD_LOCAL).map(libloading::Library::from)
+    };
+    // SAFETY: as above.
+    #[cfg(not(unix))]
+    let library = unsafe { libloading::Library::new(path) };
+    library.map_err(|error| error.to_string())
 }
 
 /// Why `ggml_backend_load` refused a module, as far as can be told: ggml only
