@@ -34,7 +34,7 @@ export GGML_SSE42=OFF GGML_AVX=OFF GGML_AVX2=OFF GGML_BMI2=OFF GGML_FMA=OFF GGML
 export BUILD_PROFILE=$profile
 VULKAN_VERSION="$(dpkg-query -W -f='${Version}' libvulkan-dev)+glslc-$(dpkg-query -W -f='${Version}' glslc)"
 export VULKAN_VERSION
-key=$(./scripts/backends/build-key.sh | sed -n 1p)
+key=$("$here/build-key.sh" | sed -n 1p)
 if [ "$key" != "$required" ]; then
   echo "hip-build.sh: this build's key is not the regular package's" >&2
   diff <(tr ';' '\n' <<<"$required") <(tr ';' '\n' <<<"$key") >&2 || true
