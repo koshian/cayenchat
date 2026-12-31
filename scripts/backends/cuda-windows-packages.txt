@@ -7,5 +7,6 @@ cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.5.79-archive.zip e4e5bd6e8cda
 cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.5.76-archive.zip 63e35198e7eb0a07d109dd57806eeadc35df4234b18a0005e95243268a6309fa
 cuda_cuobjdump/windows-x86_64/cuda_cuobjdump-windows-x86_64-13.5.76-archive.zip e12226a285f4bdab436b2cb2b127716bf5c5ab901a4f7ee6ea6bf6314484050c
 cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.5.79-archive.zip e65a7099659847ab60ab585a476a9650de67b5a62db1c54a29e628f171073090
+cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-13.5.79-archive.zip e140976f60cb702418db9a878b3b1d0d89dd04ccb554e5408fe3c3f58e499381
 libcublas/windows-x86_64/libcublas-windows-x86_64-13.11.0.59-archive.zip 4519f1f5e6db7659b2b586cdfbdffa27a1f67366b47f62adbf31a41b8c088ee8
 libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.5.79-archive.zip b2181535fdbcb91887c3aa12db7d4decbc851b0d0d400b83994dc5dc036fc74b

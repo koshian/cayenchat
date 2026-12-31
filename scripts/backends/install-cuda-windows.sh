@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: install-cuda-windows.sh DEST -> unpacks the pinned CUDA redistributables
-# (cuda-windows-packages.txt: compiler, runtime, cuBLAS, cuobjdump) from
+# (cuda-windows-packages.txt: compiler, runtime, cuBLAS, NVML headers, cuobjdump) from
 # NVIDIA into DEST, one CUDA_PATH tree, checking each SHA-256. Nothing is
 # installed on the system and no driver is involved. Only the manual add-on
 # build runs this (Git Bash); nothing of it is packaged. A new version is taken
