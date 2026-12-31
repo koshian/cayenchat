@@ -306,7 +306,7 @@ set は `backends.d/hip/` の `libggml-hip.so`、`manifest.json`、license 文�
 | #2110 の読込側の本体、ROCm あり（GPU なし） | `--check-engine gpu` で module を読み込み、`found no device` で CPU。CPU 指定では読み込まない |
 | 同、ROCm なし | `libhipblas.so.3` がなく追加分だけを拒否し、CPU |
 
-公開中の `cayenslate-beta`（`99abdb73`、image `ubuntu24-20261129.29.1`）の `.deb` に対しては、tag の source で同じ `ImageOS` / `ImageVersion` を渡した `--check-key` が key の全体一致で通る（build はしていない）。
+手動 workflow でも、公開中の `cayenslate-beta`（`99abdb73`、image `ubuntu24-20261129.29.1`）を対象に key が一致し、build と検査を通った（[実行結果](https://github.com/koshian/cayenchat/actions/runs/52901703713)、2026-12-31）。`hip-build.sh` は 2805 秒（約 47 分）、`libggml-hip.so` は 703,700,600 bytes、`hip.tar.gz` は 130,781,969 bytes、依存と対象 gfx は上の表と同じ。
 
 再現は repository の root で行う。`REGULAR` は対象の通常版 `.deb` を `dpkg-deb -x` した `usr/lib/cayenslate`、image は通常版の build と同じもの（`ImageOS` / `ImageVersion` も同じ値を渡す）。
 
