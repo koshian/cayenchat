@@ -349,7 +349,12 @@ for backend in cuda hip; do
     rm -r "$WORK/extra"
   done
 done
-expect fail "a hip set is not a cuda set" ./check-addon.sh "$KEY1" "$WORK/hip" cuda
+# As on the Windows runner, whose jq ends its lines with CRLF.
+mkdir "$WORK/crlf"
+printf '#!/bin/bash\nset -o pipefail\n%q "$@" | sed "s/$/\\r/"\n' "$(command -v jq)" > "$WORK/crlf/jq"
+chmod +x "$WORK/crlf/jq"
+PATH="$WORK/crlf:$PATH" expect pass "stage an add-on set with a CRLF jq" stage_addon cuda "$WORK/crlf-set" "$WORK/libggml-cuda.so"
+expect fail "a hip set is not a cuda set"./check-addon.sh "$KEY1" "$WORK/hip" cuda
 cp -r "$WORK/set" "$WORK/nopackage"
 expect fail "a regular set is not an add-on set" ./check-addon.sh "$KEY1" "$WORK/nopackage" hip
 
@@ -416,14 +421,14 @@ imports() { # DLL... -> what dumpbin lists
 check_dll() { # BACKEND
   PATH="$MOD/bin:$PATH" CUDA_PATH="$MOD/cuda" ./check-module.sh "$1" "$MOD/ggml-cuda.dll" "$MOD/libs" '75-real;90;120a-real'
 }
-listed=(ggml-base.dll cudart64_13.dll cublas64_13.dll nvcuda.dll KERNEL32.dll MSVCP140.dll VCRUNTIME140.dll api-ms-win-crt-heap-l1-1-0.dll)
+listed=(ggml-base.dll cublas64_13.dll nvcuda.dll KERNEL32.dll MSVCP140.dll VCRUNTIME140.dll api-ms-win-crt-heap-l1-1-0.dll)
 imports "${listed[@]}"
 expect pass "a ggml-cuda.dll with the listed imports and GPUs" check_dll cuda
 expect fail "no Windows hip module" check_dll hip
 imports "${listed[@]}" zlib1.dll
 expect fail "a DLL that is not listed" check_dll cuda
-imports ggml-base.dll cublas64_13.dll KERNEL32.dll
-expect fail "a ggml-cuda.dll without the CUDA runtime" check_dll cuda
+imports ggml-base.dll KERNEL32.dll
+expect fail "a ggml-cuda.dll without cuBLAS" check_dll cuda
 
 # The add-on is built with the regular Linux package's GGML_* values, so that
 # its key can be the same.

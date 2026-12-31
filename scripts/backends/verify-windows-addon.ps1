@@ -48,7 +48,7 @@ public static class AddOnLoadCheck {
   exit 0
 }
 
-$runtime = @('cudart64_13.dll', 'cublas64_13.dll', 'cublasLt64_13.dll')
+$runtime = @('cublas64_13.dll', 'cublasLt64_13.dll')
 $sdkBin = Join-Path (Resolve-Path $Cuda).Path 'bin/x64'
 $work = Join-Path (Get-Location) ('target/tmp/addon-load-' + [guid]::NewGuid().ToString('N'))
 $driver = Join-Path $work 'driver'

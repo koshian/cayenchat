@@ -26,13 +26,15 @@ windows_dependencies() {
   echo "needed:" $needed
   for library in $needed; do
     case $library in
-      ggml-base.dll | cudart64_13.dll | cublas64_13.dll | cublaslt64_13.dll) ;;
+      ggml-base.dll | cublas64_13.dll | cublaslt64_13.dll) ;;
       nvcuda.dll) ;; # comes with the driver, in System32
       kernel32.dll | advapi32.dll | msvcp140.dll | vcruntime140.dll | vcruntime140_1.dll | vcomp140.dll | api-ms-win-*.dll) ;;
       *) fail "$module needs $library, which is neither the system's nor listed for $backend" ;;
     esac
   done
-  for library in ggml-base cudart64_13 cublas64_13; do
+  # No cudart64_13.dll: CUDA 13.5's Windows cudart.lib puts the runtime into
+  # the module instead of importing it.
+  for library in ggml-base cublas64_13; do
     grep -qx "$library\.dll" <<<"$needed" || fail "$module does not import $library.dll"
   done
 }
