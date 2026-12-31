@@ -25,10 +25,11 @@
 //! process that translates on the CPU or cannot translate at all.
 //!
 //! Add-on packages (#2110) put one GPU module each in `backends.d/<name>/`
-//! beside the trusted directory, with a manifest of their own. Each is checked
-//! against the same key on its own (`verify_addons`), so a stale or broken
-//! add-on is left out alone. Only the names of `ADDONS` are looked at, and
-//! only for their one module file.
+//! beside the installation's own directory, with a manifest of their own. Each
+//! is checked against the same key on its own (`verify_addons`), so a stale or
+//! broken add-on is left out alone. Only the names of `ADDONS` are looked at,
+//! and only for their one module file. A directory set by `set_directory` is
+//! trusted alone: nothing beside it is.
 //!
 //! This is not a defence against someone who can write to the trusted
 //! directory between the check and the load: the directory belongs to the
@@ -53,9 +54,10 @@ const MAX_MODULES: usize = 64;
 pub(crate) const CPU: &str = "cpu";
 /// The directory of the add-on packages, a sibling of the trusted directory.
 const ADDON_DIRECTORY: &str = "backends.d";
-/// The add-on backends there are: the name of the directory, of the manifest
-/// entry and in the module's file name.
-const ADDONS: [&str; 2] = ["cuda", "hip"];
+/// The add-on backends there are: (the name of the directory, of the manifest
+/// entry and in the module's file name; the name ggml's registry has once the
+/// module is loaded). The HIP backend calls itself ROCm.
+const ADDONS: [(&str, &str); 2] = [("cuda", "CUDA"), ("hip", "ROCm")];
 
 /// The key a manifest must carry to be used by this build. Modules built
 /// for another llama.cpp, target, ABI or CMake configuration are not
@@ -70,7 +72,8 @@ pub(crate) fn expected_key() -> Option<&'static str> {
 static DIRECTORY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Sets the trusted directory instead of the default (`default_directory`).
-/// Only the first call before the engine starts counts.
+/// Only the first call before the engine starts counts. No add-on beside it is
+/// loaded.
 pub fn set_directory(directory: PathBuf) {
     let _ = DIRECTORY.set(directory);
 }
@@ -94,23 +97,38 @@ fn default_directory(exe: &Path) -> Option<PathBuf> {
     Some(parent.join("backends"))
 }
 
-/// The one directory modules are loaded from: never the current directory,
-/// and no search path.
-pub(crate) fn directory() -> Result<PathBuf, String> {
-    let directory = match DIRECTORY.get() {
-        Some(directory) => directory.clone(),
+/// The directories modules are loaded from: never the current directory, and
+/// no search path.
+pub(crate) fn directories() -> Result<Directories, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("executable path: {e}"));
+    resolve(DIRECTORY.get().map(PathBuf::as_path), exe)
+}
+
+/// Where modules may be loaded from.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Directories {
+    pub trusted: PathBuf,
+    /// The add-on packages' directory: only an installation has one. Whoever
+    /// sets a directory vouches for it, not for what lies beside it.
+    pub addons: Option<PathBuf>,
+}
+
+fn resolve(set: Option<&Path>, exe: Result<PathBuf, String>) -> Result<Directories, String> {
+    let (trusted, addons) = match set {
+        Some(directory) => (directory.to_owned(), None),
         None => {
-            let exe = std::env::current_exe().map_err(|e| format!("executable path: {e}"))?;
-            default_directory(&exe).ok_or("executable has no directory")?
+            let trusted = default_directory(&exe?).ok_or("executable has no directory")?;
+            let addons = trusted.parent().map(|p| p.join(ADDON_DIRECTORY));
+            (trusted, addons)
         }
     };
     // The files are checked and then handed to the loader by this very path;
     // a relative one (or an empty one, which would pass a bare file name to
     // `dlopen`'s library search) could name different files to the two.
-    if !directory.is_absolute() {
+    if !trusted.is_absolute() {
         return Err("backend directory is not an absolute path".into());
     }
-    Ok(directory)
+    Ok(Directories { trusted, addons })
 }
 
 /// A module whose file matched the manifest.
@@ -185,18 +203,15 @@ fn matching(directory: &Path, entries: Vec<Entry>) -> Vec<Module> {
     modules
 }
 
-/// The modules of the installed add-ons beside the trusted `directory`, at
-/// most one of each of `ADDONS`. An add-on that does not verify is logged and
-/// left out; one whose backend `bundled` already has is not registered twice.
-pub(crate) fn verify_addons(directory: &Path, key: &str, bundled: &[Module]) -> Vec<Module> {
-    let Some(root) = directory.parent().map(|p| p.join(ADDON_DIRECTORY)) else {
-        return Vec::new();
-    };
+/// The modules of the add-ons installed under `root`, at most one of each of
+/// `ADDONS`. An add-on that does not verify is logged and left out; one whose
+/// backend `bundled` already has is not registered twice.
+pub(crate) fn verify_addons(root: &Path, key: &str, bundled: &[Module]) -> Vec<Module> {
     ADDONS
         .iter()
-        .filter(|name| !bundled.iter().any(|m| m.backend == **name))
-        .filter_map(|name| {
-            verify_addon(&root, name, key).unwrap_or_else(|why| {
+        .filter(|(name, _)| !bundled.iter().any(|m| m.backend == *name))
+        .filter_map(|(name, _)| {
+            verify_addon(root, name, key).unwrap_or_else(|why| {
                 log::warn!("add-on backend {name} is not used: {why}");
                 None
             })
@@ -231,6 +246,32 @@ fn verify_addon(root: &Path, name: &str, key: &str) -> Result<Option<Module>, St
         .pop()
         .map(Some)
         .ok_or_else(|| format!("no {file} that matches its manifest"))
+}
+
+/// Whether `registry` is the name of an add-on's backend in ggml.
+pub(crate) fn is_addon_registry(registry: &str) -> bool {
+    ADDONS.iter().any(|(_, name)| *name == registry)
+}
+
+/// What to do with the registry ggml gave for a module of `backend`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Keep,
+    /// An add-on's file holds another backend. `unload` only when loading it
+    /// added the registry: a file that is one already loaded (a hard link) is
+    /// given that one's, which must stay.
+    Refuse {
+        unload: bool,
+    },
+}
+
+/// The manifest only says what an add-on's file holds; a copy of the Vulkan
+/// module under another name would register its devices a second time.
+pub(crate) fn verdict(backend: &str, registry: &[u8], added: bool) -> Verdict {
+    match ADDONS.iter().find(|(name, _)| *name == backend) {
+        Some((_, expected)) if expected.as_bytes() != registry => Verdict::Refuse { unload: added },
+        _ => Verdict::Keep,
+    }
 }
 
 /// The file name ggml gives the module of a backend: `libggml-cuda.so`,
@@ -365,9 +406,8 @@ pub(crate) fn register_cpu(modules: &[Module], loader: &mut impl Loader) -> Resu
 /// that was asked to translate on the CPU.
 pub(crate) fn register_gpus(modules: &[Module], loader: &mut impl Loader) {
     for module in modules.iter().filter(|m| m.backend != CPU) {
-        if !loader.register(module) {
-            log::warn!("backend module {:?} could not be loaded", module.path);
-        }
+        // The loader logs why one fails.
+        loader.register(module);
     }
 }
 
@@ -584,7 +624,8 @@ mod tests {
     fn addons_of(bundled: &Path) -> Vec<String> {
         let modules = verify(bundled, KEY).unwrap();
         assert_eq!(names(&modules), ["libggml-cpu-x.so", "libggml-vulkan.so"]);
-        names(&verify_addons(bundled, KEY, &modules))
+        let root = bundled.parent().unwrap().join(ADDON_DIRECTORY);
+        names(&verify_addons(&root, KEY, &modules))
     }
 
     #[test]
@@ -657,10 +698,46 @@ mod tests {
 
     #[test]
     fn a_backend_the_bundled_set_has_is_not_added_again() {
-        let (root, bundled) = installation();
+        let (root, _bundled) = installation();
         install(&root, "cuda", KEY);
         let have = [module("cuda", "libggml-cuda.so")];
-        assert!(verify_addons(&bundled, KEY, &have).is_empty());
+        assert!(verify_addons(&root.path().join(ADDON_DIRECTORY), KEY, &have).is_empty());
+    }
+
+    #[test]
+    fn only_an_installation_has_add_ons_beside_its_directory() {
+        let (root, bundled) = installation();
+        install(&root, "cuda", KEY);
+        // A set directory is trusted alone, though a valid add-on lies beside.
+        let set = resolve(Some(&bundled), Err("not needed".into())).unwrap();
+        assert_eq!(set.trusted, bundled);
+        assert_eq!(set.addons, None);
+
+        let exe = root.path().join("cayenslated");
+        let installed = resolve(None, Ok(exe)).unwrap();
+        assert_eq!(installed.trusted, bundled);
+        assert_eq!(installed.addons, Some(root.path().join(ADDON_DIRECTORY)));
+
+        assert!(resolve(Some(Path::new("backends")), Err("unused".into())).is_err());
+        assert!(resolve(None, Err("unknown".into())).is_err());
+    }
+
+    #[test]
+    fn an_add_on_must_register_its_own_backend() {
+        assert_eq!(verdict("cuda", b"CUDA", true), Verdict::Keep);
+        assert_eq!(verdict("hip", b"ROCm", true), Verdict::Keep);
+        // A copy of the Vulkan module under the add-on's name.
+        assert_eq!(
+            verdict("cuda", b"Vulkan", true),
+            Verdict::Refuse { unload: true }
+        );
+        // The same file as the bundled one: its registry is not unloaded.
+        assert_eq!(
+            verdict("hip", b"Vulkan", false),
+            Verdict::Refuse { unload: false }
+        );
+        // The bundled modules are not held to a name.
+        assert_eq!(verdict("vulkan", b"Vulkan", true), Verdict::Keep);
     }
 
     #[cfg(unix)]

@@ -3,12 +3,12 @@
 //! #1467). The checks are in `backends.rs`; this is the part that calls into
 //! the native libraries, so it holds no policy beyond the order.
 
-use std::ffi::CString;
-use std::path::{Path, PathBuf};
+use std::ffi::{CStr, CString};
+use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::Error;
-use crate::backends::{self, Loader, Module};
+use crate::backends::{self, Directories, Loader, Module, Verdict};
 
 /// Registers the CPU module before llama.cpp is initialised. When no backend
 /// is registered yet, `llama_backend_init` would load whatever modules it finds
@@ -21,13 +21,13 @@ pub(crate) fn load_cpu() -> Result<(), Error> {
     if unsafe { llama_cpp_sys_2::ggml_backend_reg_count() } > 0 {
         return Ok(());
     }
-    let (directory, modules) = verified()?;
+    let (directories, modules) = verified()?;
     // Before any module is opened: without the restriction a module's
     // dependent DLLs may come from the current directory, so stop here.
     #[cfg(windows)]
-    restrict_dll_search(&directory).map_err(unavailable)?;
+    restrict_dll_search(&directories.trusted).map_err(unavailable)?;
     #[cfg(not(windows))]
-    let _ = directory;
+    let _ = directories;
     backends::register_cpu(&modules, &mut Ggml).map_err(unavailable)
 }
 
@@ -41,9 +41,9 @@ pub(crate) fn load_cpu() -> Result<(), Error> {
 pub(crate) fn load_gpus() -> Result<(), Error> {
     static GPUS: OnceLock<Result<(), Error>> = OnceLock::new();
     GPUS.get_or_init(|| {
-        let (directory, mut modules) = verified()?;
-        if let Some(key) = backends::expected_key() {
-            modules.extend(backends::verify_addons(&directory, key, &modules));
+        let (directories, mut modules) = verified()?;
+        if let (Some(root), Some(key)) = (directories.addons, backends::expected_key()) {
+            modules.extend(backends::verify_addons(&root, key, &modules));
         }
         backends::register_gpus(&modules, &mut Ggml);
         Ok(())
@@ -55,13 +55,13 @@ fn unavailable(why: String) -> Error {
     Error::Engine(format!("no backend modules: {why}"))
 }
 
-/// The trusted directory and its modules that match the manifest.
-fn verified() -> Result<(PathBuf, Vec<Module>), Error> {
+/// The directories and the trusted one's modules that match the manifest.
+fn verified() -> Result<(Directories, Vec<Module>), Error> {
     let key =
         backends::expected_key().ok_or_else(|| unavailable("this build has no key".into()))?;
-    let directory = backends::directory().map_err(unavailable)?;
-    let modules = backends::verify(&directory, key).map_err(unavailable)?;
-    Ok((directory, modules))
+    let directories = backends::directories().map_err(unavailable)?;
+    let modules = backends::verify(&directories.trusted, key).map_err(unavailable)?;
+    Ok((directories, modules))
 }
 
 struct Ggml;
@@ -95,12 +95,33 @@ impl Loader for Ggml {
             log::warn!("backend module {:?} has no usable path", module.path);
             return false;
         };
+        // SAFETY: plain query of ggml's registry.
+        let before = unsafe { llama_cpp_sys_2::ggml_backend_reg_count() };
         // SAFETY: `path` is NUL-terminated and names a file whose SHA-256
         // matched (on Windows, the copy of it opened just above).
         let registered = unsafe { llama_cpp_sys_2::ggml_backend_load(path.as_ptr()) };
         if registered.is_null() {
             let why = load_failure(&module.path);
             log::warn!("backend module {:?} was refused: {why}", module.path);
+            return false;
+        }
+        // SAFETY: a registry that `ggml_backend_load` just returned, and its
+        // NUL-terminated name, read before it can be unloaded.
+        let (name, added) = unsafe {
+            let name = CStr::from_ptr(llama_cpp_sys_2::ggml_backend_reg_name(registered));
+            let added = llama_cpp_sys_2::ggml_backend_reg_count() > before;
+            (name.to_bytes().to_vec(), added)
+        };
+        if let Verdict::Refuse { unload } = backends::verdict(&module.backend, &name, added) {
+            let name = String::from_utf8_lossy(&name);
+            log::warn!(
+                "backend module {:?} is not used: it holds {name}",
+                module.path
+            );
+            if unload {
+                // SAFETY: the registry this load added; nothing uses it yet.
+                unsafe { llama_cpp_sys_2::ggml_backend_unload(registered) };
+            }
             return false;
         }
         // A driver or a GPU may be missing though the module loads.

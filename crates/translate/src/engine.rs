@@ -112,8 +112,7 @@ fn gpus() -> Vec<usize> {
 /// it chooses the devices itself): with a device of a vendor backend (the
 /// add-ons, #2110), only those are used and Vulkan's are left out.
 fn prefer_dedicated<T>(mut devices: Vec<T>, backend: impl Fn(&T) -> &str) -> Vec<T> {
-    // ggml's names; its HIP backend calls itself ROCm.
-    let dedicated = |device: &T| matches!(backend(device), "CUDA" | "ROCm");
+    let dedicated = |device: &T| crate::backends::is_addon_registry(backend(device));
     if devices.iter().any(dedicated) {
         devices.retain(dedicated);
     }

@@ -6852,7 +6852,10 @@ A separately installed add-on (#2110) is one GPU module in
 Each passes the same checks against the same key, on its own, so a stale or
 broken one is left out and the bundled CPU and Vulkan stay. Its manifest may
 list only that backend's module file, and neither directory level may be a
-link. Add-ons are read only when a GPU is first asked for. When a CUDA or ROCm
+link. Only an installation's own layout has add-ons: a directory set by the
+caller is trusted alone. A module whose registry turns out not to be CUDA /
+ROCm (a renamed copy of another backend) is unloaded again. Add-ons are read
+only when a GPU is first asked for. When a CUDA or ROCm
 device exists, only those devices are used, because llama.cpp would otherwise
 split the model over two views of one card
 (`spec/translation-gpu-ci-distribution-2026-12-11.md`).
