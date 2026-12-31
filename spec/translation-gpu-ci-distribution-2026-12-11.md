@@ -221,11 +221,16 @@ LD_DEBUG=libs GGML_VK_VISIBLE_DEVICES=0 /test/app/cayenslated --check-engine gpu
  "modules": [{"backend": "cuda", "path": "libggml-cuda.so", "sha256": "<64 hex>"}]}
 ```
 
-読込側（#2110）の条件:
+読込側（#2110 で実装。`backends.rs` の `verify_addons`、D121）:
 
 - 追加 manifest は通常版の manifest と**結合せず**、それぞれを本体の key と照合する。結合すると追加分の不一致で CPU まで使えなくなる。不一致・破損・欠落は、その追加 directory だけを無視する。
-- 見る directory は本体が知っている backend 名（`cuda`、`hip`）に限り、走査しない。追加 manifest の CPU module は使わない。
-- 現行の `backends.rs` は `package` を読まない。`select.sh` は CPU module を必須にするので、追加一式の照合には使えるようにする変更が要る。
+- 見る directory は本体が知っている backend 名（`cuda`、`hip`）に限り、走査しない。`backends.d` と `backends.d/<名前>` がリンクなら使わない。
+- 追加 manifest に書けるのは、その backend 自身の module（`libggml-<名前>.so` / `ggml-<名前>.dll`）だけ。CPU や別の backend、別のファイル名があれば追加分全体を使わない。通常版の manifest が同じ backend を持つ場合も追加しない。
+- 追加分を照合して読み込むのは、GPU を使う翻訳が最初に要求されたときだけ。CPU の翻訳では読まない。
+- `CUDA` / `ROCm` の device があれば、翻訳はその device だけを使う。同じカードは Vulkan の device としても現れ、両方を渡すと llama.cpp が同じカードに model を分割するため（llama.cpp が重複を除くのは device を自分で選ぶ場合だけ）。このため、別 vendor のもう 1 枚の GPU は使わない。専用 device が内蔵 GPU でも同じ。専用 device で model の読込や context の作成に失敗した場合は、Vulkan ではなく CPU で翻訳する（D120 の既存処理）。
+- 除外した理由（key の不一致、checksum の不一致、`dlopen` の失敗、device がない）と、GPU で使う device は、`cayenslated` が stderr に出す。`cayenslated --check-engine gpu` で確認する。client が起動した daemon の stderr は捨てられる。
+- 本体は `package` を読まない。`select.sh KEY DIR cuda|hip` は追加一式（CPU module なし、その backend の module だけ）を照合する。
+- Windows の DLL 探索は変えていない。追加 directory は探索先に入らないので、module と同じ場所に置いた依存 DLL は見つからない（#2113）。
 
 ### build から読込までの受け渡し
 

@@ -6847,6 +6847,16 @@ Windows and FreeBSD x86_64 packages do so and ship it (D130, #2065, #2071).
 CayenChat's packages had CPU (and Metal) modules only, and none since #2079:
 the packages named below are Cayenslate's from then on.
 
+A separately installed add-on (#2110) is one GPU module in
+`backends.d/<cuda|hip>/` beside the trusted directory, with its own manifest.
+Each passes the same checks against the same key, on its own, so a stale or
+broken one is left out and the bundled CPU and Vulkan stay. Its manifest may
+list only that backend's module file, and neither directory level may be a
+link. Add-ons are read only when a GPU is first asked for. When a CUDA or ROCm
+device exists, only those devices are used, because llama.cpp would otherwise
+split the model over two views of one card
+(`spec/translation-gpu-ci-distribution-2026-12-11.md`).
+
 The build is opt-in because the pinned binding's `build.rs` finds the cargo
 target directory from `OUT_DIR` by a fixed depth and fails with Cargo 1.100's
 new layout when it builds shared libraries, and because the CPU is a module
