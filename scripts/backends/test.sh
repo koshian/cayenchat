@@ -318,9 +318,11 @@ grep -qx 'recommends = "libvulkan1"' ../../crates/cayenslate-gui/Cargo.toml \
 grep -q 'CAYENCHAT_BACKEND_KEY' "$cayenslate" || { echo "FAIL: cayenslate-package.yml does not pass the key"; FAILED=1; }
 grep -q 'backends/shlibdeps' "$cayenslate" && [ -x shlibdeps/dpkg-shlibdeps ] \
   || { echo "FAIL: cayenslate-package.yml cannot resolve the dependencies of the .deb"; FAILED=1; }
-# The workflow that publishes holds the write permission alone.
-awk '/^  [a-z-]+:$/ {job=$1} /contents: write/ {print job}' ../../.github/workflows/gpu-modules.yml | grep -qx 'publish:' \
-  && [ "$(grep -c 'contents: write' ../../.github/workflows/gpu-modules.yml)" = 1 ] || { echo "FAIL: write permission outside the publish job"; FAILED=1; }
+# Only the jobs that publish hold the write permission.
+[ "$(awk '/^  [a-z-]+:$/ {job=$1} /contents: write/ {print job}' ../../.github/workflows/gpu-modules.yml | LC_ALL=C sort)" = $'publish-addon:\npublish:' ] \
+  || { echo "FAIL: write permission outside the publish jobs"; FAILED=1; }
+grep -qF "if: inputs.publish && github.ref == 'refs/heads/master'" ../../.github/workflows/gpu-modules.yml \
+  || { echo "FAIL: the add-on is published without being asked to"; FAILED=1; }
 
 # --- the ROCm/HIP add-on set (#2111): staged and checked as it is shipped
 echo hip > "$WORK/libggml-hip.so"
@@ -347,6 +349,105 @@ for extra in libggml-base.so.1 librocblas.so.5 model.gguf .hidden; do
 done
 cp -r "$WORK/set" "$WORK/nopackage"
 expect fail "a regular set is not an add-on set" ./check-addon.sh "$KEY1" "$WORK/nopackage" hip
+
+# --- the add-on release (#2114): prepared, installed and published, with a
+# small fake regular package and a fake gh.
+if command -v dpkg-deb >/dev/null; then
+  REL="$WORK/release"
+  LINUXKEY="llama_cpp=abc123;target=x86_64-unknown-linux-gnu;profile=dist"
+  mkdir -p "$REL/source/crates/translate/src" "$REL/old/crates/translate/src" "$REL/bin"
+  echo 'const ADDON_DIRECTORY: &str = "backends.d";' > "$REL/source/crates/translate/src/backends.rs"
+  : > "$REL/old/crates/translate/src/backends.rs"
+  regular_deb() { # PACKAGE KEY VERSION -> $REL/PACKAGE-VERSION.deb
+    local root="$REL/root-$1-$3"
+    mkdir -p "$root/DEBIAN" "$root/usr/lib/cayenslate/backends"
+    jq -n --arg key "$2" '{key: $key}' > "$root/usr/lib/cayenslate/backends/manifest.json"
+    printf 'Package: %s\nVersion: %s\nArchitecture: amd64\nMaintainer: t <t@example.invalid>\nDescription: t\n' \
+      "$1" "$3" > "$root/DEBIAN/control"
+    dpkg-deb --root-owner-group --build "$root" "$REL/$1-$3.deb" >/dev/null
+  }
+  regular_deb cayenslate "$LINUXKEY" 1.0.0-1
+  regular_deb cayenslate "$LINUXKEY" 1.1.0-1
+  regular_deb cayenslate "$KEY2" 2.0.0-1
+  regular_deb cayenslate-test "$LINUXKEY" 1.0.0-1
+
+  SHA=0123456789012345678901234567890123456789
+  STAGE_PACKAGE=$(jq -cn --arg source "$SHA" \
+    '{backend: "hip", sdk: "rocm-x", gpu_arch: "gfx1100", runtime: ["libamdhip64.so.7"], source: $source, build: "run/1"}') \
+    ./stage.sh "$LINUXKEY" "$REL/set" build-only "$WORK/libggml-hip.so" >/dev/null
+  prepare() { # OUT NUMBER [SET [DEB [SOURCE [RELEASE]]]]
+    REGULAR_RELEASE=${6:-cayenslate-v1.0.0} RELEASE_NUMBER=$2 ./addon-release.sh hip "${3:-$REL/set}" \
+      "${4:-$REL/cayenslate-1.0.0-1.deb}" "${5:-$REL/source}" "$1"
+  }
+  expect pass "prepare an add-on release" prepare "$REL/out" 7
+  [ "$(cat "$REL/out/tag")" = cayenslate-addon-rocm-v1.0.0-7 ] || { echo "FAIL: add-on tag"; FAILED=1; }
+  grep -qF "= '$LINUXKEY' ] && echo match" "$REL/out/notes.md" && grep -q 'apt remove cayenslate-rocm' "$REL/out/notes.md" \
+    && grep -q 'build-only' "$REL/out/notes.md" || { echo "FAIL: add-on release notes"; FAILED=1; }
+  expect fail "an add-on for a regular release that reads none" prepare "$REL/no" 7 "" "" "$REL/old"
+  expect fail "an add-on for another build's package" prepare "$REL/no" 7 "" "$REL/cayenslate-2.0.0-1.deb"
+  expect fail "an add-on for the test package" prepare "$REL/no" 7 "" "$REL/cayenslate-test-1.0.0-1.deb"
+  expect fail "an add-on tagged for another product" prepare "$REL/no" 7 "" "" "" v1.2.0
+  cp -r "$REL/set" "$REL/set-extra"
+  echo x > "$REL/set-extra/extra"
+  expect fail "an add-on release with an unlisted file" prepare "$REL/no" 7 "$REL/set-extra"
+  cp -r "$REL/set" "$REL/set-changed"
+  echo x >> "$REL/set-changed/libggml-hip.so"
+  expect fail "an add-on release with a changed module" prepare "$REL/no" 7 "$REL/set-changed"
+
+  # Adding, updating and removing the add-on, as dpkg does it for apt.
+  if command -v dpkg >/dev/null; then
+    ROOT="$REL/installed"
+    mkdir -p "$ROOT/var/lib/dpkg/info" "$ROOT/var/lib/dpkg/updates"
+    : > "$ROOT/var/lib/dpkg/status"
+    deb() { dpkg --root="$ROOT" --log="$ROOT/dpkg.log" --force-not-root --force-architecture "$@"; }
+    files() { (cd "$ROOT/usr/lib/cayenslate" && find . -type f | LC_ALL=C sort); }
+    HIP_DEB=cayenslate-rocm_1.0.0-1+addon7_amd64.deb
+    expect fail "install the add-on without Cayenslate" deb -i "$REL/out/assets/$HIP_DEB"
+    deb --purge cayenslate-rocm >/dev/null 2>&1 || true
+    expect pass "install the regular package" deb -i "$REL/cayenslate-1.0.0-1.deb"
+    before=$(files)
+    expect pass "install the add-on" deb -i "$REL/out/assets/$HIP_DEB"
+    expect pass "the installed add-on is its set" ./check-addon.sh "$LINUXKEY" "$ROOT/usr/lib/cayenslate/backends.d/hip" hip
+    expect pass "prepare a newer add-on" prepare "$REL/out2" 8 "" "$REL/cayenslate-1.1.0-1.deb"
+    expect pass "update the regular package under the add-on" deb -i "$REL/cayenslate-1.1.0-1.deb"
+    expect pass "update the add-on" deb -i "$REL/out2/assets/cayenslate-rocm_1.1.0-1+addon8_amd64.deb"
+    expect pass "remove the add-on" deb -r cayenslate-rocm
+    [ "$(files)" = "$before" ] && [ ! -e "$ROOT/usr/lib/cayenslate/backends.d" ] \
+      || { echo "FAIL: removing the add-on leaves the regular package as it was"; FAILED=1; }
+  fi
+
+  # Publishing: only what was prepared by this run, whole, and never over an
+  # existing release.
+  cat > "$REL/bin/gh" <<'EOF_GH'
+#!/bin/sh
+case "$2" in
+  view) [ -n "${GH_EXISTS:-}" ] && exit 0; echo "${GH_ERROR:-release not found}" >&2; exit 1 ;;
+  create) echo "$@" > "$GH_CREATED" ;;
+esac
+EOF_GH
+  printf '#!/bin/sh\n[ "$3" = %s ]\n' "$SHA" > "$REL/bin/git"
+  chmod +x "$REL/bin/gh" "$REL/bin/git"
+  publish() { # DIR [BUILD_URL]
+    rm -f "$REL/created"
+    PATH="$REL/bin:$PATH" GH_CREATED="$REL/created" BUILD_URL=${2:-run/1} GITHUB_SHA=$SHA ./addon-publish.sh "$1"
+  }
+  expect pass "publish the prepared release" publish "$REL/out"
+  grep -q 'release create cayenslate-addon-rocm-v1.0.0-7 --prerelease --latest=false' "$REL/created" \
+    || { echo "FAIL: how the add-on is published"; FAILED=1; }
+  GH_EXISTS=1 expect fail "publish over an existing release" publish "$REL/out"
+  GH_ERROR="HTTP 500" expect fail "publish when the release cannot be looked up" publish "$REL/out"
+  expect fail "publish a set of another run" publish "$REL/out" run/2
+  spoil() { rm -rf "$REL/spoilt"; cp -r "$REL/out" "$REL/spoilt"; }
+  spoil; echo x > "$REL/spoilt/assets/extra"
+  expect fail "publish an unlisted asset" publish "$REL/spoilt"
+  spoil; rm "$REL/spoilt/assets/manifest.json"
+  expect fail "publish with a missing asset" publish "$REL/spoilt"
+  spoil; echo x >> "$REL/spoilt/assets/LICENSE-llama.cpp-MIT.txt"
+  expect fail "publish a changed asset" publish "$REL/spoilt"
+  spoil; echo v1.2.0 > "$REL/spoilt/tag"
+  expect fail "publish under another tag" publish "$REL/spoilt"
+  [ ! -e "$REL/created" ] || { echo "FAIL: a refused release was created"; FAILED=1; }
+fi
 
 # check-hip-module.sh, with readelf and ldd faked: they print what the module
 # file's neighbours say.

@@ -20,8 +20,12 @@ name: GPU modules
 # Cayenslate release (`regular_release`), built the way that package is built
 # and refused when this runner's compatibility key is not the package's
 # (scripts/backends/hip-build.sh). Its source is that release's tag, its
-# scripts the workflow's. It only uploads an artifact of this run: nothing is
-# published and no release is changed. The ROCm runtime and driver are the
+# scripts the workflow's. It uploads an artifact of this run holding the
+# release as it would be published (addon-release.sh). Only with `publish` set,
+# on master, does a second job create that release (addon-publish.sh): a
+# pre-release with its own `cayenslate-addon-*` tag, never "Latest", and no
+# existing release is changed. The procedure is in
+# spec/translation-gpu-ci-distribution-2026-12-11.md. The ROCm runtime and driver are the
 # user's to install; nothing of them is bundled.
 #
 # Only Linux x86_64 is set up. CUDA needs its SDK and redistribution terms
@@ -50,6 +54,11 @@ on:
         required: false
         type: string
         default: ""
+      publish:
+        description: "rocm: publish the add-on as a pre-release (master only; off: rehearse)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -67,6 +76,12 @@ jobs:
       contents: read
 
     steps:
+      - name: Check where to publish from
+        if: inputs.publish && github.ref != 'refs/heads/master'
+        run: |
+          echo "::error::publish only from master; run without publish to rehearse"
+          exit 1
+
       - name: Check out the scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,6 +93,9 @@ jobs:
           ref: refs/tags/${{ inputs.regular_release }}
           path: regular-source
           persist-credentials: false
+
+      - name: Check that the regular release loads add-ons
+        run: ./scripts/backends/addon-release.sh --check-source regular-source
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
@@ -117,25 +135,72 @@ jobs:
           BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: ../scripts/backends/hip-build.sh ../regular/root/usr/lib/cayenslate ../hip
 
+      - name: Prepare the release
+        env:
+          REGULAR_RELEASE: ${{ inputs.regular_release }}
+          RELEASE_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          ./scripts/backends/addon-release.sh hip hip/backends.d/hip regular/*.deb regular-source release \
+            | tee release.txt
+
       - name: Upload the add-on
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cayenslate-hip-linux-x86_64-build-only
           path: |
-            hip/hip.tar.gz
-            hip/hip.tar.gz.sha256
+            release/
             hip/report.txt
           if-no-files-found: error
           retention-days: 7
 
       - name: Summary
+        env:
+          PUBLISH: ${{ inputs.publish }}
         run: |
           {
             echo "### ROCm/HIP add-on (build-only: not run on a GPU)"
             echo '```'
-            cat regular/sha256.txt hip/report.txt
+            cat regular/sha256.txt hip/report.txt release.txt
             echo '```'
+            [ "$PUBLISH" = true ] || echo "Rehearsal: nothing is published. The release would read:"
+            echo
+            cat release/notes.md
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # The only job of the add-on that may write. It runs no build: it takes the
+  # release this run prepared, checks it again and creates it.
+  publish-addon:
+    name: Publish the add-on
+    needs: hip
+    if: inputs.publish && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The history: the source of the set must be a commit of master.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download the prepared release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cayenslate-hip-linux-x86_64-build-only
+          path: ${{ runner.temp }}/addon
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/master
+          ./scripts/backends/addon-publish.sh "$RUNNER_TEMP/addon/release"
 
   build:
     name: GPU modules Linux x86_64
