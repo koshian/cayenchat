@@ -102,3 +102,144 @@ manifest を検証してから module をロードする部分は、`cayenchat-t
 - **CI の確認**は `cayenslated --check-engine [gpu]`（model を読まずに CPU または GPU の翻訳と同じように engine を起動し、device を表示する）。Linux は Vulkan のない clean container に `.deb` を入れてどちらも CPU だけになること、loader と Mesa のソフトウェア driver を入れると `gpu` のときだけ Vulkan module が読み込まれることを確かめる。Windows は展開した zip で、runner の loader がある状態（GPU driver なし）では `gpu` の有無の両方、その `vulkan-1.dll` の名前を変えた状態では `gpu` 指定で、CPU を利用できることを確かめる。**CI では model を取得せず、翻訳も license への自動同意もしない**（#2065 で決定。PLaMo Community License への同意が要る）。CI の成功は実機確認の代わりにしない。
 - **実機で未確認**（配布パッケージで確認し、CI の結果とは分けて記録する）: Vulkan のない環境での CPU 翻訳（Linux / Windows x86_64）、実 GPU での翻訳と実行デバイスの表示、CPU との速度比較（内蔵 GPU を含む）、driver の異常で `cayenslated` が落ちた後の CPU への切り替え。
 - Windows ARM64 は固定版 binding が CPU の動的 build に対応せず、静的リンクのままとする。
+
+## 追加 GPU package の互換条件と形式（#2109、2026-12-31）
+
+Cayenslate の追加 package（CUDA、ROCm/HIP。親 #2108）の前提。Linux x86_64 の Vulkan を代わりに使って確かめた。CUDA、ROCm、Windows、実 GPU は確かめていない。
+
+### 結論
+
+- 通常版と同じ手順（`cargo build` の binding 経由、`build-key.sh`）を**同じ toolchain image** で別の checkout から実行すれば、完全キーが一致し、そのモジュールを通常版の本体に読み込める。
+- **現行の workflow のままでは、後から作る追加 package の一致を保証できない。** key の `image=` は hosted runner の image 版で、workflow から版を選べない。`ubuntu24` の image はおよそ週次で更新される（11/16、11/23、11/30 に release。2026-12-25〜31 に確認した通常版の Linux build はすべて `20261129.29.1`）。更新後の別 build は別の key になる。
+- 素の CMake を使う `gpu-modules.yml` は別の key（`cmake=`、`cmake_options_sha256=` 等を持ち `build=binding-dynamic-backends` がない）になるので、追加 package の build には使わない。
+
+### 試験結果
+
+A は通常版に相当する本体、B は別の clone・別の path・別の `CARGO_HOME` と `target` で作った独立 build。どちらも `ubuntu:24.04` から作った同じ image のコンテナー内（g++ 13.3.0、CMake 3.28.3、`libvulkan-dev` 1.3.275.0、glslc 2023.8、llama-cpp-rs `8540b18e`、llama.cpp `1579b025`、profile `release`）。GUI（`cayenslate-gui`）は build していない。GitHub の hosted runner 上では実行していない。
+
+| 確認 | 結果 |
+|---|---|
+| A と B の key | 全体が一致（`image=oci-ubuntu24.04-32d1bfecc270`） |
+| A と B の binary | 一致しない（build path が入る）。checksum は各 build の実物から作る |
+| `libggml-vulkan.so` の依存 | `libggml-base.so.1`、`libvulkan.so.1` 等。RPATH/RUNPATH なし |
+| A から自身の Vulkan module を除いて `--check-engine gpu` | CPU だけ |
+| B の module を `select.sh`（A の key）で照合して追加 | 受理。`Vulkan: llvmpipe` が出る。読込元は `backends/libggml-vulkan.so`（SHA-256 は B のもの）、`libggml-base.so.1` は本体の隣のもの |
+| 同じ構成で `--check-engine`（CPU） | Vulkan を読み込まない |
+| 追加分を取り除く | CPU だけに戻る |
+| C（`debian:13`、g++ 14.2.0）で作った一式を `select.sh`（A の key）で照合 | 拒否（`key differs`） |
+| C の一式をそのまま A に置く | engine が `manifest is for another build` で起動しない |
+
+llvmpipe は software driver なので、実 GPU の確認ではない。本体はまだ追加 directory を読まないため、B の確認では module と manifest の 1 行を本体の `backends/` に加えた（下の形式の読込は #2110）。
+
+### 再現手順
+
+repository の root で実行する。作業物は `target/tmp/2109/` に置く。
+
+```sh
+mkdir -p target/tmp/2109/image
+cat > target/tmp/2109/image/Containerfile <<'EOF_C'
+ARG BASE
+FROM ${BASE}
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    build-essential cmake git jq curl ca-certificates pkg-config libvulkan-dev glslc spirv-headers \
+    libfontconfig1-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.1
+EOF_C
+cat > target/tmp/2109/image/build.sh <<'EOF_B'
+#!/usr/bin/env bash
+# cayenslate-package.yml の Linux の key、build、収集、照合
+set -euo pipefail
+export GGML_SSE42=OFF GGML_AVX=OFF GGML_AVX2=OFF GGML_BMI2=OFF GGML_FMA=OFF GGML_F16C=OFF
+export BUILD_PROFILE=release
+export VULKAN_VERSION="$(dpkg-query -W -f='${Version}' libvulkan-dev)+glslc-$(dpkg-query -W -f='${Version}' glslc)"
+./scripts/backends/build-key.sh > backend-key.txt
+export CAYENCHAT_BACKEND_KEY="$(sed -n 1p backend-key.txt)"
+export RUSTFLAGS='--cfg cayenchat_dynamic_backends --cfg cayenchat_vulkan -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,$ORIGIN'
+mkdir -p "target/$BUILD_PROFILE/build/deps"
+cargo build --profile "$BUILD_PROFILE" --locked -p cayenslate -p cayenslated --features cayenslated/llama \
+  --message-format=json-render-diagnostics > build-messages.json
+./scripts/backends/collect-build.sh build-messages.json "$CAYENCHAT_BACKEND_KEY" target/backend-package
+./scripts/backends/select.sh "$CAYENCHAT_BACKEND_KEY" target/backend-package/backends vulkan
+EOF_B
+chmod +x target/tmp/2109/image/build.sh
+podman build -t cayenslate-2109 --build-arg BASE=docker.io/library/ubuntu:24.04 target/tmp/2109/image
+id=$(podman image inspect cayenslate-2109 --format '{{.Id}}' | cut -c1-12)
+# 別々の clone と path で 2 回 build する
+for s in a b; do
+  git clone -q --no-hardlinks . target/tmp/2109/$s/src
+  dir=/work; [ $s = b ] && dir=/srv/addon
+  podman run --rm -e ImageOS=oci-ubuntu24.04 -e ImageVersion=$id -e CARGO_HOME=$dir/cargo-home \
+    -v "$PWD/target/tmp/2109/$s:$dir" -v "$PWD/target/tmp/2109/image:/opt/check:ro" \
+    -w $dir/src cayenslate-2109 /opt/check/build.sh
+done
+cmp target/tmp/2109/{a,b}/src/backend-key.txt
+```
+
+拒否の例（C）は `BASE=docker.io/library/debian:13`、`ImageOS=oci-debian13` で同じ image と build を作る。読込は、`libvulkan1`・`mesa-vulkan-drivers`・`jq` を入れた別の `ubuntu:24.04` コンテナーに A の `cayenslated`、`target/backend-package/lib/*`、`backends/` を置いて行う。
+
+```sh
+# /test/app に本体、/a と /b は各 build の target/backend-package
+key=$(jq -r .key /a/backends/manifest.json)
+rm /test/app/backends/libggml-vulkan.so
+jq 'del(.modules[] | select(.backend == "vulkan"))' /a/backends/manifest.json > /test/base.json
+cp /test/base.json /test/app/backends/manifest.json
+GGML_VK_VISIBLE_DEVICES=0 /test/app/cayenslated --check-engine gpu      # CPU だけ
+scripts/backends/select.sh "$key" /b/backends vulkan                    # 受理。C の backends は拒否
+cp /b/backends/libggml-vulkan.so /test/app/backends/
+jq --slurpfile b /b/backends/manifest.json '.modules += [$b[0].modules[] | select(.backend == "vulkan")]' \
+  /test/base.json > /test/app/backends/manifest.json
+LD_DEBUG=libs GGML_VK_VISIBLE_DEVICES=0 /test/app/cayenslated --check-engine gpu  # "calling init:" が読込元
+```
+
+### 互換条件と package の識別情報
+
+- **互換条件**は通常版の `CAYENCHAT_BACKEND_KEY` 全体の完全一致だけ。構成は変えない。`vulkan=` を含むので、CUDA/ROCm の追加 build も `libvulkan-dev` と `glslc` を入れて同じ値を probe する（Vulkan module を作る必要はない）。
+- **package の識別情報**（backend、SDK と版、対象 GPU architecture、必要な runtime、source commit、build run）は key に入れず、追加 manifest の `package` に書く。
+- `build-key.sh` は**すべての `GGML_*` 環境変数**を key に入れる。追加 build だけの指定を `GGML_*` で渡すと通常版と一致しなくなる。対象 GPU は `CMAKE_CUDA_ARCHITECTURES` / `CMAKE_HIP_ARCHITECTURES`（固定版の `build.rs` は `CMAKE_*` も CMake に渡し、key には入らない）で指定する。`CMAKE_*` は ABI を変えうるので、追加 build は対象 GPU の指定以外を足さない。binding の `cuda` / `rocm` feature が `ggml-base` を変えないことは、固定版の `ggml` の CMake を読んだ範囲の判断で、SDK を使った確認は #2111 / #2112 で行う。
+
+### ディレクトリと manifest
+
+通常版の `backends/`（manifest、CPU、Vulkan）は書き換えない。追加分は backend ごとの directory に置き、`libllama`・`libggml`・`libggml-base`・CPU module は重複して持たない。
+
+```
+/usr/lib/cayenslate/
+  libllama.so.1 libggml.so.1 libggml-base.so.1   # 通常版
+  backends/                                      # 通常版
+    manifest.json libggml-cpu-*.so libggml-vulkan.so LICENSE-llama.cpp-MIT.txt
+  backends.d/cuda/                               # 追加 package（例: cayenslate-cuda）
+    manifest.json libggml-cuda.so LICENSE-llama.cpp-MIT.txt
+  backends.d/hip/                                # 追加 package（例: cayenslate-rocm）
+    manifest.json libggml-hip.so LICENSE-llama.cpp-MIT.txt
+```
+
+追加と削除は自分の directory だけで済む。`.deb` は `cayenslate` に版を固定せず依存させ、通常版の更新を妨げない（古い追加分は key の不一致で使われない）。Windows の配置と依存 DLL の探索は #2113 で確かめる。
+
+```json
+{"schema": 1,
+ "key": "schema=1;llama_cpp_rs=…;llama_cpp=…;target=x86_64-unknown-linux-gnu;image=…;cxx=13.3.0;profile=dist;build=binding-dynamic-backends;ggml_flags=…;vulkan=…",
+ "package": {"backend": "cuda", "sdk": "cuda-<version>", "gpu_arch": "<CMAKE_CUDA_ARCHITECTURES>",
+             "runtime": ["<必要な SONAME>"], "source": "<commit>", "build": "<run URL>"},
+ "verification": "build-only",
+ "notices": ["LICENSE-llama.cpp-MIT.txt"],
+ "modules": [{"backend": "cuda", "path": "libggml-cuda.so", "sha256": "<64 hex>"}]}
+```
+
+読込側（#2110）の条件:
+
+- 追加 manifest は通常版の manifest と**結合せず**、それぞれを本体の key と照合する。結合すると追加分の不一致で CPU まで使えなくなる。不一致・破損・欠落は、その追加 directory だけを無視する。
+- 見る directory は本体が知っている backend 名（`cuda`、`hip`）に限り、走査しない。追加 manifest の CPU module は使わない。
+- 現行の `backends.rs` は `package` を読まない。`select.sh` は CPU module を必須にするので、追加一式の照合には使えるようにする変更が要る。
+
+### build から読込までの受け渡し
+
+1. 通常版の build が `build-key.sh` で key を作り、本体に埋め込み、package の `backends/manifest.json` にも書く。公開済み package の manifest が、そのまま通常版の build 情報になる。
+2. 追加 build は同じ commit を checkout し、対象の通常版 package から key を**要求値**として読む。自分の環境で `build-key.sh` を実行し、一致しなければ成果物を作らず失敗する。読んだ key を転記して manifest に書かない。
+3. 一致したら同じ binding の build で module を作り、SHA-256 と追加 manifest を作る。
+4. 読込時に本体が埋め込み key と manifest の key、各 SHA-256 を照合する。
+
+### 追加 package を公開する前に要る変更
+
+通常版の Linux x86_64 job と追加 build を、**同じ固定した toolchain image**（apt の package まで固定し、digest で指定して保存する）の中で実行し、`ImageOS` / `ImageVersion` にその digest を明示して渡す（コンテナー内で未設定だと `image=unknown-unknown` になる）。key の構成と比較方法は変わらず、通常版の作り直しは次の版の build からになる。image の保存先はメンテナーが決める。apt まで固定した image を作り直して同じ key になることと、hosted runner 上のコンテナー build は確かめていない。
+
+通常版を変えない代案は、通常版と同じ workflow run で追加分も作り、key が違えば失敗させること。rollout 中は job ごとに image が違うことがあり、公開済みの版に後から追加分を作れないので、第一案にしない。
