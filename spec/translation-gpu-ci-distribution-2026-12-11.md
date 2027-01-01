@@ -394,6 +394,16 @@ scripts/backends/addon-build.sh cuda "$REGULAR" target/tmp/cuda
 
 ## 追加 package の公開手順（#2114）
 
+### 本体のリリースページへの追加（#2108）
+
+本体の公開後に限り、`cayenslate-release.yml`（正式版・RC）と `cayenslate-beta.yml` が `gpu-modules.yml` を呼ぶ。通常の PR・Test Build・公開しないリハーサルには追加しない。ベンダーごとに独立して実行し、失敗しても公開済みの本体や他方の追加分を取り消さない。Windows の専用モジュールは未配布。
+
+- 正式版・RC では両方を毎回作る。本体と同じタグ・コミットを確認し、同じページに `-linux-x86_64-{cuda,rocm}.deb` と各 `.sha256` を追加する。マニフェストとライセンス表示は各 deb 内にある。本体の添付物やタグは上書きしない。
+- ベータ更新では、このリポジトリの既存の `cayenslate-beta` にあるファイルを信頼元とする。GitHub API の digest、照合ファイル、パッケージ名・アーキテクチャ、新本体の完全キー、`check-addon.sh` による収録物検査を通った分は元のビルド情報のまま残す。単体のマニフェストは出所の証明には使わない。欠落・破損・不一致で残せない分を本体更新時に取り除き、該当するものだけ再作成する。
+- 新規に作る分は通常版の公開後にその実物を取得し、ビルドと添付時に対象コミットを照合する。ドライバーと実機での翻訳確認は別途必要。自動添付では独立タグを作らない。
+
+### 手動の独立配布
+
 利用者向けの案内は `CAYENSLATE_GPU_ADDONS.ja.md` / `CAYENSLATE_GPU_ADDONS.md`。各 release の本文は、その一式の事実（対象の本体と `.deb` の SHA-256、完全キー、ソース commit、ビルド run、SDK、対象 GPU、必要な runtime、実機未確認）の表に、この 2 文書を続けたもの。自動ダウンローダーはない。
 
 - **配布形式**は `.deb`（`cayenslate-rocm`、`cayenslate-cuda`）。中身は `usr/lib/cayenslate/backends.d/<backend>/` の一式だけで、`Depends: cayenslate`（版は指定しない）。版は `<本体の版>+addon<run 番号>`。

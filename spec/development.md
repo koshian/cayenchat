@@ -698,6 +698,13 @@ commit of `master` that passed CI counts, not only one that changes Cayenslate:
 the crates it is built from change almost daily anyway. The files are
 `cayenslate-<platform>.<deb|zip|pkg>`, without a version.
 
+After publishing the base packages, Cayenslate calls `gpu-modules.yml`
+for optional Linux x86_64 CUDA and ROCm packages. Each is appended to
+the same release with its own `.deb.sha256`. The original `SHA256SUMS`
+covers the base packages. Version tags including RCs build both afresh.
+The rolling beta keeps verified, compatible assets in place and builds
+only missing or incompatible ones. See the [publication checks](translation-gpu-ci-distribution-2026-12-11.md).
+
 A Test Build is `gh workflow run cayenslate-test-build.yml -f ref=<SHA> -f
 platform=<platform> [-f isolated=true]`; its files are
 `cayenslate-test-<short SHA>-<platform>[-isolated].<deb|zip|pkg>` (the Debian
