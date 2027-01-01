@@ -149,7 +149,10 @@ jobs:
           Get-PSDrive C
           cmake -S llama -B C:/b -G "Ninja Multi-Config" -DCMAKE_PREFIX_PATH="$env:HIP_PATH" -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU=OFF -DGGML_HIP=ON -DCMAKE_C_COMPILER="$env:LLVM_PATH/bin/clang.exe" -DCMAKE_CXX_COMPILER="$env:LLVM_PATH/bin/clang++.exe" -DCMAKE_C_FLAGS="-Wno-error=incompatible-pointer-types" -DCMAKE_HIP_COMPILER="$env:LLVM_PATH/bin/clang.exe" -DHIP_PATH="$env:HIP_PATH" -DAMDGPU_TARGETS=gfx1100 -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
           if ($LASTEXITCODE) { throw 'cmake configure failed' }
-          cmake --build C:/b --config Release --parallel 3 --target ggml-hip
+          cmake --build C:/b --config Release --parallel 3 --target ggml-hip *> hip.log
+          $code = $LASTEXITCODE
+          Get-Content hip.log -Tail 12
+          if ($code) { throw 'build failed' }
       - name: Inspect the actual dependencies and test registration without SDK search paths
         run: |
           $ErrorActionPreference = 'Stop'
@@ -157,6 +160,8 @@ jobs:
           $env:PATH = "$(Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64" | Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName);$env:PATH"
           Get-Item C:/b/bin/Release/ggml-hip.dll
           Get-ChildItem -Path $env:HIP_PATH -Recurse -File -Filter *.dll | Select-Object Name,Length | Format-Table
+          python -m pip install --only-binary=:all: --no-deps --target wheels --index-url https://stable.repo.amd.com/rocm/whl-next/ rocm-sdk-device-gfx1100==10.0.0
+          if ($LASTEXITCODE) { throw 'Missing device data' }
           python scripts/backends/probe-windows-hip.py
 
   addon:
