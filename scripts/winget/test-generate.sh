@@ -32,6 +32,8 @@ check "alias" "PortableCommandAlias: cayenchat"
 check "schema" "ManifestVersion: 1[.]28[.]0$"
 check "date" "ReleaseDate: 2026-01-02"
 [ "$(grep -c 'MinimumVersion: 14.52.37029.0' "$M")" = 2 ] || fail "MinimumVersion on both architectures"
+L="$WORK/out/manifests/k/Koshian/CayenChat/1.2.0/Koshian.CayenChat.locale.en-US.yaml"
+grep -q '^PrivacyUrl: https://github.com/koshian/cayenchat/blob/master/PRIVACY.md$' "$L" || fail "PrivacyUrl in locale manifest"
 if grep -q '^ *Scope:' "$M"; then fail "Scope must be absent for a portable installer"; fi
 
 if gen 1.2.0 "$WORK/o2"; then fail "missing MIN_VCREDIST accepted"; fi

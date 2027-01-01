@@ -116,6 +116,10 @@ See [GPUI downstream fixes and extensions](vendor/README.md#gpui-downstream-fixe
 
 The specifications under [`spec/`](spec/) are authoritative; start with [architecture](spec/architecture.md) and [feature parity](spec/feature-parity.md). To run the tests and view their coverage, see [How to test](HOW_TO_TEST.md). To retake Linux, macOS or Windows screenshots, see the [screenshot capture guide](scripts/screenshots/README.md).
 
+## Privacy
+
+CayenChat has no account system, advertising, analytics, or telemetry; see the [privacy policy](PRIVACY.md) for what stays on your device and what is sent to the servers and services you configure.
+
 ## License
 
 - The [GPUI-free core crates](spec/architecture.md#license-boundary-d042) use the [Mozilla Public License 2.0](licenses/MPL-2.0.txt). Anyone may build and publish their own user interface on them. MPL-2.0 also covers the Rust FFI example in `crates/headless` and the [Ruby binding, terminal client and tests](examples/ruby/) (`*.rb`).

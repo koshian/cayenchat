@@ -81,6 +81,7 @@ PackageName: CayenChat
 PackageUrl: https://github.com/$REPO
 License: MPL-2.0 AND GPL-3.0-only
 LicenseUrl: https://github.com/$REPO/blob/v$VERSION/LICENSE
+PrivacyUrl: https://github.com/$REPO/blob/master/PRIVACY.md
 ShortDescription: A compact native IRC desktop client written in Rust and GPUI.
 Tags:
 - irc
