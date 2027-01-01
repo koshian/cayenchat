@@ -66,7 +66,11 @@ pwsh -NoProfile -File scripts/backends/pack-windows-cuda.ps1 \
   -Archive "$out/cayenslate-windows-x86_64-cuda.zip"
 ```
 
-出力は `$out` 内の追加 ZIP と `.zip.sha256`。同名の出力があれば停止する。実行ファイルと同じ階層に cuBLAS 2 本、`backends.d/cuda/` に `ggml-cuda.dll`、`manifest.json`、ライセンス原文 3 件の計 7 ファイル。展開後は [CUDA 試験手順](../CAYENSLATE_GPU_ADDONS.ja.md#windows-x64-での-cuda-試験) に従う。DLL をモジュールの隣や PATH にだけ置くとエラー 126 になる。
+出力は `$out` 内の追加 ZIP と `.zip.sha256`。同名の出力があれば停止する。実行ファイルと同じ階層に cuBLAS 2 本、`backends.d/cuda/` に `ggml-cuda.dll`、`manifest.json`、ライセンス原文 3 件の計 7 ファイル。[CUDA 試験手順](../CAYENSLATE_GPU_ADDONS.ja.md#windows-x64-での-cuda-試験) に従って展開する。DLL をモジュールの隣や PATH にだけ置くとエラー 126 になる。
+
+[Windows の短縮試験](https://github.com/koshian/cayenchat/actions/runs/53114694640) は本体 `d2f4b044`、SM 90 と PTX 90 で 436,878,793 バイト。ZIP 再展開後の `--check-engine gpu` がドライバーなしで `found no device` まで到達した。取得した artifact からの再梱包でも同じサイズと 7 ファイルを確認した。`check-addon.sh` は MIT 表記をバイト単位で比較する。改行差で止まる場合は、Windows 版と同じ改行（この試験では CRLF）の checkout を使い、検査を省略しない。
+
+実機では [CUDA 13.5 のドライバー条件](https://docs.nvidia.com/cuda/archive/13.5.0/cuda-toolkit-release-notes/index.html) を確認する。13.x の互換性の目安は R580 以降で、13.5 の新機能などには R620 以降が必要になる。古いドライバーでは [PTX の実行に制約がある](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html)。本パッケージの動作下限は実機で決める。
 
 ## NVIDIA の再配布確認
 
