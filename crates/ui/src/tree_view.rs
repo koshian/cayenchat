@@ -53,16 +53,20 @@ pub(crate) struct TreeData {
     /// Where each channel is listed, folded away or not.
     parents: HashMap<ConversationId, Parent>,
     selection: Option<Selection>,
+    /// The folded heading that hides the selected channel (#2129).
+    hidden_under: Option<Parent>,
     font: String,
     font_size: u16,
 }
 
 impl TreeData {
-    /// `naming_new_group` adds the row where a new group is named.
+    /// `naming_new_group` adds the row where a new group is named, and
+    /// `hide_selected` folds the selected channel away with the others.
     fn of(
         state: &AppState,
         view: ViewId,
         naming_new_group: bool,
+        hide_selected: bool,
         fonts: &cayenchat_storage::FontSet,
         server: impl Fn(&Network) -> ServerDisplay,
         channel_name: impl Fn(&cayenchat_model::Conversation) -> String,
@@ -103,15 +107,26 @@ impl TreeData {
                 joined: state.is_active_channel(id),
             })
         };
-        data.rows =
-            tree::visible_rows(&display, selection, naming_new_group, |parent, children| {
-                data.parents.extend(children.iter().map(|&id| (id, parent)));
-                let folded = match parent {
-                    Parent::Server(id) => servers.get(&id).is_some_and(|s| s.collapsed),
-                    Parent::Group(id) => state.group(id).is_some_and(|g| g.collapsed),
-                };
-                (state.heading_marks_in(view, children), folded)
-            });
+        // The rows keep the selected channel under a folded heading, unless
+        // the setting folds it away too.
+        let kept = if hide_selected {
+            Selection::None
+        } else {
+            selection
+        };
+        data.rows = tree::visible_rows(&display, kept, naming_new_group, |parent, children| {
+            data.parents.extend(children.iter().map(|&id| (id, parent)));
+            let folded = match parent {
+                Parent::Server(id) => servers.get(&id).is_some_and(|s| s.collapsed),
+                Parent::Group(id) => state.group(id).is_some_and(|g| g.collapsed),
+            };
+            (state.heading_marks_in(view, children), folded)
+        });
+        if let Selection::Channel(id) = selection
+            && data.selected_row().is_none()
+        {
+            data.hidden_under = data.parents.get(&id).copied();
+        }
         data.rows.retain(|&row| {
             let look = match row {
                 TreeRow::Group(id, _) => {
@@ -166,6 +181,25 @@ impl TreeData {
         self.rows
             .iter()
             .position(|row| row.selection() == Some(selection))
+    }
+
+    /// Where the selection is in the rows: its own row, else the heading
+    /// that hides it.
+    fn current_row(&self) -> Option<usize> {
+        self.selected_row().or_else(|| {
+            let hidden = self.hidden_under?;
+            self.rows.iter().position(|row| match *row {
+                TreeRow::Server(id, _) => hidden == Parent::Server(id),
+                TreeRow::Group(id, _) => hidden == Parent::Group(id),
+                TreeRow::Channel(..) | TreeRow::NewGroup => false,
+            })
+        })
+    }
+
+    /// Whether the heading of `parent` is drawn as selected.
+    fn heading_selected(&self, parent: Parent) -> bool {
+        self.hidden_under == Some(parent)
+            || matches!(parent, Parent::Server(id) if self.selection == Some(Selection::Server(id)))
     }
 }
 
@@ -254,6 +288,7 @@ impl ChatWindow {
                     state,
                     view,
                     naming,
+                    chat.saved.collapse_selected_channel,
                     chat.appearance.fonts(theme::current(cx).dark),
                     |network| ServerDisplay {
                         label: chat.network_label(network),
@@ -350,6 +385,8 @@ pub(crate) struct ChannelTree {
     drop_lower: bool,
     /// The group or server heading under the pointer during that drag.
     drop_heading: Option<HeadingTarget>,
+    /// What the last mouse click selected, and the rows it was clicked in.
+    clicked: Option<(Selection, Vec<TreeRow>)>,
 }
 
 impl ChannelTree {
@@ -382,6 +419,49 @@ impl ChannelTree {
             drop_target: None,
             drop_lower: false,
             drop_heading: None,
+            clicked: None,
+        }
+    }
+
+    /// Remembers a click that selects, for [`Self::second_press`].
+    fn note_click(&mut self, selection: Selection, count: usize) {
+        if count == 1 {
+            self.clicked = Some((selection, self.data.rows.clone()));
+        }
+    }
+
+    /// A click can fold headings and move the rows (#2129). The second click
+    /// of a double click then still belongs to the row clicked first, not to
+    /// whatever has moved under the pointer.
+    fn second_press(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        if event.click_count == 1 {
+            self.clicked = None;
+            return;
+        }
+        let Some((selection, rows)) = &self.clicked else {
+            return;
+        };
+        if *rows == self.data.rows {
+            return;
+        }
+        let action = match *selection {
+            Selection::Server(id) => TreeAction::SelectServer(id, true),
+            Selection::Channel(id) => TreeAction::SelectChannel(id, true),
+            Selection::None => return,
+        };
+        cx.stop_propagation();
+        if event.click_count == 2 {
+            let act = self.act.clone();
+            // The action reaches back into the tree.
+            window.defer(cx, move |window, cx| act(action, window, cx));
         }
     }
 
@@ -487,7 +567,18 @@ impl ChannelTree {
     pub(crate) fn key_command(&self, key: list_keys::ListKey) -> Option<KeyCommand> {
         use list_keys::ListKey;
         let rows = &self.data.rows;
-        let current = self.data.selected_row();
+        let current = self.data.current_row();
+        let hidden = self.data.hidden_under.is_some();
+        // A hidden selection is activated where it is, not its heading.
+        if hidden && key == ListKey::Activate {
+            return Some(KeyCommand {
+                command: match self.data.selection? {
+                    Selection::Channel(id) => Command::SelectChannel(id),
+                    _ => return None,
+                },
+                activate: true,
+            });
+        }
         let target = match (key, current) {
             // A channel's parent is its server; one shown in a group has no
             // selectable parent row.
@@ -517,6 +608,10 @@ impl ChannelTree {
             _ if forward => (at..rows.len()).find(|&i| selectable(&rows[i])),
             _ => (0..=at).rev().find(|&i| selectable(&rows[i])),
         })?;
+        // A key that cannot move past the end stays on the hidden selection.
+        if hidden && current == Some(at) {
+            return None;
+        }
         let command = match *rows.get(at)? {
             TreeRow::Server(id, _) => Command::SelectServer(id),
             TreeRow::Channel(id, _) => Command::SelectChannel(id),
@@ -643,10 +738,14 @@ impl tree::TreeSource for ChannelTree {
     fn on_channel(
         &self,
         id: ConversationId,
-        _: &Context<Self>,
+        cx: &Context<Self>,
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         let act = self.act.clone();
+        let tree = cx.weak_entity();
         move |event, window, cx| {
+            let _ = tree.update(cx, |tree, _| {
+                tree.note_click(Selection::Channel(id), event.click_count());
+            });
             act(
                 TreeAction::SelectChannel(id, event.click_count() == 2),
                 window,
@@ -869,7 +968,9 @@ impl tree::TreeSource for ChannelTree {
                 |d, size| d.text_size(size),
             )
             .border_t_1()
-            .border_color(theme.border);
+            .border_color(theme.border)
+            // Before any row sees it.
+            .capture_any_mouse_down(cx.listener(Self::second_press));
         let bar = scrollbar::scrollbar("scrollbar-channels", &self.list.state, theme.text_muted);
         (frame, Some(bar.into_any_element()))
     }
@@ -903,12 +1004,12 @@ impl ChannelTree {
             self.act.clone(),
         );
         let tree = cx.weak_entity();
+        let click_tree = tree.clone();
         row.when(marks.unread, |d| d.font_weight(FontWeight::BOLD))
             .cursor_pointer()
-            .when(
-                self.data.selection == Some(Selection::Server(server_id)),
-                |d| d.bg(theme.selected),
-            )
+            .when(self.data.heading_selected(Parent::Server(server_id)), |d| {
+                d.bg(theme.selected)
+            })
             .hover(|d| d.bg(theme.hover_strong))
             .when(
                 self.drop_heading == Some(HeadingTarget::Server(server_id)),
@@ -1004,6 +1105,9 @@ impl ChannelTree {
                 );
             })
             .on_click(move |event, window, cx| {
+                let _ = click_tree.update(cx, |tree, _| {
+                    tree.note_click(Selection::Server(server_id), event.click_count());
+                });
                 // Only the second click activates a row.
                 click(
                     TreeAction::SelectServer(server_id, event.click_count() == 2),
@@ -1040,7 +1144,10 @@ impl ChannelTree {
             .when(unread, |d| d.font_weight(FontWeight::BOLD))
             .cursor_pointer()
             .hover(|d| d.bg(theme.hover_strong))
-            .when(target, |d| d.bg(theme.selected))
+            .when(
+                target || self.data.heading_selected(Parent::Group(id)),
+                |d| d.bg(theme.selected),
+            )
             .when(highlighted, |d| d.text_color(theme.panes.highlight));
         if let Some(edit) = renaming {
             return self.group_edit_row(row, edit.input.clone());
@@ -1154,6 +1261,7 @@ mod tests {
                         state,
                         ViewId::PRIMARY,
                         naming,
+                        false,
                         &Default::default(),
                         |network| ServerDisplay {
                             label: network.name.clone(),
