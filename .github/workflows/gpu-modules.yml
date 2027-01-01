@@ -90,8 +90,24 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  kpack:
+    if: inputs.platform == 'windows-x86_64' && inputs.backend == 'rocm' && inputs.gpu_targets == 'kpack' && !inputs.publish
+    runs-on: windows-2022
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Resolve gfx1100 code from the Windows DLL metadata with no driver
+        run: |
+          python -m pip install --only-binary=:all: --no-deps --target wheels --index-url https://stable.repo.amd.com/rocm/whl-next/ rocm-sdk-core==10.0.0 rocm-sdk-libraries==10.0.0 rocm-sdk-device-gfx1100==10.0.0
+          if ($LASTEXITCODE) { throw 'Missing ROCm files' }
+          python scripts/backends/probe-windows-kpack.py
+
   probe:
-    if: inputs.platform == 'windows-x86_64' && inputs.backend == 'rocm' && !inputs.publish
+    if: inputs.platform == 'windows-x86_64' && inputs.backend == 'rocm' && inputs.gpu_targets != 'kpack' && !inputs.publish
     runs-on: windows-2022
     timeout-minutes: 100
     permissions:
