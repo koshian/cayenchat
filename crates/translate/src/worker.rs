@@ -197,7 +197,7 @@ impl Queue {
 /// has a model loaded holds it; another worker (the next `Translator`, made
 /// after the old one was dropped while its last request still ran) waits for
 /// it before it loads, so two models are never in memory together however
-/// the translators come and go (#1189).
+/// the translators come and go (#1189). [`list_in`] shares it (#2121).
 pub(crate) struct Slot {
     taken: Mutex<bool>,
     freed: Condvar,
@@ -219,6 +219,16 @@ impl Slot {
         *taken = true;
         SlotGuard(self)
     }
+
+    /// [`Slot::take`] that gives up where that would wait.
+    fn try_take(&'static self) -> Option<SlotGuard> {
+        let mut taken = self.taken.lock().unwrap();
+        if *taken {
+            return None;
+        }
+        *taken = true;
+        Some(SlotGuard(self))
+    }
 }
 
 struct SlotGuard(&'static Slot);
@@ -230,7 +240,24 @@ impl Drop for SlotGuard {
     }
 }
 
-static SLOT: Slot = Slot::new();
+pub(crate) static SLOT: Slot = Slot::new();
+
+/// Runs `list`, which registers and reads ggml devices, while holding `slot`.
+/// ggml does not guard its device registry, so this must not overlap a worker
+/// (which holds the slot from backend initialization until its model is
+/// dropped) or another listing. It does not wait: a model can stay loaded for
+/// a long time.
+pub(crate) fn list_in<T>(
+    slot: &'static Slot,
+    list: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    let _guard = slot.try_take().ok_or_else(|| {
+        Error::Engine(
+            "the engine is in use: a model is loaded or its devices are being listed".into(),
+        )
+    })?;
+    list()
+}
 
 struct Shared {
     queue: Mutex<Queue>,
@@ -1612,6 +1639,55 @@ mod tests {
             Ok("2b>b".into())
         );
         assert_eq!(memory.most_live.load(Ordering::SeqCst), 1);
+    }
+
+    fn in_use(result: Result<(), Error>) -> bool {
+        matches!(result, Err(Error::Engine(message)) if message.starts_with("the engine is in use"))
+    }
+
+    #[test]
+    fn a_listing_does_not_overlap_another_listing_or_a_loaded_model() {
+        let slot: &'static Slot = Box::leak(Box::new(Slot::new()));
+        let list = || list_in(slot, || Ok(()));
+        // Another listing is refused; an error frees the place like a success.
+        let failed: Result<(), Error> = list_in(slot, || {
+            assert!(in_use(list()));
+            Err(Error::Unavailable)
+        });
+        assert_eq!(failed, Err(Error::Unavailable));
+        assert_eq!(list(), Ok(()));
+
+        let translator = Translator::build(None, named(memory(), None), IDLE_UNLOAD, Some(slot));
+        assert_eq!(ask_model(&translator, "a", None), Ok("0.8b>a".into()));
+        assert!(in_use(list()));
+        let (tx, rx) = mpsc::channel();
+        translator.release_then(M, move || tx.send(()).unwrap());
+        rx.recv().unwrap();
+        assert_eq!(list(), Ok(()));
+    }
+
+    #[test]
+    fn a_worker_waits_for_a_listing_and_resumes_after_it() {
+        let memory = memory();
+        let slot: &'static Slot = Box::leak(Box::new(Slot::new()));
+        let translator =
+            Translator::build(None, named(memory.clone(), None), IDLE_UNLOAD, Some(slot));
+        let (tx, rx) = mpsc::channel();
+        let listed = list_in(slot, || {
+            translator
+                .submit(request("a"), CancelToken::new(), move |result| {
+                    tx.send(result).unwrap();
+                })
+                .unwrap();
+            assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+            assert!(attempts(&memory).is_empty());
+            Ok(())
+        });
+        assert_eq!(listed, Ok(()));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Ok(Ok("0.8b>a".into()))
+        );
     }
 
     fn attempts(memory: &Memory) -> Vec<(ModelId, Device)> {
