@@ -318,9 +318,11 @@ grep -qx 'recommends = "libvulkan1"' ../../crates/cayenslate-gui/Cargo.toml \
 grep -q 'CAYENCHAT_BACKEND_KEY' "$cayenslate" || { echo "FAIL: cayenslate-package.yml does not pass the key"; FAILED=1; }
 grep -q 'backends/shlibdeps' "$cayenslate" && [ -x shlibdeps/dpkg-shlibdeps ] \
   || { echo "FAIL: cayenslate-package.yml cannot resolve the dependencies of the .deb"; FAILED=1; }
-# The workflow that publishes holds the write permission alone.
-awk '/^  [a-z-]+:$/ {job=$1} /contents: write/ {print job}' ../../.github/workflows/gpu-modules.yml | grep -qx 'publish:' \
-  && [ "$(grep -c 'contents: write' ../../.github/workflows/gpu-modules.yml)" = 1 ] || { echo "FAIL: write permission outside the publish job"; FAILED=1; }
+# Only the jobs that publish hold the write permission.
+[ "$(awk '/^  [a-z-]+:$/ {job=$1} /contents: write/ {print job}' ../../.github/workflows/gpu-modules.yml | LC_ALL=C sort)" = $'publish-addon:\npublish:' ] \
+  || { echo "FAIL: write permission outside the publish jobs"; FAILED=1; }
+grep -qF "if: inputs.publish && github.ref == 'refs/heads/master'" ../../.github/workflows/gpu-modules.yml \
+  || { echo "FAIL: the add-on is published without being asked to"; FAILED=1; }
 
 # --- the CUDA and ROCm/HIP add-on sets (#2111, #2112): staged and checked as
 # they are shipped
@@ -349,6 +351,11 @@ for backend in cuda hip; do
     rm -r "$WORK/extra"
   done
 done
+# As on the Windows runner, whose jq ends its lines with CRLF.
+mkdir "$WORK/crlf"
+printf '#!/bin/bash\nset -o pipefail\n%q "$@" | sed "s/$/\\r/"\n' "$(command -v jq)" > "$WORK/crlf/jq"
+chmod +x "$WORK/crlf/jq"
+PATH="$WORK/crlf:$PATH" expect pass "stage an add-on set with a CRLF jq" stage_addon cuda "$WORK/crlf-set" "$WORK/libggml-cuda.so"
 expect fail "a hip set is not a cuda set" ./check-addon.sh "$KEY1" "$WORK/hip" cuda
 cp -r "$WORK/set" "$WORK/nopackage"
 expect fail "a regular set is not an add-on set" ./check-addon.sh "$KEY1" "$WORK/nopackage" hip
@@ -404,6 +411,27 @@ needed cuda
 expect fail "PTX that was not asked for" check_module cuda '75-real;90-real;120a-real'
 expect fail "no PTX that was asked for" check_module cuda '75;90;120a-real'
 
+# A ggml-cuda.dll, with dumpbin faked too.
+printf '#!/bin/sh\ncat "$3.imports"\n' > "$MOD/bin/dumpbin"
+chmod +x "$MOD/bin/dumpbin"
+cp "$MOD/module.so.elf" "$MOD/ggml-cuda.dll.elf"
+cp "$MOD/module.so.ptx" "$MOD/ggml-cuda.dll.ptx"
+imports() { # DLL... -> what dumpbin lists
+  { echo '  Image has the following dependencies:'; printf '\n'; printf '    %s\r\n' "$@"; printf '\n  Summary\n'; } \
+    > "$MOD/ggml-cuda.dll.imports"
+}
+check_dll() { # BACKEND
+  PATH="$MOD/bin:$PATH" CUDA_PATH="$MOD/cuda" ./check-module.sh "$1" "$MOD/ggml-cuda.dll" "$MOD/libs" '75-real;90;120a-real'
+}
+listed=(ggml-base.dll cublas64_13.dll KERNEL32.dll MSVCP140.dll VCRUNTIME140.dll api-ms-win-crt-heap-l1-1-0.dll)
+imports "${listed[@]}"
+expect pass "a ggml-cuda.dll with the listed imports and GPUs" check_dll cuda
+expect fail "no Windows hip module" check_dll hip
+imports "${listed[@]}" zlib1.dll
+expect fail "a DLL that is not listed" check_dll cuda
+imports ggml-base.dll KERNEL32.dll
+expect fail "a ggml-cuda.dll without cuBLAS" check_dll cuda
+
 # The add-on is built with the regular Linux package's GGML_* values, so that
 # its key can be the same.
 for flag in $(sed -n 's/^export \(GGML_SSE42=.*\)$/\1/p' addon-build.sh); do
@@ -442,6 +470,192 @@ for backend in cuda hip; do
 done
 # The pinned CUDA packages are versions, not whatever is newest.
 grep -qv '^[a-z0-9-]*=[0-9.]*-1$' cuda-packages.txt && { echo "FAIL: an unpinned CUDA package"; FAILED=1; }
+
+# --- the add-on release (#2114): bound to the regular release, prepared,
+# installed and published, with a small fake regular package and a fake gh.
+if command -v dpkg-deb >/dev/null; then
+  REL="$WORK/release"
+  LINUXKEY="llama_cpp=abc123;target=x86_64-unknown-linux-gnu;profile=dist"
+  mkdir -p "$REL/bin"
+  export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
+  export GIT_CONFIG_GLOBAL=/dev/null
+  # A history with two commits of master and one that is not on it.
+  git init -qb master "$REL/source"
+  mkdir -p "$REL/source/crates/translate/src"
+  echo 'const ADDON_DIRECTORY: &str = "backends.d";' > "$REL/source/crates/translate/src/backends.rs"
+  git -C "$REL/source" add .
+  git -C "$REL/source" commit -qm one
+  SHA=$(git -C "$REL/source" rev-parse HEAD)
+  git -C "$REL/source" commit -qm two --allow-empty
+  SHA2=$(git -C "$REL/source" rev-parse HEAD)
+  git -C "$REL/source" update-ref refs/remotes/origin/master HEAD
+  git -C "$REL/source" commit -qm side --allow-empty
+  SIDE=$(git -C "$REL/source" rev-parse HEAD)
+  git -C "$REL/source" checkout -q "$SHA"
+  git clone -q "$REL/source" "$REL/old"
+  : > "$REL/old/crates/translate/src/backends.rs"
+
+  # gh: the tag $GH_TAG_SHA (annotated but for the beta), the beta release's
+  # target, its Linux package $GH_DEB, no add-on release yet. The assets of a
+  # created release are kept in $GH_CREATED.assets.
+  cat > "$REL/bin/gh" <<'EOF_GH'
+#!/bin/sh
+case "$1 $2" in
+  "api repos/o/r/git/ref/tags/cayenslate-beta") echo "{\"object\":{\"type\":\"commit\",\"sha\":\"$GH_TAG_SHA\"}}" ;;
+  "api repos/o/r/git/ref/tags/"*) echo "{\"object\":{\"type\":\"${GH_TAG_TYPE:-tag}\",\"sha\":\"$GH_TAG_SHA\"}}" ;;
+  "api repos/o/r/git/tags/"*) echo "$GH_TAG_SHA" ;;
+  "api repos/o/r/releases/tags/"*) echo "${GH_TARGET:-$GH_TAG_SHA}" ;;
+  "release view") [ -n "${GH_EXISTS:-}" ] && exit 0; echo "${GH_ERROR:-release not found}" >&2; exit 1 ;;
+  "release download") mkdir -p "$5" && cp "$GH_DEB" "$5/cayenslate-linux-x86_64.deb" ;;
+  "release create")
+    echo "$@" > "$GH_CREATED"
+    rm -rf "$GH_CREATED.assets" && mkdir "$GH_CREATED.assets"
+    for file; do case $file in */assets/*) cp "$file" "$GH_CREATED.assets/" ;; esac; done ;;
+  *) exit 2 ;;
+esac
+EOF_GH
+  chmod +x "$REL/bin/gh"
+  BACKENDS=$PWD
+  regular() { # [VAR=VALUE]... TAG [SHA] -> regular-release.sh in the history
+    (cd "$REL/source" && env PATH="$REL/bin:$PATH" GITHUB_REPOSITORY=o/r GH_TAG_SHA="$SHA" "$@")
+  }
+  script="$BACKENDS/regular-release.sh"
+  [ "$(regular "$script" cayenslate-v1.0.0)" = "$SHA" ] || { echo "FAIL: the commit of a release"; FAILED=1; }
+  expect pass "the commit of the rolling beta" regular "$script" cayenslate-beta "$SHA"
+  expect fail "a beta being updated" regular GH_TARGET="$SHA2" "$script" cayenslate-beta
+  expect fail "a release that has moved on" regular "$script" cayenslate-beta "$SHA2"
+  expect fail "a release outside master" regular GH_TAG_SHA="$SIDE" "$script" cayenslate-v1.0.0
+  expect fail "a versioned release with a lightweight tag" regular GH_TAG_TYPE=commit "$script" cayenslate-v1.0.0
+  expect fail "another product's release" regular "$script" v1.0.0
+
+  regular_deb() { # PACKAGE KEY VERSION -> $REL/PACKAGE-VERSION.deb
+    local root="$REL/root-$1-$3"
+    mkdir -p "$root/DEBIAN" "$root/usr/lib/cayenslate/backends"
+    jq -n --arg key "$2" '{key: $key}' > "$root/usr/lib/cayenslate/backends/manifest.json"
+    printf 'Package: %s\nVersion: %s\nArchitecture: amd64\nMaintainer: t <t@example.invalid>\nDescription: t\n' \
+      "$1" "$3" > "$root/DEBIAN/control"
+    dpkg-deb --root-owner-group --build "$root" "$REL/$1-$3.deb" >/dev/null
+  }
+  regular_deb cayenslate "$LINUXKEY" 1.0.0-1
+  regular_deb cayenslate "$LINUXKEY" 1.1.0-1
+  regular_deb cayenslate "$KEY2" 2.0.0-1
+  regular_deb cayenslate-test "$LINUXKEY" 1.0.0-1
+
+  release_set() { # BACKEND OUT
+    STAGE_PACKAGE=$(jq -cn --arg backend "$1" --arg source "$SHA" \
+      '{backend: $backend, sdk: "x", gpu_arch: "a", runtime: ["libx.so"], source: $source, build: "run/1"}') \
+      STAGE_NOTICES="$WORK/LICENSE-SDK.txt" ./stage.sh "$LINUXKEY" "$2" build-only "$WORK/libggml-$1.so" >/dev/null
+  }
+  release_set hip "$REL/set"
+  release_set cuda "$REL/set-cuda"
+  HIP_DEB=cayenslate-rocm_1.0.0-1+addon7_amd64.deb
+  prepare() { # OUT NUMBER [SET [DEB [SOURCE_SHA [BACKEND]]]]
+    REGULAR_RELEASE=cayenslate-v1.0.0 RELEASE_NUMBER=$2 ./addon-release.sh "${6:-hip}" "${3:-$REL/set}" \
+      "${4:-$REL/cayenslate-1.0.0-1.deb}" "${5:-$SHA}" "$1"
+  }
+  expect pass "prepare an add-on release" prepare "$REL/out" 7
+  expect pass "prepare a CUDA add-on release" prepare "$REL/out-cuda" 7 "$REL/set-cuda" "" "" cuda
+  [ "$(cat "$REL/out/tag")" = cayenslate-addon-rocm-v1.0.0-7 ] || { echo "FAIL: add-on tag"; FAILED=1; }
+  grep -qF "= '$LINUXKEY' ] && echo match" "$REL/out/notes.md" && grep -q 'apt remove cayenslate-<backend>' "$REL/out/notes.md" \
+    && grep -q 'build-only' "$REL/out/notes.md" || { echo "FAIL: add-on release notes"; FAILED=1; }
+  expect pass "a regular release that reads add-ons" ./addon-release.sh --check-source "$REL/source"
+  expect fail "a regular release that reads none" ./addon-release.sh --check-source "$REL/old"
+  expect fail "a set built from another source than the release" prepare "$REL/no" 7 "" "" "$SHA2"
+  expect fail "an add-on for another build's package" prepare "$REL/no" 7 "" "$REL/cayenslate-2.0.0-1.deb"
+  expect fail "an add-on for the test package" prepare "$REL/no" 7 "" "$REL/cayenslate-test-1.0.0-1.deb"
+  cp -r "$REL/set" "$REL/set-extra"
+  echo x > "$REL/set-extra/extra"
+  expect fail "an add-on release with an unlisted file" prepare "$REL/no" 7 "$REL/set-extra"
+  cp -r "$REL/set" "$REL/set-changed"
+  echo x >> "$REL/set-changed/libggml-hip.so"
+  expect fail "an add-on release with a changed module" prepare "$REL/no" 7 "$REL/set-changed"
+
+  # Adding, updating and removing the add-on, as dpkg does it for apt.
+  if command -v dpkg >/dev/null; then
+    ROOT="$REL/installed"
+    mkdir -p "$ROOT/var/lib/dpkg/info" "$ROOT/var/lib/dpkg/updates"
+    : > "$ROOT/var/lib/dpkg/status"
+    deb() { dpkg --root="$ROOT" --log="$ROOT/dpkg.log" --force-not-root --force-architecture "$@"; }
+    files() { (cd "$ROOT/usr/lib/cayenslate" && find . -type f | LC_ALL=C sort); }
+    expect fail "install the add-on without Cayenslate" deb -i "$REL/out/assets/$HIP_DEB"
+    deb --purge cayenslate-rocm >/dev/null 2>&1 || true
+    expect pass "install the regular package" deb -i "$REL/cayenslate-1.0.0-1.deb"
+    before=$(files)
+    expect pass "install the add-on" deb -i "$REL/out/assets/$HIP_DEB"
+    expect pass "the installed add-on is its set" ./check-addon.sh "$LINUXKEY" "$ROOT/usr/lib/cayenslate/backends.d/hip" hip
+    expect pass "prepare a newer add-on" prepare "$REL/out2" 8 "" "$REL/cayenslate-1.1.0-1.deb"
+    expect pass "update the regular package under the add-on" deb -i "$REL/cayenslate-1.1.0-1.deb"
+    expect pass "update the add-on" deb -i "$REL/out2/assets/cayenslate-rocm_1.1.0-1+addon8_amd64.deb"
+    expect pass "remove the add-on" deb -r cayenslate-rocm
+    [ "$(files)" = "$before" ] && [ ! -e "$ROOT/usr/lib/cayenslate/backends.d" ] \
+      || { echo "FAIL: removing the add-on leaves the regular package as it was"; FAILED=1; }
+  fi
+
+  # Publishing: the release is made again from the set the run built and the
+  # regular package the publish job downloads itself.
+  artifact() { # SET BACKEND -> $REL/artifact as the build job uploads it
+    rm -rf "$REL/artifact" "$REL/pack"
+    mkdir -p "$REL/artifact/addon" "$REL/pack/backends.d"
+    cp -r "$1" "$REL/pack/backends.d/$2"
+    tar -C "$REL/pack" -czf "$REL/artifact/addon/$2.tar.gz" backends.d
+    (cd "$REL/artifact/addon" && sha256sum "$2.tar.gz" > "$2.tar.gz.sha256")
+  }
+  publish() { # [VAR=VALUE]... -> addon-publish.sh of $REL/artifact
+    rm -rf "$REL/created" "$REL/created.assets"
+    regular GH_CREATED="$REL/created" GH_DEB="$REL/cayenslate-1.0.0-1.deb" BUILD_URL=run/1 GITHUB_SHA="$SHA2" \
+      REGULAR_RELEASE=cayenslate-v1.0.0 RELEASE_NUMBER=7 "$@" \
+      "$BACKENDS/addon-publish.sh" "${BACKEND:-hip}" "$REL/artifact"
+  }
+  refused() { # DESCRIPTION [VAR=VALUE]...
+    local what=$1
+    shift
+    expect fail "$what" publish "$@"
+    [ ! -e "$REL/created" ] || { echo "FAIL: $what created a release"; FAILED=1; }
+  }
+  artifact "$REL/set-cuda" cuda
+  BACKEND=cuda expect pass "publish a CUDA add-on" publish
+  artifact "$REL/set" hip
+  # Whatever else the build job uploads is not what gets published.
+  mkdir -p "$REL/artifact/release/assets"
+  echo v1.2.0 > "$REL/artifact/release/tag"
+  echo x > "$REL/artifact/release/assets/extra"
+  expect pass "publish the built set" publish
+  grep -q 'release create cayenslate-addon-rocm-v1.0.0-7 --prerelease --latest=false' "$REL/created" \
+    || { echo "FAIL: how the add-on is published"; FAILED=1; }
+  [ "$(cd "$REL/created.assets" && echo *)" = "$(cd "$REL/out/assets" && echo *)" ] \
+    && (cd "$REL/created.assets" && sha256sum --check --strict SHA256SUMS >/dev/null) \
+    && [ "$(dpkg-deb -f "$REL/created.assets/$HIP_DEB" Architecture)" = amd64 ] \
+    || { echo "FAIL: the published assets"; FAILED=1; }
+  refused "publish over an existing release" GH_EXISTS=1
+  refused "publish when the release cannot be looked up" GH_ERROR="HTTP 500"
+  refused "publish a set of another run" BUILD_URL=run/2
+  refused "publish when the regular release has moved on" GH_TAG_SHA="$SHA2"
+  refused "publish for a regular package of another build" GH_DEB="$REL/cayenslate-2.0.0-1.deb"
+  BACKEND=cuda refused "publish another backend than was built"
+  spoil() { rm -rf "$REL/spoilt"; cp -r "$REL/set" "$REL/spoilt"; }
+  spoil; jq '.key |= sub("profile=dist"; "profile=release")' "$REL/set/manifest.json" > "$REL/spoilt/manifest.json"
+  artifact "$REL/spoilt" hip
+  refused "publish a set whose key is not the package's"
+  spoil; echo x > "$REL/spoilt/extra"
+  artifact "$REL/spoilt" hip
+  refused "publish a set with an unlisted file"
+  spoil; rm "$REL/spoilt/LICENSE-SDK.txt"
+  artifact "$REL/spoilt" hip
+  refused "publish a set without a notice"
+  spoil; echo x >> "$REL/spoilt/libggml-hip.so"
+  artifact "$REL/spoilt" hip
+  refused "publish a changed module"
+  # Damage after the build: nothing but the archive's checksum sees it.
+  artifact "$REL/set" hip
+  cp "$REL/artifact/addon/hip.tar.gz.sha256" "$REL/sum"
+  spoil; : > "$REL/spoilt/LICENSE-SDK.txt"
+  artifact "$REL/spoilt" hip
+  cp "$REL/sum" "$REL/artifact/addon/hip.tar.gz.sha256"
+  refused "publish a damaged archive"
+  artifact "$REL/set" hip
+  rm "$REL/artifact/addon/hip.tar.gz.sha256"
+  refused "publish an archive without its checksum"
+fi
 
 [ "$FAILED" = 0 ] && echo "backend script tests passed"
 exit "$FAILED"
