@@ -704,6 +704,8 @@ The channel tree uses `ChatState::server_channels` for the order of servers
 and their conversations. Desktop adds local groups and folding. Both hosts
 pass a `DisplayTree` to `panes::tree::visible_rows`, which keeps the selected
 channel under a folded heading and counts its position before folding.
+A host that folds the selected channel away too (a desktop setting, D075)
+passes `Selection::None` and marks the heading itself.
 `tree::sync` anchors the virtual list by row kind and ID, independent of
 server position. The browser resets the anchor when the ID scope changes.
 `panes::tree::ChannelTreePane` builds the virtual list and the server and

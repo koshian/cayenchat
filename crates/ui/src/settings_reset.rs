@@ -47,6 +47,8 @@ impl SettingsWindow {
                         == defaults.confirm_server_dblclick_disconnect
                     && current.confirm_channel_dblclick_part
                         == defaults.confirm_channel_dblclick_part
+                    && current.collapse_selected_channel == defaults.collapse_selected_channel
+                    && current.expand_selected_server_only == defaults.expand_selected_server_only
                     && current.unread_log_position == defaults.unread_log_position
                     && current.conversation_log == defaults.conversation_log
                     && (cfg!(target_os = "macos")
@@ -116,6 +118,8 @@ impl SettingsWindow {
                 values.confirm_server_dblclick_disconnect =
                     defaults.confirm_server_dblclick_disconnect;
                 values.confirm_channel_dblclick_part = defaults.confirm_channel_dblclick_part;
+                values.collapse_selected_channel = defaults.collapse_selected_channel;
+                values.expand_selected_server_only = defaults.expand_selected_server_only;
                 values.unread_log_position = defaults.unread_log_position;
                 values.conversation_log = defaults.conversation_log;
                 // Settings hidden on this platform keep their saved values.
@@ -403,6 +407,8 @@ mod tests {
                 values.confirm_server_dblclick_disconnect =
                     !values.confirm_server_dblclick_disconnect;
                 values.confirm_channel_dblclick_part = !values.confirm_channel_dblclick_part;
+                values.collapse_selected_channel = !values.collapse_selected_channel;
+                values.expand_selected_server_only = !values.expand_selected_server_only;
                 values.unread_log_position = UnreadLogPosition::Latest;
                 // Not the switches: saving them would start a real log writer
                 // in the user's data directory, whose thread wakes the test

@@ -4019,6 +4019,16 @@ there is no network, bouncer or connection behind it.
   `collapsed_servers` (profile IDs) in `channel-order.json`; an absent entry
   means open, files without the field read as before, and profiles that no
   longer exist are dropped at save.
+- **Folding settings (#2129).** Two switches, both off by default. "Collapse
+  the selected channel too" folds the selected row with the others; the
+  heading hiding it is drawn as selected, and the list keys start from it.
+  Selecting another channel then opens its heading (group or server).
+  "Expand and collapse servers when switching" opens the server switched to
+  and folds every other real server (groups are left alone; a grouped channel
+  counts as its own server's). Both act only when the selection changes, so a
+  heading folded or opened by hand stays until then. Removing the shown server
+  is not a switch. Since the switching can move the rows under the pointer,
+  the second click of a double click goes to the row clicked first.
 - **No text glyphs in the tree (#924).** Group and server folding use the
   Lucide `chevron-right` / `chevron-down` icons (13px, row text color), not
   `▶` / `▼`. Unread is shown by bold text only (the old `● ` is gone). A
