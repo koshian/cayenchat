@@ -65,6 +65,8 @@ jobs:
   publish:
     name: Publish rolling beta
     needs: [prepare, package]
+    outputs:
+      missing: ${{ steps.addons.outputs.missing }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -83,11 +85,38 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Check the previous GPU packages against this build
+        id: addons
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          missing=$(bash scripts/backends/beta-addons.sh dist/cayenslate-linux-x86_64.deb retained)
+          echo "missing=$missing" >> "$GITHUB_OUTPUT"
+
       # The tag moves last, after the packages are uploaded.
       - name: Update the release and its tag
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.prepare.outputs.sha }}
-        run: >-
-          scripts/release/publish-beta.sh cayenslate-beta Cayenslate "$SHA" dist
-          "FreeBSD 15.2-RELEASE の Radeon R9 280X（VRAM 3 GB）搭載機で、Cayenslate ベータ版（aa17b49）を使って [Vulkan で翻訳できたとの報告](https://github.com/koshian/cayenchat/issues/2096) がありました。ほかの環境での動作報告も [Issue](https://github.com/koshian/cayenchat/issues) で受け付けています。"
+        run: |
+          notes=$(cat scripts/release/cayenslate-addons.md)
+          scripts/release/publish-beta.sh cayenslate-beta Cayenslate "$SHA" dist "$notes
+
+          [導入手順](https://github.com/koshian/cayenchat/blob/$SHA/CAYENSLATE_GPU_ADDONS.ja.md) · [Installation](https://github.com/koshian/cayenchat/blob/$SHA/CAYENSLATE_GPU_ADDONS.md)
+
+          FreeBSD 15.2-RELEASE の Radeon R9 280X（VRAM 3 GB）搭載機で、Cayenslate ベータ版（aa17b49）を使って [Vulkan で翻訳できたとの報告](https://github.com/koshian/cayenchat/issues/2096) がありました。ほかの環境での動作報告も [Issue](https://github.com/koshian/cayenchat/issues) で受け付けています。" retained
+
+  addons:
+    needs: [prepare, publish]
+    if: needs.publish.outputs.missing && needs.publish.outputs.missing != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: ${{ fromJSON(needs.publish.outputs.missing) }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/gpu-modules.yml
+    with:
+      backend: ${{ matrix.backend }}
+      regular_release: cayenslate-beta
+      attach_sha: ${{ needs.prepare.outputs.sha }}

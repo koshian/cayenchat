@@ -392,7 +392,12 @@ cat > "$PUB/bin/gh" <<'EOF_GH'
 echo "$*" >> "$CALLS"
 [ "$3" = cayenslate-beta ] || exit 1
 case "$2" in
-  view) [ "$FAIL" != view ] || exit 1; [[ "$*" != *--json* ]] || printf "new.deb\nold.deb\n" ;;
+  view)
+    [ "$FAIL" != view ] || exit 1
+    if [[ "$*" == *--json* ]]; then
+      printf "new.deb\nold.deb\n"
+      if [ "$FAIL" = addons ]; then printf "cayenslate-linux-x86_64-%s.deb\n" cuda rocm; fi
+    fi ;;
   upload) [ "$FAIL" != upload ] ;;
 esac
 EOF_GH
@@ -411,6 +416,12 @@ expect fail "a failed upload keeps the tag" publishes upload
 expect fail "a missing release keeps the tag" publishes view
 expect pass "a beta with a note is published" publishes none "追記の案内"
 expect pass "the note is in the release notes" grep -qx "追記の案内" "$PUB/calls"
+mkdir "$PUB/retained"
+touch "$PUB/retained/cayenslate-linux-x86_64-cuda.deb"
+expect pass "a beta reuses a verified asset" publishes addons "note" "$PUB/retained"
+expect fail "a retained asset is not deleted" grep -q 'delete-asset .*cuda.deb' "$PUB/calls"
+expect pass "stale add-ons go before the base is updated" \
+  test "$(grep -B1 '^release upload ' "$PUB/calls" | head -1)" = "release delete-asset cayenslate-beta cayenslate-linux-x86_64-rocm.deb --yes"
 
 [ "$FAILED" = 0 ] && echo "release checks OK"
 exit "$FAILED"

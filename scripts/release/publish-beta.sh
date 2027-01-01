@@ -2,12 +2,13 @@
 # Replaces the rolling beta of a product with the packages in DIR, built from
 # SHA. Run it in a clone that has SHA and may push tags (needs GH_TOKEN).
 #
-# usage: publish-beta.sh TAG NAME SHA DIR [NOTE]
+# usage: publish-beta.sh TAG NAME SHA DIR [NOTE [RETAINED]]
 #   e.g. publish-beta.sh cayenslate-beta Cayenslate "$SHA" dist
 # NOTE is appended to the release notes.
+# RETAINED has markers for add-ons verified against this beta before upload.
 set -euo pipefail
 
-tag=$1 name=$2 sha=$3 dir=$4 note=${5:-}
+tag=$1 name=$2 sha=$3 dir=$4 note=${5:-} retained=${6:-}
 
 # The release must already exist: creating it here would create the tag before
 # the upload, and a failed upload would then look published.
@@ -24,15 +25,22 @@ gh release edit "$tag" \
 
 $note}"
 
-# Upload first so a failed upload never leaves the release empty, then drop
-# assets from older builds whose names no longer exist.
+# Drop incompatible optional packages before the new .deb can be visible.
+# Keep old base packages until their replacements have uploaded.
+obsolete=()
+assets=$(gh release view "$tag" --json assets --jq '.assets[].name')
+while IFS= read -r asset; do
+  [ -n "$asset" ] && [ ! -e "$dir/$asset" ] || continue
+  if [ -n "$retained" ] && [[ $asset == cayenslate-linux-x86_64-*.deb* ]]; then
+    [ -f "$retained/$asset" ] || gh release delete-asset "$tag" "$asset" --yes
+  else
+    obsolete+=("$asset")
+  fi
+done <<< "$assets"
 gh release upload "$tag" "$dir"/* --clobber
-gh release view "$tag" --json assets --jq '.assets[].name' |
-  while IFS= read -r asset; do
-    if [ ! -e "${dir}/${asset}" ]; then
-      gh release delete-asset "$tag" "$asset" --yes
-    fi
-  done
+for asset in "${obsolete[@]}"; do
+  gh release delete-asset "$tag" "$asset" --yes
+done
 
 # Last, so a failed run leaves the tag on the previous beta and the next run
 # publishes again.

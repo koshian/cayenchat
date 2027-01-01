@@ -26,6 +26,8 @@ name: GPU modules
 # that release again from the built set and create it (addon-publish.sh): a
 # pre-release with its own `cayenslate-addon-*` tag, never "Latest", and no
 # existing release is changed.
+# Cayenslate also calls this workflow after publishing its own packages.
+# In that case attach the add-on to that release, never to a separate tag.
 # The procedure is in spec/translation-gpu-ci-distribution-2026-12-11.md. The
 # vendor's runtime and driver are the user's to install; nothing of them is
 # bundled.
@@ -35,6 +37,17 @@ name: GPU modules
 # a real GPU, and a stored Vulkan set is published as a pre-release.
 
 on:
+  workflow_call:
+    inputs:
+      backend:
+        required: true
+        type: string
+      regular_release:
+        required: true
+        type: string
+      attach_sha:
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       backend:
@@ -106,9 +119,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.regular_release }}
+          EXPECTED: ${{ inputs.attach_sha }}
         run: |
           set -euo pipefail
-          sha=$(./scripts/backends/regular-release.sh "$TAG")
+          sha=$(./scripts/backends/regular-release.sh "$TAG" ${EXPECTED:+"$EXPECTED"})
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Check out the source of the regular release
@@ -163,7 +177,7 @@ jobs:
       - name: Prepare the release
         env:
           REGULAR_RELEASE: ${{ inputs.regular_release }}
-          RELEASE_NUMBER: ${{ github.run_number }}
+          RELEASE_NUMBER: ${{ inputs.attach_sha && github.run_id || github.run_number }}
           SHA: ${{ steps.release.outputs.sha }}
         run: |
           set -euo pipefail
@@ -184,7 +198,7 @@ jobs:
 
       - name: Summary
         env:
-          PUBLISH: ${{ inputs.publish }}
+          PUBLISH: ${{ inputs.publish || inputs.attach_sha != '' }}
         run: |
           {
             echo "### $ADDON add-on (build-only: not run on a GPU)"
@@ -201,7 +215,11 @@ jobs:
   publish-addon:
     name: Publish the add-on
     needs: addon
-    if: inputs.publish && github.ref == 'refs/heads/master'
+    if: >-
+      (inputs.publish && github.ref == 'refs/heads/master') ||
+      (inputs.attach_sha != '' && (
+        (inputs.regular_release == 'cayenslate-beta' && github.ref == 'refs/heads/master') ||
+        (startsWith(github.ref, 'refs/tags/cayenslate-v') && github.ref_name == inputs.regular_release)))
     runs-on: ubuntu-24.04
     env:
       ADDON: ${{ inputs.backend == 'rocm' && 'hip' || inputs.backend }}
@@ -228,7 +246,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
           BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           REGULAR_RELEASE: ${{ inputs.regular_release }}
-          RELEASE_NUMBER: ${{ github.run_number }}
+          RELEASE_NUMBER: ${{ inputs.attach_sha && github.run_id || github.run_number }}
+          ATTACH_SHA: ${{ inputs.attach_sha }}
         run: |
           set -euo pipefail
           git merge-base --is-ancestor "$GITHUB_SHA" origin/master
