@@ -153,15 +153,16 @@ impl ChatWindow {
     pub(crate) fn follow_selection(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
         let selection = state.selection();
+        // This runs on every change of the state: look nothing up before.
+        if self.followed.0 == selection {
+            return;
+        }
         let network = state.selected_network().map(|network| network.id);
         let parent = match selection {
             Selection::Channel(id) => state.display_parent(id),
             Selection::Server(_) | Selection::None => None,
         };
-        let (before, from) = std::mem::replace(&mut self.followed, (selection, network));
-        if before == selection {
-            return;
-        }
+        let (_, from) = std::mem::replace(&mut self.followed, (selection, network));
         let mut changed = false;
         // Removing the server that was shown is not a switch to another one.
         if self.saved.expand_selected_server_only
