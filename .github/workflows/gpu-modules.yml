@@ -90,6 +90,94 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify-windows-bundle:
+    if: inputs.platform == 'windows-x86_64' && inputs.backend == 'cuda' && inputs.gpu_targets == 'full-zip' && !inputs.publish
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    env:
+      BASE_SHA: d2f4b0448e57babe9576d480a50c2222f5669426
+      MODULE_RUN: '53119550889'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check the exact regular beta and Windows module sources
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$MODULE_RUN" | jq -e '
+            .conclusion == "success" and .head_sha == "27ad48f7939e886c01b0ad5a6c6810874125b4f3"'
+          gh release download cayenslate-beta -p cayenslate-windows-x86_64.zip
+          echo '29bf61bbea1939e74bffd85bd7e28e2a1e9bd5de6eb71699b6009fb2466f929d  cayenslate-windows-x86_64.zip' | sha256sum -c -
+          gh run download "$MODULE_RUN" -n cayenslate-cuda-windows-x86_64-build-only -D addon
+          (cd addon && sha256sum -c cuda.tar.gz.sha256 && tar -xzf cuda.tar.gz)
+          mkdir base
+          tarwin="$(cygpath -u "$SYSTEMROOT")/System32/tar.exe"
+          "$tarwin" -xf cayenslate-windows-x86_64.zip -C base
+          key=$(jq -er .key base/backends/manifest.json | tr -d '\r')
+          scripts/backends/select.sh "$key" base/backends vulkan
+          scripts/backends/check-addon.sh "$key" addon/backends.d/cuda cuda
+          jq -e --arg sha "$BASE_SHA" --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$MODULE_RUN" '
+            .package.source == $sha and .package.build == $run and
+            .package.gpu_arch == "75-real;80-real;86-real;89-real;90;120a-real"' addon/backends.d/cuda/manifest.json
+          read -r path sha < <(grep '^libcublas/' scripts/backends/cuda-windows-packages.txt | tr -d '\r')
+          curl -fsSL --retry 3 "https://developer.download.nvidia.com/compute/cuda/redist/$path" -o blas.zip
+          echo "$sha  blas.zip" | sha256sum -c -
+          "$tarwin" -xf blas.zip
+          mv "$(basename "$path" .zip)" sdk
+          cmp sdk/LICENSE addon/backends.d/cuda/LICENSE-CUDA-EULA.txt
+      - name: Verify a complete app ZIP in a fresh directory, without publishing
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/backends/pack-windows-cuda.ps1 -AddOn addon/backends.d/cuda -Cuda sdk -Archive overlay.zip
+          Copy-Item base combined -Recurse
+          Expand-Archive overlay.zip combined
+          @(
+            'Cayenslate for Windows x64 with CUDA (beta, GPU translation unverified).'
+            'Use the enclosed NVIDIA components only with Cayenslate.'
+            'NVIDIA terms and third-party notices: backends.d/cuda/LICENSE-CUDA-EULA.txt'
+            'The application licenses do not relicense the NVIDIA components.'
+            "Cayenslate source: https://github.com/koshian/cayenchat/tree/$env:BASE_SHA"
+          ) | Set-Content combined/CUDA-NOTICE.txt
+          Compress-Archive -Path combined/* -DestinationPath cayenslate-windows-x86_64-with-cuda.zip
+          $zip = Get-Item cayenslate-windows-x86_64-with-cuda.zip
+          "Bundle bytes $($zip.Length) SHA256 $((Get-FileHash $zip).Hash)"
+          $dest = 'target/tmp/Windows 日本語'
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $dest
+          $before = @(Get-ChildItem base -Recurse -File -Force)
+          $after = @(Get-ChildItem $dest -Recurse -File -Force)
+          if ($after.Count -ne $before.Count + 8) { throw 'Unexpected file count' }
+          foreach ($file in $before) {
+            $path = [IO.Path]::GetRelativePath((Resolve-Path base).Path, $file.FullName)
+            if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash (Join-Path $dest $path)).Hash) { throw $path }
+          }
+          "Verified all $($before.Count) original files and $($after.Count) total"
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          Remove-Item Env:CUDA_PATH -ErrorAction SilentlyContinue
+          & "$dest/cayenslate.exe" --help
+          if ($LASTEXITCODE) { throw 'CLI failed' }
+          function Test-Engine([string]$phase, [string]$match) {
+            $log = & "$dest/cayenslated.exe" --check-engine gpu 2>&1
+            "$phase $log"
+            if ($LASTEXITCODE -or !($log -match '^CPU: ') -or !($log -match $match)) { throw $phase }
+          }
+          $cpu = & "$dest/cayenslated.exe" --check-engine 2>&1
+          if ($LASTEXITCODE -or !($cpu -match '^CPU: ') -or $cpu -match 'ggml-cuda') { throw 'CPU failed' }
+          Test-Engine 'installed' 'ggml-cuda\.dll.+found no device'
+          Remove-Item "$dest/cublasLt64_13.dll"
+          Test-Engine 'missing dependency' 'ggml-cuda\.dll.+LoadLibraryExW failed'
+          Remove-Item "$dest/backends.d" -Recurse
+          Remove-Item "$dest/cublas64_13.dll"
+          $restored = & "$dest/cayenslated.exe" --check-engine gpu 2>&1
+          if ($LASTEXITCODE -or !($restored -match '^CPU: ') -or $restored -match 'ggml-cuda') { throw 'rollback failed' }
+          'CPU, GPU loader, missing DLL and rollback passed'
+
   addon:
     name: Add-on ${{ inputs.backend }} Linux x86_64
     if: inputs.platform != 'windows-x86_64' && (inputs.backend == 'cuda' || inputs.backend == 'rocm')
@@ -255,7 +343,7 @@ jobs:
 
   addon-windows:
     name: Add-on ${{ inputs.backend }} Windows x86_64
-    if: inputs.platform == 'windows-x86_64'
+    if: inputs.platform == 'windows-x86_64' && inputs.gpu_targets != 'full-zip'
     runs-on: windows-latest
     timeout-minutes: 240
     permissions:
