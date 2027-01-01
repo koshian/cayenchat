@@ -112,7 +112,7 @@ jobs:
           set -euo pipefail
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$MODULE_RUN" | jq -e '
             .conclusion == "success" and .head_sha == "27ad48f7939e886c01b0ad5a6c6810874125b4f3"'
-          gh release download cayenslate-beta -p cayenslate-windows-x86_64.zip
+          gh run download 53079844925 -n windows-x86_64
           echo '29bf61bbea1939e74bffd85bd7e28e2a1e9bd5de6eb71699b6009fb2466f929d  cayenslate-windows-x86_64.zip' | sha256sum -c -
           gh run download "$MODULE_RUN" -n cayenslate-cuda-windows-x86_64-build-only -D addon
           (cd addon && sha256sum -c cuda.tar.gz.sha256 && tar -xzf cuda.tar.gz)
