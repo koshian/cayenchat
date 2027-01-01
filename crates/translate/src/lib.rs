@@ -62,14 +62,20 @@ pub use worker::Translator;
 /// translation on `device` would (no model is read). `cayenslated
 /// --check-engine` prints them, so that a package can be checked without a
 /// model.
+///
+/// This does not wait for the engine: while a [`Translator`] of this process
+/// is loading a model or has one loaded (until it is released, also by being
+/// idle), or another call is listing, it fails with [`Error::Engine`].
 pub fn engine_devices(device: Device) -> Result<Vec<String>, Error> {
-    #[cfg(feature = "llama")]
-    return engine::devices(device);
-    #[cfg(not(feature = "llama"))]
-    {
-        let _ = device;
-        Err(Error::Unavailable)
-    }
+    worker::list_in(&worker::SLOT, || {
+        #[cfg(feature = "llama")]
+        return engine::devices(device);
+        #[cfg(not(feature = "llama"))]
+        {
+            let _ = device;
+            Err(Error::Unavailable)
+        }
+    })
 }
 
 /// Longest text one request may translate, in bytes. An IRC line is at most a
