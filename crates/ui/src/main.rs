@@ -682,6 +682,8 @@ struct ChatWindow {
     /// (settings; switched off by "Don't ask again").
     confirm_server_dblclick_disconnect: bool,
     confirm_channel_dblclick_part: bool,
+    /// The selection the tree's folding last followed, and its server.
+    followed: (Selection, Option<NetworkId>),
     paste_prompt: Option<paste_dialog::PastePrompt>,
     /// The "translate and send" dialog (#1167).
     translate_dialog: Option<translate_dialog::TranslateDialog>,
@@ -1146,7 +1148,13 @@ impl ChatWindow {
             .collect();
         let placeholder = draft_placeholder(&i18n, saved.send_key);
         let selection = state.selection();
+        let followed = (
+            selection,
+            state.selected_network().map(|network| network.id),
+        );
         let state = cx.new(|_| state);
+        cx.observe(&state, |this: &mut Self, _, cx| this.follow_selection(cx))
+            .detach();
         let draft_input = cx.new(|cx| {
             DraftInput::new(
                 state.clone(),
@@ -1269,6 +1277,7 @@ impl ChatWindow {
             disconnect_prompt: None,
             confirm_server_dblclick_disconnect: saved.confirm_server_dblclick_disconnect,
             confirm_channel_dblclick_part: saved.confirm_channel_dblclick_part,
+            followed,
             paste_prompt: None,
             translate_dialog: None,
             layout_file: None,
@@ -8031,6 +8040,10 @@ mod channel_group_tests;
 #[cfg(test)]
 #[path = "main_tests/tree_reveal_tests.rs"]
 mod tree_reveal_tests;
+
+#[cfg(test)]
+#[path = "main_tests/tree_folding_tests.rs"]
+mod tree_folding_tests;
 
 #[cfg(test)]
 #[path = "main_tests/unread_log_position_tests.rs"]

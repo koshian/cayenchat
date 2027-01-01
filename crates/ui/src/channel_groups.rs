@@ -8,7 +8,7 @@
 //! stay with its real server.
 
 use crate::localization::Key;
-use cayenchat_app::{Command, GroupId, GroupMember, GroupSpec, Parent};
+use cayenchat_app::{Command, GroupId, GroupMember, GroupSpec, Parent, Selection};
 use cayenchat_model::{ConversationId, NetworkId, display};
 use cayenchat_storage::order::{StoredGroup, StoredMember};
 use gpui::{prelude::*, *};
@@ -129,13 +129,71 @@ impl ChatWindow {
 
     /// Folds or opens one server's channels. Only the tree changes.
     pub(crate) fn toggle_server(&mut self, network: NetworkId, cx: &mut Context<Self>) {
-        let Some(profile_id) = self.sessions.get(&network).map(|s| s.profile_id.clone()) else {
-            return;
-        };
-        if !self.channel_orders.collapsed_servers.remove(&profile_id) {
-            self.channel_orders.collapsed_servers.insert(profile_id);
+        if self.set_server_collapsed(network, !self.server_collapsed(network)) {
+            self.save_channel_layout(None, cx);
         }
-        self.save_channel_layout(None, cx);
+    }
+
+    /// Whether that changed anything; the caller saves the layout.
+    fn set_server_collapsed(&mut self, network: NetworkId, collapsed: bool) -> bool {
+        let Some(session) = self.sessions.get(&network) else {
+            return false;
+        };
+        let folded = &mut self.channel_orders.collapsed_servers;
+        if collapsed {
+            folded.insert(session.profile_id.clone())
+        } else {
+            folded.remove(&session.profile_id)
+        }
+    }
+
+    /// Folds and opens headings as the selection moves, as the settings ask
+    /// (#2129). Only a change of selection does anything, so a heading
+    /// folded or opened by hand stays as it is until then.
+    pub(crate) fn follow_selection(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let selection = state.selection();
+        // This runs on every change of the state: look nothing up before.
+        if self.followed.0 == selection {
+            return;
+        }
+        let network = state.selected_network().map(|network| network.id);
+        let parent = match selection {
+            Selection::Channel(id) => state.display_parent(id),
+            Selection::Server(_) | Selection::None => None,
+        };
+        let (_, from) = std::mem::replace(&mut self.followed, (selection, network));
+        let mut changed = false;
+        // Removing the server that was shown is not a switch to another one.
+        if self.saved.expand_selected_server_only
+            && let (Some(from), Some(to)) = (from, network)
+            && from != to
+            && self.sessions.contains_key(&from)
+        {
+            let networks: Vec<NetworkId> = self.sessions.keys().copied().collect();
+            for id in networks {
+                changed |= self.set_server_collapsed(id, id != to);
+            }
+        }
+        // The selected row is hidden by a folded heading only with this on.
+        if self.saved.collapse_selected_channel {
+            match parent {
+                Some(Parent::Server(id)) => changed |= self.set_server_collapsed(id, false),
+                Some(Parent::Group(id)) => {
+                    self.run_command(
+                        Command::SetGroupCollapsed {
+                            id,
+                            collapsed: false,
+                        },
+                        cx,
+                    );
+                }
+                None => {}
+            }
+        }
+        if changed {
+            self.save_channel_layout(None, cx);
+        }
     }
 
     /// The heading the selection sits under: its group, else its server.
@@ -174,17 +232,9 @@ impl ChatWindow {
             }
             changed
         });
-        let profiles: Vec<String> = self
-            .sessions
-            .values()
-            .map(|s| s.profile_id.clone())
-            .collect();
-        for profile_id in profiles {
-            changed |= if collapsed {
-                self.channel_orders.collapsed_servers.insert(profile_id)
-            } else {
-                self.channel_orders.collapsed_servers.remove(&profile_id)
-            };
+        let networks: Vec<NetworkId> = self.sessions.keys().copied().collect();
+        for network in networks {
+            changed |= self.set_server_collapsed(network, collapsed);
         }
         if changed {
             self.save_channel_layout(None, cx);

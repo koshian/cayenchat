@@ -2576,6 +2576,14 @@ pub struct Settings {
     /// channel row in the channel list leaves it (#625). On by default, also
     /// for files saved before it existed. Menus and `/part` never ask.
     pub confirm_channel_dblclick_part: bool,
+    /// A folded channel tree heading also hides the selected channel, and
+    /// the heading is marked instead (#2129). Off by default, also for files
+    /// saved before it existed.
+    pub collapse_selected_channel: bool,
+    /// Selecting something on another server unfolds that server in the
+    /// channel tree and folds the other servers (#2129). Off by default, also
+    /// for files saved before it existed.
+    pub expand_selected_server_only: bool,
     /// Log position when an unread conversation is selected. Files saved
     /// before it existed keep the previous position.
     pub unread_log_position: UnreadLogPosition,
@@ -2636,6 +2644,8 @@ impl Default for Settings {
             confirm_multiline_paste: false,
             confirm_server_dblclick_disconnect: true,
             confirm_channel_dblclick_part: true,
+            collapse_selected_channel: false,
+            expand_selected_server_only: false,
             unread_log_position: UnreadLogPosition::Previous,
             credential_backend: CredentialBackendKind::System,
             image_upload: ImageUpload::default(),
@@ -5973,6 +5983,22 @@ mod tests {
         let loaded = load_from(&path).unwrap().unwrap();
         assert!(!loaded.confirm_server_dblclick_disconnect);
         assert!(loaded.confirm_channel_dblclick_part);
+    }
+
+    #[test]
+    fn the_tree_folding_switches_are_off_until_switched_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(&path, r#"{"version":15,"selected_server":"","servers":[]}"#).unwrap();
+        let mut settings = load_from(&path).unwrap().unwrap();
+        assert!(!settings.collapse_selected_channel, "absent reads as off");
+        assert!(!settings.expand_selected_server_only, "absent reads as off");
+        settings.collapse_selected_channel = true;
+        settings.expand_selected_server_only = true;
+        save_to(&path, &settings).unwrap();
+        let loaded = load_from(&path).unwrap().unwrap();
+        assert!(loaded.collapse_selected_channel);
+        assert!(loaded.expand_selected_server_only);
     }
 
     #[test]

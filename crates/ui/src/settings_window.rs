@@ -2879,6 +2879,10 @@ impl ChatWindow {
             owner.set_detailed_ctcp_version(saved.detailed_ctcp_version);
             owner.confirm_server_dblclick_disconnect = saved.confirm_server_dblclick_disconnect;
             owner.confirm_channel_dblclick_part = saved.confirm_channel_dblclick_part;
+            if previous.collapse_selected_channel != saved.collapse_selected_channel {
+                // The tree reads it from `saved`, set below.
+                cx.notify();
+            }
             owner.set_send_key(saved.send_key, cx);
             owner.unread_log_position = saved.unread_log_position;
             owner.apply_conversation_log(&saved.conversation_log);

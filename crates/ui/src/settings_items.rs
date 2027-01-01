@@ -355,6 +355,20 @@ pub(crate) const APPLICATION_BEHAVIOR: &[Item] = &[
     )
     .hint(Key::ConfirmChannelDblclickPartHint),
     Item::toggle(
+        "collapse-selected-channel",
+        Key::CollapseSelectedChannel,
+        |s| s.collapse_selected_channel,
+        |s, on| s.collapse_selected_channel = on,
+    )
+    .hint(Key::CollapseSelectedChannelHint),
+    Item::toggle(
+        "expand-selected-server-only",
+        Key::ExpandSelectedServerOnly,
+        |s| s.expand_selected_server_only,
+        |s, on| s.expand_selected_server_only = on,
+    )
+    .hint(Key::ExpandSelectedServerOnlyHint),
+    Item::toggle(
         "detailed-ctcp-version",
         Key::DetailedCtcpVersion,
         |s| s.detailed_ctcp_version,
