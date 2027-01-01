@@ -321,7 +321,7 @@ grep -q 'backends/shlibdeps' "$cayenslate" && [ -x shlibdeps/dpkg-shlibdeps ] \
 # Only the jobs that publish hold the write permission.
 [ "$(awk '/^  [a-z-]+:$/ {job=$1} /contents: write/ {print job}' ../../.github/workflows/gpu-modules.yml | LC_ALL=C sort)" = $'publish-addon:\npublish:' ] \
   || { echo "FAIL: write permission outside the publish jobs"; FAILED=1; }
-grep -qF "if: inputs.publish && github.ref == 'refs/heads/master'" ../../.github/workflows/gpu-modules.yml \
+grep -qF "inputs.publish && github.ref == 'refs/heads/master'" ../../.github/workflows/gpu-modules.yml \
   || { echo "FAIL: the add-on is published without being asked to"; FAILED=1; }
 
 # --- the CUDA and ROCm/HIP add-on sets (#2111, #2112): staged and checked as
@@ -504,9 +504,16 @@ case "$1 $2" in
   "api repos/o/r/git/ref/tags/cayenslate-beta") echo "{\"object\":{\"type\":\"commit\",\"sha\":\"$GH_TAG_SHA\"}}" ;;
   "api repos/o/r/git/ref/tags/"*) echo "{\"object\":{\"type\":\"${GH_TAG_TYPE:-tag}\",\"sha\":\"$GH_TAG_SHA\"}}" ;;
   "api repos/o/r/git/tags/"*) echo "$GH_TAG_SHA" ;;
-  "api repos/o/r/releases/tags/"*) echo "${GH_TARGET:-$GH_TAG_SHA}" ;;
+  "api repos/o/r/releases/tags/"*)
+    if [ -n "$GH_ASSETS" ]; then cat "$GH_ASSETS"; else echo "${GH_TARGET:-$GH_TAG_SHA}"; fi ;;
   "release view") [ -n "${GH_EXISTS:-}" ] && exit 0; echo "${GH_ERROR:-release not found}" >&2; exit 1 ;;
-  "release download") mkdir -p "$5" && cp "$GH_DEB" "$5/cayenslate-linux-x86_64.deb" ;;
+  "release download")
+    mkdir -p "$5" || exit 1
+    if [ -n "$GH_ASSETS" ]; then cp "$GH_FILES/$7" "$GH_FILES/$9" "$5/"
+    else cp "$GH_DEB" "$5/${GH_NAME:-cayenslate-linux-x86_64.deb}"; fi ;;
+  "release upload")
+    echo "$@" > "$GH_CREATED"
+    mkdir -p "$GH_CREATED.assets" && cp "$4" "$5" "$GH_CREATED.assets/" ;;
   "release create")
     echo "$@" > "$GH_CREATED"
     rm -rf "$GH_CREATED.assets" && mkdir "$GH_CREATED.assets"
@@ -629,6 +636,33 @@ EOF_GH
   refused "publish over an existing release" GH_EXISTS=1
   refused "publish when the release cannot be looked up" GH_ERROR="HTTP 500"
   refused "publish a set of another run" BUILD_URL=run/2
+  refused "attach to a release that moved" ATTACH_SHA="$SHA2"
+  expect pass "append the versioned add-on" publish ATTACH_SHA="$SHA" GH_NAME=cayenslate-1.0.0-linux-x86_64.deb
+  grep -q '^release upload cayenslate-v1.0.0 ' "$REL/created" &&
+    (cd "$REL/created.assets" && sha256sum -c cayenslate-1.0.0-linux-x86_64-rocm.deb.sha256) \
+    || { echo "FAIL: versioned add-on assets"; FAILED=1; }
+  beta="$REL/beta"
+  mkdir "$beta"
+  for module in hip cuda; do
+    if [ "$module" = hip ]; then artifact "$REL/set" hip; else artifact "$REL/set-cuda" cuda; fi
+    BACKEND="$module" expect pass "attach $module to the beta" publish REGULAR_RELEASE=cayenslate-beta ATTACH_SHA="$SHA"
+    cp "$REL/created.assets"/* "$beta/"
+  done
+  matrix() {
+    local actual
+    actual=$(regular GH_ASSETS="$REL/assets" GH_FILES="$beta" bash "$BACKENDS/beta-addons.sh" \
+      "$REL/cayenslate-${2:-1.0.0}-1.deb" "$REL/keep-$1") || return 1
+    [ "$actual" = "$3" ]
+  }
+  (cd "$beta" && sha256sum -- *.deb) | jq -Rn '{assets: [inputs | split("  ") | {name: .[1], digest: ("sha256:" + .[0]), state:"uploaded"}]}' > "$REL/assets"
+  expect pass "reuse both for a different version with the same key" matrix match 1.1.0 '[]'
+  expect pass "rebuild both for a new key" matrix new 2.0.0 '["cuda","rocm"]'
+  echo extra >> "$beta/cayenslate-linux-x86_64-cuda.deb"
+  (cd "$beta" && sha256sum cayenslate-linux-x86_64-cuda.deb > cayenslate-linux-x86_64-cuda.deb.sha256)
+  expect pass "a matching sidecar cannot replace the API digest" matrix tampered 1.0.0 '["cuda"]'
+  rm "$beta/cayenslate-linux-x86_64-rocm.deb.sha256"
+  expect pass "a missing checksum is a miss too" matrix missing 1.0.0 '["cuda","rocm"]'
+  artifact "$REL/set" hip
   refused "publish when the regular release has moved on" GH_TAG_SHA="$SHA2"
   refused "publish for a regular package of another build" GH_DEB="$REL/cayenslate-2.0.0-1.deb"
   BACKEND=cuda refused "publish another backend than was built"

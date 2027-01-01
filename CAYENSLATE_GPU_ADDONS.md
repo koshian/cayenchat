@@ -9,7 +9,7 @@ An add-on puts one vendor GPU module beside the regular Cayenslate. The regular 
 | `cayenslate-rocm` (AMD ROCm/HIP) | Linux x86_64 (`.deb`) | gfx908, gfx90a, gfx942, gfx950, gfx1030, gfx1100, gfx1101, gfx1200, gfx1201 (the GPUs ROCm 7.2.4 officially supports; no integrated GPU such as the Radeon 780M) | ROCm 7.2 runtime and the amdgpu driver | **No** (built and its dependencies checked only) |
 | `cayenslate-cuda` (NVIDIA CUDA) | Linux x86_64 (`.deb`) | GeForce RTX 20 / GTX 16 and newer, T4, A100, H100 and the like (not GTX 10, V100 or older) | NVIDIA driver 580.65.06 or newer and the CUDA 13 runtime | **No** (built and its dependencies checked only) |
 
-No add-on is published for Windows or macOS. The table at the top of each release is what that release really holds. Below, `<backend>` is `rocm` for `cayenslate-rocm` and `cuda` for `cayenslate-cuda`.
+No add-on is published for Windows or macOS. Below, `<backend>` is `rocm` for AMD and `cuda` for NVIDIA.
 
 ### The vendor's runtime
 
@@ -20,21 +20,22 @@ Neither the runtime nor the driver is in the package.
 
 ### Choosing and checking the file
 
-The releases are [listed here](https://github.com/koshian/cayenchat/releases?q=cayenslate-addon), named `cayenslate-addon-<backend>-<regular release>-<number>`.
+Use **Assets on the same page** for the [release or RC](https://github.com/koshian/cayenchat/releases?q=cayenslate-v) or [rolling beta](https://github.com/koshian/cayenchat/releases/tag/cayenslate-beta).
 
-1. Take the one whose "For" row is your Cayenslate, and check that the command at the top of the release (it needs `jq`) prints `match`. If it does not, the add-on would not be loaded.
-2. Download its `cayenslate-<backend>_<version>_amd64.deb` and `SHA256SUMS`, and check them in that directory:
+1. Install the base package ending in `-linux-x86_64.deb` first.
+2. Download the file ending in `-linux-x86_64-cuda.deb` or `-linux-x86_64-rocm.deb` and its matching `.deb.sha256`. If either is missing, use the base package with CPU or Vulkan.
+3. The example below uses the CUDA beta. For a release or RC, use the actual filename including the version.
 
 ```sh
-sha256sum --ignore-missing -c SHA256SUMS
+sha256sum -c cayenslate-linux-x86_64-cuda.deb.sha256
 ```
 
-`SHA256SUMS` only detects a damaged file; it says nothing about who made it. Download from this repository's Releases only.
+Checksums detect damage. Download only from this repository's Releases. For standalone test packages (`cayenslate-addon-*`), check the target and `match` command on that page and use its filename and `sha256sum --ignore-missing -c SHA256SUMS`.
 
 ### Install
 
 ```sh
-sudo apt install ./cayenslate-<backend>_<version>_amd64.deb
+sudo apt install ./cayenslate-linux-x86_64-cuda.deb
 ```
 
 It puts read-only files owned by root (the module, `manifest.json`, licence notices) under `/usr/lib/cayenslate/backends.d/` (`hip/` for ROCm, `cuda/` for CUDA) and changes no file of the regular package. A copy placed anywhere else is not loaded.
@@ -61,7 +62,7 @@ After a translation in the window, the device row of the settings shows whether 
 
 ### Updates and compatibility
 
-An add-on is loaded only by the exact build it was made for. After an update of `cayenslate`, one that no longer matches is ignored and the regular CPU and Vulkan translate. Run the `match` command again and install the matching release with `sudo apt install ./<new file>`; if there is none yet, leave the old one or remove it.
+For each versioned release or RC, update the add-on from the same page. The beta reuses add-ons with the same compatibility key. If the add-on's SHA-256 is unchanged, you can keep it installed. Cayenslate ignores incompatible add-ons and continues to offer CPU and Vulkan.
 
 After updating the regular package or the add-on, stop the daemon, which still holds the old module, and then [check](#check) again.
 

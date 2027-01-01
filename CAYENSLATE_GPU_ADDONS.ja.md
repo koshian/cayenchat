@@ -9,7 +9,7 @@
 | `cayenslate-rocm`（AMD ROCm/HIP） | Linux x86_64（`.deb`） | gfx908、gfx90a、gfx942、gfx950、gfx1030、gfx1100、gfx1101、gfx1200、gfx1201（ROCm 7.2.4 の正式対応 GPU。Radeon 780M などの内蔵 GPU は含みません） | ROCm 7.2 系の runtime と amdgpu driver | **未確認**（ビルドと依存関係の検査のみ） |
 | `cayenslate-cuda`（NVIDIA CUDA） | Linux x86_64（`.deb`） | GeForce RTX 20 / GTX 16 以降、T4、A100、H100 など（GTX 10 系や V100 以前は含みません） | NVIDIA driver 580.65.06 以降と CUDA 13 の runtime | **未確認**（ビルドと依存関係の検査のみ） |
 
-Windows と macOS 向けの追加パッケージは公開していません。実際に公開しているものと対象 GPU は、各リリースの冒頭の表が正です。以下の `<backend>` は、`cayenslate-rocm` なら `rocm`、`cayenslate-cuda` なら `cuda` です。
+Windows と macOS 向けの追加パッケージは公開していません。以下の `<backend>` は AMD なら `rocm`、NVIDIA なら `cuda` です。
 
 ### 公式の runtime
 
@@ -20,21 +20,22 @@ runtime と driver はパッケージに含まれません。
 
 ### 選ぶファイルと照合
 
-リリースは[一覧](https://github.com/koshian/cayenchat/releases?q=cayenslate-addon)にあり、`cayenslate-addon-<backend>-<対象の本体>-<番号>` という名前です。
+[正式版・RC](https://github.com/koshian/cayenchat/releases?q=cayenslate-v) または[ベータ版](https://github.com/koshian/cayenchat/releases/tag/cayenslate-beta)の **同じページの Assets** から選びます。
 
-1. リリース冒頭の表の「対象の本体」が自分の Cayenslate と同じものを選び、そこに書かれた確認コマンド（`jq` が必要）で `match` と出ることを確かめます。出なければ、そのパッケージを入れても読み込まれません。
-2. そのリリースの `cayenslate-<backend>_<版>_amd64.deb` と `SHA256SUMS` をダウンロードし、同じディレクトリで照合します。
+1. まず `-linux-x86_64.deb` で終わる本体をインストールします。
+2. `-linux-x86_64-cuda.deb` または `-linux-x86_64-rocm.deb` と、そのファイル名に `.sha256` を付けた照合ファイルを取得します。まだ揃っていなければ、本体の CPU・Vulkan を利用してください。
+3. 以下はベータ版の CUDA の例です。正式版・RC ではバージョンが入った実際のファイル名を使います。
 
 ```sh
-sha256sum --ignore-missing -c SHA256SUMS
+sha256sum -c cayenslate-linux-x86_64-cuda.deb.sha256
 ```
 
-`SHA256SUMS` で分かるのはファイルの破損だけで、出所は保証しません。必ずこのリポジトリの Releases から取得してください。
+ハッシュは破損の確認に使います。必ずこのリポジトリの Releases から取得してください。個別の試験配布（`cayenslate-addon-*`）では、そのページの対象本体と `match` を確認し、掲載されたファイル名と `sha256sum --ignore-missing -c SHA256SUMS` を使います。
 
 ### 導入
 
 ```sh
-sudo apt install ./cayenslate-<backend>_<版>_amd64.deb
+sudo apt install ./cayenslate-linux-x86_64-cuda.deb
 ```
 
 `/usr/lib/cayenslate/backends.d/` の下（ROCm は `hip/`、CUDA は `cuda/`）に root 所有の読み取り専用ファイル（モジュール、`manifest.json`、ライセンス表示）が入ります。通常版のファイルは書き換えません。手で別の場所に置いたものは読み込まれません。
@@ -61,7 +62,7 @@ echo 'Hello, how are you?' | cayenslate --from en --to ja
 
 ### 更新と互換性
 
-追加パッケージは、作った対象の本体と完全に一致する場合にだけ読み込まれます。`cayenslate` を更新して一致しなくなった追加分は無視され、通常版の CPU・Vulkan で翻訳します。更新後は確認コマンドを実行し直し、合うリリースの追加パッケージを `sudo apt install ./<新しいファイル>` で入れ替えてください。合うものがまだなければ、そのままにするか削除します。
+正式版・RC では毎回、同じページから追加分も更新してください。ベータ版では互換性キーが一致する追加分を再利用します。追加分の SHA-256 が変わらなければ再インストールは不要です。本体と互換性がなくなった追加分は無視され、通常版の CPU・Vulkan で翻訳します。
 
 本体や追加パッケージを更新したら、古いモジュールを読み込んだままのデーモンを止めてから、もう一度[動作確認](#動作確認)をします。
 

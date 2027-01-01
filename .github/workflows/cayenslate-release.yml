@@ -182,4 +182,22 @@ jobs:
           is separate from CayenChat and can be installed beside it.
           EOF_NOTES
 
+          echo >> intro.md
+          cat scripts/release/cayenslate-addons.md >> intro.md
+          echo >> intro.md
+          echo "[導入手順](https://github.com/koshian/cayenchat/blob/$TAG/CAYENSLATE_GPU_ADDONS.ja.md) · [Installation](https://github.com/koshian/cayenchat/blob/$TAG/CAYENSLATE_GPU_ADDONS.md)" >> intro.md
           gh release create "$TAG" "${ARGS[@]}" --notes-file intro.md dist/*
+
+  addons:
+    needs: [check, publish]
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [cuda, rocm]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/gpu-modules.yml
+    with:
+      backend: ${{ matrix.backend }}
+      regular_release: ${{ github.ref_name }}
+      attach_sha: ${{ needs.check.outputs.sha }}
