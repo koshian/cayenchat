@@ -417,19 +417,9 @@ scripts/backends/addon-build.sh cuda "$REGULAR" target/tmp/cuda
 - 正式対応は、実機で確かめてから release の本文と案内の「実機確認」を書き換える。script は `build-only` の一式しか扱わない。
 - 公開できるのは Linux x86_64 だけ。Windows の CUDA 追加 module（下）は artifact を作るだけで、`publish` を指定すると失敗する。
 
-## ROCm/HIP 追加 module（#2113、Windows x64）: 提供しない
+## ROCm/HIP 追加 module（#2113、Windows x64）
 
-**2026-12-31 の時点では成立を確かめられず、build を足さない。** CUDA の Windows 版と Linux の公開はこれを待たない。ビルドは試していない（下は公式資料と固定版の source を読んだ結果）。
-
-| 阻害条件 | 根拠 |
-|---|---|
-| 固定版の Windows の HIP build は、C/C++ 全体を AMD の clang にする前提 | `ggml/src/ggml-hip/CMakeLists.txt` は Windows では CMake の HIP 言語を使わず、`.cu` を CXX compiler で compile する。llama.cpp の `release.yml`（`windows-rocm`）も `CMAKE_C_COMPILER` / `CMAKE_CXX_COMPILER` を ROCm の clang にする。通常版は MSVC で、key の `cxx=` は MSVC の版を表す。binding の build を clang に替えると、key が一致しても同じ toolchain ではない |
-| 利用者の runtime の版をそろえられない | llama.cpp は `amdhip64_7.dll`、`rocm_kpack.dll`、`amd_comgr.dll` を同梱する。Adrenalin driver が System32 に置く版の違う DLL を避けるため（[llama.cpp #26929](https://github.com/ggml-org/llama.cpp/issues/26929)）。本体の探索制限は `PATH` を見ないので、`rocblas.dll` / `hipblas.dll` と rocBLAS の kernel file の置き場所も別に要る |
-| 再配布条件と固定できる入手先が未確認 | HIP SDK の installer は license への同意が先で、固定 URL が公式の資料にない。runtime DLL の再配布条件は読めた公式資料になかった（[HIP SDK の download page](https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html) は接続できなかった）。llama.cpp が使う [ROCm の wheel](https://stable.repo.amd.com/rocm/whl-next/) の条件も未確認 |
-
-参考: [HIP SDK for Windows の system requirements](https://rocm.docs.amd.com/projects/install-on-windows/en/latest/reference/system-requirements.html)（7.2.0 の資料）が対応とする GPU は Radeon RX 7000 / 9000、Radeon PRO W7700〜W7900、R9700、Ryzen AI 300 / 400 / Max の内蔵 GPU、OS は Windows 11 22H2。対象外の AMD GPU は Vulkan を使う。AMD の追加分は配らないので、導入・削除するものはなく、SDK の有無で通常版の動作は変わらない。実機では何も確かめていない。
-
-再確認の方法: (1) 固定版の llama.cpp で CMake の HIP 言語が Windows に対応するか、MSVC で build した本体に clang で build した `ggml-hip.dll` を足せることを AMD の実機で確かめる。後者は key に module の compiler を持たない今の形式の扱いをメンテナーが決める。(2) 使う SDK の版と固定 URL、runtime DLL の再配布条件を AMD の license で確認する。(3) 揃ったら `addon-build.sh hip` の Windows の拒否を外し、`verify-windows-addon.ps1` と同じ検査を足す。
+2027-01-01 に [ROCm 10.0.0 と gfx1100 の試験](https://github.com/koshian/cayenchat/actions/runs/53110959030) で、AMD clang 製の `ggml-hip.dll` を通常版の MSVC 製 ggml に登録できた。ドライバーのない環境で、別途 [GPU 用データの取得](https://github.com/koshian/cayenchat/actions/runs/53109762118) も確認した。ドライバーとの組み合わせ、アプリの manifest による検査、実機の翻訳、配布条件の確認が残る。通常の workflow は Windows の HIP を扱わない。[ビルドと配布の手順](windows-gpu-addons.md) に配置とライセンスの一覧を記載した。
 
 ## CUDA 追加 module（#2113、Windows x64）
 
@@ -442,18 +432,11 @@ scripts/backends/addon-build.sh cuda "$REGULAR" target/tmp/cuda
 - 対象 GPU は Linux の表と同じ。Maxwell、Pascal、Volta は含めない。
 - ドライバー: CUDA 13.x の minor version compatibility は driver 580 以降で、13.5 の新機能には R620 以降が要る（[release notes](https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html)）。新しい toolkit の PTX（90 より新しい GPU 向け）は古い driver で compile できないことがある。Windows 版の build 番号での下限は公式の表にない。実機で確かめるまで、580 以降を必要条件として案内し、動作は保証しない。
 
-### 依存 DLL の解決と利用者の事前導入
+### 依存 DLL と試験用 ZIP
 
-`modules.rs` の探索制限（`LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`）で DLL を探すのは、実行ファイルの folder、System32、`backends/` だけ。`PATH`、current directory、`backends.d\cuda\` は探さない。このため CUDA Toolkit を導入しただけでは `ggml-cuda.dll` は読み込めない。**利用者は `cublas64_13.dll`、`cublasLt64_13.dll` の 2 つを Cayenslate の folder（`cayenslated.exe` の隣）に置く。** 本体の探索先は変えていない。ドライバーの DLL（`nvcuda.dll` 等）は、module が import せず実行時に名前で読む。Visual C++ 再頒布可能パッケージは通常版と同じく必要。
+Windows は `GGML_STATIC=ON` と `CMAKE_CUDA_RUNTIME_LIBRARY=Static` で `cudart_static.lib` を使い、モジュール自体は DLL として出力する。従来の shared 指定で使われた `cudart.lib` は [nvcc の hybrid 方式](https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/index.html) のローダーで、再配布一覧の名前とは異なる。
 
-`cudart64_13.dll` は要らない。Linux と同じく `CMAKE_CUDA_RUNTIME_LIBRARY=Shared` で build しても、13.5 の Windows の `cudart.lib` は import library ではなく runtime を module に組み込み、実行時に `nvcuda.dll` と `nvcudart_hybrid64.dll` を名前で読む（`cudart.lib` の中身と build した module の import で確認した。公式資料の説明は見つからなかった）。後者がどこから読まれるかは driver のある実機でしか確かめられない。
-
-- 入手: 利用者が [CUDA Toolkit 13.5 以降の 13.x](https://developer.nvidia.com/cuda-downloads) を導入し、`bin\x64` から 2 つを copy する。
-- 導入先: `cuda.tar.gz` を Cayenslate の folder で展開して `backends.d\cuda\` を作り、2 つの DLL を同じ folder の直下に置く。
-- 削除: daemon を止め、`backends.d\cuda\` と 2 つの DLL を消す。通常版の file は変わらない。
-- SDK も DLL もないとき、または追加分がないとき: `ggml-cuda.dll` の読込だけが失敗し、通常版は Vulkan / CPU で動く（#2110 の読込側。daemon の確認は下の「実ビルドの結果」、CPU までで、Vulkan が使える端末では未確認）。
-
-2 つの DLL は [EULA](https://docs.nvidia.com/cuda/eula/index.html) の Attachment A（`cublas.dll`、`cublasLt.dll` の版つきの名前）で再配布できるが、同梱しない。同梱すれば利用者の SDK 導入は不要になるので、公開前にメンテナーが判断する。module に組み込まれる `cudart.lib` の code は、Attachment A が名前で挙げる `cudart.dll`、`cudart_static.lib`、`cudadevrt.lib` のどれでもない。この扱いも公開前にメンテナーが確認する。
+`modules.rs` の DLL 探索先は実行ファイルのフォルダー、System32、`backends/`。モジュールは `backends.d/cuda/` に置き、[試験用 ZIP](../scripts/backends/pack-windows-cuda.ps1) は本体の隣に置く `cublas64_13.dll` と `cublasLt64_13.dll` も含める。利用者による SDK の導入や手作業での DLL コピーは不要。通常の Actions artifact は引き続き cuBLAS を含まない。[組み立て、再配布の条件と実機確認](windows-gpu-addons.md) を参照。
 
 ### 検査
 
@@ -463,7 +446,7 @@ scripts/backends/addon-build.sh cuda "$REGULAR" target/tmp/cuda
 - 通常版と同じ runner image でないと key が一致せず、SDK の取得前に失敗する（「追加 package を公開する前に要る変更」と同じ制約。Windows には固定できる container image の手段を用意していない）。
 - 追加分を読むのは #2110 を含む版から（2026-12-31 時点の `cayenslate-beta`、`1f69d70` は含む）。
 
-### 実ビルドの結果
+### 当初の実ビルドの結果（shared 指定、2026-12-31）
 
 GitHub の `windows-latest`（image `win25-vs2026` 20261213.340.1、MSVC 14.52.37025）、通常版は公開中の `cayenslate-beta`（`1f69d70`、`cayenslate-windows-x86_64.zip` の SHA-256 `2377d5137a842ecc7196f8891af3f251c17a0b7181dbbd71ddf540ad9ff5a064`）。key は全体が一致した（[run 52950913771](https://github.com/koshian/cayenchat/actions/runs/52950913771)、既定の全 GPU）。
 

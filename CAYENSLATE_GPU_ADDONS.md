@@ -9,7 +9,9 @@ An add-on puts one vendor GPU module beside the regular Cayenslate. The regular 
 | `cayenslate-rocm` (AMD ROCm/HIP) | Linux x86_64 (`.deb`) | gfx908, gfx90a, gfx942, gfx950, gfx1030, gfx1100, gfx1101, gfx1200, gfx1201 (the GPUs ROCm 7.2.4 officially supports; no integrated GPU such as the Radeon 780M) | ROCm 7.2 runtime and the amdgpu driver | **No** (built and its dependencies checked only) |
 | `cayenslate-cuda` (NVIDIA CUDA) | Linux x86_64 (`.deb`) | GeForce RTX 20 / GTX 16 and newer, T4, A100, H100 and the like (not GTX 10, V100 or older) | NVIDIA driver 580.65.06 or newer and the CUDA 13 runtime | **No** (built and its dependencies checked only) |
 
-No add-on is published for Windows or macOS. Below, `<backend>` is `rocm` for AMD and `cuda` for NVIDIA.
+The Windows x64 package uses Vulkan when you select GPU. Windows and macOS add-ons are unpublished. Developers can [build a local CUDA ZIP](spec/windows-gpu-addons.md) (Japanese) and [test it on Windows x64](#testing-cuda-on-windows-x64).
+
+The following instructions cover Linux. Use `rocm` for AMD and `cuda` for NVIDIA in place of `<backend>`.
 
 ### The vendor's runtime
 
@@ -78,3 +80,25 @@ pkill -x cayenslated
 ```
 
 Only the add-on goes; the regular package stays. This also undoes an add-on after which translation stopped working; if that does not help, set the device to CPU. Removing `cayenslate` itself removes its add-ons too.
+
+### Testing CUDA on Windows x64
+
+Use a PC that runs the regular package, a supported NVIDIA GPU and a compatible driver. The local test ZIP includes cuBLAS. No CUDA Toolkit installation or PATH changes are needed. This test excludes ARM64 and ROCm.
+
+1. Close CayenChat and Cayenslate. If Task Manager still shows `cayenslated.exe`, check its location and stop it once translation finishes.
+2. Extract the exact regular ZIP used for the build into an empty `test` directory. Check for `test\cayenslated.exe`. Keep your existing installation intact.
+3. Place your own test ZIP and its checksum beside the `test` directory. Run the following in PowerShell from that parent directory. The checksum detects corruption.
+
+```powershell
+$zip = '.\cayenslate-windows-x86_64-cuda.zip'
+$hash = ((Get-Content -Raw "$zip.sha256") -split '\s+')[0]
+if ($hash -notmatch '^[a-f0-9]{64}$' -or (Get-FileHash $zip).Hash -ne $hash) { throw 'SHA-256 mismatch' }
+Expand-Archive -LiteralPath $zip -DestinationPath .\test
+.\test\cayenslated.exe --check-engine gpu
+```
+
+Look for `CUDA:` and the GPU name. Start `test\cayenslate-gui.exe`, select a downloaded local model and GPU, and translate a short sentence. Enumeration alone cannot verify translation. A translation may use Vulkan or fall back to CPU. [Check which backend ran](spec/windows-gpu-addons.md#実機確認と配布判断).
+
+If loading fails, check the regular version and both cuBLAS DLLs beside `cayenslated.exe`.
+
+**Launch your original copy of Cayenslate once after testing.** Both directories share settings and the daemon location used by CayenChat. Restore any settings you changed, close the programs as above and remove only the test directory. Starting the original Cayenslate restores the daemon location. Use an empty directory for each update.

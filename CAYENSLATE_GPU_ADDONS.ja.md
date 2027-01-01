@@ -9,7 +9,9 @@
 | `cayenslate-rocm`（AMD ROCm/HIP） | Linux x86_64（`.deb`） | gfx908、gfx90a、gfx942、gfx950、gfx1030、gfx1100、gfx1101、gfx1200、gfx1201（ROCm 7.2.4 の正式対応 GPU。Radeon 780M などの内蔵 GPU は含みません） | ROCm 7.2 系の runtime と amdgpu driver | **未確認**（ビルドと依存関係の検査のみ） |
 | `cayenslate-cuda`（NVIDIA CUDA） | Linux x86_64（`.deb`） | GeForce RTX 20 / GTX 16 以降、T4、A100、H100 など（GTX 10 系や V100 以前は含みません） | NVIDIA driver 580.65.06 以降と CUDA 13 の runtime | **未確認**（ビルドと依存関係の検査のみ） |
 
-Windows と macOS 向けの追加パッケージは公開していません。以下の `<backend>` は AMD なら `rocm`、NVIDIA なら `cuda` です。
+Windows と macOS 向けの追加パッケージは公開していません。Windows x64 の通常版では GPU を指定すると Vulkan を使います。CUDA の試験用 ZIP を自分で作る場合は[ビルド・配布手順](spec/windows-gpu-addons.md)と[試験手順](#windows-x64-での-cuda-試験)を参照してください。
+
+以下は Linux 用です。`<backend>` は AMD なら `rocm`、NVIDIA なら `cuda` です。
 
 ### 公式の runtime
 
@@ -78,3 +80,25 @@ pkill -x cayenslated
 ```
 
 追加分だけが消え、通常版はそのまま残ります。追加分を入れてから翻訳できなくなった場合も、この手順で元に戻ります。それでも直らなければ、設定のデバイスを CPU にしてください。`cayenslate` 本体を削除すると、追加パッケージも一緒に削除されます。
+
+### Windows x64 での CUDA 試験
+
+通常版が動く PC と対象 GPU、対応する NVIDIA ドライバーを用意します。試験用 ZIP に cuBLAS が入っているので CUDA Toolkit のインストールや PATH の変更は不要です。Windows ARM64 と ROCm は対象外です。
+
+1. CayenChat と Cayenslate を閉じます。タスク マネージャーで `cayenslated.exe` が残っていれば、ファイルの場所を確認し、翻訳が終わってから終了します。
+2. ビルド対象と同じ通常版 ZIP を空の `test` フォルダーに展開し、`test\cayenslated.exe` があることを確認します。使用中のインストール先はそのまま残します。
+3. `test` の親フォルダーに、自分で作成した ZIP と照合ファイルを置き、PowerShell で実行します。ハッシュは破損の検出用です。
+
+```powershell
+$zip = '.\cayenslate-windows-x86_64-cuda.zip'
+$hash = ((Get-Content -Raw "$zip.sha256") -split '\s+')[0]
+if ($hash -notmatch '^[a-f0-9]{64}$' -or (Get-FileHash $zip).Hash -ne $hash) { throw 'SHA-256 mismatch' }
+Expand-Archive -LiteralPath $zip -DestinationPath .\test
+.\test\cayenslated.exe --check-engine gpu
+```
+
+`CUDA:` と GPU 名が出たら、`test\cayenslate-gui.exe` を起動し、ダウンロード済みのローカルモデルと GPU を指定して短文を翻訳します。デバイスの列挙だけでは翻訳の成否は分かりません。翻訳できても CPU や Vulkan が使われることがあるので、[実機確認の手順](spec/windows-gpu-addons.md#実機確認と配布判断)で使用先を確認してください。
+
+読み込めない場合は、本体の版と、`cayenslated.exe` の隣に cuBLAS の DLL が2本あることを確認します。
+
+**試験後は元の Cayenslate を一度起動してください。** 別フォルダーでも設定と CayenChat 向けのデーモン登録先は共有されます。設定を戻し、上記の手順で終了して試験用フォルダーだけを削除します。元の Cayenslate を起動すると登録先が戻ります。更新時も空のフォルダーから始めます。
