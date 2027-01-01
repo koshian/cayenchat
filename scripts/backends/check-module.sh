@@ -31,9 +31,8 @@ windows_dependencies() {
       *) fail "$module needs $library, which is neither the system's nor listed for $backend" ;;
     esac
   done
-  # No cudart64_13.dll: CUDA 13.5's Windows cudart.lib puts the runtime into
-  # the module instead of importing it.
-  for library in ggml-base cublas64_13; do
+  # cudart_static.lib is linked into the module, cuBLAS is dynamic.
+  for library in ggml-base cublas64_13 cublaslt64_13; do
     grep -qx "$library\.dll" <<<"$needed" || fail "$module does not import $library.dll"
   done
 }

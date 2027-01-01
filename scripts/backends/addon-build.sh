@@ -95,11 +95,16 @@ case $backend in
     sdk=$(nvcc --version | tr -d '\r' | sed -n 's/.*, V\([0-9][0-9.]*\)$/\1/p')
     [ -n "$sdk" ] || { echo "addon-build.sh: nvcc names no version" >&2; exit 1; }
     sdk="cuda-$sdk"
-    # NCCL off as with the binding's cuda feature. No RPATH to the builder's
-    # CUDA; the user's loader configuration finds CUDA. The shared CUDA
-    # runtime only, not a static copy beside it.
+    # Keep Linux on the shared runtime. On Windows choose the library named
+    # in CUDA Attachment A for both ggml's link and nvcc's implicit runtime.
+    # GGML_STATIC selects cudart_static, while the backend remains a DLL.
     settings=(GGML_CUDA=ON GGML_CUDA_NCCL=OFF "CMAKE_CUDA_ARCHITECTURES=$targets"
-      CMAKE_CUDA_RUNTIME_LIBRARY=Shared CMAKE_SKIP_RPATH=ON)
+      CMAKE_SKIP_RPATH=ON)
+    if [ "$windows" = 1 ]; then
+      settings+=(GGML_STATIC=ON CMAKE_CUDA_RUNTIME_LIBRARY=Static)
+    else
+      settings+=(CMAKE_CUDA_RUNTIME_LIBRARY=Shared)
+    fi
     runtime='cudart|cublas|cublasLt|cuda'
     ;;
   hip)
@@ -133,6 +138,15 @@ cargo build --profile "$profile" --locked -p cayenslated --features cayenslated/
   --message-format=json-render-diagnostics > "$out/build-messages.json"
 built=$(jq -rs '[.[] | select(.reason == "build-script-executed" and (.package_id | test("llama-cpp-sys-2"))) | .out_dir] | last // empty' "$out/build-messages.json" | tr -d '\r')
 [ "$windows" = 0 ] || built=$(cygpath -u "$built")
+if [ "$windows" = 1 ]; then
+  # dumpbin cannot distinguish the two loaders compiled into the DLL.
+  links=$(grep -iE '^ *LINK_LIBRARIES = .*cudart' "$built/build/build.ninja")
+  echo "$links"
+  if [[ $links != *cudart_static.lib* || $links == *cudart.lib* ]]; then
+    echo "addon-build.sh: expected only cudart_static.lib for Windows" >&2
+    exit 1
+  fi
+fi
 module="$built/backends/$module_name"
 [ -f "$module" ] || { echo "addon-build.sh: the build made no $module" >&2; exit 1; }
 rm "$out/build-messages.json"

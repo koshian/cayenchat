@@ -573,6 +573,10 @@ setting.
 
 #### Packaging and releasing Cayenslate
 
+For the optional Windows x64 modules, see the [build, redistribution and
+hardware test guide](windows-gpu-addons.md) (Japanese). The Windows workflow
+tests the CUDA ZIP locally. Release automation publishes Linux add-ons only.
+
 Cayenslate (D139, D130) is packaged by `cayenslate-package.yml`, with its own
 release (`cayenslate-release.yml`) and Test Build (`cayenslate-test-build.yml`)
 beside CayenChat's; `package.yml`, `release.yml` and `beta-release.yml` build
