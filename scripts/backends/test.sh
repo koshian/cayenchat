@@ -423,7 +423,7 @@ imports() { # DLL... -> what dumpbin lists
 check_dll() { # BACKEND
   PATH="$MOD/bin:$PATH" CUDA_PATH="$MOD/cuda" ./check-module.sh "$1" "$MOD/ggml-cuda.dll" "$MOD/libs" '75-real;90;120a-real'
 }
-listed=(ggml-base.dll cublas64_13.dll KERNEL32.dll MSVCP140.dll VCRUNTIME140.dll api-ms-win-crt-heap-l1-1-0.dll)
+listed=(ggml-base.dll cublas64_13.dll cublasLt64_13.dll KERNEL32.dll MSVCP140.dll VCRUNTIME140.dll api-ms-win-crt-heap-l1-1-0.dll)
 imports "${listed[@]}"
 expect pass "a ggml-cuda.dll with the listed imports and GPUs" check_dll cuda
 expect fail "no Windows hip module" check_dll hip
@@ -431,6 +431,8 @@ imports "${listed[@]}" zlib1.dll
 expect fail "a DLL that is not listed" check_dll cuda
 imports ggml-base.dll KERNEL32.dll
 expect fail "a ggml-cuda.dll without cuBLAS" check_dll cuda
+imports ggml-base.dll cublas64_13.dll
+expect fail "a ggml-cuda.dll without cuBLASLt" check_dll cuda
 
 # The add-on is built with the regular Linux package's GGML_* values, so that
 # its key can be the same.
