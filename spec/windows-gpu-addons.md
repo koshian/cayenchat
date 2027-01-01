@@ -5,7 +5,7 @@
 | 構成 | 作れるもの | 確認済みの範囲 |
 |---|---|---|
 | 通常版 | CPU と Vulkan を含む ZIP | 現在配布している構成 |
-| CUDA | 通常版専用の追加 ZIP を手元で作成 | ドライバーのない Windows で DLL の解決とデバイス列挙まで |
+| CUDA | 検査用の追加 ZIP と本体同梱版の試作 | 全対象ビルド、ドライバーのない Windows でデバイス列挙、依存 DLL 不足と復旧まで |
 | ROCm/HIP | 実験用の gfx1100 一式 | 通常版の ggml への登録と計算用データの取得まで。アプリ用 manifest は未作成 |
 
 Windows の追加 ZIP は未公開。両社とも実機での翻訳は未確認。ドライバー、Visual C++ ランタイム、モデルは追加 ZIP に含めない。通常版に必要な [Visual C++ ランタイム](../README.ja.md#windows) と対応ドライバーを前提に、利用者が SDK を導入せずに済む構成を検証する。
@@ -49,7 +49,9 @@ gh release download "$tag" -p '*-windows-x86_64.zip' -D "$out"
 )
 ```
 
-通常版 ZIP の SHA-256 が run の Summary と、`report.txt` の `source` が対象タグのコミットと一致することを確認する。ビルドログのリンク行で `cudart_static.lib` を確認できない過去の artifact は使わない。ベータが更新されたら前の回のファイルを混ぜない。次の操作は [NVIDIA の条件](https://docs.nvidia.com/cuda/eula/index.html) を確認したうえで行う。ビルド済みなので開発 SDK 一式は不要。
+通常版 ZIP の SHA-256 が run の Summary と、`report.txt` の `source` が対象タグのコミットと一致することを確認する。ビルドログのリンク行で `cudart_static.lib` を確認できない過去の artifact は使わない。次の操作は [NVIDIA の条件](https://docs.nvidia.com/cuda/eula/index.html) を確認したうえで行う。ビルド済みなので開発 SDK 一式は不要。
+
+ビルド中にベータが更新された場合は組み立てを止める。過去の試験を再現する場合に限り、通常版を作った Cayenslate Beta の実行から `gh run download <通常版の run ID> -n windows-x86_64 -D <空のディレクトリ>` で当時の ZIP を取得できる。保存期限内に元の SHA-256 とソースを照合し、その組み合わせに固定する。新しいベータの配布候補は更新後の通常版から作り直す。
 
 ```bash
 mkdir "$out/base" "$out/blas"
@@ -72,6 +74,16 @@ pwsh -NoProfile -File scripts/backends/pack-windows-cuda.ps1 \
 
 実機では [CUDA 13.5 のドライバー条件](https://docs.nvidia.com/cuda/archive/13.5.0/cuda-toolkit-release-notes/index.html) を確認する。13.x の互換性の目安は R580 以降で、13.5 の新機能などには R620 以降が必要になる。古いドライバーでは [PTX の実行に制約がある](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html)。本パッケージの動作下限は実機で決める。
 
+### 全対象と本体同梱版の検証記録
+
+2027-01-01 の [全対象ビルド](https://github.com/koshian/cayenchat/actions/runs/53119550889) は、[通常版](https://github.com/koshian/cayenchat/actions/runs/53079844925) と同じ `d2f4b044` を使用。実コードは SM 75、80、86、89、90、120a、PTX は 90。追加 ZIP は 555,224,138 バイト。ビルド中にベータが `9467aca1` へ更新され、[最初の組み立て](https://github.com/koshian/cayenchat/actions/runs/53128467037) は通常版の SHA-256 不一致で停止した。元の通常版 ZIP（SHA-256 `29bf61bbea1939e74bffd85bd7e28e2a1e9bd5de6eb71699b6009fb2466f929d`）を取得し直した。以下はこの組み合わせに限った結果。
+
+[同梱試験](https://github.com/koshian/cayenchat/actions/runs/53128746341) では [検証用 workflow](https://github.com/koshian/cayenchat/blob/ad22821923eeb20df919f7be402e91ce21b20e03/.github/workflows/gpu-modules.yml#L93-L179) で次を確認した。ZIP は試験中にのみ作成し、公開していない。
+
+1. 通常版に検査済みの追加分 7 ファイルと利用条件・ソースを案内する `CUDA-NOTICE.txt` を加え、`cayenslate-windows-x86_64-with-cuda.zip`（588,636,720 バイト）を作成。空白と日本語を含む別フォルダーに展開し、全 36 ファイルのうち通常版 28 件すべての SHA-256 が元と一致した。
+2. PATH を Windows のシステムディレクトリに限定し、CLI のヘルプ、CPU の検出、GPU の列挙を確認。CUDA モジュールは `found no device` に到達した。実機での推論は未検証。
+3. `cublasLt64_13.dll` を外すと CUDA は `LoadLibraryExW failed` で拒否され、CPU は引き続き検出された。残りの CUDA モジュールと cuBLAS を除去すると、CUDA の読み込みを試みず CPU が検出された。
+
 ## NVIDIA の再配布確認
 
 [CUDA Toolkit EULA](https://docs.nvidia.com/cuda/eula/index.html) の 1.1.1、1.1.2、1.2、2.2、Attachments A・B を参照。固定した cudart 13.5.76 と cuBLAS 13.11.0.59 の LICENSE は同一で、SHA-256 は `47168f0a8dbfbbbfb80faab15d6dcfbb3d0deeed8f9b15b0f8c4635bd778bd6a`。更新時は新しい原文から再確認する。
@@ -79,7 +91,9 @@ pwsh -NoProfile -File scripts/backends/pack-windows-cuda.ps1 \
 - Attachment A は Windows の `cublas.dll`、`cublasLt.dll` と版付きの名前を扱う。`cudart_static.lib`、`cudadevrt.lib` も明記されている。リンクしたオブジェクトコードを含め、これらに限定する。旧 `cudart.lib` は列挙されていない。[Windows の hybrid 方式](https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/index.html) の動作だけでは再配布可否を判断できない。
 - cuBLAS には Attachment B の 6～10、18 などの第三者表示がある。`LICENSE-CUDA-EULA.txt` を全文保持し、`LICENSE-CCCL.txt` と `LICENSE-llama.cpp-MIT.txt` も含める。[梱包処理](../scripts/backends/pack-windows-cuda.ps1) は EULA と DLL 2 本のハッシュを固定している。`nvblas64_13.dll`、開発ツール、ドライバーは対象外。
 - 1.1.2 は本体の独自機能、SDK 部分へのアクセスを当該アプリに限定すること、整合する利用条件、権利保護や違反認知時の通知・履行等を求める。サンプルの改変・派生物を含める場合は指定の表示も必要。1.2 は SDK 単体の配布や SDK 自体にオープンソース条件を課すことを制限する。Cayenslate のライセンスを NVIDIA 部分に適用しない。
-- 配布案は通常版と同じページで、その版の翻訳機能にしか使えない追加分として案内し、利用条件をダウンロード前に表示する。**別 ZIP の公開が 1.1.1 と 1.1.2 を満たすか**は DLL の名前だけでは確定しない。別 ZIP で提供する構成、アクセス制限と利用条件の扱いに疑義が残る場合の照会先は EULA 2.5 の NVIDIA 窓口。確認前に再配布を開始しない。
+- [NVIDIA の配布ガイド 17.4.1](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#cuda-toolkit-library-redistribution) はビルド時の DLL をアプリと一緒に配り、ドライバーは利用者が用意する形を説明している。追加 ZIP 単独の提供が EULA 1.1.1・1.1.2 を満たすと明示した記述は確認できなかった。単独配布を選ぶ場合の照会先は EULA 2.5 の NVIDIA 窓口。
+
+**ベータの候補は CUDA を含む本体一式。** 通常版も従来どおり同じページに置く。追加 ZIP はローカルでの検査用に留める。本体の翻訳デーモンが使う CUDA 部分の利用条件と原文の場所を配布ページと ZIP 内の両方に示す。通常版のライセンス、第三者表示、対応するソースへの案内を残す。CUDA 部分に関する利用制限をアプリ全体の複製・改変に拡張しない。配布形態だけで契約上の履行やライセンスの両立まで保証されるわけではない。
 
 ## ROCm のビルドと配布物の確認
 
@@ -151,9 +165,28 @@ rocm-sdk-devel==10.0.0 --hash=sha256:3ca92d4af9b31113ec21f826c8e5a7f1c30a702438f
 
 [HIP SDK 7.2 の Windows 配布指針](https://rocm.docs.amd.com/projects/install-on-windows/en/latest/conceptual/deployment-guidelines.html) はドライバー提供の HIP runtime の利用を案内する。一方、[llama.cpp の Windows ビルド](https://github.com/ggml-org/llama.cpp/blob/1579b02545274244eb159d204218d8dfab37baf0/.github/workflows/release.yml#L1055-L1101) は版の混在を避けるため 3 本を同梱する。旧 SDK の説明をそのまま TheRock 10.0.0 の許諾と解釈しない。公開前に runtime 3 本の配布方法、静的に取り込んだ第三者コード、生成済みデータに適用する条件を確認する。データ単独の表記は wheel の目録で確認できていない。
 
+### Windows 版 HIP ランタイムの判断
+
+**今回の 8 本をそのまま公開するのは保留。** [TheRock 10.0 のビルド定義](https://github.com/ROCm/TheRock/blob/16adc4d875fd4f65ea23c7c84e1c66706fde3047/core/CMakeLists.txt#L250-L264) は Windows の CLR で PAL を有効にし、`shared/amdgpu-windows-interop` を使う。[Windows 向けの説明](https://github.com/ROCm/TheRock/blob/16adc4d875fd4f65ea23c7c84e1c66706fde3047/docs/development/windows_support.md#L450-L473) でも `amdhip64_7.dll` のビルドに既製の静的ライブラリが必要とされている。
+
+- 固定版の [interop の契約 2～4 節](https://github.com/ROCm/rocm-systems/blob/6b0e43f341195e203754e08f850e437ff2fc09f9/shared/amdgpu-windows-interop/LICENSE#L35-L74) は、AMD 製品向けの派生物について配布相手と契約条件を限定し、対象コードへの Free Software License の適用も制限している。CLR の MIT 表記だけでは、取得した DLL を公開 Releases で配布できる根拠にはならない。
+- [HIP SDK インストーラーの契約](https://www.amd.com/content/dam/amd/en/documents/developer/hip-sdk-installer-license-agreement.pdf) も 2～4 節で利用者契約などを求める。これが TheRock の wheel に一律に適用されるとは判断していない。
+- 次は AMD のドライバーが提供する HIP runtime を利用し、SDK 未導入の Windows で DLL の実際のロード元、必要な API と版の一致、計算データの読み込みを確認する。ドライバーの DLL と同名のものを先回りして置かない。配布権限を確認できたライブラリに絞り、アプリの manifest 検証まで通った構成をベータ候補とする。
+
 ## 実機確認と配布判断
 
-1. 対象 SDK が入っていない PC で本体のみ、追加 ZIP 展開後、追加分削除後を比較する。毎回デーモンを止め、CPU 指定の `--check-engine` と GPU 指定の `--check-engine gpu` を記録する。GPU なしのランナーでは終了コード 0 かつ `found no device` でも正常。実機では GPU 名と `CUDA:` または `ROCm:` を確認する。
+### ベータ公開前
+
+[ベータ更新処理](../scripts/release/publish-beta.sh) は新しい成果物にない Windows ZIP を削除する。手動添付したファイルが次回も残ると想定しない。公開する場合は通常版と同じ更新処理で同梱版を扱い、リリースページの案内も実際に存在するファイルに合わせる。
+
+- 同じ本体とモジュールのコミット、互換性キー、全対象 GPU の実コードと PTX、依存 DLL、同梱原文、ファイル一覧と SHA-256 を確認する。通常版を新しいフォルダーに展開して組み立て、既存ファイルが変わっていないことを確認する。ドライバーなしの Windows で CPU 起動、GPU 列挙、依存 DLL 不足時の挙動と通常版への復旧を確認する。
+- ベータでも配布条件は同じ。配布者が利用条件を満たせる構成だけを対象にし、リリースページには対象コミット、ファイル名とハッシュ、対象 GPU、ドライバーの目安、`build-only`（GPU 翻訳未検証）、導入・復旧・報告方法を書く。現在の Windows workflow は `publish=true` を拒否する。通常版の更新後に旧版の候補を再添付しない。
+
+### ベータ参加者による翻訳テスト
+
+実機での翻訳はベータ期間中に確認する。公開前の CI に翻訳成功を要求しない。CUDA 同梱版を試す場合は、それだけを空のフォルダーに展開する。追加 ZIP の重ね書きは不要。設定とデーモン登録先は通常版と共有される。
+
+1. SDK が入っていない PC で通常版と候補を比較する。毎回デーモンを止め、`.\cayenslated.exe --check-engine` と `.\cayenslated.exe --check-engine gpu` の結果を記録する。実機では GPU 名と `CUDA:` または `ROCm:` を確認する。
 2. 通常版でローカルモデルをダウンロードし GPU を選んでおく。デーモンを止めた後、試験用本体のフォルダーで PowerShell を二つ開く。ベータ・正式版の通常の設定を使う。設定領域が異なる Test Build には適用しない。
 
 ```powershell
@@ -166,6 +199,5 @@ rocm-sdk-devel==10.0.0 --hash=sha256:3ca92d4af9b31113ec21f826c8e5a7f1c30a702438f
 'Hello, how are you?' | .\cayenslate.exe --from en --to ja
 ```
 
-3. 端末 A の `GPU device` は選択時のログ。`translation runs on the CPU` が出たら CPU に切り替わっている。実際の翻訳結果と対象プロセスの GPU 使用状況を併せて確認する。再起動後も同じ入力を試す。OS、GPU、ドライバー、モデル、本体の SHA、追加 ZIP のハッシュ、使用バックエンドを記録する。終了後は元の Cayenslate を起動して共有の登録先を戻す。
-4. 公開前に通常版のキーとコミットの一致、既存ファイルへの上書きがないこと、許可したファイルと原文、ハッシュを再確認する。CUDA の試験 ZIP は必ず新しい作業フォルダーで作る。AMD では通常版の `backends/` を削除せず追加物だけを除去できる手順も検証する。
-5. 公開するときは、通常版と同じリリースページに対象版が分かる ZIP と SHA-256 を添え、対象 GPU、確認済みドライバー、実機確認範囲、使用条件、導入と復旧の案内を示す。現行の `publish=true` は Windows では使えない。利用条件が未確認の試験 ZIP、別版の ZIP、Actions のモジュール単体をそのまま公開しない。
+3. 端末 A の `GPU device` は選択時のログ。`translation runs on the CPU` が出たら CPU に切り替わっている。実際の翻訳結果と対象プロセスの GPU 使用状況を併せて確認する。再起動後も同じ入力を試す。OS、GPU、ドライバー、モデル、本体のコミット、試した ZIP の SHA-256、使用バックエンドを記録する。終了後は元の Cayenslate を起動して共有の登録先を戻す。
+4. 報告には上記の環境、通常版と候補での結果、再起動後の結果を添える。パスのユーザー名や私信、API キーは含めない。試験用フォルダーを削除し、元の設定で通常版が使えることも確認する。GPU 翻訳に成功したと明記するのは、実際に使われたバックエンドを確認できた組み合わせに限る。
