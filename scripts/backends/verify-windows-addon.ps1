@@ -88,8 +88,12 @@ $env:PATH = $savedPath
 $root = New-Install 'beside-module'
 foreach ($name in $runtime) { Copy-Item -LiteralPath (Join-Path $sdkBin $name) -Destination (Join-Path $root 'backends.d/cuda') }
 Test-Case 'runtime-beside-the-module' $root $false
-$root = New-Install 'application'
-foreach ($name in $runtime) { Copy-Item -LiteralPath (Join-Path $sdkBin $name) -Destination $root }
+# Check the actual local candidate after extraction. Keep it out of artifacts.
+$root = Join-Path $work 'application'
+Copy-Item -LiteralPath $Regular -Destination $root -Recurse
+$archive = Join-Path $work 'cayenslate-windows-x86_64-cuda.zip'
+& "$PSScriptRoot/pack-windows-cuda.ps1" -AddOn $AddOn -Cuda $Cuda -Archive $archive
+Expand-Archive -LiteralPath $archive -DestinationPath $root
 Test-Case 'runtime-in-the-application-folder' $root $true
 
 # The package's own daemon with the add-on installed: on this machine (no GPU,
