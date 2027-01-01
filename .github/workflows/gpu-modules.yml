@@ -90,6 +90,59 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  probe:
+    if: inputs.platform == 'windows-x86_64' && inputs.backend == 'rocm' && !inputs.publish
+    runs-on: windows-2022
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 1579b02545274244eb159d204218d8dfab37baf0
+          path: llama
+          persist-credentials: false
+      - name: Fetch the published MSVC build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download cayenslate-beta -p cayenslate-windows-x86_64.zip -O beta.zip
+          if ((Get-FileHash beta.zip).Hash -ne '29bf61bbea1939e74bffd85bd7e28e2a1e9bd5de6eb71699b6009fb2466f929d') { throw 'unexpected beta' }
+          Expand-Archive beta.zip base
+          (Get-Content base/backends/manifest.json | ConvertFrom-Json).key
+          ./base/cayenslated.exe --check-engine gpu
+      - name: Install the same ROCm wheels as llama.cpp
+        uses: ./llama/.github/actions/windows-setup-rocm
+        with:
+          version: '10.0.0'
+      - name: Build ggml-hip only for gfx1100
+        run: |
+          & C:\TheRock\build\.venv\Scripts\Activate.ps1
+          $env:HIP_PATH = (rocm-sdk path --root).Trim()
+          $env:CMAKE_PREFIX_PATH = (rocm-sdk path --cmake).Trim()
+          $env:HIP_DEVICE_LIB_PATH = "$env:HIP_PATH\lib\llvm\amdgcn\bitcode"
+          $env:HIP_PLATFORM = "amd"
+          $env:LLVM_PATH = "$env:HIP_PATH\lib\llvm"
+          $env:PATH = "$(rocm-sdk path --bin);$env:PATH"
+          "HIP_PATH=$env:HIP_PATH" >> $env:GITHUB_ENV
+          & "$env:LLVM_PATH\bin\clang++.exe" --version
+          Get-PSDrive C
+          cmake -S llama -B C:/b -G "Ninja Multi-Config" -DCMAKE_PREFIX_PATH="$env:HIP_PATH" -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU=OFF -DGGML_HIP=ON -DCMAKE_C_COMPILER="$env:LLVM_PATH/bin/clang.exe" -DCMAKE_CXX_COMPILER="$env:LLVM_PATH/bin/clang++.exe" -DCMAKE_C_FLAGS="-Wno-error=incompatible-pointer-types" -DCMAKE_HIP_COMPILER="$env:LLVM_PATH/bin/clang.exe" -DHIP_PATH="$env:HIP_PATH" -DAMDGPU_TARGETS=gfx1100 -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
+          if ($LASTEXITCODE) { throw 'cmake configure failed' }
+          cmake --build C:/b --config Release --parallel 3 --target ggml-hip
+      - name: Inspect the actual dependencies and test registration without SDK search paths
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -property installationPath
+          $env:PATH = "$(Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64" | Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName);$env:PATH"
+          Get-Item C:/b/bin/Release/ggml-hip.dll
+          Get-ChildItem -Path $env:HIP_PATH -Recurse -File -Filter *.dll | Select-Object Name,Length | Format-Table
+          python scripts/backends/probe-windows-hip.py
+
   addon:
     name: Add-on ${{ inputs.backend }} Linux x86_64
     if: inputs.platform != 'windows-x86_64' && (inputs.backend == 'cuda' || inputs.backend == 'rocm')
@@ -255,7 +308,7 @@ jobs:
 
   addon-windows:
     name: Add-on ${{ inputs.backend }} Windows x86_64
-    if: inputs.platform == 'windows-x86_64'
+    if: inputs.platform == 'windows-x86_64' && inputs.backend == 'cuda'
     runs-on: windows-latest
     timeout-minutes: 240
     permissions:
