@@ -395,26 +395,43 @@ jobs:
         shell: bash
         working-directory: regular-source
         env:
-          CUDA_GPU_TARGETS: ${{ inputs.gpu_targets }}
+          CUDA_GPU_TARGETS: '90'
           BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           # Short, for the deep build tree of the modules.
           CARGO_TARGET_DIR: C:/t
         run: ../scripts/backends/addon-build.sh cuda ../regular/root ../addon
 
+      - name: Inspect the actual runtime library selection
+        if: always()
+        shell: pwsh
+        run: |
+          Get-ChildItem C:/t -Recurse -Filter build.ninja | ForEach-Object {
+            Select-String -Path $_.FullName -Pattern 'LINK_LIBRARIES = .*cudart' | ForEach-Object { $_.Line.Substring(0,[Math]::Min(850,$_.Line.Length)) }
+          }
+          Get-ChildItem C:/t -Recurse -Filter CMakeCache.txt | ForEach-Object {
+            Select-String -Path $_.FullName -Pattern '^(GGML_STATIC|CMAKE_CUDA_RUNTIME_LIBRARY|BUILD_SHARED_LIBS):'
+          }
       - name: Check where the add-on finds its DLLs
         shell: pwsh
         run: ./scripts/backends/verify-windows-addon.ps1 -Regular regular/root -AddOn addon/backends.d/cuda -Cuda $env:CUDA_PATH
 
-      - name: Upload the add-on
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cayenslate-cuda-windows-x86_64-build-only
-          path: |
-            addon/cuda.tar.gz
-            addon/cuda.tar.gz.sha256
-            addon/report.txt
-          if-no-files-found: error
-          retention-days: 7
+      - name: Check a local zip round trip (never upload)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dlls = 'cublas64_13.dll', 'cublasLt64_13.dll'
+          mkdir package
+          Copy-Item addon/backends.d -Destination package -Recurse
+          foreach ($dll in $dlls) { Copy-Item "$env:CUDA_PATH/bin/x64/$dll" package }
+          Compress-Archive -Path package/* -DestinationPath candidate.zip
+          Get-Item candidate.zip | Select-Object Name,Length
+          Expand-Archive candidate.zip -DestinationPath regular/root -Force
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          Remove-Item Env:CUDA_PATH
+          ./regular/root/cayenslated.exe --check-engine gpu
+          if ($LASTEXITCODE) { throw "failed with add-on" }
+          Remove-Item regular/root/backends.d -Recurse
+          foreach ($dll in $dlls) { Remove-Item "regular/root/$dll" }
+          ./regular/root/cayenslated.exe --check-engine gpu
 
       - name: Summary
         shell: bash

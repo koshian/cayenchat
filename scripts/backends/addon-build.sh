@@ -100,6 +100,9 @@ case $backend in
     # runtime only, not a static copy beside it.
     settings=(GGML_CUDA=ON GGML_CUDA_NCCL=OFF "CMAKE_CUDA_ARCHITECTURES=$targets"
       CMAKE_CUDA_RUNTIME_LIBRARY=Shared CMAKE_SKIP_RPATH=ON)
+    if [ "$windows" = 1 ]; then
+      settings+=(GGML_STATIC=ON CMAKE_CUDA_RUNTIME_LIBRARY=Static)
+    fi
     runtime='cudart|cublas|cublasLt|cuda'
     ;;
   hip)
