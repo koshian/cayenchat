@@ -142,7 +142,7 @@ jobs:
           mkdir first
           cp -r original first/
           (cd first && bash -x ../scripts/backends/windows-beta.sh ../candidate) && exit 1 || test "$?" = 42
-          cp first/previous .
+          cp first/previous first/failed .
           bash -x scripts/backends/windows-beta.sh candidate
           echo 'Retry without duplicate notes OK'
       - shell: pwsh
