@@ -11,7 +11,10 @@ tarwin="$(cygpath -u "$SYSTEMROOT")/System32/tar.exe"
 check_beta() {
   "$here/regular-release.sh" "$tag" "${ATTACH_SHA:?}" >/dev/null
   digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" |
-    jq -ej --arg name "$base" '.assets[] | select(.name == $name and .state == "uploaded") | .digest')
+    jq -ej --arg name "$base" --arg zip "$zip" '
+      if any(.assets[]; .name == $zip or .name == ($zip + ".sha256"))
+      then error("Windows CUDA asset already exists, check both files before retrying")
+      else .assets[] | select(.name == $name and .state == "uploaded") | .digest end')
   [ "$digest" = "sha256:$base_hash" ] || { echo "Windows beta changed" >&2; exit 1; }
 }
 
@@ -44,11 +47,12 @@ pwsh -NoProfile -File "$here/pack-windows-cuda.ps1" -AddOn "$addon" -Cuda "$(bas
 sha256sum --check --strict "$zip.sha256"
 "$tarwin" -xOf "$zip" CUDA-NOTICE.txt | bash "$here/../release/cuda-notice.sh" "$ATTACH_SHA" > notice.txt
 
-gh release view "$tag" --json body --jq .body > notes.md
-printf '\n' >> notes.md
-cat "$here/../release/windows-cuda.md" >> notes.md
-printf '\n' >> notes.md
-cat notice.txt >> notes.md
+# A retry after a failed upload may already have the notes for this build.
+gh release view "$tag" --json body --jq .body | sed 's/\r$//' > notes.md
+section=$(sed 's/\r$//' "$here/../release/windows-cuda.md" && printf '\n' && cat notice.txt)
 check_beta
-gh release edit "$tag" --notes-file notes.md
+if [[ $(cat notes.md) != *"$section" ]]; then
+  printf '\n%s\n' "$section" >> notes.md
+  gh release edit "$tag" --notes-file notes.md
+fi
 gh release upload "$tag" "$zip" "$zip.sha256"
