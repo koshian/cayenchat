@@ -6,7 +6,7 @@
 |---|---|---|
 | 通常版 | CPU と Vulkan を含む ZIP | 現在配布している構成 |
 | CUDA | ベータ用の追加 ZIP（cuBLAS 込み） | 全対象ビルド、ドライバーのない Windows でデバイス列挙、依存 DLL 不足と復旧まで |
-| ROCm/HIP | 実験用の gfx1100 一式 | 通常版の ggml への登録と計算用データの取得まで。アプリ用 manifest は未作成 |
+| ROCm/HIP | gfx1100 用の試験 ZIP（HIP ランタイムを除外） | ドライバー由来の DLL で計算用データを取得し、通常版デーモンでモジュールを読み込み。実機は未検証 |
 
 Windows CUDA の追加 ZIP はベータのみ。通常版の公開後に別途ビルドする。両社とも実機での翻訳は未確認。ドライバー、Visual C++ ランタイム、モデルは追加 ZIP に含めない。通常版に必要な [Visual C++ ランタイム](../README.ja.md#windows) と対応ドライバーを前提に、利用者が SDK を導入せずに済む構成を検証する。
 
@@ -138,7 +138,7 @@ cmake --build b --config Release --parallel 3 --target ggml-hip
 dumpbin /dependents b\bin\Release\ggml-hip.dll
 ```
 
-[ZIP の組み合わせ試験](https://github.com/koshian/cayenchat/actions/runs/53110959030) では 258 ファイル、135,282,163 バイト。表記と manifest を足す前のサイズで、対象を増やすと変わる。実験では開発用の環境と GPU 用データの取得を分けた。
+下表はランタイムを含めた [初回の試験](https://github.com/koshian/cayenchat/actions/runs/53110959030) の配置。ZIP は 258 ファイル、135,282,163 バイト。表記と manifest を足す前のサイズで、対象を増やすと変わる。新しい試験では実行ファイルの隣に置いた 3 本を ZIP から外した。
 
 | 展開先 | 内容 |
 |---|---|
@@ -148,7 +148,7 @@ dumpbin /dependents b\bin\Release\ggml-hip.dll
 | `backends/rocblas/library/`、`backends/hipblaslt/library/gfx1100/` | device wheel の対応する `bin/` 以下のデータ |
 | `.kpack/` | `blas_lib_gfx1100.kpack` |
 
-BLAS の DLL は `../.kpack/` を参照する。[配置比較](https://github.com/koshian/cayenchat/actions/runs/53109472449) では DLL を実行ファイルの隣に平置きすると 3 件とも取得に失敗し、上の配置で成功した。通常版の DLL 探索制限を維持する。実験では通常版の MSVC 製 `ggml.dll` が ROCm を登録できた。製品化には本体キーとモジュール側の clang、SDK、対象 GPU の組み合わせを記録して互換性を検証し、正規の manifest を使って `cayenslated.exe` からの読み込みを試す。MSVC のキーを流用して検査を通さない。
+BLAS の DLL は `../.kpack/` を参照する。[配置比較](https://github.com/koshian/cayenchat/actions/runs/53109472449) では DLL を実行ファイルの隣に平置きすると 3 件とも取得に失敗し、上の配置で成功した。通常版の DLL 探索制限を維持する。実験では通常版の MSVC 製 `ggml.dll` が ROCm を登録できた。製品化には本体とモジュール側の clang、SDK、対象 GPU の組み合わせを検証する。MSVC のキーを流用して検査を通さない。
 
 ### AMD のライセンスを集める
 
@@ -179,11 +179,21 @@ rocm-sdk-devel==10.0.0 --hash=sha256:3ca92d4af9b31113ec21f826c8e5a7f1c30a702438f
 
 ### Windows 版 HIP ランタイムの判断
 
-**今回の 8 本をそのまま公開するのは保留。** [TheRock 10.0 のビルド定義](https://github.com/ROCm/TheRock/blob/16adc4d875fd4f65ea23c7c84e1c66706fde3047/core/CMakeLists.txt#L250-L264) は Windows の CLR で PAL を有効にし、`shared/amdgpu-windows-interop` を使う。[Windows 向けの説明](https://github.com/ROCm/TheRock/blob/16adc4d875fd4f65ea23c7c84e1c66706fde3047/docs/development/windows_support.md#L450-L473) でも `amdhip64_7.dll` のビルドに既製の静的ライブラリが必要とされている。
+**初回の 8 本をそのまま公開するのは保留。** [TheRock 10.0 のビルド定義](https://github.com/ROCm/TheRock/blob/16adc4d875fd4f65ea23c7c84e1c66706fde3047/core/CMakeLists.txt#L250-L264) は Windows の CLR で PAL を有効にし、`shared/amdgpu-windows-interop` を使う。[Windows 向けの説明](https://github.com/ROCm/TheRock/blob/16adc4d875fd4f65ea23c7c84e1c66706fde3047/docs/development/windows_support.md#L450-L473) でも `amdhip64_7.dll` のビルドに既製の静的ライブラリが必要とされている。
 
 - 固定版の [interop の契約 2～4 節](https://github.com/ROCm/rocm-systems/blob/6b0e43f341195e203754e08f850e437ff2fc09f9/shared/amdgpu-windows-interop/LICENSE#L35-L74) は、AMD 製品向けの派生物について配布相手と契約条件を限定し、対象コードへの Free Software License の適用も制限している。CLR の MIT 表記だけでは、取得した DLL を公開 Releases で配布できる根拠にはならない。
 - [HIP SDK インストーラーの契約](https://www.amd.com/content/dam/amd/en/documents/developer/hip-sdk-installer-license-agreement.pdf) も 2～4 節で利用者契約などを求める。これが TheRock の wheel に一律に適用されるとは判断していない。
-- 次は AMD のドライバーが提供する HIP runtime を利用し、SDK 未導入の Windows で DLL の実際のロード元、必要な API と版の一致、計算データの読み込みを確認する。ドライバーの DLL と同名のものを先回りして置かない。配布権限を確認できたライブラリに絞り、アプリの manifest 検証まで通った構成をベータ候補とする。
+
+### AMD ドライバーの HIP を使う実験
+
+2027-01-02 の [Windows 試験](https://github.com/koshian/cayenchat/actions/runs/53274629988) では、上の 8 本のうち `amdhip64_7.dll`、`rocm_kpack.dll`、`amd_comgr.dll` を除外した。通常版 [9467aca1](https://github.com/koshian/cayenchat/commit/9467aca15b7c58bc3543d6c0d54e44b1c9dad669) に追加する試験 ZIP は 257 ファイル、87,258,796 バイト。ggml-hip、BLAS 関連 5 本、計算用データ、検証用 manifest、llama.cpp の表示を含む。配布用のライセンス表示は未完で、ZIP は公開していない。
+
+- [Adrenalin 26.12.1](https://www.amd.com/en/resources/support-articles/release-notes/RN-RAD-WIN-26-12-1.html) の RDNA 向け `Display/WT6A_INF/amdocl/amdocl.inf`（32.0.32031.5009）は、HIP 7、KPack、`amd_comgr_3.dll` を `System32` に置く指定。対照の [Microsoft Update 配布版](https://www.catalog.update.microsoft.com/ScopedViewInline.aspx?updateid=a58dd61f-96dd-4191-99a0-2170da98e5a8)（32.0.21045.1000）には HIP 6 しかなく、必要な DLL が揃わない。対応する最低版は未確定。
+- [検証コード](https://github.com/koshian/cayenchat/blob/7b451a71ce575bca69f2f1fe836ddc9b82448d61/scripts/backends/probe-driver.py) は、ビルド後に SDK を探索対象から外し、展開したドライバーの別ディレクトリから HIP 7 と KPack が読み込まれたことを確認した。通常版の ggml で ROCm（API 3）を登録し、rocBLAS、rocSOLVER、hipBLASLt の順に 1,656,312、130,272、24,864 バイトの計算用データを取得した。登録前に COMGR はロードされていない。実際の計算時に不要とは判断できない。
+- [実験用 workflow](https://github.com/koshian/cayenchat/blob/7b451a71ce575bca69f2f1fe836ddc9b82448d61/.github/workflows/gpu-modules.yml) は本体 ZIP を SHA-256 で固定し、llama.cpp の版と登録を確認後、本体キーに対して AMD clang 23、ROCm 10.0.0、gfx1100 を記録した `test_only` の manifest を作成した。配布用の互換性判定は未実装。
+- ZIP 再展開後の通常版 `cayenslated.exe --check-engine gpu` は、ドライバーなしで HIP の読み込みを拒否し、検証用に実行ファイルの隣にドライバー由来の 3 本を置くと `found no device` まで進んだ。取り除くと再び拒否し、いずれも終了コードは 0。CPU 指定では HIP のログは出なかった。ランナーに AMD GPU はなく、ドライバーのインストールも行っていない。
+
+ベータ候補ではドライバー由来の DLL を含めず、残る DLL・ヘッダー・計算用データの配布条件と表示を確認する。SDK 未導入の実機では DLL を手で置かずに、実際のロード元が `System32` であること、GPU の列挙と翻訳、モジュール削除後の復旧を確認する。
 
 ## 実機確認と配布判断
 

@@ -419,7 +419,7 @@ scripts/backends/addon-build.sh cuda "$REGULAR" target/tmp/cuda
 
 ## ROCm/HIP 追加 module（#2113、Windows x64）
 
-2027-01-01 に [ROCm 10.0.0 と gfx1100 の試験](https://github.com/koshian/cayenchat/actions/runs/53110959030) で、AMD clang 製の `ggml-hip.dll` を通常版の MSVC 製 ggml に登録できた。ドライバーのない環境で、別途 [GPU 用データの取得](https://github.com/koshian/cayenchat/actions/runs/53109762118) も確認した。ドライバーとの組み合わせ、アプリの manifest による検査、実機の翻訳、配布条件の確認が残る。通常の workflow は Windows の HIP を扱わない。[ビルドと配布の手順](windows-gpu-addons.md) に配置とライセンスの一覧を記載した。
+2027-01-01 に [ROCm 10.0.0 と gfx1100 の試験](https://github.com/koshian/cayenchat/actions/runs/53110959030) で、AMD clang 製の `ggml-hip.dll` を通常版の MSVC 製 ggml に登録できた。ドライバーのない環境で、別途 [GPU 用データの取得](https://github.com/koshian/cayenchat/actions/runs/53109762118) も確認した。2027-01-02 の [追加試験](https://github.com/koshian/cayenchat/actions/runs/53274629988) では、HIP ランタイムを含まない試験 ZIP と Adrenalin 26.12.1 から展開した DLL を使い、通常版の manifest 検査を通してデーモンから読み込めた。実機でのドライバー利用と翻訳、配布用の互換性検査、配布条件の確認が残る。通常の workflow は Windows の HIP を扱わない。[ビルドと配布の手順](windows-gpu-addons.md) に試験条件とライセンスの一覧を記載した。
 
 ## CUDA 追加 module（#2113、Windows x64）
 
