@@ -16,7 +16,6 @@ prefixes dropped).
 | --- | --- | --- | --- |
 | `model` | MPL-2.0 | Protocol-independent domain types | none |
 | `build-info` | MPL-2.0 | The commit and CI run of the build, fixed at build time | none |
-| `build-info` | MPL-2.0 | The commit and CI run of the build, fixed at build time | none |
 | `irc-core` | MPL-2.0 | IRC transport and protocol | `build-info`, `model` |
 | `storage` | MPL-2.0 | Settings, files, logs and the credential store | `model` |
 | `media` | MPL-2.0 | Fetching, decoding and caching of pictures | `model` |
