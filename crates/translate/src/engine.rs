@@ -168,10 +168,6 @@ pub(crate) fn load(path: &Path, device: Device) -> Result<Box<dyn Backend>, Erro
         }
     };
     let model = LlamaModel::load_from_file(backend, path, &params).map_err(engine_error)?;
-    // All of them are offloaded: every layer was asked for above.
-    if let Some(gpu) = &mut gpu {
-        gpu.layers = model.n_layer();
-    }
     let vocab = model.vocab();
     let mut specials = [LlamaToken(0); Special::ALL.len()];
     for special in Special::ALL {

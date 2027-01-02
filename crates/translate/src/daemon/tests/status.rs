@@ -3,7 +3,8 @@
 //! that does not answer it.
 
 use super::*;
-use crate::{Accelerator, GpuUse, Running as Loaded};
+use crate::daemon::{Memory, RunsOn};
+use crate::{Accelerator, GpuUse};
 
 fn status(daemon: &Running) -> Status {
     match daemon.client().status() {
@@ -24,7 +25,6 @@ fn translator(broken: bool) -> Translator {
             self.0.then(|| GpuUse {
                 backends: vec![Accelerator::Vulkan],
                 names: vec!["Test GPU".into()],
-                layers: 32,
             })
         }
     }
@@ -38,30 +38,30 @@ fn translator(broken: bool) -> Translator {
 
 #[test]
 fn the_status_follows_what_the_daemon_loaded() {
-    for (broken, device) in [(false, Device::Gpu), (true, Device::Cpu)] {
+    for (broken, expected) in [(false, RunsOn::Gpu), (true, RunsOn::CpuFallback)] {
         let daemon = run(translator(broken), KEPT);
         let before = status(&daemon);
-        assert_eq!(before.running, None, "nothing is loaded for the question");
+        assert_eq!(
+            before.memory,
+            Memory::Empty,
+            "nothing is loaded for the question"
+        );
         assert_eq!(before.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
         assert_eq!(before.commit.as_deref(), cayenchat_build_info::COMMIT);
         daemon
             .client()
             .translate(&request("a"), Device::Gpu, &CancelToken::new())
             .unwrap();
-        let Some(Loaded {
+        let Memory::Loaded {
             model,
-            device: ran,
-            fell_back,
+            runs_on,
             gpu,
-        }) = status(&daemon).running
+        } = status(&daemon).memory
         else {
             panic!("no model after a translation");
         };
-        assert_eq!(
-            (model, ran, fell_back),
-            (ModelId::default(), device, broken)
-        );
-        assert_eq!(gpu.map(|g| g.layers), (!broken).then_some(32));
+        assert_eq!((model, runs_on), (Some(ModelId::default()), Some(expected)));
+        assert_eq!(gpu.names.is_empty(), broken);
     }
 }
 

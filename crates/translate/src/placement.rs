@@ -58,8 +58,6 @@ pub struct GpuUse {
     pub backends: Vec<Accelerator>,
     /// The drivers' names of the devices.
     pub names: Vec<String>,
-    /// The model's layers; 0 when not known.
-    pub layers: u32,
 }
 
 /// The model in memory and where it runs.

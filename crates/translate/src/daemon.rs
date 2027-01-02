@@ -112,7 +112,7 @@ use cayenchat_storage::{
 
 pub mod installed;
 mod status;
-pub use status::{Status, StatusReply};
+pub use status::{Memory, RunsOn, Status, StatusReply};
 mod models;
 mod settings;
 pub use settings::{DeviceChoice, KeyStatus, ServerSettings, ServerState, Settings, Update};
@@ -252,11 +252,13 @@ impl Daemon {
     /// What `status` answers. Only read: nothing is loaded for it, and the
     /// settings are not taken up as a translation would.
     fn status(&self) -> Status {
+        let settings = self.store.load();
         Status {
             version: Some(env!("CARGO_PKG_VERSION").to_owned()),
             commit: cayenchat_build_info::COMMIT.map(str::to_owned),
-            settings: self.store.load(),
-            running: self.translator.running(),
+            setting_model: Some(settings.model),
+            setting_device: Some(settings.device),
+            memory: self.translator.running().into(),
         }
     }
 

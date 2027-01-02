@@ -21,7 +21,6 @@
   "cayenslate_about_backend": "推論バックエンド",
   "cayenslate_about_gpu": "GPU",
   "cayenslate_about_offload": "GPU オフロード",
-  "cayenslate_about_offload_layers": "全層（{layers} 層）",
   "cayenslate_about_offload_all": "全層",
   "cayenslate_about_offload_none": "なし",
   "cayenslate_about_fallback": "CPU（GPU を使えずに切り替え）",

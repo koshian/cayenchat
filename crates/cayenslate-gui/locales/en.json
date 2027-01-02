@@ -21,7 +21,6 @@
   "cayenslate_about_backend": "Backend",
   "cayenslate_about_gpu": "GPU",
   "cayenslate_about_offload": "GPU offload",
-  "cayenslate_about_offload_layers": "All layers ({layers})",
   "cayenslate_about_offload_all": "All layers",
   "cayenslate_about_offload_none": "None",
   "cayenslate_about_fallback": "CPU (the GPU could not be used)",

@@ -10,8 +10,8 @@
 use std::rc::Rc;
 
 use cayenchat_storage::{TranslationBackend, TranslationDevice};
-use cayenchat_translate::daemon::{DeviceChoice, Status, StatusReply};
-use cayenchat_translate::{Accelerator, Device, ModelId};
+use cayenchat_translate::daemon::{DeviceChoice, Memory, RunsOn, Status, StatusReply};
+use cayenchat_translate::{Accelerator, ModelId};
 use cayenchat_ui_common::about::{
     self, AboutContent, AboutHost, AboutWindow, BuildInfo, BuildKind, Labels,
 };
@@ -141,28 +141,39 @@ fn translation_rows(
     let values: [String; 6] = if external {
         std::array::from_fn(|_| text("cayenslate_about_not_applicable"))
     } else {
-        // The daemon's settings; this program's copy of them while there is
-        // none to ask.
-        let model = status.map_or_else(|| settings.model(), |s| s.settings.model);
-        let device = status.map_or_else(|| chosen(settings.device), |s| s.settings.device);
-        let device = text(match device {
-            DeviceChoice::Cpu => "translation_device_cpu",
-            DeviceChoice::Auto => "translation_device_auto",
-            DeviceChoice::Gpu => "translation_device_gpu",
+        let unavailable = || text("cayenslate_about_unavailable");
+        // The daemon's settings; this program's copy of them only while
+        // there is no answer. One that an answer does not tell is not known.
+        let model = match status {
+            Some(status) => status.setting_model,
+            None => Some(settings.model()),
+        };
+        let model = model.map_or_else(unavailable, |model| named_model(i18n, model));
+        let device = match status {
+            Some(status) => status.setting_device,
+            None => Some(chosen(settings.device)),
+        };
+        let device = device.map_or_else(unavailable, |device| {
+            text(match device {
+                DeviceChoice::Cpu => "translation_device_cpu",
+                DeviceChoice::Auto => "translation_device_auto",
+                DeviceChoice::Gpu => "translation_device_gpu",
+            })
         });
-        let [loaded, backend, gpu, offload] = match status {
+        let [loaded, backend, gpu, offload] = match status.map(|status| &status.memory) {
             None => std::array::from_fn(|_| absent.clone()),
-            Some(Status { running: None, .. }) => {
-                std::array::from_fn(|_| text("cayenslate_about_not_loaded"))
-            }
-            Some(Status {
-                running: Some(running),
-                ..
+            Some(Memory::Unknown) => std::array::from_fn(|_| unavailable()),
+            Some(Memory::Empty) => std::array::from_fn(|_| text("cayenslate_about_not_loaded")),
+            Some(Memory::Loaded {
+                model,
+                runs_on,
+                gpu,
             }) => {
-                let loaded = named_model(i18n, running.model);
-                let [backend, gpu, offload] = match (running.device, &running.gpu) {
-                    (Device::Cpu, _) => [
-                        text(if running.fell_back {
+                let loaded = model.map_or_else(unavailable, |model| named_model(i18n, model));
+                let [backend, gpu, offload] = match runs_on {
+                    None => std::array::from_fn(|_| unavailable()),
+                    Some(on @ (RunsOn::Cpu | RunsOn::CpuFallback)) => [
+                        text(if *on == RunsOn::CpuFallback {
                             "cayenslate_about_fallback"
                         } else {
                             "translation_device_cpu"
@@ -170,40 +181,26 @@ fn translation_rows(
                         text("cayenslate_about_not_applicable"),
                         text("cayenslate_about_offload_none"),
                     ],
-                    (Device::Gpu, None) => {
-                        std::array::from_fn(|_| text("cayenslate_about_unavailable"))
-                    }
-                    (Device::Gpu, Some(used)) => {
-                        let backends: Vec<String> = used
+                    Some(RunsOn::Gpu) => {
+                        let backends: Vec<String> = gpu
                             .backends
                             .iter()
                             .map(|&b| accelerator_name(b, i18n))
                             .collect();
-                        [
-                            backends.join(", "),
-                            used.names.join(", "),
-                            if used.layers == 0 {
-                                text("cayenslate_about_offload_all")
-                            } else {
-                                i18n.format(
-                                    "cayenslate_about_offload_layers",
-                                    &[("layers", &used.layers.to_string())],
-                                )
-                            },
-                        ]
+                        let listed = |values: &[String]| match values {
+                            [] => unavailable(),
+                            values => values.join(", "),
+                        };
+                        // Every layer is asked for on a GPU. llama.cpp does
+                        // not tell this program how many that was.
+                        let offload = text("cayenslate_about_offload_all");
+                        [listed(&backends), listed(&gpu.names), offload]
                     }
                 };
                 [loaded, backend, gpu, offload]
             }
         };
-        [
-            named_model(i18n, model),
-            device,
-            loaded,
-            backend,
-            gpu,
-            offload,
-        ]
+        [model, device, loaded, backend, gpu, offload]
     };
     rows.extend(local.into_iter().map(text).zip(values));
     rows
@@ -295,8 +292,7 @@ pub(crate) fn open(content: AboutContent, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use cayenchat_translate::daemon::Settings as DaemonSettings;
-    use cayenchat_translate::{GpuUse, Running};
+    use cayenchat_translate::GpuUse;
     use cayenchat_ui_common::about::{SystemDetails, report};
 
     // Named imports: `super::*` would bring in `gpui::test`, which shadows the
@@ -304,8 +300,8 @@ mod tests {
     use std::rc::Rc;
 
     use cayenchat_storage::TranslationBackend;
-    use cayenchat_translate::daemon::{DeviceChoice, Status, StatusReply};
-    use cayenchat_translate::{Accelerator, Device, ModelId};
+    use cayenchat_translate::daemon::{DeviceChoice, Memory, RunsOn, Status, StatusReply};
+    use cayenchat_translate::{Accelerator, ModelId};
     use cayenchat_ui_common::about::AboutWindow;
     use cayenslate::Settings;
     use gpui::Modifiers;
@@ -339,25 +335,22 @@ mod tests {
         copied
     }
 
-    fn answered(running: Option<Running>) -> Option<StatusReply> {
+    fn answered(memory: Memory) -> Option<StatusReply> {
         Some(StatusReply::Answered(Box::new(Status {
             version: Some("9.8.7".into()),
             commit: Some("feedfacecafe".into()),
-            settings: DaemonSettings {
-                model: ModelId::Plamo2b,
-                device: DeviceChoice::Gpu,
-            },
-            running,
+            setting_model: Some(ModelId::Plamo2b),
+            setting_device: Some(DeviceChoice::Gpu),
+            memory,
         })))
     }
 
-    fn running(device: Device, fell_back: bool, gpu: Option<GpuUse>) -> Option<StatusReply> {
-        answered(Some(Running {
-            model: ModelId::Plamo2b,
-            device,
-            fell_back,
+    fn running(runs_on: RunsOn, gpu: GpuUse) -> Option<StatusReply> {
+        answered(Memory::Loaded {
+            model: Some(ModelId::Plamo2b),
+            runs_on: Some(runs_on),
             gpu,
-        }))
+        })
     }
 
     /// The value of the row labelled `key`.
@@ -375,9 +368,8 @@ mod tests {
         let gpu = GpuUse {
             backends: vec![Accelerator::Vulkan],
             names: vec!["Test GPU".into()],
-            layers: 32,
         };
-        let text = copied(false, running(Device::Gpu, false, Some(gpu)));
+        let text = copied(false, running(RunsOn::Gpu, gpu));
         let i18n = Text::new();
         assert_eq!(value(&text, "cayenslate_about_daemon_version"), "9.8.7");
         assert_eq!(
@@ -389,18 +381,18 @@ mod tests {
         assert_eq!(value(&text, "cayenslate_about_gpu"), "Test GPU");
         assert_eq!(
             value(&text, "cayenslate_about_offload"),
-            i18n.format("cayenslate_about_offload_layers", &[("layers", "32")])
+            i18n.text("cayenslate_about_offload_all")
         );
     }
 
     #[test]
     fn the_cpu_and_the_fallback_are_told_apart() {
         let i18n = Text::new();
-        for (fell_back, key) in [
-            (false, "translation_device_cpu"),
-            (true, "cayenslate_about_fallback"),
+        for (runs_on, key) in [
+            (RunsOn::Cpu, "translation_device_cpu"),
+            (RunsOn::CpuFallback, "cayenslate_about_fallback"),
         ] {
-            let text = copied(false, running(Device::Cpu, fell_back, None));
+            let text = copied(false, running(runs_on, GpuUse::default()));
             assert_eq!(value(&text, "cayenslate_about_backend"), i18n.text(key));
             // What was asked for stays beside what runs.
             assert_eq!(
@@ -417,7 +409,7 @@ mod tests {
     #[test]
     fn an_external_server_has_no_local_items() {
         let i18n = Text::new();
-        let text = copied(true, running(Device::Cpu, false, None));
+        let text = copied(true, running(RunsOn::Cpu, GpuUse::default()));
         assert_eq!(
             value(&text, "cayenslate_about_method"),
             i18n.text("cayenslate_about_method_external")
@@ -434,10 +426,47 @@ mod tests {
         }
     }
 
+    /// What an answer does not tell is "not available", not a default model
+    /// or "not loaded".
+    #[test]
+    fn what_another_version_does_not_tell_is_not_available() {
+        let i18n = Text::new();
+        let unavailable = i18n.text("cayenslate_about_unavailable");
+        let partial = |memory| {
+            Some(StatusReply::Answered(Box::new(Status {
+                version: Some("9.8.7".into()),
+                memory,
+                ..Status::default()
+            })))
+        };
+        let unknown_model = partial(Memory::Loaded {
+            model: None,
+            runs_on: Some(RunsOn::Gpu),
+            gpu: GpuUse::default(),
+        });
+        for (reply, keys) in [
+            (
+                unknown_model,
+                &["loaded_model", "backend", "gpu"] as &[&str],
+            ),
+            (
+                partial(Memory::Unknown),
+                &["loaded_model", "backend", "gpu", "offload"],
+            ),
+        ] {
+            let text = copied(false, reply);
+            assert_eq!(value(&text, "cayenslate_about_daemon_version"), "9.8.7");
+            for key in ["setting_model", "setting_device"].iter().chain(keys) {
+                let row = format!("cayenslate_about_{key}");
+                assert_eq!(value(&text, &row), unavailable, "{key}: {text}");
+            }
+        }
+    }
+
     #[test]
     fn each_missing_answer_has_its_own_words() {
         let i18n = Text::new();
-        let unloaded = copied(false, answered(None));
+        let unloaded = copied(false, answered(Memory::Empty));
         assert_eq!(
             value(&unloaded, "cayenslate_about_loaded_model"),
             i18n.text("cayenslate_about_not_loaded")
