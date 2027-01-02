@@ -1,0 +1,1 @@
+rocm-sdk-device-gfx1100==10.0.0 --hash=sha256:db39cbc5aae7a67c73d76692899a6a89bbc10eafc92f856f48e9c03247a91f8e

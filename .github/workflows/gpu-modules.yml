@@ -1,606 +1,94 @@
 name: GPU modules
-
-# Builds the GPU backend modules of the dynamic backends (spec/translation-gpu-ci-distribution-2026-12-11.md)
-# and stores them for reuse. The regular Beta Release,
-# Test Build and Release workflows neither set up a GPU SDK nor build a GPU
-# module, so a GPU toolchain problem cannot hold up a regular package.
-#
-# The stored set (the CPU modules, the GPU module, manifest.json, the SHA-256
-# of every file and the llama.cpp MIT notice) is a GitHub Release named after
-# the id of its compatibility key (scripts/backends/key.sh). A release is
-# never replaced: a run whose key already has one downloads it, checks it
-# against the whole key and every checksum (scripts/backends/select.sh) and
-# reuses it without building; a stored set that does not check out fails the
-# run instead of being overwritten.
-#
-# The job that runs the downloaded or built code only reads; a second job that
-# runs no build script is the only one that may write a release.
-#
-# `cuda` and `rocm` are another thing: the NVIDIA CUDA or ROCm/HIP add-on
-# module for one regular Cayenslate release (`regular_release`), built the way
-# that package is built and refused when this runner's compatibility key is not
-# the package's (scripts/backends/addon-build.sh). Its source is the commit
-# that release is at (regular-release.sh), its scripts the workflow's. It
-# uploads an artifact of this run holding the release as it would be published
-# (addon-release.sh). Only with `publish` set, on master, does a second job make
-# that release again from the built set and create it (addon-publish.sh): a
-# pre-release with its own `cayenslate-addon-*` tag, never "Latest", and no
-# existing release is changed.
-# Cayenslate also calls this workflow after publishing its own packages.
-# In that case attach the add-on to that release, never to a separate tag.
-# The procedure is in spec/translation-gpu-ci-distribution-2026-12-11.md. The
-# Linux packages require the user's runtime and driver. The Windows beta
-# add-on includes cuBLAS. No driver is bundled.
-#
-# Linux x86_64 is set up, and `cuda` for Windows x86_64 (`platform`). Hosted
-# runners have no GPU: the result is `build-only` until somebody has run it on
-# a real GPU, and a stored Vulkan set is published as a pre-release.
-
 on:
-  workflow_call:
-    inputs:
-      platform:
-        type: string
-        default: linux-x86_64
-      backend:
-        required: true
-        type: string
-      regular_release:
-        required: true
-        type: string
-      attach_sha:
-        required: true
-        type: string
   workflow_dispatch:
     inputs:
-      backend:
-        description: GPU backend
-        required: true
-        type: choice
-        options:
-          - vulkan
-          - cuda
-          - rocm
-        default: vulkan
       platform:
-        description: "Target; windows-x86_64 only with cuda"
-        required: false
-        type: choice
-        options:
-          - linux-x86_64
-          - windows-x86_64
-        default: linux-x86_64
-      regular_release:
-        description: "cuda, rocm: the Cayenslate release the add-on is for"
-        required: false
         type: string
-        default: cayenslate-beta
+      backend:
+        type: string
       gpu_targets:
-        description: "cuda: CMAKE_CUDA_ARCHITECTURES; rocm: gfx targets (joined with ';'; empty: the pinned list)"
-        required: false
         type: string
-        default: ""
       publish:
-        description: "cuda, rocm: publish the add-on as a pre-release (master only; off: rehearse)"
-        required: false
         type: boolean
         default: false
-
 permissions:
   contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  addon:
-    name: Add-on ${{ inputs.backend }} Linux x86_64
-    if: inputs.platform != 'windows-x86_64' && (inputs.backend == 'cuda' || inputs.backend == 'rocm')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    env:
-      ADDON: ${{ inputs.backend == 'rocm' && 'hip' || inputs.backend }}
+  probe:
+    if: inputs.platform == 'windows-x86_64' && inputs.backend == 'rocm' && inputs.gpu_targets == 'gfx1100' && !inputs.publish
+    runs-on: windows-2022
+    timeout-minutes: 100
     permissions:
       contents: read
-
     steps:
-      - name: Check where to publish from
-        if: inputs.publish && github.ref != 'refs/heads/master'
-        run: |
-          echo "::error::publish only from master; run without publish to rehearse"
-          exit 1
-
-      - name: Check out the scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          # The history: the regular release must be a commit of master.
-          fetch-depth: 0
           persist-credentials: false
-
-      - name: Find the commit of the regular release
-        id: release
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 1579b02545274244eb159d204218d8dfab37baf0
+          path: llama
+          persist-credentials: false
+      - name: Fetch the published MSVC build
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.regular_release }}
-          EXPECTED: ${{ inputs.attach_sha }}
         run: |
-          set -euo pipefail
-          sha=$(./scripts/backends/regular-release.sh "$TAG" ${EXPECTED:+"$EXPECTED"})
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-
-      - name: Check out the source of the regular release
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          gh release download cayenslate-beta -p cayenslate-windows-x86_64.zip -O beta.zip
+          if ((Get-FileHash beta.zip).Hash -ne 'fb3e5dffcbcdd57f2446e11a6572759becaad8dae9616d618a91536105d3bc88') { throw 'unexpected beta' }
+          Expand-Archive beta.zip base
+          (Get-Content base/backends/manifest.json | ConvertFrom-Json).key
+          ./base/cayenslated.exe --check-engine gpu
+      - name: Extract driver files into a private directory, never install or upload them
+        run: |
+          curl.exe -fLsS --retry 2 -e https://www.amd.com/ https://drivers.amd.com/drivers/whql-amd-software-adrenalin-edition-26.12.1-win11-c.exe -o adrenalin.exe
+          if ((Get-FileHash adrenalin.exe).Hash -ne '876578ee3941104c10415a7691873ff8a597600adae3d020d765ae7b68001b29') { throw 'unexpected driver' }
+          $src = 'Packages/Drivers/Display/WT6A_INF/amdocl'
+          7z e -odriver adrenalin.exe "$src/amdhip64_7.dll" "$src/amd_comgr_3.dll" "$src/rocm_kpack.dll" "$src/amdocl.inf"
+          if ($LASTEXITCODE) { throw 'driver extraction failed' }
+          Remove-Item -LiteralPath adrenalin.exe
+          Get-FileHash driver/*.dll | Format-List
+          Get-Content driver/amdocl.inf
+      - name: Install the same ROCm wheels as llama.cpp
+        uses: ./llama/.github/actions/windows-setup-rocm
         with:
-          ref: ${{ steps.release.outputs.sha }}
-          path: regular-source
-          persist-credentials: false
-
-      - name: Check that the regular release loads add-ons
-        run: ./scripts/backends/addon-release.sh --check-source regular-source
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
-
-      - name: Get the regular package
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.regular_release }}
-          SHA: ${{ steps.release.outputs.sha }}
+          version: '10.0.0'
+      - name: Build ggml-hip only for gfx1100
         run: |
-          set -euo pipefail
-          ./scripts/backends/regular-release.sh "$TAG" "$SHA" regular >/dev/null
-          dpkg-deb -x regular/*.deb regular/root
-          (cd regular && sha256sum ./*.deb) | tee regular/sha256.txt
-
-      # What the regular build installs (libvulkan-dev and glslc are part of
-      # its key). The key is checked before the large SDK is installed.
-      - name: Check the compatibility key
-        working-directory: regular-source
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y libvulkan-dev glslc spirv-headers
-          ../scripts/backends/addon-build.sh "$ADDON" --check-key ../regular/root/usr/lib/cayenslate
-
-      - name: Install the SDK
-        env:
-          SDK: ${{ inputs.backend }}
-        run: sudo "./scripts/backends/install-$SDK.sh"
-
-      - name: Build and check the add-on
-        working-directory: regular-source
-        env:
-          CUDA_GPU_TARGETS: ${{ inputs.gpu_targets }}
-          HIP_GPU_TARGETS: ${{ inputs.gpu_targets }}
-          BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: ../scripts/backends/addon-build.sh "$ADDON" ../regular/root/usr/lib/cayenslate ../addon
-
-      - name: Prepare the release
-        env:
-          REGULAR_RELEASE: ${{ inputs.regular_release }}
-          RELEASE_NUMBER: ${{ inputs.attach_sha && github.run_id || github.run_number }}
-          SHA: ${{ steps.release.outputs.sha }}
-        run: |
-          set -euo pipefail
-          ./scripts/backends/addon-release.sh "$ADDON" "addon/backends.d/$ADDON" regular/*.deb "$SHA" release \
-            | tee release.txt
-
-      - name: Upload the add-on
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cayenslate-${{ env.ADDON }}-linux-x86_64-build-only
-          path: |
-            release/
-            addon/${{ env.ADDON }}.tar.gz
-            addon/${{ env.ADDON }}.tar.gz.sha256
-            addon/report.txt
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Summary
-        env:
-          PUBLISH: ${{ inputs.publish || inputs.attach_sha != '' }}
-        run: |
-          {
-            echo "### $ADDON add-on (build-only: not run on a GPU)"
-            echo '```'
-            cat regular/sha256.txt addon/report.txt release.txt
-            echo '```'
-            [ "$PUBLISH" = true ] || echo "Rehearsal: nothing is published. The release would read:"
-            echo
-            cat release/notes.md
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  # The only job of the add-on that may write. It runs no build: it makes the
-  # release from the set this run built and creates it.
-  publish-addon:
-    name: Publish the add-on
-    needs: addon
-    if: >-
-      (inputs.publish && github.ref == 'refs/heads/master') ||
-      (inputs.attach_sha != '' && (
-        (inputs.regular_release == 'cayenslate-beta' && github.ref == 'refs/heads/master') ||
-        (startsWith(github.ref, 'refs/tags/cayenslate-v') && github.ref_name == inputs.regular_release)))
-    runs-on: ubuntu-24.04
-    env:
-      ADDON: ${{ inputs.backend == 'rocm' && 'hip' || inputs.backend }}
-    permissions:
-      contents: write
-
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # The history: the source of the set must be a commit of master.
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Download the built set
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: cayenslate-${{ env.ADDON }}-linux-x86_64-build-only
-          path: ${{ runner.temp }}/addon
-
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          REGULAR_RELEASE: ${{ inputs.regular_release }}
-          RELEASE_NUMBER: ${{ inputs.attach_sha && github.run_id || github.run_number }}
-          ATTACH_SHA: ${{ inputs.attach_sha }}
-        run: |
-          set -euo pipefail
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/master
-          ./scripts/backends/addon-publish.sh "$ADDON" "$RUNNER_TEMP/addon"
-
-  addon-windows:
-    name: Add-on ${{ inputs.backend }} Windows x86_64
-    if: inputs.platform == 'windows-x86_64'
-    runs-on: windows-latest
-    timeout-minutes: 240
-    permissions:
-      contents: read
-
-    steps:
-      - name: Check the backend
-        shell: bash
-        env:
-          BACKEND: ${{ inputs.backend }}
-          PUBLISH: ${{ inputs.publish }}
-        run: |
-          [ "$BACKEND" = cuda ] || { echo "::error::only cuda is built for Windows (see the spec)"; exit 1; }
-          [ "$PUBLISH" != true ] || { echo "::error::only the Cayenslate beta workflow publishes Windows CUDA"; exit 1; }
-
-      # The git dependency's llama.cpp submodule has paths over 260 characters.
-      - name: Allow long paths in git
-        shell: pwsh
-        run: git config --global core.longpaths true
-
-      - name: Check out the scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Check out the source of the regular release
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.attach_sha || format('refs/tags/{0}', inputs.regular_release) }}
-          path: regular-source
-          persist-credentials: false
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
-
-      - name: Get the regular package
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.regular_release }}
-        run: |
-          set -euo pipefail
-          mkdir regular
-          gh release download "$TAG" --dir regular --pattern '*-windows-x86_64.zip'
-          packages=(regular/*.zip)
-          [ "${#packages[@]}" -eq 1 ] || { echo "::error::$TAG has no single Windows x86_64 package"; exit 1; }
-          # Git Bash has no unzip; Windows' tar reads zip.
-          mkdir regular/root
-          "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "${packages[0]}" -C regular/root
-          (cd regular && sha256sum ./*.zip) | tee regular/sha256.txt
-
-      # The key is checked before the SDK is downloaded.
-      - name: Check the compatibility key
-        shell: bash
-        working-directory: regular-source
-        run: ../scripts/backends/addon-build.sh cuda --check-key ../regular/root
-
-      - name: Unpack the CUDA SDK
-        shell: bash
-        run: |
-          set -euo pipefail
-          ./scripts/backends/install-cuda-windows.sh "$(cygpath -u "$RUNNER_TEMP")/cuda"
-          echo "CUDA_PATH=$(cygpath -m "$RUNNER_TEMP")/cuda" >> "$GITHUB_ENV"
-
-      # nvcc and dumpbin need the x64 developer environment.
-      - name: Set up the Visual Studio environment
-        shell: pwsh
+          & C:\TheRock\build\.venv\Scripts\Activate.ps1
+          $env:HIP_PATH = (rocm-sdk path --root).Trim()
+          $env:CMAKE_PREFIX_PATH = (rocm-sdk path --cmake).Trim()
+          $env:HIP_DEVICE_LIB_PATH = "$env:HIP_PATH\lib\llvm\amdgcn\bitcode"
+          $env:HIP_PLATFORM = "amd"
+          $env:LLVM_PATH = "$env:HIP_PATH\lib\llvm"
+          $env:PATH = "$(rocm-sdk path --bin);$env:PATH"
+          "HIP_PATH=$env:HIP_PATH" >> $env:GITHUB_ENV
+          & "$env:LLVM_PATH\bin\clang++.exe" --version
+          Get-PSDrive C
+          cmake -S llama -B C:/b -G "Ninja Multi-Config" -DCMAKE_PREFIX_PATH="$env:HIP_PATH" -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU=OFF -DGGML_HIP=ON -DCMAKE_C_COMPILER="$env:LLVM_PATH/bin/clang.exe" -DCMAKE_CXX_COMPILER="$env:LLVM_PATH/bin/clang++.exe" -DCMAKE_C_FLAGS="-Wno-error=incompatible-pointer-types" -DCMAKE_HIP_COMPILER="$env:LLVM_PATH/bin/clang.exe" -DHIP_PATH="$env:HIP_PATH" -DAMDGPU_TARGETS=gfx1100 -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
+          if ($LASTEXITCODE) { throw 'cmake configure failed' }
+          cmake --build C:/b --config Release --parallel 3 --target ggml-hip *> hip.log
+          $code = $LASTEXITCODE
+          Get-Content hip.log -Tail 12
+          if ($code) { throw 'build failed' }
+      - name: Inspect the actual dependencies and test registration without SDK search paths
         run: |
           $ErrorActionPreference = 'Stop'
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-          $vs = & $vswhere -latest -products '*' -property installationPath
-          $before = @{}
-          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
-          $after = cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set"
-          if ($LASTEXITCODE -ne 0) { throw 'vcvars64.bat failed' }
-          foreach ($line in $after) {
-            $name, $value = $line -split '=', 2
-            if ($name -and $before[$name] -cne $value) { "$name=$value" >> $env:GITHUB_ENV }
-          }
-
-      - name: Build and check the add-on
-        shell: bash
-        working-directory: regular-source
-        env:
-          CUDA_GPU_TARGETS: ${{ inputs.gpu_targets }}
-          BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          # Short, for the deep build tree of the modules.
-          CARGO_TARGET_DIR: C:/t
-        run: |
-          ../scripts/backends/addon-build.sh cuda ../regular/root ../addon
-          cut -d' ' -f1 ../regular/sha256.txt > ../addon/regular.sha256
-
-      - name: Check where the add-on finds its DLLs
-        shell: pwsh
-        run: ./scripts/backends/verify-windows-addon.ps1 -Regular regular/root -AddOn addon/backends.d/cuda -Cuda $env:CUDA_PATH
-
-      - name: Upload the add-on
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cayenslate-cuda-windows-x86_64-build-only
-          path: |
-            addon/cuda.tar.gz
-            addon/cuda.tar.gz.sha256
-            addon/report.txt
-            addon/regular.sha256
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Summary
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -property installationPath
+          $env:PATH = "$(Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64" | Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName);$env:PATH"
+          python -m pip install --only-binary=:all: --no-deps --target wheels --index-url https://stable.repo.amd.com/rocm/whl-next/ --require-hashes -r scripts/backends/device.txt
+          if ($LASTEXITCODE) { throw 'Missing device data' }
+          python -u scripts/backends/probe-driver.py
+      - name: Create an isolated compatibility fixture for this exact beta after the ABI check
         shell: bash
         run: |
-          {
-            echo "### cuda add-on, Windows x86_64 (build-only: not run on a GPU)"
-            echo '```'
-            cat regular/sha256.txt addon/report.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  publish-windows-cuda:
-    needs: addon-windows
-    if: >-
-      inputs.attach_sha != '' && inputs.regular_release == 'cayenslate-beta' &&
-      inputs.backend == 'cuda' && github.ref == 'refs/heads/master'
-    runs-on: windows-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: cayenslate-cuda-windows-x86_64-build-only
-          path: candidate
-      - name: Package the verified CUDA module and attach it to this beta
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ATTACH_SHA: ${{ inputs.attach_sha }}
-          BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: bash scripts/backends/windows-beta.sh candidate
-
-  build:
-    name: GPU modules Linux x86_64
-    if: inputs.platform != 'windows-x86_64' && inputs.backend == 'vulkan'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    outputs:
-      reused: ${{ steps.stored.outputs.reused }}
-      tag: ${{ steps.key.outputs.tag }}
-      key: ${{ steps.key.outputs.key }}
-
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: stable
-
-      - name: Install the Vulkan build tools
-        env:
-          BACKEND: ${{ inputs.backend }}
-        run: |
-          [ "$BACKEND" = vulkan ] || { echo "::error::unsupported backend $BACKEND"; exit 1; }
-          sudo apt-get update
-          sudo apt-get install -y cmake libvulkan-dev glslc spirv-headers
-
-      # The llama.cpp that the pinned binding builds is the one the modules
-      # must come from.
-      - name: Find the llama.cpp source
-        run: ./scripts/backends/llama-source.sh >> "$GITHUB_ENV"
-
-      # Everything that decides whether a module loads into a build. It is
-      # also what the app of the same build must be given as
-      # CAYENCHAT_BACKEND_KEY. The CMake options enter through the list the
-      # build configures with (scripts/backends/cmake-options.txt).
-      - name: Compute the compatibility key
-        id: key
-        env:
-          BACKEND: ${{ inputs.backend }}
-        run: |
           set -euo pipefail
-          export TARGET="$(rustc -vV | sed -n 's/^host: //p')"
-          export IMAGE="$ImageOS-$ImageVersion"
-          export CXX_VERSION="$(c++ -dumpfullversion)"
-          export CMAKE_VERSION="$(cmake --version | head -n1)"
-          export GLSLC_VERSION="$(glslc --version | head -n1)"
-          export VULKAN_HEADERS_VERSION="$(dpkg-query -W -f='${Version}' libvulkan-dev)"
-          ./scripts/backends/linux-key.sh "$BACKEND" > key.txt
-          {
-            echo "key=$(sed -n 1p key.txt)"
-            echo "tag=gpu-modules-linux-x86_64-$(sed -n 2p key.txt)"
-          } >> "$GITHUB_OUTPUT"
-          cat key.txt
-
-      - name: Reuse the stored modules of this key
-        id: stored
-        env:
-          GH_TOKEN: ${{ github.token }}
-          KEY: ${{ steps.key.outputs.key }}
-          TAG: ${{ steps.key.outputs.tag }}
-          BACKEND: ${{ inputs.backend }}
-        run: |
-          set -euo pipefail
-          # Only "release not found" means nothing is stored; any other
-          # failure (API, network) stops the run instead of building anew.
-          if ! gh release view "$TAG" >/dev/null 2>release.err; then
-            if grep -q 'release not found' release.err; then
-              echo "reused=false" >> "$GITHUB_OUTPUT"
-              echo "No stored modules for this key: building."
-              exit 0
-            fi
-            cat release.err >&2
-            echo "::error::could not look up the release $TAG"
-            exit 1
-          fi
-          mkdir -p stored/modules
-          gh release download "$TAG" --dir stored --pattern 'modules.tar.gz' --pattern 'modules.tar.gz.sha256'
-          # The archive as a whole is checked before it is unpacked.
-          (cd stored && sha256sum --check --strict modules.tar.gz.sha256)
-          tar -xzf stored/modules.tar.gz -C stored/modules
-          # A stored set that does not match is a problem to look at, not a
-          # reason to build over it.
-          ./scripts/backends/select.sh "$KEY" stored/modules "$BACKEND"
-          echo "reused=true" >> "$GITHUB_OUTPUT"
-          echo "Reusing $TAG: the key and every checksum match."
-
-      # The configuration and the key come from one list. Only the libraries
-      # and modules are built: no tools, tests or llama.cpp apps.
-      - name: Build the modules
-        if: steps.stored.outputs.reused != 'true'
-        run: |
-          set -euxo pipefail
-          mapfile -t options < <(./scripts/backends/cmake-args.sh)
-          cmake -S "$LLAMA_CPP_SRC" -B target/gpu-modules/build "${options[@]}"
-          cmake --build target/gpu-modules/build -j "$(nproc)" --target llama ggml ggml-vulkan
-          ls target/gpu-modules/build/bin
-
-      - name: Stage the modules
-        if: steps.stored.outputs.reused != 'true'
-        env:
-          KEY: ${{ steps.key.outputs.key }}
-          BACKEND: ${{ inputs.backend }}
-        run: |
-          set -euxo pipefail
-          bin=target/gpu-modules/build/bin
-          # No module may point into the build directory.
-          for module in "$bin"/libggml-cpu-*.so "$bin"/libggml-vulkan.so; do
-            if readelf -d "$module" | grep -E 'RPATH|RUNPATH' | grep -q "$GITHUB_WORKSPACE"; then
-              echo "::error::$module has a build directory in its RUNPATH"
-              exit 1
-            fi
-          done
-          ./scripts/backends/stage.sh "$KEY" target/gpu-modules/set build-only \
-            "$bin"/libggml-cpu-*.so "$bin"/libggml-vulkan.so
-          cat > target/gpu-modules/set/README.txt <<'EOF_README'
-          GPU modules for CayenChat's dynamic backends. They load only into the
-          build whose CAYENCHAT_BACKEND_KEY equals the "key" of manifest.json.
-          No Vulkan loader or GPU driver is included: install the system's.
-          Built on a hosted runner without a GPU (verification: build-only).
-          EOF_README
-          ./scripts/backends/select.sh "$KEY" target/gpu-modules/set "$BACKEND"
-          tar -czf target/gpu-modules/modules.tar.gz -C target/gpu-modules/set .
-          (cd target/gpu-modules && sha256sum modules.tar.gz > modules.tar.gz.sha256)
-
-      - name: Hand over the built set
-        if: steps.stored.outputs.reused != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: gpu-modules-set
-          path: |
-            target/gpu-modules/modules.tar.gz
-            target/gpu-modules/modules.tar.gz.sha256
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Summary
-        env:
-          KEY: ${{ steps.key.outputs.key }}
-          TAG: ${{ steps.key.outputs.tag }}
-          REUSED: ${{ steps.stored.outputs.reused }}
-        run: |
-          {
-            echo "### GPU modules"
-            echo "- Stored set: \`$TAG\` ($([ "$REUSED" = true ] && echo reused || echo built))"
-            echo "- Key: \`$KEY\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  # Publishes a set that was built. It runs no build script: it checks the
-  # archive and the set against the key again, then creates the release.
-  publish:
-    name: Store the GPU modules
-    needs: build
-    if: needs.build.outputs.reused != 'true'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    # One publisher per key at a time.
-    concurrency:
-      group: gpu-modules-publish-${{ needs.build.outputs.tag }}
-      cancel-in-progress: false
-
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download the built set
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: gpu-modules-set
-          path: built
-
-      - name: Store the modules
-        env:
-          GH_TOKEN: ${{ github.token }}
-          KEY: ${{ needs.build.outputs.key }}
-          TAG: ${{ needs.build.outputs.tag }}
-          BACKEND: ${{ inputs.backend }}
-        run: |
-          set -euo pipefail
-          (cd built && sha256sum --check --strict modules.tar.gz.sha256)
-          mkdir built/set
-          tar -xzf built/modules.tar.gz -C built/set
-          ./scripts/backends/select.sh "$KEY" built/set "$BACKEND"
-          # A release made by another run in the meantime is never replaced.
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "::error::$TAG was stored by another run; run again to reuse it"
-            exit 1
-          fi
-          gh release create "$TAG" \
-            --prerelease \
-            --title "GPU modules ($TAG)" \
-            --notes "Vulkan modules built on a hosted runner without a GPU (build-only, experimental). Key: \`$KEY\`" \
-            --target "$GITHUB_SHA" \
-            built/modules.tar.gz built/modules.tar.gz.sha256
+          key=$(jq -ej .key base/backends/manifest.json)
+          [[ "$key" == *";llama_cpp=$(git -C llama rev-parse HEAD);target=x86_64-pc-windows-msvc;"* ]]
+          clang=$("$HIP_PATH/lib/llvm/bin/clang++.exe" --version | head -1 | tr -d '\r')
+          STAGE_PACKAGE=$(jq -cn --arg compiler "$clang" '{backend:"hip",sdk:"10.0.0",compiler:$compiler,gpu_arch:"gfx1100",driver:"26.12.1",test_only:true}' | tr -d '\r')
+          export STAGE_PACKAGE
+          scripts/backends/stage.sh "$key" base/backends.d/hip build-only /c/b/bin/Release/ggml-hip.dll
+          cat base/backends.d/hip/manifest.json
+      - name: Run unmodified beta with and without driver files
+        run: python -u scripts/backends/probe-driver.py daemon
