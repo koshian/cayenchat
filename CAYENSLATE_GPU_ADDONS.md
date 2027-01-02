@@ -9,7 +9,7 @@ An add-on puts one vendor GPU module beside the regular Cayenslate. The regular 
 | `cayenslate-rocm` (AMD ROCm/HIP) | Linux x86_64 (`.deb`) | gfx908, gfx90a, gfx942, gfx950, gfx1030, gfx1100, gfx1101, gfx1200, gfx1201 (the GPUs ROCm 7.2.4 officially supports; no integrated GPU such as the Radeon 780M) | ROCm 7.2 runtime and the amdgpu driver | **No** (built and its dependencies checked only) |
 | `cayenslate-cuda` (NVIDIA CUDA) | Linux x86_64 (`.deb`) | GeForce RTX 20 / GTX 16 and newer, T4, A100, H100 and the like (not GTX 10, V100 or older) | NVIDIA driver 580.65.06 or newer and the CUDA 13 runtime | **No** (built and its dependencies checked only) |
 
-The Windows x64 package uses Vulkan when you select GPU. Windows and macOS add-ons are unpublished. Developers can [build a local CUDA ZIP](spec/windows-gpu-addons.md) (Japanese) and [test it on Windows x64](#testing-cuda-on-windows-x64).
+The regular Windows x64 package uses Vulkan when you select GPU. See [Testing CUDA on Windows x64](#testing-cuda-on-windows-x64) for the optional NVIDIA backend in the [Cayenslate beta](https://github.com/koshian/cayenchat/releases/tag/cayenslate-beta). There are no Windows ROCm, Windows ARM64 or macOS add-ons.
 
 The following instructions cover Linux. Use `rocm` for AMD and `cuda` for NVIDIA in place of `<backend>`.
 
@@ -85,11 +85,17 @@ Only the add-on goes; the regular package stays. This also undoes an add-on afte
 
 Read the [terms for NVIDIA components](scripts/release/CUDA-NOTICE.txt) before testing. The extracted `CUDA-NOTICE.txt` lists the license files and links to the source for this build.
 
-Use a PC that runs the regular package, a supported NVIDIA GPU and a compatible driver. The local test ZIP includes cuBLAS. No CUDA Toolkit installation or PATH changes are needed. This test excludes ARM64 and ROCm.
+Use a PC that runs the regular package, a supported NVIDIA GPU (SM 75, 80, 86, 89, 90, 120a, PTX 90) and a compatible driver (R620 or newer recommended). The add-on includes cuBLAS. No CUDA Toolkit installation or PATH changes are needed. Translation on real GPUs is unverified.
+
+Download all three files from the same [beta release](https://github.com/koshian/cayenchat/releases/tag/cayenslate-beta). The add-on builds after the regular ZIP is published. If either extra file is missing, use the regular package with CPU or Vulkan. Keep files from different builds separate. Developers can also [build a local CUDA ZIP](spec/windows-gpu-addons.md) (Japanese).
+
+- Regular package `cayenslate-windows-x86_64.zip`
+- Add-on `cayenslate-windows-x86_64-cuda.zip`
+- Add-on checksum `cayenslate-windows-x86_64-cuda.zip.sha256`
 
 1. Close CayenChat and Cayenslate. If Task Manager still shows `cayenslated.exe`, check its location and stop it once translation finishes.
 2. Extract the exact regular ZIP used for the build into an empty `test` directory. Check for `test\cayenslated.exe`. Keep your existing installation intact.
-3. Place your own test ZIP and its checksum beside the `test` directory. Run the following in PowerShell from that parent directory. The checksum detects corruption.
+3. Place the add-on ZIP and its checksum beside the `test` directory. Run the following in PowerShell from that parent directory. The checksum detects corruption.
 
 ```powershell
 $zip = '.\cayenslate-windows-x86_64-cuda.zip'

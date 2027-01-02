@@ -319,7 +319,7 @@ grep -q 'CAYENCHAT_BACKEND_KEY' "$cayenslate" || { echo "FAIL: cayenslate-packag
 grep -q 'backends/shlibdeps' "$cayenslate" && [ -x shlibdeps/dpkg-shlibdeps ] \
   || { echo "FAIL: cayenslate-package.yml cannot resolve the dependencies of the .deb"; FAILED=1; }
 # Only the jobs that publish hold the write permission.
-[ "$(awk '/^  [a-z-]+:$/ {job=$1} /contents: write/ {print job}' ../../.github/workflows/gpu-modules.yml | LC_ALL=C sort)" = $'publish-addon:\npublish:' ] \
+[ "$(awk '/^  [a-z-]+:$/ {job=$1} /contents: write/ {print job}' ../../.github/workflows/gpu-modules.yml | LC_ALL=C sort)" = $'publish-addon:\npublish-windows-cuda:\npublish:' ] \
   || { echo "FAIL: write permission outside the publish jobs"; FAILED=1; }
 grep -qF "inputs.publish && github.ref == 'refs/heads/master'" ../../.github/workflows/gpu-modules.yml \
   || { echo "FAIL: the add-on is published without being asked to"; FAILED=1; }

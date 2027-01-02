@@ -9,7 +9,7 @@
 | `cayenslate-rocm`（AMD ROCm/HIP） | Linux x86_64（`.deb`） | gfx908、gfx90a、gfx942、gfx950、gfx1030、gfx1100、gfx1101、gfx1200、gfx1201（ROCm 7.2.4 の正式対応 GPU。Radeon 780M などの内蔵 GPU は含みません） | ROCm 7.2 系の runtime と amdgpu driver | **未確認**（ビルドと依存関係の検査のみ） |
 | `cayenslate-cuda`（NVIDIA CUDA） | Linux x86_64（`.deb`） | GeForce RTX 20 / GTX 16 以降、T4、A100、H100 など（GTX 10 系や V100 以前は含みません） | NVIDIA driver 580.65.06 以降と CUDA 13 の runtime | **未確認**（ビルドと依存関係の検査のみ） |
 
-Windows と macOS 向けの追加パッケージは公開していません。Windows x64 の通常版では GPU を指定すると Vulkan を使います。CUDA の試験用 ZIP を自分で作る場合は[ビルド・配布手順](spec/windows-gpu-addons.md)と[試験手順](#windows-x64-での-cuda-試験)を参照してください。
+Windows x64 の通常版は GPU を指定すると Vulkan を使います。[Cayenslate ベータ](https://github.com/koshian/cayenchat/releases/tag/cayenslate-beta)で NVIDIA CUDA を試すには [Windows の手順](#windows-x64-での-cuda-試験)を参照してください。Windows の ROCm と ARM64 用の追加パッケージ、macOS 用の追加パッケージはありません。
 
 以下は Linux 用です。`<backend>` は AMD なら `rocm`、NVIDIA なら `cuda` です。
 
@@ -85,11 +85,17 @@ pkill -x cayenslated
 
 試験前に [NVIDIA 製コンポーネントの利用条件](scripts/release/CUDA-NOTICE.txt) を確認してください。展開後の `CUDA-NOTICE.txt` にライセンス原文の場所と、この版のソースへのリンクがあります。
 
-通常版が動く PC と対象 GPU、対応する NVIDIA ドライバーを用意します。試験用 ZIP に cuBLAS が入っているので CUDA Toolkit のインストールや PATH の変更は不要です。Windows ARM64 と ROCm は対象外です。
+通常版が動く PC と対象 GPU（SM 75、80、86、89、90、120a、PTX 90）、対応する NVIDIA ドライバー（R620 以降を推奨）が必要です。追加 ZIP は cuBLAS を含むので、CUDA Toolkit の導入や PATH の変更は不要です。実機での GPU 翻訳は未確認です。
+
+[ベータの Assets](https://github.com/koshian/cayenchat/releases/tag/cayenslate-beta) から次の 3 ファイルを同じ回のものとして取得します。追加分は通常版の公開後に作られます。揃っていない場合は通常版だけで CPU・Vulkan を使い、過去の回の ZIP は混ぜないでください。自分で作る場合は[ビルド手順](spec/windows-gpu-addons.md)を参照してください。
+
+- 通常版 `cayenslate-windows-x86_64.zip`
+- CUDA 追加分 `cayenslate-windows-x86_64-cuda.zip`
+- 追加分の照合用 `cayenslate-windows-x86_64-cuda.zip.sha256`
 
 1. CayenChat と Cayenslate を閉じます。タスク マネージャーで `cayenslated.exe` が残っていれば、ファイルの場所を確認し、翻訳が終わってから終了します。
 2. ビルド対象と同じ通常版 ZIP を空の `test` フォルダーに展開し、`test\cayenslated.exe` があることを確認します。使用中のインストール先はそのまま残します。
-3. `test` の親フォルダーに、自分で作成した ZIP と照合ファイルを置き、PowerShell で実行します。ハッシュは破損の検出用です。
+3. `test` の親フォルダーに追加 ZIP と照合ファイルを置き、PowerShell で実行します。ハッシュは破損の検出用です。
 
 ```powershell
 $zip = '.\cayenslate-windows-x86_64-cuda.zip'

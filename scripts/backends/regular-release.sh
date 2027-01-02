@@ -26,8 +26,9 @@ if [ "$#" -eq 3 ]; then
   [ "${#packages[@]}" -eq 1 ] && [ -f "${packages[0]}" ] || fail "$tag has no single Linux package"
 fi
 ref=$(gh api "repos/${GITHUB_REPOSITORY:?}/git/ref/tags/$tag")
-type=$(jq -r .object.type <<<"$ref")
-sha=$(jq -r .object.sha <<<"$ref")
+# Avoid the trailing CR left by jq on Windows.
+type=$(jq -j .object.type <<<"$ref")
+sha=$(jq -j .object.sha <<<"$ref")
 if [ "$type" = tag ]; then
   sha=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq '.object | select(.type == "commit") | .sha')
 elif [ "$tag" != cayenslate-beta ]; then
@@ -35,7 +36,7 @@ elif [ "$tag" != cayenslate-beta ]; then
 fi
 [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "$tag names no commit"
 if [ "$tag" = cayenslate-beta ]; then
-  target=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq .target_commitish)
+  target=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq .target_commitish | tr -d '\r')
   [ "$target" = "$sha" ] || fail "$tag is being updated (tag $sha, release $target): run again later"
 fi
 [ "$#" -eq 1 ] || [ "$sha" = "$2" ] || fail "$tag is at $sha, not $2"

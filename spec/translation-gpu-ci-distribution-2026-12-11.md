@@ -415,7 +415,7 @@ scripts/backends/addon-build.sh cuda "$REGULAR" target/tmp/cuda
 - **出所の確認**: 一式の manifest の `build` がこの run で、`source` が公開時点の通常版の commit であること。**破損の検出**: 一式の checksum。release の `SHA256SUMS` は利用者にとって破損の検出だけである。
 - 同じ tag の release があれば上書きせず失敗する。公開し直すときは新しい run（新しい番号）にする。
 - 正式対応は、実機で確かめてから release の本文と案内の「実機確認」を書き換える。script は `build-only` の一式しか扱わない。
-- 公開できるのは Linux x86_64 だけ。Windows の CUDA 追加 module（下）は artifact を作るだけで、`publish` を指定すると失敗する。
+- 手動公開は Linux x86_64 のみ。Windows CUDA は [Cayenslate ベータの追加 ZIP](windows-gpu-addons.md) としてのみ自動公開し、手動の `publish` は拒否する。
 
 ## ROCm/HIP 追加 module（#2113、Windows x64）
 
@@ -423,7 +423,7 @@ scripts/backends/addon-build.sh cuda "$REGULAR" target/tmp/cuda
 
 ## CUDA 追加 module（#2113、Windows x64）
 
-手動でだけ作る。通常の CI、installer、package には CUDA も追加 module も入らない。**GPU でも NVIDIA driver のある端末でも動かしていない（`build-only`）。** Linux の結果は流用せず、条件は下のとおり別に決めた。ARM64 は対象外。
+ベータの通常版を公開後に作る。通常の CI、installer、package には CUDA も追加 module も入らない。**GPU でも NVIDIA driver のある端末でも動かしていない（`build-only`）。** Linux の結果は流用せず、条件は下のとおり別に決めた。ARM64 は対象外。
 
 ### 組み合わせと条件
 

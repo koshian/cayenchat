@@ -13,16 +13,7 @@ tag=$1 name=$2 sha=$3 dir=$4 note=${5:-} retained=${6:-}
 # Match the Windows bundle's notice and source before changing the release.
 cuda="$dir/cayenslate-windows-x86_64-with-cuda.zip"
 if [ "$tag" = cayenslate-beta ] && [ -f "$cuda" ]; then
-  notice=$(sed 's/\r$//' "$(dirname "$0")/CUDA-NOTICE.txt")
-  expected="$notice
-
-Cayenslate source — https://github.com/koshian/cayenchat/tree/$sha"
-  # Compare the bytes as a stream: a shell variable would drop NULs.
-  if [ -z "$notice" ] || ! unzip -p "$cuda" CUDA-NOTICE.txt | sed 's/\r$//' |
-    cmp -s - <(printf '%s\n' "$expected"); then
-    echo "::error::CUDA-NOTICE.txt does not match this beta" >&2
-    exit 1
-  fi
+  expected=$(unzip -p "$cuda" CUDA-NOTICE.txt | bash "$(dirname "$0")/cuda-notice.sh" "$sha")
   note="$note
 
 $expected"
@@ -43,13 +34,16 @@ gh release edit "$tag" \
 
 $note}"
 
-# Drop incompatible optional packages before the new .deb can be visible.
+# Drop outdated optional packages before the new base packages can be visible:
+# incompatible Linux add-ons and the previous Windows CUDA ZIP.
 # Keep old base packages until their replacements have uploaded.
 obsolete=()
 assets=$(gh release view "$tag" --json assets --jq '.assets[].name')
 while IFS= read -r asset; do
   [ -n "$asset" ] && [ ! -e "$dir/$asset" ] || continue
-  if [ -n "$retained" ] && [[ $asset == cayenslate-linux-x86_64-*.deb* ]]; then
+  if [[ $asset == cayenslate-windows-x86_64-cuda.zip* ]]; then
+    gh release delete-asset "$tag" "$asset" --yes
+  elif [ -n "$retained" ] && [[ $asset == cayenslate-linux-x86_64-*.deb* ]]; then
     [ -f "$retained/$asset" ] || gh release delete-asset "$tag" "$asset" --yes
   else
     obsolete+=("$asset")
