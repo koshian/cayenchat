@@ -2,6 +2,8 @@
 //! Reusable GPUI components shared by CayenChat (desktop and WebUI) and
 //! Cayenslate, with no knowledge of chat or translation (D127).
 
+#[cfg(feature = "about")]
+pub mod about;
 pub mod button_order;
 pub mod dialog;
 #[path = "input/focus_reveal.rs"]

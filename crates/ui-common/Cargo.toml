@@ -12,6 +12,10 @@ cayenchat-model.workspace = true
 unicode-segmentation.workspace = true
 serde_json.workspace = true
 sys-locale.workspace = true
+# The About window (`about`).
+gpui-base = { workspace = true, optional = true }
+gpui-component = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
@@ -25,3 +29,12 @@ windows-sys = { workspace = true, features =["Win32_Foundation", "Win32_Security
 objc2.workspace = true
 objc2-foundation = { workspace = true, features = ["std", "NSString", "NSURL"] }
 objc2-service-management = { workspace = true, features =["std", "SMAppService", "objc2", "objc2-foundation"] }
+
+[features]
+# The About window of the desktop products (#2135). The browser (wasm) screen
+# has none, so the Kit is not part of its build.
+about = ["dep:gpui-base", "dep:gpui-component", "dep:libc", "dep:log"]
+
+# The OS version of the About window.
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true, optional = true }
