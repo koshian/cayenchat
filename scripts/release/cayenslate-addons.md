@@ -12,6 +12,6 @@ For a vendor backend, also install one matching add-on from this page.
 | AMD ROCm/HIP | `-linux-x86_64-rocm.deb` |
 
 **実機未確認 / Not tested on real GPUs (build-only).** 別途ドライバーとランタイムが必要です。
-Assets にない追加分は準備中または今回提供できません。Windows 用の追加分はありません。
+Assets にない追加分は準備中または今回提供できません。
 Add-ons require the vendor driver and runtime. Missing add-ons are building or unavailable.
 Check the matching `.deb.sha256` before installing.

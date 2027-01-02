@@ -120,3 +120,14 @@ jobs:
       backend: ${{ matrix.backend }}
       regular_release: cayenslate-beta
       attach_sha: ${{ needs.prepare.outputs.sha }}
+
+  windows-cuda:
+    needs: [prepare, publish]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/gpu-modules.yml
+    with:
+      platform: windows-x86_64
+      backend: cuda
+      regular_release: cayenslate-beta
+      attach_sha: ${{ needs.prepare.outputs.sha }}
