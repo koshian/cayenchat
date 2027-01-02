@@ -328,11 +328,14 @@ impl AboutWindow {
     }
 
     /// "Copy Info": the rows and the system details on the clipboard, then
-    /// "Copied" on the button for a moment. The system is read off the UI
-    /// thread.
+    /// "Copied" on the button for a moment. The system is the one read for
+    /// the window; before that is there, it is read off the UI thread.
     fn copy_info(&mut self, cx: &mut Context<Self>) {
         let display = display_server(cx);
-        let os = cx.background_spawn(async { os_version() });
+        let os = match &self.system_os {
+            Some(os) => Task::ready(os.clone()),
+            None => cx.background_spawn(async { os_version() }),
+        };
         self.copied = false;
         self.copying = Some(cx.spawn(async move |this, cx| {
             let os = os.await;

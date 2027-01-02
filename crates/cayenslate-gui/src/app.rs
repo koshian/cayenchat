@@ -549,15 +549,28 @@ impl Cayenslate {
     }
 
     /// Opens "About Cayenslate" at once with what this program knows, and
-    /// fills in the running daemon's part when it answers.
+    /// fills in the running daemon's part when it answers. While a question
+    /// is under way, its answer serves a window opened again.
     pub fn open_about(&mut self, cx: &mut Context<Self>) {
         let content = about::content(&self.i18n, &self.settings, None);
         cx.defer(move |cx| about::open(content, cx));
+        if self.asking_daemon.is_some() {
+            return;
+        }
+        // Its own thread: the question blocks, and the executor's threads
+        // are for what "Copy Info" and the windows wait for.
         let ask = self.ask_daemon.clone();
-        let reply = cx.background_executor().spawn(async move { ask() });
+        let (answer, reply) = futures_channel::oneshot::channel();
+        if let Err(error) = std::thread::Builder::new()
+            .name("about-status".into())
+            .spawn(move || answer.send(ask()))
+        {
+            log::warn!("Could not ask the daemon: {error}");
+        }
         self.asking_daemon = Some(cx.spawn(async move |this, cx| {
-            let reply = reply.await;
+            let reply = reply.await.unwrap_or(StatusReply::Unavailable);
             let _ = this.update(cx, |this, cx| {
+                this.asking_daemon = None;
                 let content = about::content(&this.i18n, &this.settings, Some(&reply));
                 // After the window's own opening, if that is still to come.
                 cx.defer(move |cx| {
@@ -681,13 +694,15 @@ fn open_panel_window(app: WeakEntity<Cayenslate>, text: Option<Request>, cx: &mu
     let title = app
         .read_with(cx, |app, _| app.i18n.text("cayenslate_panel_title"))
         .unwrap_or_default();
-    let bounds = Bounds::centered(None, size(px(560.), px(610.)), cx);
+    // Room for the menu bar this window draws itself.
+    let menu = if cfg!(target_os = "macos") { 0. } else { 30. };
+    let bounds = Bounds::centered(None, size(px(560.), px(580. + menu)), cx);
     let opened = cx.open_window(
         WindowOptions {
             app_id: Some(APP_ID.into()),
             icon: window_icon(),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(400.), px(590.))),
+            window_min_size: Some(size(px(400.), px(560. + menu))),
             titlebar: Some(TitlebarOptions {
                 title: Some(title.into()),
                 ..Default::default()
@@ -885,12 +900,14 @@ mod tests {
 
 #[cfg(test)]
 mod background_tests {
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use cayenslate::Settings;
     use gpui::{AppContext as _, Entity};
 
-    use super::Cayenslate;
+    use super::{Cayenslate, StatusReply, about_window};
     use crate::background::fake::Fake;
 
     /// An application on a fake system, with settings it may act on. Its
@@ -992,6 +1009,67 @@ mod background_tests {
         app.update(cx, |app, cx| app.recheck_copy_helper(cx));
         cx.run_until_parked();
         assert_eq!(started(&fake), (1, 1));
+    }
+
+    /// A daemon that does not answer is asked once however often About is
+    /// opened, and "Copy Info" does not wait for it.
+    #[gpui::test]
+    fn about_asks_once_and_copies_while_waiting(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        // The answer comes from a thread of its own.
+        cx.executor().allow_parking();
+        let (app, _) = app(cx);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let count = asked.clone();
+        app.update(cx, |app, _| {
+            app.ask_daemon = Arc::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = held.lock().unwrap().recv();
+                StatusReply::NoResponse
+            });
+        });
+        for _ in 0..12 {
+            app.update(cx, |app, cx| app.open_about(cx));
+        }
+        cx.run_until_parked();
+        let window = cx.update(|cx| about_window::current(cx)).unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        let button = visual.debug_bounds("about-copy-info").unwrap();
+        visual.simulate_click(button.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        let copied = visual.read_from_clipboard().and_then(|item| item.text());
+        let i18n = crate::text::Text::new();
+        assert!(
+            copied
+                .unwrap()
+                .contains(&i18n.text("cayenslate_about_checking"))
+        );
+
+        release.send(()).unwrap();
+        let started = Instant::now();
+        while app.read_with(cx, |app, _| app.asking_daemon.is_some()) {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::yield_now();
+            cx.run_until_parked();
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let rows = window
+            .update(cx, |view, _, _| view.content().rows.clone())
+            .unwrap();
+        let no_response = i18n.text("cayenslate_about_no_response");
+        assert!(rows.iter().any(|(_, value)| *value == no_response));
+        // Answered, so the next opening asks again.
+        release.send(()).unwrap();
+        app.update(cx, |app, cx| app.open_about(cx));
+        while app.read_with(cx, |app, _| app.asking_daemon.is_some()) {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::yield_now();
+            cx.run_until_parked();
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
     /// Off and on again before the system answered: the last wish is made.
