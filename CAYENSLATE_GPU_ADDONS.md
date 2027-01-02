@@ -83,6 +83,8 @@ Only the add-on goes; the regular package stays. This also undoes an add-on afte
 
 ### Testing CUDA on Windows x64
 
+Read the [terms for NVIDIA components](scripts/release/CUDA-NOTICE.txt) before testing. The extracted `CUDA-NOTICE.txt` lists the license files and links to the source for this build.
+
 Use a PC that runs the regular package, a supported NVIDIA GPU and a compatible driver. The local test ZIP includes cuBLAS. No CUDA Toolkit installation or PATH changes are needed. This test excludes ARM64 and ROCm.
 
 1. Close CayenChat and Cayenslate. If Task Manager still shows `cayenslated.exe`, check its location and stop it once translation finishes.

@@ -1,0 +1,26 @@
+### Cayenslate for Windows x64 with CUDA
+
+この同梱版の NVIDIA 製コンポーネントは、Cayenslate での使用に限り提供します。
+対象は cuBLAS の `cublas64_13.dll`、`cublasLt64_13.dll` と、`ggml-cuda.dll` に
+組み込まれた NVIDIA の CUDA ランタイムです。これらには NVIDIA の利用条件が
+適用されます。単独で再配布したり、権利表示を削除したりしないでください。
+
+Use the NVIDIA components in this bundle only with Cayenslate. NVIDIA's terms
+apply to the cuBLAS libraries `cublas64_13.dll` and `cublasLt64_13.dll` and the
+NVIDIA CUDA runtime linked into `ggml-cuda.dll`. Do not redistribute these
+components separately or remove proprietary notices.
+
+Cayenslate の GPL・MPL は上記の NVIDIA 製コンポーネントには適用されません。
+この案内は Cayenslate 本体や他のソフトウェアのライセンス上の権利を制限しません。
+
+Cayenslate's GPL and MPL licenses do not cover those NVIDIA components.
+This notice does not limit your rights under the licenses of Cayenslate
+or other software in the bundle.
+
+同梱の利用条件と第三者表示 / Terms and third-party notices in the ZIP
+
+- NVIDIA CUDA Toolkit EULA — `backends.d/cuda/LICENSE-CUDA-EULA.txt`
+- CCCL — `backends.d/cuda/LICENSE-CCCL.txt`
+- llama.cpp — `backends.d/cuda/LICENSE-llama.cpp-MIT.txt`
+
+NVIDIA CUDA Toolkit EULA (online) — https://docs.nvidia.com/cuda/eula/index.html

@@ -423,5 +423,30 @@ expect fail "a retained asset is not deleted" grep -q 'delete-asset .*cuda.deb' 
 expect pass "stale add-ons go before the base is updated" \
   test "$(grep -B1 '^release upload ' "$PUB/calls" | head -1)" = "release delete-asset cayenslate-beta cayenslate-linux-x86_64-rocm.deb --yes"
 
+expect fail "a beta without the Windows CUDA bundle omits its terms" grep -q 'LICENSE-CUDA-EULA' "$PUB/calls"
+cuda="$PUB/dist/cayenslate-windows-x86_64-with-cuda.zip"
+zip -qj "$cuda" "$PUB/dist/new.deb"
+expect fail "a missing CUDA notice blocks the update" publishes none
+expect pass "no GitHub changes before validation" test ! -s "$PUB/calls"
+add_cuda_notice() {
+  {
+    cat "$ROOT/CUDA-NOTICE.txt"
+    printf '\nCayenslate source — https://github.com/koshian/cayenchat/tree/%s\n' "$1"
+  } | sed "${2-}" | sed 's/$/\r/' > "$PUB/CUDA-NOTICE.txt"
+  zip -qj "$cuda" "$PUB/CUDA-NOTICE.txt"
+}
+add_cuda_notice "$C0"
+expect fail "a stale CUDA notice blocks the update" publishes none
+add_cuda_notice "$C3" 's/only with Cayenslate/with any program/'
+expect fail "an altered CUDA notice blocks the update" publishes none
+add_cuda_notice "$C3" 's|/tree/|/tree/\x00|'
+expect fail "a NUL in the CUDA notice blocks the update" publishes none
+expect pass "no GitHub calls for a rejected notice" test ! -s "$PUB/calls"
+add_cuda_notice "$C3"
+expect pass "a matching Windows CUDA notice with CRLF is accepted" publishes none "追記の案内"
+expect pass "the CUDA notice preserves other notes" grep -qx "追記の案内" "$PUB/calls"
+expect pass "the release names the CUDA terms" grep -qF 'backends.d/cuda/LICENSE-CUDA-EULA.txt' "$PUB/calls"
+expect pass "the release links the exact source" grep -qF "https://github.com/koshian/cayenchat/tree/$C3" "$PUB/calls"
+
 [ "$FAILED" = 0 ] && echo "release checks OK"
 exit "$FAILED"

@@ -83,6 +83,8 @@ pkill -x cayenslated
 
 ### Windows x64 での CUDA 試験
 
+試験前に [NVIDIA 製コンポーネントの利用条件](scripts/release/CUDA-NOTICE.txt) を確認してください。展開後の `CUDA-NOTICE.txt` にライセンス原文の場所と、この版のソースへのリンクがあります。
+
 通常版が動く PC と対象 GPU、対応する NVIDIA ドライバーを用意します。試験用 ZIP に cuBLAS が入っているので CUDA Toolkit のインストールや PATH の変更は不要です。Windows ARM64 と ROCm は対象外です。
 
 1. CayenChat と Cayenslate を閉じます。タスク マネージャーで `cayenslated.exe` が残っていれば、ファイルの場所を確認し、翻訳が終わってから終了します。

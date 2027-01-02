@@ -10,6 +10,24 @@ set -euo pipefail
 
 tag=$1 name=$2 sha=$3 dir=$4 note=${5:-} retained=${6:-}
 
+# Match the Windows bundle's notice and source before changing the release.
+cuda="$dir/cayenslate-windows-x86_64-with-cuda.zip"
+if [ "$tag" = cayenslate-beta ] && [ -f "$cuda" ]; then
+  notice=$(sed 's/\r$//' "$(dirname "$0")/CUDA-NOTICE.txt")
+  expected="$notice
+
+Cayenslate source — https://github.com/koshian/cayenchat/tree/$sha"
+  # Compare the bytes as a stream: a shell variable would drop NULs.
+  if [ -z "$notice" ] || ! unzip -p "$cuda" CUDA-NOTICE.txt | sed 's/\r$//' |
+    cmp -s - <(printf '%s\n' "$expected"); then
+    echo "::error::CUDA-NOTICE.txt does not match this beta" >&2
+    exit 1
+  fi
+  note="$note
+
+$expected"
+fi
+
 # The release must already exist: creating it here would create the tag before
 # the upload, and a failed upload would then look published.
 if ! gh release view "$tag" >/dev/null 2>&1; then

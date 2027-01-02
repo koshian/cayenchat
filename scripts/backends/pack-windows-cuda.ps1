@@ -21,6 +21,8 @@ $runtime = @{
 }
 $notices = @('LICENSE-CCCL.txt', 'LICENSE-CUDA-EULA.txt', 'LICENSE-llama.cpp-MIT.txt')
 if (Compare-Object $notices @($manifest.notices) -CaseSensitive) { throw 'Unexpected CUDA notices' }
+$source = $manifest.package.source
+if ($source -isnot [string] -or $source -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid Cayenslate source commit' }
 $stage = Join-Path 'target/tmp' ([guid]::NewGuid().ToString('N'))
 try {
   $module = Join-Path $stage 'backends.d/cuda'
@@ -37,6 +39,10 @@ try {
   if ((Get-FileHash -LiteralPath "$module/ggml-cuda.dll").Hash -ne $manifest.modules[0].sha256) {
     throw 'CUDA module checksum mismatch'
   }
+  $notice = Get-Content -LiteralPath "$PSScriptRoot/../release/CUDA-NOTICE.txt" -Encoding utf8
+  if (-not $notice) { throw 'Missing CUDA notice' }
+  $notice + @('', "Cayenslate source — https://github.com/koshian/cayenchat/tree/$source") |
+    Set-Content -LiteralPath "$stage/CUDA-NOTICE.txt" -Encoding utf8NoBOM
   Compress-Archive -Path "$stage/*" -DestinationPath $Archive
   $digest = (Get-FileHash -LiteralPath $Archive).Hash.ToLowerInvariant()
   "$digest  $(Split-Path -Leaf $Archive)" | Set-Content -LiteralPath "$Archive.sha256" -Encoding ascii
