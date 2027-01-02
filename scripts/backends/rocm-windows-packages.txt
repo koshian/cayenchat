@@ -1,0 +1,10 @@
+65b5982249612a310135f5e061b9f28909e8ad718a1ddb3f1abba92298b7216b  rocm-10.0.0.tar.gz  https://stable.repo.amd.com/rocm/whl-next/rocm/rocm-10.0.0.tar.gz
+066195cb0f7df02e6009facb17652dd992d13fae44d87652e5ab928d5b4f0851  rocm_sdk_core-10.0.0-py3-none-win_amd64.whl  https://stable.repo.amd.com/rocm/whl-next/rocm-sdk-core/rocm_sdk_core-10.0.0-py3-none-win_amd64.whl
+bfc7a1bd3b6050fb4d36d8ac2eea80d3afd70c5604a29142463d6cb890fc73bf  rocm_sdk_libraries-10.0.0-py3-none-win_amd64.whl  https://stable.repo.amd.com/rocm/whl-next/rocm-sdk-libraries/rocm_sdk_libraries-10.0.0-py3-none-win_amd64.whl
+3ca92d4af9b31113ec21f826c8e5a7f1c30a702438f6e9dc98bceb0fccd95993  rocm_sdk_devel-10.0.0-py3-none-win_amd64.whl  https://stable.repo.amd.com/rocm/whl-next/rocm-sdk-devel/rocm_sdk_devel-10.0.0-py3-none-win_amd64.whl
+db39cbc5aae7a67c73d76692899a6a89bbc10eafc92f856f48e9c03247a91f8e  rocm_sdk_device_gfx1100-10.0.0-py3-none-win_amd64.whl  https://stable.repo.amd.com/rocm/whl-next/rocm-sdk-device-gfx1100/rocm_sdk_device_gfx1100-10.0.0-py3-none-win_amd64.whl
+876578ee3941104c10415a7691873ff8a597600adae3d020d765ae7b68001b29  driver.exe  https://drivers.amd.com/drivers/whql-amd-software-adrenalin-edition-26.12.1-win11-c.exe
+b185aaa652b0bf066c37a0d6314ce4bf4521e4a3c9bf46edd2f6a777ac522223  hip.txt  https://raw.githubusercontent.com/ROCm/rocm-systems/6b0e43f341195e203754e08f850e437ff2fc09f9/projects/hip/LICENSE.md
+b185aaa652b0bf066c37a0d6314ce4bf4521e4a3c9bf46edd2f6a777ac522223  tensile.txt  https://raw.githubusercontent.com/ROCm/rocm-libraries/8d1ae90eff7d022f26019ec55b2ec6a7674b3112/shared/tensile/LICENSE.md
+8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee  llvm.txt  https://raw.githubusercontent.com/ROCm/llvm-project/8f497e0992fb7513f7f78a6f6b6f1056c375e961/LICENSE.TXT
+a4e8e3ba6e9255928a29d3085f929de402e61413cb0c49276e16b558effa8a2a  device-libs.txt  https://raw.githubusercontent.com/ROCm/llvm-project/8f497e0992fb7513f7f78a6f6b6f1056c375e961/amd/device-libs/LICENSE.TXT

@@ -32,7 +32,7 @@ name: GPU modules
 # Linux packages require the user's runtime and driver. The Windows beta
 # add-on includes cuBLAS. No driver is bundled.
 #
-# Linux x86_64 is set up, and `cuda` for Windows x86_64 (`platform`). Hosted
+# Windows x86_64 supports CUDA and a gfx1100 ROCm beta add-on. Hosted
 # runners have no GPU: the result is `build-only` until somebody has run it on
 # a real GPU, and a stored Vulkan set is published as a pre-release.
 
@@ -63,7 +63,7 @@ on:
           - rocm
         default: vulkan
       platform:
-        description: "Target; windows-x86_64 only with cuda"
+        description: "Target; Windows ROCm is limited to the gfx1100 beta"
         required: false
         type: choice
         options:
@@ -256,9 +256,73 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" origin/master
           ./scripts/backends/addon-publish.sh "$ADDON" "$RUNNER_TEMP/addon"
 
+  rocm-windows:
+    name: Add-on ROCm Windows x86_64
+    if: inputs.platform == 'windows-x86_64' && inputs.backend == 'rocm'
+    runs-on: windows-2022
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind the build to the current rolling beta
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.regular_release }}
+          REQUESTED: ${{ inputs.attach_sha }}
+          TARGETS: ${{ inputs.gpu_targets }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" == cayenslate-beta && "$PUBLISH" != true && "${TARGETS:-gfx1100}" == gfx1100 ]] || exit 1
+          sha=$(scripts/backends/regular-release.sh "$TAG")
+          [[ -z "$REQUESTED" || "$sha" == "$REQUESTED" ]] || exit 1
+          gh release download "$TAG" -p cayenslate-windows-x86_64.zip -O regular.zip
+          scripts/backends/regular-release.sh "$TAG" "$sha"
+          echo "ATTACH_SHA=$sha" >> "$GITHUB_ENV"
+          echo "BUILD_URL=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 1579b02545274244eb159d204218d8dfab37baf0
+          path: llama
+          persist-credentials: false
+      - name: Build gfx1100 with the pinned ROCm SDK
+        run: ./scripts/backends/build-windows-rocm.ps1
+      - name: Stage the module for the exact MSVC package and verify the archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          here=scripts/backends
+          mkdir candidate
+          zip=cayenslate-windows-x86_64-rocm.zip
+          package=$(python "$here/pack-windows-rocm.py" prepare regular.zip "$zip" | tr -d '\r')
+          key=$("$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xOf regular.zip backends/manifest.json | jq -ej .key)
+          [[ "$key" == *";llama_cpp=$(git -C llama rev-parse HEAD);"* ]]
+          STAGE_PACKAGE=$package STAGE_NOTICES=LICENSE-ROCm.txt \
+            "$here/stage.sh" "$key" backends.d/hip build-only /c/b/bin/Release/ggml-hip.dll
+          "$here/check-addon.sh" "$key" backends.d/hip hip
+          python "$here/pack-windows-rocm.py" pack regular.zip "candidate/$zip"
+          "$here/sha256.sh" regular.zip > candidate/regular.sha256
+          mkdir verify
+          (cd verify && python ../"$here/pack-windows-rocm.py" verify ../regular.zip "$zip" ../candidate && \
+            ../"$here/check-addon.sh" "$key" backends.d/hip hip && cmp "$zip" "../candidate/$zip")
+      - name: Exercise the beta with and without the driver DLLs
+        run: ./scripts/backends/verify-windows-rocm.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cayenslate-rocm-windows-x86_64-build-only
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 7
+
   addon-windows:
     name: Add-on ${{ inputs.backend }} Windows x86_64
-    if: inputs.platform == 'windows-x86_64'
+    if: inputs.platform == 'windows-x86_64' && inputs.backend != 'rocm'
     runs-on: windows-latest
     timeout-minutes: 240
     permissions:
@@ -379,11 +443,13 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-  publish-windows-cuda:
-    needs: addon-windows
+  publish-windows:
+    needs: [addon-windows, rocm-windows]
     if: >-
+      !cancelled() && github.ref == 'refs/heads/master' &&
       inputs.attach_sha != '' && inputs.regular_release == 'cayenslate-beta' &&
-      inputs.backend == 'cuda' && github.ref == 'refs/heads/master'
+      ((inputs.backend == 'cuda' && needs.addon-windows.result == 'success') ||
+       (inputs.backend == 'rocm' && needs.rocm-windows.result == 'success'))
     runs-on: windows-latest
     permissions:
       contents: write
@@ -394,15 +460,16 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: cayenslate-cuda-windows-x86_64-build-only
+          name: cayenslate-${{ inputs.backend }}-windows-x86_64-build-only
           path: candidate
-      - name: Package the verified CUDA module and attach it to this beta
+      - name: Package the verified module and attach it to this beta
         shell: bash
         env:
+          BACKEND: ${{ inputs.backend }}
           GH_TOKEN: ${{ github.token }}
           ATTACH_SHA: ${{ inputs.attach_sha }}
           BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: bash scripts/backends/windows-beta.sh candidate
+        run: bash scripts/backends/windows-beta.sh candidate "$BACKEND"
 
   build:
     name: GPU modules Linux x86_64
