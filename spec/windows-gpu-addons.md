@@ -6,9 +6,9 @@
 |---|---|---|
 | 通常版 | CPU と Vulkan を含む ZIP | 現在配布している構成 |
 | CUDA | ベータ用の追加 ZIP（cuBLAS 込み） | 全対象ビルド、ドライバーのない Windows でデバイス列挙、依存 DLL 不足と復旧まで |
-| ROCm/HIP | gfx1100 用の試験 ZIP（HIP ランタイムを除外） | ドライバー由来の DLL で計算用データを取得し、通常版デーモンでモジュールを読み込み。実機は未検証 |
+| ROCm/HIP | gfx1100 用ベータ追加 ZIP（HIP ランタイムを除外） | ドライバー由来の DLL で計算用データを取得し、通常版デーモンでモジュールを読み込み。実機は未検証 |
 
-Windows CUDA の追加 ZIP はベータのみ。通常版の公開後に別途ビルドする。両社とも実機での翻訳は未確認。ドライバー、Visual C++ ランタイム、モデルは追加 ZIP に含めない。通常版に必要な [Visual C++ ランタイム](../README.ja.md#windows) と対応ドライバーを前提に、利用者が SDK を導入せずに済む構成を検証する。
+Windows CUDA と ROCm の追加 ZIP はベータのみ。通常版の公開後に別途ビルドする。両社とも実機での翻訳は未確認。ドライバー、Visual C++ ランタイム、モデルは追加 ZIP に含めない。通常版に必要な [Visual C++ ランタイム](../README.ja.md#windows) と対応ドライバーを前提に、利用者が SDK を導入せずに済む構成を検証する。
 
 ## CUDA をビルドする
 
@@ -109,7 +109,20 @@ pwsh -NoProfile -File scripts/backends/pack-windows-cuda.ps1 \
 
 ## ROCm のビルドと配布物の確認
 
-[Windows での実験記録](https://github.com/koshian/cayenchat/blob/472de137e43a4c980613e5b1d712265a922389bc/spec/windows-gpu-addon-experiment-2027-01-01.md) と [実行した workflow](https://github.com/koshian/cayenchat/blob/10c9fa38565f4d4595f79e55c2e8dce9db8bbb1b/.github/workflows/gpu-modules.yml) を参照。通常の workflow は Windows HIP を拒否する。実験ブランチはベータ ZIP のハッシュを固定しているため、更新されたベータでは止まる。再試験時は本体と依存ソースの組み合わせを先に確認する。
+[GPU modules](../.github/workflows/gpu-modules.yml) の `rocm-windows` ジョブは Windows x64 ベータの gfx1100 だけを対象とする。次のコマンドで公開せずに再検証できる。
+
+```bash
+gh workflow run gpu-modules.yml --ref master -f platform=windows-x86_64 -f backend=rocm -f regular_release=cayenslate-beta -f publish=false
+```
+
+- [ビルド](../scripts/backends/build-windows-rocm.ps1) は [入力一覧](../scripts/backends/rocm-windows-packages.txt) の SHA-256 を検査し、ROCm 10.0.0 と AMD clang 23 の固定版でビルドする。ドライバーは試験用にだけ展開する。
+- [梱包](../scripts/backends/pack-windows-rocm.py) は実験済みの MSVC 本体キーの構成（同系列のランナーイメージの更新を許容）と llama.cpp の版を照合し、完全な本体キー、通常版 ZIP の SHA-256、実際のモジュール側のコンパイラー、SDK、対象 GPU、コミットと実行 URL を記録する。配布時は同じ本体 ZIP であることを再確認する。
+- 追加 DLL は `ggml-hip.dll` と下表の BLAS 関連 5 本。計算用データを含めたライセンス原文を `backends.d/hip/LICENSE-ROCm.txt` にまとめ、llama.cpp の原文も残す。モジュールと manifest を除く 256 件はパス昇順で「UTF-8 のパス、NUL、内容の SHA-256 バイナリ」を連結した SHA-256 で固定する（llama.cpp の原文のみ改行を LF に統一）。更新時は wheel の目録・静的依存・表示を照合してから `FIXED` を更新する。
+- [読み込み試験](../scripts/backends/verify-windows-rocm.ps1) は新しい通常版に追加 ZIP を展開し、SDK を探索先から外してドライバー DLL の有無を比較する。配布ジョブはビルド済みの DLL を実行せず、ハッシュと manifest を再検査して ZIP を作り直す。ベータ参加者は [日英の案内](../CAYENSLATE_GPU_ADDONS.ja.md#windows-x64-での-rocm-試験) に従う。
+
+### 初回の実験とローカルでの再現
+
+[Windows での実験記録](https://github.com/koshian/cayenchat/blob/472de137e43a4c980613e5b1d712265a922389bc/spec/windows-gpu-addon-experiment-2027-01-01.md) と [実行した workflow](https://github.com/koshian/cayenchat/blob/10c9fa38565f4d4595f79e55c2e8dce9db8bbb1b/.github/workflows/gpu-modules.yml) を参照。実験ブランチはベータ ZIP のハッシュを固定しているため、更新されたベータでは止まる。再試験時は本体と依存ソースの組み合わせを先に確認する。
 
 1. Windows x64 で Visual Studio の C++ ツール、CMake、Ninja、Python を用意し、短い作業パスに通常版の `backends/manifest.json` のキーにある `llama_cpp` と同じ [llama.cpp](https://github.com/ggml-org/llama.cpp/tree/1579b02545274244eb159d204218d8dfab37baf0) を `llama` として checkout する。以下はそのコミットと gfx1100 に限った実験。x64 開発者用 PowerShell 7 で各コマンドの成功を確認する。
 2. 仮想環境に [ROCm 10.0.0](https://rocm.docs.amd.com/en/docs-10.0.0/install/rocm.html) を用意し、上流の設定でモジュールだけをビルドする。開発者用の SDK は配布物に丸ごと入れない。
@@ -201,7 +214,7 @@ rocm-sdk-devel==10.0.0 --hash=sha256:3ca92d4af9b31113ec21f826c8e5a7f1c30a702438f
 
 [ベータ更新処理](../scripts/release/publish-beta.sh) は、通常版を差し替える前に前回の Windows 追加分（ZIP と照合ファイル）を削除する。削除に失敗したら差し替えない。新しい ZIP と照合ファイルが揃うまでは通常版だけを使う。本体が同じコミットのままで、どちらの追加ファイルもなければ Cayenslate Beta の失敗ジョブを再実行できる。一方だけでも存在するときは上書きせず停止する。公開済みのファイルを確認してから対応する。
 
-- 同じ本体とモジュールのコミット、互換性キー、全対象 GPU の実コードと PTX、依存 DLL、同梱原文、ファイル一覧と SHA-256 を確認する。通常版を新しいフォルダーに展開して組み立て、既存ファイルが変わっていないことを確認する。ドライバーなしの Windows で CPU 起動、GPU 列挙、依存 DLL 不足時の挙動と通常版への復旧を確認する。
+- 同じ本体とモジュールのコミット、互換性キー、対象 GPU（CUDA は実コードと PTX、ROCm は gfx1100）、依存 DLL、同梱原文、ファイル一覧と SHA-256 を確認する。通常版を新しいフォルダーに展開して組み立て、既存ファイルが変わっていないことを確認する。ドライバーなしの Windows で CPU 起動、GPU 列挙、依存 DLL 不足時の挙動と通常版への復旧を確認する。
 - ベータでも配布条件は同じ。配布者が利用条件を満たせる構成だけを対象にし、リリースページには対象コミット、ファイル名とハッシュ、対象 GPU、ドライバーの目安、`build-only`（GPU 翻訳未検証）、導入・復旧・報告方法を書く。現在の Windows workflow は `publish=true` を拒否する。通常版の更新後に旧版の候補を再添付しない。
 
 ### ベータ参加者による翻訳テスト
