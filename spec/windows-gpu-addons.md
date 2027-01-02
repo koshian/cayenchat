@@ -68,7 +68,7 @@ pwsh -NoProfile -File scripts/backends/pack-windows-cuda.ps1 \
   -Archive "$out/cayenslate-windows-x86_64-cuda.zip"
 ```
 
-出力は `$out` 内の追加 ZIP と `.zip.sha256`。同名の出力があれば停止する。実行ファイルと同じ階層に cuBLAS 2 本、`backends.d/cuda/` に `ggml-cuda.dll`、`manifest.json`、ライセンス原文 3 件の計 7 ファイル。[CUDA 試験手順](../CAYENSLATE_GPU_ADDONS.ja.md#windows-x64-での-cuda-試験) に従って展開する。DLL をモジュールの隣や PATH にだけ置くとエラー 126 になる。
+出力は `$out` 内の追加 ZIP と `.zip.sha256`。同名の出力があれば停止する。実行ファイルと同じ階層に cuBLAS 2 本と `CUDA-NOTICE.txt`、`backends.d/cuda/` に `ggml-cuda.dll`、`manifest.json`、ライセンス原文 3 件の計 8 ファイル。[CUDA 試験手順](../CAYENSLATE_GPU_ADDONS.ja.md#windows-x64-での-cuda-試験) に従って展開する。DLL をモジュールの隣や PATH にだけ置くとエラー 126 になる。
 
 [Windows の短縮試験](https://github.com/koshian/cayenchat/actions/runs/53114694640) は本体 `d2f4b044`、SM 90 と PTX 90 で 436,878,793 バイト。ZIP 再展開後の `--check-engine gpu` がドライバーなしで `found no device` まで到達した。取得した artifact からの再梱包でも同じサイズと 7 ファイルを確認した。`check-addon.sh` は MIT 表記をバイト単位で比較する。改行差で止まる場合は、Windows 版と同じ改行（この試験では CRLF）の checkout を使い、検査を省略しない。
 
@@ -80,9 +80,11 @@ pwsh -NoProfile -File scripts/backends/pack-windows-cuda.ps1 \
 
 [同梱試験](https://github.com/koshian/cayenchat/actions/runs/53128746341) では [検証用 workflow](https://github.com/koshian/cayenchat/blob/ad22821923eeb20df919f7be402e91ce21b20e03/.github/workflows/gpu-modules.yml#L93-L179) で次を確認した。ZIP は試験中にのみ作成し、公開していない。
 
-1. 通常版に検査済みの追加分 7 ファイルと利用条件・ソースを案内する `CUDA-NOTICE.txt` を加え、`cayenslate-windows-x86_64-with-cuda.zip`（588,636,720 バイト）を作成。空白と日本語を含む別フォルダーに展開し、全 36 ファイルのうち通常版 28 件すべての SHA-256 が元と一致した。
+1. 当時は通常版に検査済みの追加分 7 ファイルと試験用の `CUDA-NOTICE.txt` を加え、`cayenslate-windows-x86_64-with-cuda.zip`（588,636,720 バイト）を作成。空白と日本語を含む別フォルダーに展開し、全 36 ファイルのうち通常版 28 件すべての SHA-256 が元と一致した。現在は追加 ZIP に案内が入るため、展開後に上書きしない。
 2. PATH を Windows のシステムディレクトリに限定し、CLI のヘルプ、CPU の検出、GPU の列挙を確認。CUDA モジュールは `found no device` に到達した。実機での推論は未検証。
 3. `cublasLt64_13.dll` を外すと CUDA は `LoadLibraryExW failed` で拒否され、CPU は引き続き検出された。残りの CUDA モジュールと cuBLAS を除去すると、CUDA の読み込みを試みず CPU が検出された。
+
+2027-01-02 の [日英の案内を含む再試験](https://github.com/koshian/cayenchat/actions/runs/53229143280) では同じ `d2f4b044` の成果物を使い、同梱版の再展開後に文面、ライセンス原文 3 件の場所、ソースへのリンクを確認した。通常版 28 件の照合と上記の動作確認も通過した。
 
 ## NVIDIA の再配布確認
 
@@ -94,6 +96,12 @@ pwsh -NoProfile -File scripts/backends/pack-windows-cuda.ps1 \
 - [NVIDIA の配布ガイド 17.4.1](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#cuda-toolkit-library-redistribution) はビルド時の DLL をアプリと一緒に配り、ドライバーは利用者が用意する形を説明している。追加 ZIP 単独の提供が EULA 1.1.1・1.1.2 を満たすと明示した記述は確認できなかった。単独配布を選ぶ場合の照会先は EULA 2.5 の NVIDIA 窓口。
 
 **ベータの候補は CUDA を含む本体一式。** 通常版も従来どおり同じページに置く。追加 ZIP はローカルでの検査用に留める。本体の翻訳デーモンが使う CUDA 部分の利用条件と原文の場所を配布ページと ZIP 内の両方に示す。通常版のライセンス、第三者表示、対応するソースへの案内を残す。CUDA 部分に関する利用制限をアプリ全体の複製・改変に拡張しない。配布形態だけで契約上の履行やライセンスの両立まで保証されるわけではない。
+
+### Windows CUDA 同梱版の利用条件の表示
+
+文面は [CUDA-NOTICE.txt](../scripts/release/CUDA-NOTICE.txt) で日英をまとめて管理する。梱包時に `manifest.json` の `package.source` からソースへのリンクを付ける。案内を更新するときは NVIDIA の原文、対象 DLL、静的に取り込むコード、第三者表示のパスを照合する。違反またはその疑いを把握した場合は、配布者が EULA 1.1.2 項 6 に従い NVIDIA への書面での通知と契約条件の履行に対応する。
+
+[ベータ更新処理](../scripts/release/publish-beta.sh) は `dist/cayenslate-windows-x86_64-with-cuda.zip` がある回だけ、ZIP 直下の案内を上記の文面とベータのコミットに照らして検査する。不一致や欠落があればリリース編集前に停止し、一致した場合だけ同じ案内をリリース本文に加える。この検査は DLL やライセンス原文の検証を代替しない。同梱版を自動生成・公開する処理はまだ有効にしていない。
 
 ## ROCm のビルドと配布物の確認
 
