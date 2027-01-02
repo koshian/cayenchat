@@ -10,12 +10,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cayenchat_storage::TranslationDevice;
-use cayenchat_translate::daemon::{Settings as DaemonSettings, Update};
+use cayenchat_translate::daemon::{Settings as DaemonSettings, StatusReply, Update};
 use cayenchat_translate::ipc::{Command, Listening, Reason};
 use cayenchat_translate::model::ModelStore;
 use cayenchat_translate::{CancelToken, ModelId, Request, Translator};
 use cayenchat_translate_ui::service::{self, DeviceStatus, Shared};
 use cayenchat_translate_ui::{PanelHost, TextCatalog, TextKey, copy_helper, panel::Panel};
+use cayenchat_ui_common::about::{self as about_window};
 use cayenchat_ui_common::key_recorder;
 use cayenchat_ui_common::login_item::Status;
 use cayenchat_ui_common::theme::UiTheme;
@@ -23,6 +24,7 @@ use cayenslate::{Server, Settings, backend, settings};
 use futures_util::StreamExt;
 use gpui::{prelude::*, *};
 
+use crate::about;
 use crate::background::{self, System, Want};
 use crate::ipc::{self, Job};
 use crate::settings_window::SettingsView;
@@ -71,6 +73,10 @@ pub struct Cayenslate {
     pending_registration: Option<Task<()>>,
     /// What this app knows of the daemon's default model and device (D131).
     service: Shared,
+    /// How the About window asks the running daemon; a test answers for it.
+    ask_daemon: Arc<dyn Fn() -> StatusReply + Send + Sync>,
+    /// The About window's question under way. A new one drops the one before.
+    asking_daemon: Option<Task<()>>,
 }
 
 impl Drop for Cayenslate {
@@ -129,6 +135,8 @@ impl Cayenslate {
             registration_generation: 0,
             pending_registration: None,
             service: Shared::default(),
+            ask_daemon: Arc::new(about::ask_daemon),
+            asking_daemon: None,
         };
         this.listen(cx);
         // Also with the helper off, so that no registration is left over.
@@ -171,6 +179,8 @@ impl Cayenslate {
             registration_generation: 0,
             pending_registration: None,
             service: Shared::default(),
+            ask_daemon: Arc::new(|| StatusReply::NotRunning),
+            asking_daemon: None,
         }
     }
 
@@ -537,6 +547,77 @@ impl Cayenslate {
         let app = cx.weak_entity();
         cx.defer(move |cx| open_settings_window(app, cx));
     }
+
+    /// Opens "About Cayenslate" at once with what this program knows, and
+    /// fills in the running daemon's part when it answers. While a question
+    /// is under way, its answer serves a window opened again.
+    pub fn open_about(&mut self, cx: &mut Context<Self>) {
+        let content = about::content(&self.i18n, &self.settings, None);
+        cx.defer(move |cx| about::open(content, cx));
+        if self.asking_daemon.is_some() {
+            return;
+        }
+        // Its own thread: the question blocks, and the executor's threads
+        // are for what "Copy Info" and the windows wait for.
+        let ask = self.ask_daemon.clone();
+        let (answer, reply) = futures_channel::oneshot::channel();
+        if let Err(error) = std::thread::Builder::new()
+            .name("about-status".into())
+            .spawn(move || answer.send(ask()))
+        {
+            log::warn!("Could not ask the daemon: {error}");
+        }
+        self.asking_daemon = Some(cx.spawn(async move |this, cx| {
+            let reply = reply.await.unwrap_or(StatusReply::Unavailable);
+            let _ = this.update(cx, |this, cx| {
+                this.asking_daemon = None;
+                let content = about::content(&this.i18n, &this.settings, Some(&reply));
+                // After the window's own opening, if that is still to come.
+                cx.defer(move |cx| {
+                    if let Some(handle) = about_window::current(cx) {
+                        let _ = handle.update(cx, |view, window, cx| {
+                            view.set_content(content, window, cx);
+                        });
+                    }
+                });
+            });
+        }));
+    }
+}
+
+/// The translation window's menu bar, where the system has none for the
+/// program (macOS has its own).
+fn menu_bar(i18n: &Text, theme: &UiTheme) -> impl IntoElement {
+    let item = |id: &'static str, key: &str, action: Box<dyn Action>| {
+        let hover = theme.hover_strong;
+        div()
+            .id(id)
+            .px_2()
+            .py_1()
+            .cursor_pointer()
+            .hover(move |d| d.bg(hover))
+            .child(i18n.text(key))
+            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+            .debug_selector(move || id.into())
+    };
+    div()
+        .flex()
+        .flex_shrink_0()
+        .text_sm()
+        .bg(theme.window)
+        .text_color(theme.text)
+        .border_b_1()
+        .border_color(theme.separator)
+        .child(item(
+            "menu-settings",
+            "cayenslate_open_settings",
+            Box::new(crate::OpenSettings),
+        ))
+        .child(item(
+            "menu-about",
+            "cayenslate_about",
+            Box::new(crate::OpenAbout),
+        ))
 }
 
 fn open_settings_window(app: WeakEntity<Cayenslate>, cx: &mut App) {
@@ -573,7 +654,7 @@ fn open_settings_window(app: WeakEntity<Cayenslate>, cx: &mut App) {
 
 /// The windows' icon on X11. Windows takes it from the executable, macOS from
 /// the bundle and Wayland from the desktop file.
-fn window_icon() -> Option<Arc<image::RgbaImage>> {
+pub(crate) fn window_icon() -> Option<Arc<image::RgbaImage>> {
     let png = include_bytes!("../resources/linux/cayenslate.png");
     image::load_from_memory_with_format(png, image::ImageFormat::Png)
         .ok()
@@ -581,7 +662,7 @@ fn window_icon() -> Option<Arc<image::RgbaImage>> {
 }
 
 /// Redraws with the system's light or dark colors when they change.
-fn follow_appearance(window: &mut Window, cx: &mut App) {
+pub(crate) fn follow_appearance(window: &mut Window, cx: &mut App) {
     window
         .observe_window_appearance(|window, cx| {
             theme::apply(cx);
@@ -613,13 +694,15 @@ fn open_panel_window(app: WeakEntity<Cayenslate>, text: Option<Request>, cx: &mu
     let title = app
         .read_with(cx, |app, _| app.i18n.text("cayenslate_panel_title"))
         .unwrap_or_default();
-    let bounds = Bounds::centered(None, size(px(560.), px(580.)), cx);
+    // Room for the menu bar this window draws itself.
+    let menu = if cfg!(target_os = "macos") { 0. } else { 30. };
+    let bounds = Bounds::centered(None, size(px(560.), px(580. + menu)), cx);
     let opened = cx.open_window(
         WindowOptions {
             app_id: Some(APP_ID.into()),
             icon: window_icon(),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(400.), px(560.))),
+            window_min_size: Some(size(px(400.), px(560. + menu))),
             titlebar: Some(TitlebarOptions {
                 title: Some(title.into()),
                 ..Default::default()
@@ -735,12 +818,20 @@ impl PanelHost for Cayenslate {
         content: AnyElement,
         _title: String,
         _window: &mut Window,
-        _cx: &App,
+        cx: &App,
     ) -> AnyElement {
-        div()
+        let window = div()
             .size_full()
-            .on_key_down(crate::close_window_on_key)
-            .child(content)
+            .flex()
+            .flex_col()
+            .on_key_down(crate::close_window_on_key);
+        let window = if cfg!(target_os = "macos") {
+            window
+        } else {
+            window.child(menu_bar(&self.i18n, &self.ui_theme(cx)))
+        };
+        window
+            .child(div().flex_1().min_h_0().child(content))
             .into_any_element()
     }
 }
@@ -809,12 +900,14 @@ mod tests {
 
 #[cfg(test)]
 mod background_tests {
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use cayenslate::Settings;
     use gpui::{AppContext as _, Entity};
 
-    use super::Cayenslate;
+    use super::{Cayenslate, StatusReply, about_window};
     use crate::background::fake::Fake;
 
     /// An application on a fake system, with settings it may act on. Its
@@ -916,6 +1009,67 @@ mod background_tests {
         app.update(cx, |app, cx| app.recheck_copy_helper(cx));
         cx.run_until_parked();
         assert_eq!(started(&fake), (1, 1));
+    }
+
+    /// A daemon that does not answer is asked once however often About is
+    /// opened, and "Copy Info" does not wait for it.
+    #[gpui::test]
+    fn about_asks_once_and_copies_while_waiting(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        // The answer comes from a thread of its own.
+        cx.executor().allow_parking();
+        let (app, _) = app(cx);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let count = asked.clone();
+        app.update(cx, |app, _| {
+            app.ask_daemon = Arc::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = held.lock().unwrap().recv();
+                StatusReply::NoResponse
+            });
+        });
+        for _ in 0..12 {
+            app.update(cx, |app, cx| app.open_about(cx));
+        }
+        cx.run_until_parked();
+        let window = cx.update(|cx| about_window::current(cx)).unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        let button = visual.debug_bounds("about-copy-info").unwrap();
+        visual.simulate_click(button.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        let copied = visual.read_from_clipboard().and_then(|item| item.text());
+        let i18n = crate::text::Text::new();
+        assert!(
+            copied
+                .unwrap()
+                .contains(&i18n.text("cayenslate_about_checking"))
+        );
+
+        release.send(()).unwrap();
+        let started = Instant::now();
+        while app.read_with(cx, |app, _| app.asking_daemon.is_some()) {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::yield_now();
+            cx.run_until_parked();
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let rows = window
+            .update(cx, |view, _, _| view.content().rows.clone())
+            .unwrap();
+        let no_response = i18n.text("cayenslate_about_no_response");
+        assert!(rows.iter().any(|(_, value)| *value == no_response));
+        // Answered, so the next opening asks again.
+        release.send(()).unwrap();
+        app.update(cx, |app, cx| app.open_about(cx));
+        while app.read_with(cx, |app, _| app.asking_daemon.is_some()) {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::yield_now();
+            cx.run_until_parked();
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
     /// Off and on again before the system answered: the last wish is made.

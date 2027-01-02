@@ -90,7 +90,6 @@ mod shortcuts;
 #[cfg(unix_desktop)]
 mod signals;
 mod slider;
-mod system_info;
 mod theme;
 mod theme_settings;
 mod toolbar;

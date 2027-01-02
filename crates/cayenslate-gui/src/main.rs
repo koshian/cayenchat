@@ -5,6 +5,7 @@
 //! translation daemon `cayenslated`, which this program starts from beside
 //! itself when a translation needs it (D125).
 
+mod about;
 mod app;
 mod background;
 #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -24,7 +25,7 @@ use gpui::{prelude::*, *};
 
 use app::Cayenslate;
 
-actions!(cayenslate, [OpenSettings, Quit]);
+actions!(cayenslate, [OpenSettings, OpenAbout, Quit]);
 
 const HELP: &str = "\
 Usage: cayenslate-gui [--settings]
@@ -92,6 +93,15 @@ fn main() {
             });
             let opener = app.downgrade();
             let closer = app.downgrade();
+            let abouter = app.downgrade();
+            cx.on_action(move |_: &OpenAbout, cx| {
+                let _ = abouter.update(cx, |app, cx| app.open_about(cx));
+            });
+            // macOS has the program's menu; the other systems have a menu bar in
+            // the translation window.
+            if cfg!(target_os = "macos") {
+                app.update(cx, |app, cx| cx.set_menus(menus(&app.i18n)));
+            }
             cx.on_action(move |_: &OpenSettings, cx| {
                 let _ = opener.update(cx, |app, cx| app.open_settings(cx));
             });
@@ -114,6 +124,20 @@ fn main() {
             });
             cx.activate(true);
         });
+}
+
+fn menus(i18n: &text::Text) -> Vec<Menu> {
+    vec![Menu {
+        name: "Cayenslate".into(),
+        items: vec![
+            MenuItem::action(i18n.text("cayenslate_about"), OpenAbout),
+            MenuItem::action(i18n.text("cayenslate_open_settings"), OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action(i18n.text("cayenslate_quit"), Quit),
+        ],
+        disabled: false,
+        menu_type: None,
+    }]
 }
 
 /// Each window's own Cmd/Ctrl+W: it closes as by its title bar, and the
@@ -141,6 +165,11 @@ fn bind_keys(cx: &mut App) {
     } else {
         "ctrl-,"
     };
+    let copy = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
     let quit = if cfg!(target_os = "macos") {
         "cmd-q"
     } else {
@@ -149,6 +178,14 @@ fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(settings, OpenSettings, None),
         KeyBinding::new(quit, Quit, None),
+        KeyBinding::new("f1", OpenAbout, None),
+        KeyBinding::new("tab", settings_window::FocusNext, Some("AboutWindow")),
+        KeyBinding::new(
+            "shift-tab",
+            settings_window::FocusPrevious,
+            Some("AboutWindow"),
+        ),
+        KeyBinding::new(copy, input::Copy, Some("AboutWindow")),
         KeyBinding::new(
             "tab",
             settings_window::FocusNext,

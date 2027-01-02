@@ -1880,7 +1880,8 @@ the default reply stays `CayenChat <version>`. While on, the reply is
   (`CAYENCHAT_BUILD_NUMBER`, else `GITHUB_RUN_NUMBER`, at build time), each
   left out when the build had none.
 
-These come from `irc-core::build_info`, which the About window reads too.
+These come from the `build-info` crate (as `irc-core::build_info`), which the
+About windows and the translation daemon's `status` read too (#2135).
 No OS version, host name or library is sent. It is an exception the user
 chooses; everything else above (private live requests only, rate limit)
 is unchanged, and the settings hint says that anyone who asks gets these.

@@ -12,7 +12,7 @@ const PART_LIMIT: usize = 100;
 /// `Windows 10.0.26100.2314 (24H2)` or
 /// `Debian GNU/Linux 13 (trixie), Linux 6.12.0-amd64`. Reads a file or the
 /// registry, so it is called off the UI thread.
-pub(crate) fn os_version() -> String {
+pub fn os_version() -> String {
     platform::os_version()
 }
 

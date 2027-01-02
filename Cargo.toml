@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "crates/model",
+  "crates/build-info",
   "crates/irc-core",
   "crates/storage",
   "crates/upload",
@@ -35,6 +36,7 @@ publish = false
 # A dependency that two or more crates use is stated here once; crates take it
 # with `workspace = true` and add only the features of their own.
 cayenchat-model = { path = "crates/model" }
+cayenchat-build-info = { path = "crates/build-info" }
 cayenchat-app = { path = "crates/app" }
 cayenchat-runtime = { path = "crates/runtime" }
 cayenchat-irc-core = { path = "crates/irc-core" }

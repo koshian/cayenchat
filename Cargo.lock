@@ -935,6 +935,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cayenchat-build-info"
+version = "1.3.0"
+
+[[package]]
 name = "cayenchat-headless"
 version = "1.3.0"
 dependencies = [
@@ -953,6 +957,7 @@ name = "cayenchat-irc-core"
 version = "1.3.0"
 dependencies = [
  "base64 0.22.1",
+ "cayenchat-build-info",
  "cayenchat-model",
  "cayenchat-storage",
  "encoding_rs",
@@ -1045,6 +1050,8 @@ name = "cayenchat-translate"
 version = "1.3.0"
 dependencies = [
  "bytes",
+ "cayenchat-build-info",
+ "cayenchat-model",
  "cayenchat-storage",
  "http-body-util",
  "hyper",
@@ -1158,7 +1165,11 @@ name = "cayenchat-ui-common"
 version = "1.3.0"
 dependencies = [
  "cayenchat-model",
+ "gpui-base",
+ "gpui-component",
  "gpui-pre",
+ "libc",
+ "log",
  "objc2 0.6.4",
  "objc2-foundation 0.3.2",
  "objc2-service-management",
@@ -1235,6 +1246,7 @@ dependencies = [
 name = "cayenslate-gui"
 version = "1.0.0"
 dependencies = [
+ "cayenchat-build-info",
  "cayenchat-model",
  "cayenchat-storage",
  "cayenchat-translate",

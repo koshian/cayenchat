@@ -66,10 +66,11 @@ test-build = ["cayenslate/test-build", "cayenchat-storage/test-build"]
 
 [dependencies]
 cayenslate.workspace = true
+cayenchat-build-info.workspace = true
 cayenchat-model.workspace = true
 cayenchat-translate.workspace = true
 cayenchat-translate-ui.workspace = true
-cayenchat-ui-common.workspace = true
+cayenchat-ui-common = { workspace = true, features = ["about"] }
 # Paths and the credential store; never the IRC, upload or app crates.
 cayenchat-storage.workspace = true
 gpui.workspace = true

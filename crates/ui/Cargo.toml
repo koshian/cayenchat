@@ -60,7 +60,7 @@ cayenchat-upload.workspace = true
 cayenchat-media.workspace = true
 cayenchat-translate.workspace = true
 cayenchat-translate-cli.workspace = true
-cayenchat-ui-common.workspace = true
+cayenchat-ui-common = { workspace = true, features = ["about"] }
 cayenchat-panes.workspace = true
 cayenchat-webui-server.workspace = true
 cayenchat-translate-ui.workspace = true
@@ -74,9 +74,6 @@ native-theme-gpui.workspace = true
 native-theme.workspace = true
 native-theme-derive.workspace = true
 gpui-component.workspace = true
-# The Kit's selectable plain text (Apache-2.0), for the About window's build
-# information (#1321). gpui-component already depends on this exact crate.
-gpui-base.workspace = true
 # The Kit's icons (Apache-2.0): the minus and plus of its number input, the
 # magnifier of its search field, the carets of its selects. gpui-component
 # already depends on this exact crate.
@@ -110,6 +107,8 @@ demo = ["cayenchat-storage/test-build", "preview-fixture"]
 
 [dev-dependencies]
 cayenchat-app = { workspace = true, features = ["test-support"] }
+# The About window's tests read its selected text.
+gpui-base.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 image = { workspace = true, features = ["jpeg", "png"] }
 sha2.workspace = true

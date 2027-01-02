@@ -42,6 +42,7 @@ pub use backends::set_directory as set_backend_directory;
 mod backends;
 mod entities;
 mod memory;
+mod placement;
 mod stall;
 mod worker;
 
@@ -56,6 +57,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub use model::ModelId;
+pub use placement::{Accelerator, GpuUse, Running};
 pub use worker::Translator;
 
 /// The devices the engine of this build sees, after loading its backends as a

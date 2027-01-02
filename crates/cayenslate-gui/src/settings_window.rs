@@ -126,7 +126,7 @@ fn refusal_key(error: &ModelError) -> &'static str {
     }
 }
 
-fn model_name(i18n: &Text, model: ModelId) -> String {
+pub(crate) fn model_name(i18n: &Text, model: ModelId) -> String {
     let key = match model {
         ModelId::Plamo0_8b => "translation_model_name_0_8b",
         ModelId::Plamo2b => "translation_model_name_2b",

@@ -15,7 +15,8 @@ prefixes dropped).
 | Crate | License | Responsibility | Uses |
 | --- | --- | --- | --- |
 | `model` | MPL-2.0 | Protocol-independent domain types | none |
-| `irc-core` | MPL-2.0 | IRC transport and protocol | `model` |
+| `build-info` | MPL-2.0 | The commit and CI run of the build, fixed at build time | none |
+| `irc-core` | MPL-2.0 | IRC transport and protocol | `build-info`, `model` |
 | `storage` | MPL-2.0 | Settings, files, logs and the credential store | `model` |
 | `media` | MPL-2.0 | Fetching, decoding and caching of pictures | `model` |
 | `upload` | MPL-2.0 | External image and file hosting | `media`, `model`, `storage` |
@@ -23,16 +24,16 @@ prefixes dropped).
 | `runtime` | MPL-2.0 | Host operations that join IRC, storage and `app` | `app`, `irc-core`, `model`, `storage` |
 | `headless` | MPL-2.0 | Host without a window: `cayenchatd` and the embedded client | `app`, `irc-core`, `model`, `runtime`, `storage`, `webui-server` (optional) |
 | `webui-server` | MPL-2.0 | Local read-only HTTP transport of the WebUI | `app`, `model` |
-| `translate` | MPL-2.0 | Translation engine, model files, daemon protocol, local IPC | `storage` |
+| `translate` | MPL-2.0 | Translation engine, model files, daemon protocol, local IPC | `build-info`, `model`, `storage` |
 | `translate-cli` | MPL-2.0 | Command line shared by both products | `model`, `translate` |
 | `cayenslated` | MPL-2.0 | The translation daemon executable | `translate`, `storage` |
 | `cayenslate` | MPL-2.0 | Cayenslate's command line and settings | `model`, `translate`, `translate-cli`, `storage` |
-| `ui-common` | GPL-3.0-only | GPUI components with no chat or translation knowledge | `model` |
+| `ui-common` | GPL-3.0-only | GPUI components with no chat or translation knowledge, the About window | `model` |
 | `panes` | GPL-3.0-only | GPUI chat screen shared by desktop and WebUI | `app`, `model`, `ui-common` |
 | `translate-ui` | GPL-3.0-only | GPUI translation views and settings rows of both products, copy helper | `model`, `translate`, `ui-common` |
 | `ui` | GPL-3.0-only AND Apache-2.0 | CayenChat's desktop application | `app`, `irc-core`, `media`, `model`, `panes`, `runtime`, `storage`, `translate`, `translate-cli`, `translate-ui`, `ui-common`, `upload`, `webui-server` |
 | `webui` | GPL-3.0-only | The browser (wasm) host of the shared chat screen | `app`, `model`, `panes`, `ui-common` |
-| `cayenslate-gui` | GPL-3.0-only | Cayenslate's window and settings | `cayenslate`, `model`, `storage`, `translate`, `translate-ui`, `ui-common` |
+| `cayenslate-gui` | GPL-3.0-only | Cayenslate's window and settings | `build-info`, `cayenslate`, `model`, `storage`, `translate`, `translate-ui`, `ui-common` |
 
 Dependency direction:
 
@@ -1305,6 +1306,12 @@ bundled English and Japanese catalogs, locale directories, and mapping from
 saved language preferences to `UiLanguage`. Locale directories are tried in
 order until both reading and JSON parsing succeed; missing keys fall back only
 to that product's bundled catalogs. The reverse lookup uses the same catalogs.
+With the `about` feature (the desktop products, not the browser screen) it also
+holds the About window (`about`, #2135): the layout, the build rows, "Copy Info"
+and the OS version. A product gives its texts and rows and an `AboutHost` for
+what its windows do their own way. The report is the rows with the OS, CPU and
+display server, so a product puts into a row only what may leave the computer.
+
 This crate depends on `model` only for protocol-independent Japanese phrase
 selection and has no dependency on `app`, `storage`, IRC, or upload.
 

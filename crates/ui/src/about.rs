@@ -1,480 +1,122 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use std::time::Duration;
+//! CayenChat's About window: the shared one (`ui_common::about`) with this
+//! app's words, frame and shortcuts.
+
+use std::rc::Rc;
 
 use crate::{
-    FocusNextField, FocusPreviousField, input,
+    FocusNextField, FocusPreviousField,
     localization::{Key, Localizer},
     os_text::WindowOsText,
-    settings_theme, system_info,
+    settings_theme,
     tooltip::TextTooltip,
 };
+use cayenchat_ui_common::about::{self, AboutContent, AboutHost, BuildInfo, BuildKind, Labels};
 use gpui::{prelude::*, *};
-use gpui_base::{SelectableText, TextSelection, TextSelectionHandle, TextSelectionLayer};
-use gpui_component::button::Button;
 
-const REPOSITORY_URL: &str = "https://github.com/koshian/cayenchat";
+pub(crate) use cayenchat_ui_common::about::frame_size;
 
-/// How long "Copy Info" reads "Copied" after a press.
-const COPIED_FOR: Duration = Duration::from_secs(2);
-
-/// Version, commit and build kind of the running binary, all fixed when it was
-/// built. `commit` is absent when the build had no repository to ask.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BuildInfo {
-    pub version: &'static str,
-    pub commit: Option<&'static str>,
-    pub kind: BuildKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BuildKind {
-    Release,
-    Debug,
-    Test,
-}
-
-impl BuildInfo {
-    pub fn current() -> Self {
-        Self {
-            version: env!("CARGO_PKG_VERSION"),
-            commit: cayenchat_irc_core::build_info::COMMIT,
-            kind: if cfg!(feature = "test-build") {
-                BuildKind::Test
-            } else if cfg!(debug_assertions) {
-                BuildKind::Debug
-            } else {
-                BuildKind::Release
-            },
-        }
+fn build_info() -> BuildInfo {
+    BuildInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        commit: cayenchat_irc_core::build_info::COMMIT,
+        kind: BuildKind::of(cfg!(feature = "test-build")),
     }
 }
 
-impl BuildKind {
-    fn locale_key(self) -> Key {
-        match self {
-            Self::Release => Key::AboutBuildRelease,
-            Self::Debug => Key::AboutBuildDebug,
-            Self::Test => Key::AboutBuildTest,
-        }
+fn content(info: &BuildInfo, i18n: &Localizer) -> AboutContent {
+    let labels = Labels {
+        version: i18n.text(Key::AboutVersion),
+        commit: i18n.text(Key::AboutCommit),
+        build: i18n.text(Key::AboutBuild),
+        build_release: i18n.text(Key::AboutBuildRelease),
+        build_debug: i18n.text(Key::AboutBuildDebug),
+        build_test: i18n.text(Key::AboutBuildTest),
+        license: i18n.text(Key::AboutLicense),
+        license_value: i18n.text(Key::AboutLicenseValue),
+        os: i18n.text(Key::AboutOs),
+        architecture: i18n.text(Key::AboutArchitecture),
+        display: i18n.text(Key::AboutDisplay),
+        copy_info: i18n.text(Key::AboutCopyInfo),
+        copied: i18n.text(Key::AboutCopied),
+        copy_info_tooltip: i18n.text(Key::AboutCopyInfoTooltip),
+        copyright: i18n.text(Key::AboutCopyright),
+        close: i18n.text(Key::AboutClose),
+    };
+    AboutContent {
+        title: i18n.text(Key::AboutTitle),
+        name: "CayenChat".into(),
+        rows: info.rows(&labels),
+        labels,
     }
 }
 
-/// The labelled rows of the window, in order; the commit row is left out when
-/// the build has none instead of showing a made-up value.
-pub fn rows(info: &BuildInfo, i18n: &Localizer) -> Vec<(String, String)> {
-    let mut rows = vec![(i18n.text(Key::AboutVersion), info.version.to_owned())];
-    if let Some(commit) = info.commit {
-        rows.push((i18n.text(Key::AboutCommit), commit.to_owned()));
+struct Host;
+
+impl AboutHost for Host {
+    fn sync_kit(&self, cx: &mut App) {
+        settings_theme::sync_kit(cx);
     }
-    rows.push((
-        i18n.text(Key::AboutBuild),
-        i18n.text(info.kind.locale_key()),
-    ));
-    rows.push((
-        i18n.text(Key::AboutLicense),
-        i18n.text(Key::AboutLicenseValue),
-    ));
-    rows
-}
 
-/// What "Copy Info" adds to the rows shown: nothing that names the user, the
-/// machine or a server.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SystemDetails {
-    /// The operating system and its version (`system_info::os_version`).
-    pub os: String,
-    /// The CPU type the binary runs as, such as `x86_64` or `aarch64`.
-    pub architecture: &'static str,
-    /// `Wayland` or `X11` on Linux and FreeBSD; absent elsewhere.
-    pub display: Option<&'static str>,
-}
-
-/// The display server GPUI connected to. Only the Linux and FreeBSD backends
-/// name one; the others give an empty name.
-fn display_server(cx: &App) -> Option<&'static str> {
-    Some(cx.compositor_name()).filter(|name| matches!(*name, "Wayland" | "X11"))
-}
-
-/// The text "Copy Info" puts on the clipboard for a bug report: the rows as
-/// `label: value` lines, then the system details.
-pub(crate) fn report(
-    rows: &[(String, String)],
-    system: &SystemDetails,
-    i18n: &Localizer,
-) -> String {
-    let mut lines: Vec<String> = rows
-        .iter()
-        .map(|(label, value)| format!("{label}: {value}"))
-        .collect();
-    lines.push(format!("{}: {}", i18n.text(Key::AboutOs), system.os));
-    lines.push(format!(
-        "{}: {}",
-        i18n.text(Key::AboutArchitecture),
-        system.architecture
-    ));
-    if let Some(display) = system.display {
-        lines.push(format!("{}: {display}", i18n.text(Key::AboutDisplay)));
+    fn set_title(&self, window: &mut Window, title: &str) {
+        window.os_set_title(title);
     }
-    lines.join("\n")
-}
 
-/// Height of the macOS title bar. GPUI's macOS backend takes the opening
-/// bounds as the frame, title bar included (`vendor/gpui-pre-macos/PATCHES.md`, #801),
-/// so a window sized for its content adds this to keep that content (#809).
-const MACOS_TITLEBAR_HEIGHT: f32 = 28.;
+    fn tooltip(&self, text: SharedString, cx: &mut App) -> AnyView {
+        cx.new(|_| TextTooltip(text)).into()
+    }
 
-/// `content` grown by the title bar on macOS; unchanged elsewhere.
-pub(crate) fn frame_size(content: Size<Pixels>) -> Size<Pixels> {
-    if cfg!(target_os = "macos") {
-        size(content.width, content.height + px(MACOS_TITLEBAR_HEIGHT))
-    } else {
-        content
+    fn decorate(
+        &self,
+        content: AnyElement,
+        title: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        // Tab reaches "Copy Info", which Enter or Space then presses.
+        let content = div()
+            .size_full()
+            .on_action(|_: &FocusNextField, window, cx| window.focus_next(cx))
+            .on_action(|_: &FocusPreviousField, window, cx| window.focus_prev(cx))
+            .child(content);
+        crate::decorations::window_frame(window, cx, title.to_owned(), content).into_any_element()
     }
 }
-
-/// The window currently open, so a second request raises it.
-#[derive(Default)]
-struct OpenAbout(Option<WindowHandle<AboutWindow>>);
-
-impl Global for OpenAbout {}
 
 /// Opens the About window, or raises the one already open.
 pub fn open(i18n: &Localizer, cx: &mut App) {
-    if let Some(handle) = cx.try_global::<OpenAbout>().and_then(|open| open.0)
-        && handle
-            .update(cx, |_, window, _| window.activate_window())
-            .is_ok()
-    {
-        return;
-    }
-    let i18n = i18n.clone();
+    let content = content(&build_info(), i18n);
     settings_theme::ensure_kit(cx);
-    let bounds = Bounds::centered(None, frame_size(size(px(420.), px(480.))), cx);
-    let title = i18n.text(Key::AboutTitle);
-    let opened = cx.open_window(
-        WindowOptions {
-            app_id: Some(crate::APP_ID.into()),
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            // On Linux this marks About as a transient of the focused chat
-            // window, allowing the window manager to place it with its owner.
-            kind: if cfg!(target_os = "linux") {
-                WindowKind::Floating
-            } else {
-                WindowKind::Normal
-            },
-            window_min_size: Some(size(px(360.), px(280.))),
-            titlebar: Some(TitlebarOptions {
-                title: Some(title.clone().into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        move |window, cx| {
-            // Gives X11 the UTF-8 title too (issue #143).
-            window.os_set_title(&title);
-            cx.new(|cx| AboutWindow::new(BuildInfo::current(), i18n, window, cx))
-        },
+    let options =
+        about::window_options(&content.title, crate::APP_ID, size(px(420.), px(480.)), cx);
+    about::open(
+        options,
+        move |window, cx| about::AboutWindow::new(content, Rc::new(Host), window, cx),
+        cx,
     );
-    match opened {
-        Ok(handle) => cx.set_global(OpenAbout(Some(handle))),
-        Err(error) => log::warn!("Could not open the About window: {error}"),
-    }
 }
 
 /// Re-reads the language of an open About window.
 pub fn set_localizer(i18n: &Localizer, cx: &mut App) {
-    let Some(handle) = cx.try_global::<OpenAbout>().and_then(|open| open.0) else {
+    let Some(handle) = about::current(cx) else {
         return;
     };
+    let content = content(&build_info(), i18n);
     let _ = handle.update(cx, |view, window, cx| {
-        window.os_set_title(&i18n.text(Key::AboutTitle));
-        view.i18n = i18n.clone();
-        cx.notify();
+        view.set_content(content, window, cx);
     });
-}
-
-pub struct AboutWindow {
-    info: BuildInfo,
-    i18n: Localizer,
-    /// The OS information shown in the details box and used by "Copy Info".
-    system_os: Option<String>,
-    focus: FocusHandle,
-    /// One selection participant for each row's value, with its redraw
-    /// subscription.
-    selections: Vec<(TextSelectionHandle, Subscription)>,
-    /// The press of "Copy Info" being handled: reading the system, then the
-    /// "Copied" time. A new press drops (cancels) the one before.
-    copying: Option<Task<()>>,
-    /// Loads the OS information shown in the details box off the UI thread.
-    loading_os: Option<Task<()>>,
-    /// Whether the button reads "Copied".
-    copied: bool,
-}
-
-impl AboutWindow {
-    fn new(info: BuildInfo, i18n: Localizer, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let focus = cx.focus_handle();
-        window.focus(&focus, cx);
-        // Moving the mouse alone redraws nothing, so the window asks for it to
-        // show the highlight during a drag. The empty fallback text means a
-        // selection not painted yet copies nothing.
-        let selections = rows(&info, &i18n)
-            .iter()
-            .map(|_| {
-                let selection = TextSelectionHandle::new("", cx);
-                let redraw = selection.refresh_window_on_change(window, cx);
-                (selection, redraw)
-            })
-            .collect();
-        let mut this = Self {
-            info,
-            i18n,
-            system_os: None,
-            focus,
-            selections,
-            copying: None,
-            loading_os: None,
-            copied: false,
-        };
-        let os = cx.background_spawn(async { system_info::os_version() });
-        this.loading_os = Some(cx.spawn(async move |this, cx| {
-            let os = os.await;
-            let _ = this.update(cx, |this, cx| {
-                this.system_os = Some(os);
-                this.loading_os = None;
-                cx.notify();
-            });
-        }));
-        this
-    }
-
-    /// "Copy Info": the rows and the system details on the clipboard, then
-    /// "Copied" on the button for a moment. The system is read off the UI
-    /// thread.
-    fn copy_info(&mut self, cx: &mut Context<Self>) {
-        let display = display_server(cx);
-        let os = cx.background_spawn(async { system_info::os_version() });
-        self.copied = false;
-        self.copying = Some(cx.spawn(async move |this, cx| {
-            let os = os.await;
-            let copied = this.update(cx, |this, cx| {
-                let system = SystemDetails {
-                    os: os.clone(),
-                    architecture: std::env::consts::ARCH,
-                    display,
-                };
-                let text = report(&rows(&this.info, &this.i18n), &system, &this.i18n);
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                this.system_os = Some(os);
-                this.loading_os = None;
-                this.copied = true;
-                cx.notify();
-            });
-            if copied.is_err() {
-                return;
-            }
-            cx.background_executor().timer(COPIED_FOR).await;
-            let _ = this.update(cx, |this, cx| {
-                this.copied = false;
-                cx.notify();
-            });
-        }));
-        cx.notify();
-    }
-
-    fn escape_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
-        let keystroke = &event.keystroke;
-        if keystroke.key == "escape" && !keystroke.modifiers.modified() {
-            window.remove_window();
-            cx.stop_propagation();
-        }
-    }
-
-    /// The copy key and the macOS Edit menu's Copy.
-    fn copy(&mut self, _: &input::Copy, window: &mut Window, cx: &mut Context<Self>) {
-        let text = TextSelection::selected_text(window, cx);
-        if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        }
-    }
-}
-
-impl Render for AboutWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        settings_theme::sync_kit(cx);
-        let theme = crate::theme::current(cx);
-        // A plain label and a selectable value in two columns, like "About
-        // This Mac". Each value is its own `SelectableText`, as wide as its
-        // text, so the highlight stays on the text and a double click selects
-        // a word of it. The selection is the window's one, so a drag can
-        // still go on into the next value.
-        let rows = rows(&self.info, &self.i18n);
-        let mut details = div().flex().flex_col().gap_1().children(
-            rows.into_iter().zip(&self.selections).enumerate().map(
-                |(index, ((label, value), (selection, _)))| {
-                    // `min_w_0` lets a value too long for a narrow window
-                    // wrap instead of running past the box.
-                    let value = div().min_w_0().cursor_text().child(
-                        SelectableText::with_handle(
-                            ("about-value", index),
-                            selection.clone(),
-                            value,
-                        )
-                        .document_order(index as u64)
-                        .selection_color(theme.text_selection.into()),
-                    );
-                    #[cfg(test)]
-                    let value = value.debug_selector(move || format!("about-value-{index}"));
-                    div()
-                        .flex()
-                        .gap_3()
-                        .child(
-                            div()
-                                .w(px(90.))
-                                .flex_shrink_0()
-                                .text_color(theme.text_secondary)
-                                .child(label),
-                        )
-                        .child(div().flex_1().min_w_0().flex().child(value))
-                },
-            ),
-        );
-        if let Some(os) = &self.system_os {
-            let os_row = div()
-                .flex()
-                .gap_3()
-                .child(
-                    div()
-                        .w(px(90.))
-                        .flex_shrink_0()
-                        .text_color(theme.text_secondary)
-                        .child(self.i18n.text(Key::AboutOs)),
-                )
-                .child(div().flex_1().min_w_0().child(os.clone()));
-            #[cfg(test)]
-            let os_row = os_row.debug_selector(|| "about-os-version".into());
-            details = details.child(os_row);
-        }
-        let copy_label = self.i18n.text(if self.copied {
-            Key::AboutCopied
-        } else {
-            Key::AboutCopyInfo
-        });
-        let copy_tooltip: SharedString = self.i18n.text(Key::AboutCopyInfoTooltip).into();
-        // The Kit's own tooltip needs its `Root`, which these windows do not
-        // have; the app's tooltip is on the button's box instead.
-        let copy_info = div()
-            .id("about-copy-info-tip")
-            .flex()
-            // As wide as the button, so the tooltip is the button's alone.
-            .self_start()
-            .tooltip(move |_, cx| cx.new(|_| TextTooltip(copy_tooltip.clone())).into())
-            .child(
-                Button::new("about-copy-info")
-                    .label(copy_label)
-                    .on_click(cx.listener(|this, _, _, cx| this.copy_info(cx))),
-            );
-        #[cfg(test)]
-        let copy_info = copy_info.debug_selector(|| "about-copy-info".into());
-        #[cfg(test)]
-        let details = details.debug_selector(|| "about-details".into());
-        let copyright = div()
-            .text_sm()
-            .text_color(theme.text_secondary)
-            .child(self.i18n.text(Key::AboutCopyright));
-        #[cfg(test)]
-        let copyright = copyright.debug_selector(|| "about-copyright".into());
-        let repository = div()
-            .id("about-repository")
-            .text_color(theme.link)
-            .cursor_pointer()
-            .child(REPOSITORY_URL)
-            .on_click(|_, _, cx| cx.open_url(REPOSITORY_URL));
-        #[cfg(test)]
-        let repository = repository.debug_selector(|| "about-repository".into());
-        let body = div()
-            .id("about-body")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div().flex().flex_col().items_center().child(
-                    div()
-                        .text_2xl()
-                        .font_weight(FontWeight::BOLD)
-                        .child("CayenChat"),
-                ),
-            )
-            .child(
-                div()
-                    .p_3()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.surface)
-                    .child(details),
-            )
-            .child(copy_info)
-            .child(copyright)
-            .child(repository);
-        #[cfg(test)]
-        let body = body.debug_selector(|| "about-body".into());
-        let close = div()
-            .id("about-close")
-            .px_3()
-            .py_1()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.surface)
-            .cursor_pointer()
-            .hover(|d| d.bg(theme.hover_strong))
-            .child(self.i18n.text(Key::AboutClose))
-            .on_click(|_, window, _| window.remove_window());
-        #[cfg(test)]
-        let close = close.debug_selector(|| "about-close".into());
-        let footer = div()
-            .flex()
-            .flex_shrink_0()
-            .justify_end()
-            // Paint an opaque footer after the scrolling body so its content
-            // cannot visually cover the fixed Close button.
-            .bg(theme.window)
-            .child(close);
-        let content = div()
-            .id("about-screen")
-            .key_context("AboutWindow")
-            .track_focus(&self.focus)
-            .on_key_down(
-                cx.listener(|this, event, window, cx| this.escape_key_down(event, window, cx)),
-            )
-            .on_action(cx.listener(Self::copy))
-            // Tab reaches "Copy Info", which Enter or Space then presses.
-            .on_action(cx.listener(|_, _: &FocusNextField, window, cx| window.focus_next(cx)))
-            .on_action(cx.listener(|_, _: &FocusPreviousField, window, cx| window.focus_prev(cx)))
-            // Enables mouse selection of `SelectableText` in this window.
-            .child(TextSelectionLayer)
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .bg(theme.window)
-            .text_color(theme.text)
-            // Only the body scrolls when the window is small; the footer
-            // remains visible and fixed below it.
-            .child(body)
-            .child(footer);
-        crate::decorations::window_frame(window, cx, self.i18n.text(Key::AboutTitle), content)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     // Named imports: `super::*` would bring in `gpui::test`, which shadows
     // the `#[test]` attribute.
-    use super::{AboutWindow, BuildInfo, BuildKind, COPIED_FOR, SystemDetails, report, rows};
+    use super::{Host, build_info, content};
+    use cayenchat_ui_common::about::{
+        AboutWindow, BuildInfo, BuildKind, COPIED_FOR, SystemDetails, os_version,
+    };
+    use std::rc::Rc;
+
     use crate::localization::{Key, Localizer};
     use cayenchat_storage::Language;
     use gpui::{
@@ -482,6 +124,14 @@ mod tests {
         Pixels, Point, point, px,
     };
     use gpui_base::TextSelection;
+
+    fn rows(info: &BuildInfo, i18n: &Localizer) -> Vec<(String, String)> {
+        content(info, i18n).rows
+    }
+
+    fn report(rows: &[(String, String)], system: &SystemDetails, i18n: &Localizer) -> String {
+        cayenchat_ui_common::about::report(rows, system, &content(&build_info(), i18n).labels)
+    }
 
     fn info(commit: Option<&'static str>, kind: BuildKind) -> BuildInfo {
         BuildInfo {
@@ -512,15 +162,17 @@ mod tests {
     fn the_os_version_is_shown_in_the_details(cx: &mut gpui::TestAppContext) {
         let (_, cx) = open_window(info(None, BuildKind::Release), cx);
         assert!(cx.debug_bounds("about-os-version").is_some());
-        assert!(!crate::system_info::os_version().is_empty());
+        assert!(!os_version().is_empty());
     }
 
     #[gpui::test]
     fn the_default_window_keeps_the_wrapped_os_details_visible(cx: &mut gpui::TestAppContext) {
         let (view, cx) = open_window(info(None, BuildKind::Release), cx);
         view.update(cx, |view, cx| {
-            view.system_os = Some("Debian GNU/Linux 13 (trixie), Linux 6.12.0-amd64".into());
-            cx.notify();
+            view.set_system_os(
+                "Debian GNU/Linux 13 (trixie), Linux 6.12.0-amd64".into(),
+                cx,
+            );
         });
         cx.simulate_resize(gpui::size(px(420.), px(480.)));
         cx.run_until_parked();
@@ -550,8 +202,10 @@ mod tests {
     ) {
         let (view, cx) = open_window(info(None, BuildKind::Release), cx);
         view.update(cx, |view, cx| {
-            view.system_os = Some("Debian GNU/Linux 13 (trixie), Linux 6.12.0-amd64".into());
-            cx.notify();
+            view.set_system_os(
+                "Debian GNU/Linux 13 (trixie), Linux 6.12.0-amd64".into(),
+                cx,
+            );
         });
         cx.simulate_resize(gpui::size(px(360.), px(280.)));
         cx.run_until_parked();
@@ -602,7 +256,9 @@ mod tests {
             crate::rebind_shortcuts(cx);
         });
         let i18n = Localizer::new(Language::Japanese);
-        let (view, cx) = cx.add_window_view(|window, cx| AboutWindow::new(build, i18n, window, cx));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            AboutWindow::new(content(&build, &i18n), Rc::new(Host), window, cx)
+        });
         cx.run_until_parked();
         (view, cx)
     }
@@ -754,7 +410,7 @@ mod tests {
         assert!(!os.trim().is_empty(), "{copied}");
         // The OS line is the public name `os_version` reads, which never asks
         // for the host name (see its tests).
-        assert_eq!(os, crate::system_info::os_version());
+        assert_eq!(os, os_version());
         assert_eq!(lines[5], format!("CPU: {}", std::env::consts::ARCH));
         // The test platform names no display server.
         assert_eq!(lines.len(), 6, "{copied}");
@@ -772,16 +428,16 @@ mod tests {
                 assert!(!rest.contains(&name), "{name:?} in {copied:?}");
             }
         }
-        assert!(view.read_with(cx, |view, _| view.copied));
+        assert!(view.read_with(cx, |view, _| view.is_copied()));
         cx.executor().advance_clock(COPIED_FOR);
         cx.run_until_parked();
-        assert!(!view.read_with(cx, |view, _| view.copied));
+        assert!(!view.read_with(cx, |view, _| view.is_copied()));
     }
 
     #[gpui::test]
     fn tab_and_enter_or_space_copy_the_report(cx: &mut gpui::TestAppContext) {
         let (view, cx) = open_window(info(Some("abc123def456"), BuildKind::Release), cx);
-        let window_focus = view.read_with(cx, |view, _| view.focus.clone());
+        let window_focus = view.read_with(cx, |view, _| view.focus_handle());
         for key in ["enter", "space"] {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string("marker".into()));
             // From the window's own focus, Tab reaches the only stop: the
@@ -811,7 +467,7 @@ mod tests {
                 ),
                 "{key}: {copied:?}"
             );
-            assert!(view.read_with(cx, |view, _| view.copied));
+            assert!(view.read_with(cx, |view, _| view.is_copied()));
             // Back to the window's focus for the next key.
             cx.update(|window, cx| window_focus.focus(window, cx));
         }
@@ -839,6 +495,6 @@ mod tests {
 
     #[test]
     fn the_running_build_reports_the_crate_version() {
-        assert_eq!(BuildInfo::current().version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(build_info().version, env!("CARGO_PKG_VERSION"));
     }
 }

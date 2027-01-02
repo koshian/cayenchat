@@ -3,7 +3,7 @@
 
 mod accounts;
 mod avatar_mask;
-pub mod build_info;
+pub use cayenchat_build_info as build_info;
 mod cap;
 mod casemap;
 mod chanmodes;
