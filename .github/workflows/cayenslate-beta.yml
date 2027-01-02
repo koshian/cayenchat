@@ -99,7 +99,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.prepare.outputs.sha }}
         run: |
-          notes=$(cat scripts/release/cayenslate-addons.md)
+          # Windows ROCm is offered by the beta alone; releases share only the first file.
+          notes=$(cat scripts/release/cayenslate-addons.md && echo && cat scripts/release/windows-rocm.md)
           scripts/release/publish-beta.sh cayenslate-beta Cayenslate "$SHA" dist "$notes
 
           [導入手順](https://github.com/koshian/cayenchat/blob/$SHA/CAYENSLATE_GPU_ADDONS.ja.md) · [Installation](https://github.com/koshian/cayenchat/blob/$SHA/CAYENSLATE_GPU_ADDONS.md)

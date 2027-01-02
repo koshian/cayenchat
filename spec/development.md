@@ -575,8 +575,9 @@ setting.
 
 For the optional Windows x64 modules, see the [build, redistribution and
 hardware test guide](windows-gpu-addons.md) (Japanese). The Windows workflow
-publishes a separate CUDA ZIP and checksum only for the rolling Cayenslate beta.
-Manual Windows builds produce module artifacts only.
+publishes separate CUDA and ROCm (gfx1100) ZIPs and checksums only for the
+rolling Cayenslate beta, and their release notes are added to the beta's body
+alone. Manual Windows builds produce module artifacts only.
 
 Cayenslate (D139, D130) is packaged by `cayenslate-package.yml`, with its own
 release (`cayenslate-release.yml`) and Test Build (`cayenslate-test-build.yml`)
