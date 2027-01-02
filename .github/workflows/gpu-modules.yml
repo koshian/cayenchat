@@ -93,6 +93,60 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify-windows-bundle:
+    if: inputs.gpu_targets == 'rehearse'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Fetch the prior matching binary pair
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 53079844925 -n windows-x86_64 -D original
+          gh run download 53119550889 -n cayenslate-cuda-windows-x86_64-build-only -D candidate
+          echo '29bf61bbea1939e74bffd85bd7e28e2a1e9bd5de6eb71699b6009fb2466f929d  ./cayenslate-windows-x86_64.zip' > candidate/regular.sha256
+      - name: Rehearse the actual publisher offline except for pinned cuBLAS
+        shell: bash
+        env:
+          ATTACH_SHA: d2f4b0448e57babe9576d480a50c2222f5669426
+          BUILD_URL: https://github.com/koshian/cayenchat/actions/runs/53119550889
+        run: |
+          set -euo pipefail
+          mkdir fake
+          cat > fake/gh <<'EOF'
+          #!/usr/bin/env bash
+          set -eu
+          case "$1 $2" in
+            'release download') cp original/cayenslate-windows-x86_64.zip . ;;
+            'api '*git/ref/*) echo "{\"object\":{\"sha\":\"$ATTACH_SHA\",\"type\":\"commit\"}}" ;;
+            'api '*releases/tags/*)
+              if [[ $# -gt 2 ]]; then echo "$ATTACH_SHA"; else
+              echo '{"assets":[{"name":"cayenslate-windows-x86_64.zip","state":"uploaded","digest":"sha256:29bf61bbea1939e74bffd85bd7e28e2a1e9bd5de6eb71699b6009fb2466f929d"}]}'
+              fi ;;
+            'release view') echo 'Existing description' ;;
+            'release edit') grep -q 'Existing description' "$5"; grep -q 'only with Cayenslate' "$5"; echo 'notes OK' ;;
+            'release upload') test -f "$4"; test -f "$5"; echo "dry-run: $*" ;;
+            *) exit 2 ;;
+          esac
+          EOF
+          chmod +x fake/gh
+          PATH="$PWD/fake:$PATH" bash -x scripts/backends/windows-beta.sh candidate
+      - shell: pwsh
+        run: |
+          Expand-Archive original/cayenslate-windows-x86_64.zip test
+          Expand-Archive cayenslate-windows-x86_64-cuda.zip test
+          $log = & ./test/cayenslated.exe --check-engine gpu 2>&1
+          if ($LASTEXITCODE -or !($log -match 'ggml-cuda\.dll.+found no device')) { throw 'loader' }
+          'Windows GPU loader OK'
+
   addon:
     name: Add-on ${{ inputs.backend }} Linux x86_64
     if: inputs.platform != 'windows-x86_64' && (inputs.backend == 'cuda' || inputs.backend == 'rocm')
@@ -258,7 +312,7 @@ jobs:
 
   addon-windows:
     name: Add-on ${{ inputs.backend }} Windows x86_64
-    if: inputs.platform == 'windows-x86_64'
+    if: inputs.platform == 'windows-x86_64' && inputs.gpu_targets != 'rehearse'
     runs-on: windows-latest
     timeout-minutes: 240
     permissions:
