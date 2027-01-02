@@ -15,15 +15,20 @@ application.
 CayenChat stores the following on your own device, under your control:
 
 - Settings, including the IRC servers, nicknames, and channels you configure.
-- Passwords, SASL credentials, and API keys, kept in the operating system's
-  credential store where one is available.
+- Passwords, SASL credentials, and API keys. These are kept in the
+  operating system's credential store where one is available. If you
+  explicitly choose local-file storage instead (it is never chosen
+  silently), they are kept unencrypted in a `credentials.json` file in
+  CayenChat's configuration directory; on Unix that file is readable only
+  by your user account (mode `0600`).
 - Conversation logs, only if you turn log saving on (it is off by default).
   Passwords are never written to the logs.
 - Downloaded translation models and cached images, if you use those features.
 
 Deleting the application may leave settings and logs behind; remove the
 application's data directory and its entries in the OS credential store to
-delete them.
+delete them. If you chose local-file credential storage, delete the
+`credentials.json` file in the configuration directory as well.
 
 ## Data sent over the network
 
