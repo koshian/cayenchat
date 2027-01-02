@@ -131,14 +131,20 @@ jobs:
               if [[ $# -gt 2 ]]; then echo "$ATTACH_SHA"; else
               echo '{"assets":[{"name":"cayenslate-windows-x86_64.zip","state":"uploaded","digest":"sha256:29bf61bbea1939e74bffd85bd7e28e2a1e9bd5de6eb71699b6009fb2466f929d"}]}'
               fi ;;
-            'release view') echo 'Existing description' ;;
-            'release edit') grep -q 'Existing description' "$5"; grep -q 'only with Cayenslate' "$5"; echo 'notes OK' ;;
-            'release upload') test -f "$4"; test -f "$5"; echo "dry-run: $*" ;;
+            'release view') if test -f previous; then cat previous; else echo 'Existing description'; fi ;;
+            'release edit') test ! -e previous; grep -q 'Existing description' "$5"; grep -q 'only with Cayenslate' "$5"; cp "$5" previous; echo 'notes OK' ;;
+            'release upload') test -f "$4"; test -f "$5"; echo "dry-run: $*"; if test ! -e failed; then touch failed; exit 42; fi ;;
             *) exit 2 ;;
           esac
           EOF
           chmod +x fake/gh
-          PATH="$PWD/fake:$PATH" bash -x scripts/backends/windows-beta.sh candidate
+          export PATH="$PWD/fake:$PATH"
+          mkdir first
+          cp -r original first/
+          (cd first && bash -x ../scripts/backends/windows-beta.sh ../candidate) && exit 1 || test "$?" = 42
+          cp first/previous .
+          bash -x scripts/backends/windows-beta.sh candidate
+          echo 'Retry without duplicate notes OK'
       - shell: pwsh
         run: |
           Expand-Archive original/cayenslate-windows-x86_64.zip test
