@@ -18,11 +18,15 @@ use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
-use llama_cpp_2::{LlamaBackendDeviceType, LogOptions, list_llama_ggml_backend_devices};
+use llama_cpp_2::{
+    LlamaBackendDevice, LlamaBackendDeviceType, LogOptions, list_llama_ggml_backend_devices,
+};
 
 use crate::prompt::{self, Segment, Special};
 use crate::worker::Backend;
-use crate::{CONTEXT_TOKENS, CancelToken, Device, Error, MAX_OUTPUT_TOKENS, Request};
+use crate::{
+    Accelerator, CONTEXT_TOKENS, CancelToken, Device, Error, GpuUse, MAX_OUTPUT_TOKENS, Request,
+};
 
 fn engine_error(error: impl std::fmt::Display) -> Error {
     Error::Engine(error.to_string())
@@ -54,7 +58,7 @@ struct Engine {
     backend: &'static LlamaBackend,
     specials: [LlamaToken; Special::ALL.len()],
     threads: i32,
-    gpu: bool,
+    gpu: Option<GpuUse>,
 }
 
 /// The backend with what a load on `device` needs registered: the GPU modules
@@ -87,7 +91,7 @@ pub(crate) fn devices(device: Device) -> Result<Vec<String>, Error> {
 /// The GPUs (discrete or integrated) to translate on, of the backends
 /// registered ([`prefer_dedicated`]); they are logged. Empty in a build
 /// without a GPU backend or on a machine without a usable GPU.
-fn gpus() -> Vec<usize> {
+fn gpus() -> Vec<LlamaBackendDevice> {
     let found: Vec<_> = list_llama_ggml_backend_devices()
         .into_iter()
         .filter(|device| {
@@ -104,7 +108,7 @@ fn gpus() -> Vec<usize> {
     for device in &used {
         log::info!("GPU device: {}: {}", device.backend, device.description);
     }
-    used.into_iter().map(|device| device.index).collect()
+    used
 }
 
 /// A card appears once for every backend that drives it, and llama.cpp splits
@@ -121,7 +125,7 @@ fn prefer_dedicated<T>(mut devices: Vec<T>, backend: impl Fn(&T) -> &str) -> Vec
 
 /// The pinned binding writes a NULL terminator after its 16-entry device
 /// array, so at most 15 devices can be supplied.
-fn gpu_devices_for_binding(mut devices: Vec<usize>) -> Vec<usize> {
+fn gpu_devices_for_binding<T>(mut devices: Vec<T>) -> Vec<T> {
     devices.truncate(15);
     devices
 }
@@ -132,6 +136,7 @@ fn gpu_devices_for_binding(mut devices: Vec<usize>) -> Vec<usize> {
 /// context) is an `Error::Engine`, so the worker can fall back to the CPU.
 pub(crate) fn load(path: &Path, device: Device) -> Result<Box<dyn Backend>, Error> {
     let backend = backend_for(device)?;
+    let mut gpu = None;
     let params = match device {
         // No devices at all, so no GPU is touched even where the build has a
         // GPU backend (Metal on Apple silicon).
@@ -146,13 +151,27 @@ pub(crate) fn load(path: &Path, device: Device) -> Result<Box<dyn Backend>, Erro
             if gpus.is_empty() {
                 return Err(Error::Engine("no GPU device".into()));
             }
+            let mut used = GpuUse::default();
+            for device in &gpus {
+                let kind = Accelerator::of_registry(&device.backend);
+                if !used.backends.contains(&kind) {
+                    used.backends.push(kind);
+                }
+                used.names.push(device.description.clone());
+            }
+            let indices: Vec<usize> = gpus.iter().map(|device| device.index).collect();
+            gpu = Some(used);
             LlamaModelParams::default()
-                .with_devices(&gpus)
+                .with_devices(&indices)
                 .map_err(engine_error)?
                 .with_n_gpu_layers(u32::MAX)
         }
     };
     let model = LlamaModel::load_from_file(backend, path, &params).map_err(engine_error)?;
+    // All of them are offloaded: every layer was asked for above.
+    if let Some(gpu) = &mut gpu {
+        gpu.layers = model.n_layer();
+    }
     let vocab = model.vocab();
     let mut specials = [LlamaToken(0); Special::ALL.len()];
     for special in Special::ALL {
@@ -170,7 +189,7 @@ pub(crate) fn load(path: &Path, device: Device) -> Result<Box<dyn Backend>, Erro
         backend,
         specials,
         threads,
-        gpu: device == Device::Gpu,
+        gpu,
     };
     Ok(Box::new(engine))
 }
@@ -186,7 +205,7 @@ impl Engine {
         self.model
             .new_context(self.backend, params)
             .map_err(|error| {
-                if self.gpu {
+                if self.gpu.is_some() {
                     Error::GpuContextInit(error.to_string())
                 } else {
                     engine_error(error)
@@ -216,6 +235,10 @@ impl Engine {
 }
 
 impl Backend for Engine {
+    fn gpu(&self) -> Option<GpuUse> {
+        self.gpu.clone()
+    }
+
     fn translate(&mut self, request: &Request, cancel: &CancelToken) -> Result<String, Error> {
         let tokens = self.tokenize(request)?;
         let n_ctx = CONTEXT_TOKENS as usize;

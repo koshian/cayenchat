@@ -16,6 +16,7 @@
 //! cayenslated/2 server-store <system|local-file> <key revision shown>[ leave]\n
 //! cayenslated/2 translate-server <source|-> <target|-> <bytes>\n<allowed url>\n<text>
 //! cayenslated/2 models\n
+//! cayenslated/2 status\n
 //! cayenslated/2 <fetch|cancel|remove> <model>\n
 //! cayenslated/2 leave\n
 //! ok <bytes>[ <cpu|gpu|cpu-fallback>]\n<text>
@@ -77,6 +78,9 @@
 //! `cancel` stops it, and `remove` stops it, releases the model and deletes
 //! its files, refusing with `in-use` (nothing removed) or `storage`.
 //!
+//! `status` answers what this daemon is and where its model runs (`status`
+//! module). It only reads. A daemon from before it answers `bad-input`.
+//!
 //! `leave` says that a product has finished (it sends it when it quits). Once
 //! no connection is served and no model is being got or checked, the daemon
 //! exits as when idle, without waiting for that time. Nothing takes it back. A
@@ -107,6 +111,8 @@ use cayenchat_storage::{
 };
 
 pub mod installed;
+mod status;
+pub use status::{Status, StatusReply};
 mod models;
 mod settings;
 pub use settings::{DeviceChoice, KeyStatus, ServerSettings, ServerState, Settings, Update};
@@ -177,6 +183,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// daemon that answers nothing. Generous for a machine that is swapping.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(30);
 
+/// How long [`Client::status`] waits for the daemon.
+const STATUS_DEADLINE: Duration = Duration::from_secs(3);
+
 /// How long [`Client::leave`] may hold up the quit of its product.
 const LEAVE_DEADLINE: Duration = Duration::from_millis(500);
 
@@ -240,6 +249,17 @@ struct DeviceSeen {
 }
 
 impl Daemon {
+    /// What `status` answers. Only read: nothing is loaded for it, and the
+    /// settings are not taken up as a translation would.
+    fn status(&self) -> Status {
+        Status {
+            version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            commit: cayenchat_build_info::COMMIT.map(str::to_owned),
+            settings: self.store.load(),
+            running: self.translator.running(),
+        }
+    }
+
     /// The settings as they are now. A change of the device (by any client,
     /// not a save of the same value) lets each model try the GPU again once,
     /// as when the user chooses it (D122).
@@ -694,6 +714,12 @@ impl Service for Daemon {
                 Ok(Answer {
                     tag: None,
                     text: String::new(),
+                })
+            }))),
+            [PROTOCOL, "status"] => Ok(Ok(Box::new(move |_: &Peer| {
+                Ok(Answer {
+                    tag: None,
+                    text: status::to_text(&self.status()),
                 })
             }))),
             [PROTOCOL, "models"] => Ok(Ok(Box::new(move |_: &Peer| {
@@ -1508,6 +1534,36 @@ impl Client {
         )
         .map(drop)
         .map_err(Called::into_error)
+    }
+
+    /// What the running daemon says about itself. No daemon is started, and it
+    /// returns within [`STATUS_DEADLINE`].
+    pub fn status(&self) -> StatusReply {
+        let deadline = Instant::now() + STATUS_DEADLINE;
+        let mut stream = match platform::connect_own_user(&self.endpoint, deadline) {
+            Ok(stream) => stream,
+            Err(error) if not_running(&error) => {
+                // One that holds the endpoint is starting or leaving.
+                return match platform::is_held(&self.endpoint) {
+                    Ok(false) => StatusReply::NotRunning,
+                    _ => StatusReply::Unavailable,
+                };
+            }
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                return StatusReply::NoResponse;
+            }
+            Err(_) => return StatusReply::Unavailable,
+        };
+        // Declared after the stream: dropped (and ended) before it closes.
+        let Ok(watchdog) = Watchdog::start_cancellable(stream.as_ref(), deadline, None) else {
+            return StatusReply::Unavailable;
+        };
+        match ipc::send(stream.as_mut(), format!("{PROTOCOL} status\n").as_bytes()) {
+            Ok(received) => StatusReply::Answered(Box::new(status::from_text(&received.text))),
+            Err(ClientError::Refused(Reason::BadInput)) => StatusReply::Unsupported,
+            Err(_) if watchdog.fired() => StatusReply::NoResponse,
+            Err(_) => StatusReply::Unavailable,
+        }
     }
 
     /// Tells the daemon that this product has finished, so that one with

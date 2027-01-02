@@ -24,7 +24,9 @@ use std::time::Duration;
 
 use crate::model::{ModelId, ModelStore};
 use crate::stall::{Stall, Watch};
-use crate::{CancelToken, Device, Error, IDLE_UNLOAD, MAX_QUEUED, Request, daemon, prompt};
+use crate::{
+    CancelToken, Device, Error, GpuUse, IDLE_UNLOAD, MAX_QUEUED, Request, Running, daemon, prompt,
+};
 
 /// A loaded model that can translate. Dropped when it has been idle.
 pub(crate) trait Backend {
@@ -41,6 +43,12 @@ pub(crate) trait Backend {
     /// ([`Backend::ran`]).
     fn runs_here(&self) -> bool {
         true
+    }
+
+    /// The GPUs the model was loaded on; `None` on the CPU or when it does
+    /// not run here.
+    fn gpu(&self) -> Option<GpuUse> {
+        None
     }
 
     /// Where the last answer ran, for a model that does not run here.
@@ -266,7 +274,7 @@ struct Shared {
     /// because the GPU failed; set and cleared by [`Loaded`] itself. Not in
     /// `queue`, so it can be read (every draw of the settings) without
     /// waiting for the worker. Taken after `queue` where both are held.
-    active: Mutex<Option<(ModelId, Device, bool)>>,
+    active: Mutex<Option<Running>>,
     /// Called (on the worker thread, with no lock held) when a model was
     /// loaded (also the CPU fallback) or dropped.
     changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -288,8 +296,8 @@ impl Shared {
         queue.device_revision = queue.device_revision.wrapping_add(1);
         queue.gpu_failed.clear();
         // The failure belonged to the choice before this one.
-        if let Some((_, _, fell_back)) = self.active.lock().unwrap().as_mut() {
-            *fell_back = false;
+        if let Some(running) = self.active.lock().unwrap().as_mut() {
+            running.fell_back = false;
         }
     }
 
@@ -535,8 +543,8 @@ impl Translator {
     /// The model in memory and the device it actually runs on, which is the
     /// CPU after a GPU fell back; `None` while nothing is loaded.
     pub fn active_device(&self) -> Option<(ModelId, Device)> {
-        let active = *self.shared.active.lock().unwrap();
-        active.map(|(model, device, _)| (model, device))
+        let active = self.shared.active.lock().unwrap();
+        active.as_ref().map(|r| (r.model, r.device))
     }
 
     /// The device the loaded model runs on, and whether that is the CPU
@@ -545,8 +553,14 @@ impl Translator {
     /// of one moment, and the worker is never waited for: it may be called
     /// while drawing.
     pub fn device_in_use(&self) -> Option<(Device, bool)> {
-        let active = *self.shared.active.lock().unwrap();
-        active.map(|(_, device, fell_back)| (device, fell_back))
+        let active = self.shared.active.lock().unwrap();
+        active.as_ref().map(|r| (r.device, r.fell_back))
+    }
+
+    /// The model in memory and all that is known of where it runs. Like
+    /// [`Translator::device_in_use`], it never waits for the worker.
+    pub fn running(&self) -> Option<Running> {
+        self.shared.active.lock().unwrap().clone()
     }
 
     /// Calls `hook` on the worker thread when a model was loaded (also the
@@ -878,11 +892,16 @@ struct Loaded<'a> {
 struct Active<'a>(&'a Shared);
 
 impl<'a> Active<'a> {
-    fn new(shared: &'a Shared, model: ModelId, device: Device) -> Self {
+    fn new(shared: &'a Shared, model: ModelId, device: Device, gpu: Option<GpuUse>) -> Self {
         {
             let queue = shared.queue.lock().unwrap();
             let fell_back = device == Device::Cpu && queue.gpu_failed.contains(&model);
-            *shared.active.lock().unwrap() = Some((model, device, fell_back));
+            *shared.active.lock().unwrap() = Some(Running {
+                model,
+                device,
+                fell_back,
+                gpu,
+            });
         }
         shared.notify_changed();
         Self(shared)
@@ -898,8 +917,13 @@ impl<'a> Active<'a> {
         let Some((device, fell_back)) = ran else {
             return;
         };
-        let now = Some((model, device, fell_back));
-        let before = std::mem::replace(&mut *self.0.active.lock().unwrap(), now);
+        let now = Some(Running {
+            model,
+            device,
+            fell_back,
+            gpu: None,
+        });
+        let before = std::mem::replace(&mut *self.0.active.lock().unwrap(), now.clone());
         if before != now {
             self.0.notify_changed();
         }
@@ -955,7 +979,7 @@ fn translate<'a>(
             }
         }
         let activity = if loaded.runs_here() {
-            Active::new(shared, model, active)
+            Active::new(shared, model, active, loaded.gpu())
         } else {
             Active::elsewhere(shared)
         };
@@ -1022,7 +1046,7 @@ fn translate<'a>(
             model,
             device: Device::Cpu,
             backend: cpu_backend,
-            _active: Active::new(shared, model, Device::Cpu),
+            _active: Active::new(shared, model, Device::Cpu, None),
             _slot: slot_guard,
         });
         let cpu_backend = &mut backend.as_mut().expect("CPU fallback loaded").backend;
@@ -1723,9 +1747,9 @@ mod tests {
             let Some(shared) = shared.upgrade() else {
                 return;
             };
-            let active = *shared.active.lock().unwrap();
+            let active = shared.active.lock().unwrap().clone();
             let free = shared.queue.try_lock().is_ok();
-            let _ = tx.send((active.map(|(_, device, fell)| (device, fell)), free));
+            let _ = tx.send((active.map(|r| (r.device, r.fell_back)), free));
         });
         rx
     }

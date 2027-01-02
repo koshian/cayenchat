@@ -11,6 +11,7 @@ use cayenchat_storage::credentials::MemoryBackend;
 
 mod server;
 mod stall;
+mod status;
 
 /// Short enough for a Unix socket even with a long `TMPDIR`.
 fn tempdir() -> tempfile::TempDir {

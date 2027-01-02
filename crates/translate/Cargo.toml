@@ -27,6 +27,8 @@ license = "MPL-2.0"
 llama = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2", "dep:libloading"]
 
 [dependencies]
+cayenchat-build-info.workspace = true
+cayenchat-model.workspace = true
 hyper = { workspace = true, features = ["client"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "native-tokio", "http1", "tls12"] }
 hyper-util = { workspace = true, features = ["client-legacy"] }
