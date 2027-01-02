@@ -17,8 +17,9 @@ if [ "$tag" = cayenslate-beta ] && [ -f "$cuda" ]; then
   expected="$notice
 
 Cayenslate source — https://github.com/koshian/cayenchat/tree/$sha"
-  bundled=$(unzip -p "$cuda" CUDA-NOTICE.txt | sed 's/\r$//')
-  if [ -z "$notice" ] || [ "$bundled" != "$expected" ]; then
+  # Compare the bytes as a stream: a shell variable would drop NULs.
+  if [ -z "$notice" ] || ! unzip -p "$cuda" CUDA-NOTICE.txt | sed 's/\r$//' |
+    cmp -s - <(printf '%s\n' "$expected"); then
     echo "::error::CUDA-NOTICE.txt does not match this beta" >&2
     exit 1
   fi

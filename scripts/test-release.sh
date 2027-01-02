@@ -432,11 +432,16 @@ add_cuda_notice() {
   {
     cat "$ROOT/CUDA-NOTICE.txt"
     printf '\nCayenslate source — https://github.com/koshian/cayenchat/tree/%s\n' "$1"
-  } | sed 's/$/\r/' > "$PUB/CUDA-NOTICE.txt"
+  } | sed "${2-}" | sed 's/$/\r/' > "$PUB/CUDA-NOTICE.txt"
   zip -qj "$cuda" "$PUB/CUDA-NOTICE.txt"
 }
 add_cuda_notice "$C0"
 expect fail "a stale CUDA notice blocks the update" publishes none
+add_cuda_notice "$C3" 's/only with Cayenslate/with any program/'
+expect fail "an altered CUDA notice blocks the update" publishes none
+add_cuda_notice "$C3" 's|/tree/|/tree/\x00|'
+expect fail "a NUL in the CUDA notice blocks the update" publishes none
+expect pass "no GitHub calls for a rejected notice" test ! -s "$PUB/calls"
 add_cuda_notice "$C3"
 expect pass "a matching Windows CUDA notice with CRLF is accepted" publishes none "追記の案内"
 expect pass "the CUDA notice preserves other notes" grep -qx "追記の案内" "$PUB/calls"
