@@ -12,12 +12,13 @@ check_beta() {
   "$here/regular-release.sh" "$tag" "${ATTACH_SHA:?}" >/dev/null
   digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" |
     jq -ej --arg name "$base" '.assets[] | select(.name == $name and .state == "uploaded") | .digest')
-  [ "$digest" = "sha256:$(sha256sum "$base" | cut -d' ' -f1)" ] || { echo "Windows beta changed" >&2; exit 1; }
+  [ "$digest" = "sha256:$base_hash" ] || { echo "Windows beta changed" >&2; exit 1; }
 }
 
 gh release download "$tag" -p "$base"
+base_hash=$(sha256sum "$base" | cut -d' ' -f1)
+printf '%s\n' "$base_hash" | cmp - "$dir/regular.sha256"
 check_beta
-sha256sum "./$base" | cmp - "$dir/regular.sha256"
 "$tarwin" -xf "$base" backends/manifest.json
 key=$(jq -ej .key backends/manifest.json)
 (cd "$dir" && sha256sum cuda.tar.gz | cmp - cuda.tar.gz.sha256)
