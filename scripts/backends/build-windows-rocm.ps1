@@ -35,4 +35,5 @@ cmake -S llama -B C:/b -G "Ninja Multi-Config" -DCMAKE_PREFIX_PATH="$env:HIP_PAT
   -DCMAKE_C_FLAGS="-Wno-error=incompatible-pointer-types" -DCMAKE_HIP_COMPILER="${clang}.exe" `
   -DHIP_PATH="$env:HIP_PATH" -DAMDGPU_TARGETS=gfx1100 -DLLAMA_BUILD_COMMON=OFF `
   -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
-cmake --build C:/b --config Release --parallel 3 --target ggml-hip
+try { cmake --build C:/b --config Release --parallel 3 --target ggml-hip *> hip.log }
+finally { Get-Content hip.log -Tail 20 }

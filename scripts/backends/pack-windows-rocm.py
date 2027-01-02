@@ -81,11 +81,13 @@ def write_zip(path, files):
     fixed = hashlib.sha256()
     with zipfile.ZipFile(path, "x") as out:
         for name, data in sorted(files.items()):
+            # check-addon.sh compares the original notice byte for byte.
+            # Normalize line endings only for the cross-platform fingerprint.
+            out.writestr(zipfile.ZipInfo(name), data, compress_type=zipfile.ZIP_DEFLATED)
             if name not in (DLL, MANIFEST):
                 if name == HIP + "LICENSE-llama.cpp-MIT.txt":
                     data = data.replace(b"\r\n", b"\n")
                 fixed.update(name.encode() + b"\0" + hashlib.sha256(data).digest())
-            out.writestr(zipfile.ZipInfo(name), data, compress_type=zipfile.ZIP_DEFLATED)
     require(fixed.hexdigest() == FIXED, "unexpected ROCm dependencies or notices: " + fixed.hexdigest())
 
 

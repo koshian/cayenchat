@@ -1,8 +1,10 @@
 # A clean install of both archives, without the build SDK in the search path.
 $ErrorActionPreference = 'Stop'
 $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-function Test-Engine([string]$Expected, [string[]]$Mode = @('gpu')) {
-  $result = & ./test-install/cayenslated.exe --check-engine @Mode 2> engine.log
+function Test-Engine([string]$Expected, [switch]$Cpu) {
+  $arguments = @('--check-engine')
+  if (-not $Cpu) { $arguments += 'gpu' }
+  $result = & ./test-install/cayenslated.exe @arguments 2> engine.log
   $code = $LASTEXITCODE
   $log = "$(Get-Content -Raw engine.log)"
   Write-Host $result $log
@@ -18,4 +20,4 @@ $missing = Test-Engine 'ggml-hip\.dll" was refused: LoadLibraryExW failed'
 Copy-Item driver/*.dll test-install
 $loaded = Test-Engine 'ggml-hip\.dll" found no device'
 if ($base -cne $missing -or $base -cne $loaded) { throw 'unexpected device list' }
-Test-Engine '^(?![\s\S]*ggml-hip)' @()
+Test-Engine '^(?![\s\S]*ggml-hip)' -Cpu
