@@ -116,6 +116,10 @@ CayenChat は、同梱の `locales/ja.json` と `locales/en.json` を実行時�
 
 [`spec/`](spec/) 以下の仕様書が基準です。まず[アーキテクチャ](spec/architecture.md)と[機能の実装状況](spec/feature-parity.md)を参照してください。テストの実行とカバレッジの確認は[テストの方法](HOW_TO_TEST.ja.md)を参照してください。Linux・macOS・Windowsでのスクリーンショット再撮影手順は[撮影ガイド](scripts/screenshots/README.ja.md)にまとめています。
 
+## プライバシー
+
+CayenChat にはアカウント制度、広告、アクセス解析、テレメトリはありません。端末内に留まるデータと、設定したサーバーやサービスへ送信されるデータについては[プライバシーポリシー](PRIVACY.ja.md)を参照してください。
+
 ## ライセンス
 
 - [GPUI に依存しないコアのクレート](spec/architecture.md#license-boundary-d042) は [Mozilla Public License 2.0](licenses/MPL-2.0.txt) です。誰でもこれを使って独自のユーザーインターフェースを作り、公開できます。`crates/headless` の Rust FFI サンプルと、[Ruby のバインディング、端末クライアント、テスト](examples/ruby/)（`*.rb`）にも MPL-2.0 が適用されます。
