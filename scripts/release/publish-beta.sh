@@ -34,13 +34,16 @@ gh release edit "$tag" \
 
 $note}"
 
-# Drop incompatible optional packages before the new .deb can be visible.
+# Drop outdated optional packages before the new base packages can be visible:
+# incompatible Linux add-ons and the previous Windows CUDA ZIP.
 # Keep old base packages until their replacements have uploaded.
 obsolete=()
 assets=$(gh release view "$tag" --json assets --jq '.assets[].name')
 while IFS= read -r asset; do
   [ -n "$asset" ] && [ ! -e "$dir/$asset" ] || continue
-  if [ -n "$retained" ] && [[ $asset == cayenslate-linux-x86_64-*.deb* ]]; then
+  if [[ $asset == cayenslate-windows-x86_64-cuda.zip* ]]; then
+    gh release delete-asset "$tag" "$asset" --yes
+  elif [ -n "$retained" ] && [[ $asset == cayenslate-linux-x86_64-*.deb* ]]; then
     [ -f "$retained/$asset" ] || gh release delete-asset "$tag" "$asset" --yes
   else
     obsolete+=("$asset")
