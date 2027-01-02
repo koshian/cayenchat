@@ -351,7 +351,7 @@ jobs:
           CARGO_TARGET_DIR: C:/t
         run: |
           ../scripts/backends/addon-build.sh cuda ../regular/root ../addon
-          cp ../regular/sha256.txt ../addon/regular.sha256
+          cut -d' ' -f1 ../regular/sha256.txt > ../addon/regular.sha256
 
       - name: Check where the add-on finds its DLLs
         shell: pwsh
