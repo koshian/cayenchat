@@ -426,17 +426,20 @@ expect pass "stale add-ons go before the base is updated" \
   test "$(grep -B1 '^release upload ' "$PUB/calls" | head -1)" = "release delete-asset cayenslate-beta cayenslate-linux-x86_64-rocm.deb --yes"
 
 win=cayenslate-windows-x86_64-cuda.zip
+rocm=cayenslate-windows-x86_64-rocm.zip
 deleted_before_upload() { # deleted_before_upload ASSET
   sed '/^release upload /q' "$PUB/calls" |
     grep -qxF "release delete-asset cayenslate-beta $1 --yes"
 }
-for present in "$win $win.sha256" "$win" "$win.sha256"; do
+for present in "$win $win.sha256 $rocm $rocm.sha256" "$win" "$win.sha256" "$rocm" "$rocm.sha256"; do
   WINDOWS_ASSETS=$present expect pass "a beta replaces old $present" publishes none
   for asset in $present; do
     expect pass "$asset goes before the base is updated" deleted_before_upload "$asset"
   done
 done
 WINDOWS_ASSETS="$win $win.sha256" expect fail "a failed Windows CUDA delete keeps the tag" publishes delete
+WINDOWS_ASSETS="$rocm" expect fail "a failed Windows ROCm delete keeps the tag" publishes delete
+expect fail "a failed Windows ROCm delete blocks the upload" grep -q '^release upload ' "$PUB/calls"
 expect fail "a failed Windows CUDA delete blocks the upload" grep -q '^release upload ' "$PUB/calls"
 WINDOWS_ASSETS="$win $win.sha256" expect fail "a failed upload keeps the tag with old CUDA files" publishes upload
 expect pass "old CUDA files are gone after a failed upload" deleted_before_upload "$win.sha256"

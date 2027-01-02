@@ -6,14 +6,16 @@ dir=${1:?}
 here=$(cd "$(dirname "$0")" && pwd)
 tag=cayenslate-beta
 base=cayenslate-windows-x86_64.zip
-zip=${base%.zip}-cuda.zip
+backend=${2:-cuda}
+[[ $backend == cuda || $backend == rocm ]] || exit 2
+zip=${base%.zip}-$backend.zip
 tarwin="$(cygpath -u "$SYSTEMROOT")/System32/tar.exe"
 check_beta() {
   "$here/regular-release.sh" "$tag" "${ATTACH_SHA:?}" >/dev/null
   digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" |
     jq -ej --arg name "$base" --arg zip "$zip" '
       if any(.assets[]; .name == $zip or .name == ($zip + ".sha256"))
-      then error("Windows CUDA asset already exists, check both files before retrying")
+      then error("Windows add-on already exists, check both files before retrying")
       else .assets[] | select(.name == $name and .state == "uploaded") | .digest end')
   [ "$digest" = "sha256:$base_hash" ] || { echo "Windows beta changed" >&2; exit 1; }
 }
@@ -24,6 +26,16 @@ printf '%s\n' "$base_hash" | cmp - "$dir/regular.sha256"
 check_beta
 "$tarwin" -xf "$base" backends/manifest.json
 key=$(jq -ej .key backends/manifest.json)
+if [ "$backend" = rocm ]; then
+  python -I "$here/pack-windows-rocm.py" verify "$base" "$zip" "$dir"
+  "$here/check-addon.sh" "$key" backends.d/hip hip
+  sha256sum "$zip" > "$zip.sha256"
+  check_beta
+  # The static ROCm instructions ship with the base. Only CUDA edits the body.
+  gh release upload "$tag" "$zip" "$zip.sha256"
+  exit 0
+fi
+
 (cd "$dir" && sha256sum cuda.tar.gz | cmp - cuda.tar.gz.sha256)
 # Take only the files the publisher needs, never paths or links from the tar.
 addon=backends.d/cuda

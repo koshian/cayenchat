@@ -121,13 +121,17 @@ jobs:
       regular_release: cayenslate-beta
       attach_sha: ${{ needs.prepare.outputs.sha }}
 
-  windows-cuda:
+  windows-addons:
     needs: [prepare, publish]
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [cuda, rocm]
     permissions:
       contents: write
     uses: ./.github/workflows/gpu-modules.yml
     with:
       platform: windows-x86_64
-      backend: cuda
+      backend: ${{ matrix.backend }}
       regular_release: cayenslate-beta
       attach_sha: ${{ needs.prepare.outputs.sha }}
